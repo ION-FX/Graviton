@@ -1,0 +1,443 @@
+//! Serialises computed styles for `getComputedStyle`.
+use super::style::*;
+use super::values::*;
+
+/// Properties listed when a script enumerates a style declaration.
+pub const NAMES: &[&str] = &[
+    "accent-color", "align-content", "align-items", "align-self", "animation-delay", "animation-direction", "animation-duration", "animation-fill-mode", "animation-iteration-count", "animation-name", "animation-play-state",
+    "animation-timing-function", "appearance", "aspect-ratio", "backdrop-filter", "background-attachment", "background-clip", "background-color", "background-image", "background-origin", "background-position", "background-repeat",
+    "background-size", "border-bottom-color", "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style", "border-bottom-width", "border-collapse", "border-left-color", "border-left-style", "border-left-width",
+    "border-right-color", "border-right-style", "border-right-width", "border-spacing", "border-top-color", "border-top-left-radius", "border-top-right-radius", "border-top-style", "border-top-width", "bottom", "box-shadow", "box-sizing",
+    "caption-side", "clear", "clip-path", "color", "column-gap", "content", "cursor", "direction", "display", "fill", "fill-opacity", "filter", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float", "font-family", "font-size",
+    "font-style", "font-weight", "grid-template-columns", "grid-template-rows", "height", "isolation", "justify-content", "justify-items", "justify-self", "left", "letter-spacing", "line-height", "list-style-position", "list-style-type",
+    "margin-bottom", "margin-left", "margin-right", "margin-top", "max-height", "max-width", "min-height", "min-width", "mix-blend-mode", "object-fit", "object-position", "opacity", "order", "outline-color", "outline-offset",
+    "outline-style", "outline-width", "overflow-wrap", "overflow-x", "overflow-y", "padding-bottom", "padding-left", "padding-right", "padding-top", "pointer-events", "position", "right", "rotate", "row-gap", "scale", "stroke",
+    "stroke-dasharray", "stroke-dashoffset", "stroke-width", "table-layout", "text-align", "text-decoration-color", "text-decoration-line", "text-decoration-style", "text-indent", "text-overflow", "text-shadow", "text-transform", "top",
+    "transform", "transform-origin", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate", "user-select", "vertical-align", "visibility", "white-space", "width", "will-change",
+    "word-break", "word-spacing", "z-index", "zoom",
+];
+const SHORT: &[&str] = &[
+    "animation", "background", "border", "border-bottom", "border-color", "border-left", "border-radius", "border-right", "border-style", "border-top", "border-width", "flex", "flex-flow", "font", "gap", "grid", "grid-area", "grid-column",
+    "grid-row", "grid-template", "grid-template-areas", "grid-auto-flow", "grid-auto-rows", "grid-auto-columns", "grid-column-start", "grid-column-end", "grid-row-start", "grid-row-end", "grid-gap", "inset", "inset-block", "inset-inline",
+    "list-style", "margin", "margin-block", "margin-inline", "margin-block-start", "margin-block-end", "margin-inline-start", "margin-inline-end", "mask", "mask-image", "mask-size", "mask-position", "mask-repeat", "mask-clip", "mask-origin", "mask-composite", "outline", "overflow",
+    "padding", "padding-block", "padding-inline", "padding-block-start", "padding-block-end", "padding-inline-start", "padding-inline-end", "place-content", "place-items", "place-self", "text-decoration", "transition", "columns",
+    "column-count", "column-width", "inline-size", "block-size", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size", "background-position-x", "background-position-y", "clip", "tab-size", "line-clamp", "stroke-linecap",
+    "stroke-linejoin", "stroke-miterlimit", "stroke-opacity", "stop-color", "stop-opacity", "text-anchor", "fill-rule", "word-wrap", "text-wrap", "list-style-image", "container", "container-type", "container-name", "counter-reset",
+    "counter-increment", "border-image", "border-block", "border-inline", "backface-visibility", "transform-style", "paint-order", "-webkit-text-stroke-width", "-webkit-text-stroke-color",
+];
+
+pub fn known(p: &str) -> bool {
+    p.starts_with("--") || NAMES.binary_search(&p).is_ok() || SHORT.contains(&p) || super::props::NAMES.contains(&p) && !p.starts_with('-') || super::style::is_ignored(p) || p.starts_with("-webkit-") && !p.starts_with("-webkit-app-region-")
+}
+
+/// Used geometry of the element's box: border box size, padding, border, margin, insets.
+pub struct Used {
+    pub w: f32,
+    pub h: f32,
+    pub pad: [f32; 4],
+    pub bw: [f32; 4],
+    pub m: [f32; 4],
+    pub inset: [f32; 4],
+    /// Columns and rows of a grid.
+    pub tracks: (Vec<f32>, Vec<f32>),
+}
+
+fn px(v: f32) -> String {
+    let r = (v * 10000.).round() / 10000.;
+    format!("{}px", num(if r == 0. { 0. } else { r }))
+}
+fn four(v: [String; 4]) -> String {
+    if v[1] == v[3] {
+        if v[0] == v[2] {
+            return if v[0] == v[1] { v[0].clone() } else { format!("{} {}", v[0], v[1]) };
+        }
+        return format!("{} {} {}", v[0], v[1], v[2]);
+    }
+    v.join(" ")
+}
+fn list<T>(v: &[T], f: impl Fn(&T) -> String) -> String {
+    v.iter().map(f).collect::<Vec<_>>().join(", ")
+}
+fn shadow(v: &[Shadow], boxed: bool) -> String {
+    if v.is_empty() {
+        return "none".into();
+    }
+    list(v, |s| format!("{} {} {} {}{}{}", s.color.to_css(), px(s.x), px(s.y), px(s.blur), if boxed { format!(" {}", px(s.spread)) } else { String::new() }, if s.inset { " inset" } else { "" }))
+}
+fn filter(v: &[FOp]) -> String {
+    if v.is_empty() {
+        return "none".into();
+    }
+    v.iter()
+        .map(|f| match f {
+            FOp::Blur(r) => format!("blur({})", px(*r)),
+            FOp::Brightness(k) => format!("brightness({})", num(*k)),
+            FOp::Contrast(k) => format!("contrast({})", num(*k)),
+            FOp::Saturate(k) => format!("saturate({})", num(*k)),
+            FOp::Grayscale(k) => format!("grayscale({})", num(*k)),
+            FOp::Sepia(k) => format!("sepia({})", num(*k)),
+            FOp::Invert(k) => format!("invert({})", num(*k)),
+            FOp::Hue(d) => format!("hue-rotate({}deg)", num(*d)),
+            FOp::Opacity(k) => format!("opacity({})", num(*k)),
+            FOp::Svg(id) => format!("url(\"#{}\")", crate::dom::Atom::text(*id)),
+            FOp::Drop(s) => format!("drop-shadow({} {} {} {})", s.color.to_css(), px(s.x), px(s.y), px(s.blur)),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn image(i: &Option<Image>) -> String {
+    match i {
+        None => "none".into(),
+        Some(Image::Url(u)) => format!("url(\"{u}\")"),
+        Some(Image::Gradient(g)) => format!(
+            "{}{}-gradient({})",
+            if g.repeat { "repeating-" } else { "" },
+            match g.kind {
+                GradKind::Linear(_) | GradKind::Corner(..) => "linear",
+                GradKind::Radial { .. } => "radial",
+                GradKind::Conic { .. } => "conic",
+            },
+            list(&g.resolve(100.), |s| format!("{} {}%", s.1.to_css(), num(s.0 * 100.)))
+        ),
+    }
+}
+fn ease(e: &Easing) -> String {
+    match e {
+        Easing::Linear(_) => "linear".into(),
+        Easing::Bezier(a, b, c, d) => match (*a, *b, *c, *d) {
+            (0.25, 0.1, 0.25, 1.) => "ease".into(),
+            (0.42, 0., 1., 1.) => "ease-in".into(),
+            (0., 0., 0.58, 1.) => "ease-out".into(),
+            (0.42, 0., 0.58, 1.) => "ease-in-out".into(),
+            _ => format!("cubic-bezier({}, {}, {}, {})", num(*a), num(*b), num(*c), num(*d)),
+        },
+        Easing::Steps(n, start) => if *start { format!("steps({n}, start)") } else { format!("steps({n})") },
+    }
+}
+fn track(t: &Track) -> String {
+    match t {
+        Track::Len(l) => l.to_css(),
+        Track::Fr(f) => format!("{}fr", num(*f)),
+        Track::MinMax(a, b) => format!("minmax({}, {})", track(a), track(b)),
+        Track::Fit(l) => format!("fit-content({})", l.to_css()),
+        Track::Auto(fit, l) => format!("repeat(auto-{}, {})", if *fit { "fit" } else { "fill" }, l.iter().map(track).collect::<Vec<_>>().join(" ")),
+    }
+}
+
+/// Value of one property. `used` is present when the element has a box.
+pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
+    let col = |c: Option<Rgba>| c.unwrap_or(s.color).to_css();
+    let sides = |a: [f32; 4]| four(a.map(px));
+    let size = |l: &Len, own: Option<f32>, none: &str| own.map(px).unwrap_or_else(|| if l.is_auto() { none.into() } else { l.to_css() });
+    let content = |v: f32, a: f32, b: f32| if s.border_box { v } else { (v - a - b).max(0.) };
+    let w = used.map(|u| content(u.w, u.pad[1] + u.pad[3], u.bw[1] + u.bw[3]));
+    let h = used.map(|u| content(u.h, u.pad[0] + u.pad[2], u.bw[0] + u.bw[2]));
+    let side = |i: usize, kind: u8| match (kind, used) {
+        (0, Some(u)) => px(u.m[i]),
+        (1, Some(u)) => px(u.pad[i]),
+        (2, Some(u)) if s.position != Position::Static => px(u.inset[i]),
+        (0, _) => s.margin[i].to_css(),
+        (1, _) => s.padding[i].to_css(),
+        _ => s.inset[i].to_css(),
+    };
+    let (start, end) = if s.rtl { (1, 3) } else { (3, 1) };
+    let ix = |x: &str| match x {
+        "top" | "block-start" => 0,
+        "right" => 1,
+        "bottom" | "block-end" => 2,
+        "inline-start" => start,
+        "inline-end" => end,
+        _ => 3,
+    };
+    let rad = |i: usize| {
+        let (a, b) = (s.radius[i].0.to_css(), s.radius[i].1.to_css());
+        if a == b { a } else { format!("{a} {b}") }
+    };
+    let pair = |a: String, b: String| if a == b { a } else { format!("{a} {b}") };
+    if let Some(x) = p.strip_prefix("margin-") {
+        return match x {
+            "inline" => pair(side(start, 0), side(end, 0)),
+            "block" => pair(side(0, 0), side(2, 0)),
+            _ => side(ix(x), 0),
+        };
+    }
+    if let Some(x) = p.strip_prefix("padding-") {
+        return match x {
+            "inline" => pair(side(start, 1), side(end, 1)),
+            "block" => pair(side(0, 1), side(2, 1)),
+            _ => side(ix(x), 1),
+        };
+    }
+    if p.starts_with("border-inline-") || p.starts_with("border-block-") {
+        let side = p.replacen("inline-start", "left", 1).replacen("inline-end", "right", 1).replacen("block-start", "top", 1).replacen("block-end", "bottom", 1);
+        return if side == p { String::new() } else { value(s, &side, used) };
+    }
+    if let Some((e, k)) = p.strip_prefix("border-").and_then(|x| x.split_once('-')) {
+        let i = ix(e);
+        if matches!(e, "top" | "right" | "bottom" | "left") {
+            match k {
+                "width" => return px(s.border_w[i]),
+                "style" => return s.border_s[i].css().into(),
+                "color" => return col(s.border_c[i]),
+                _ => {}
+            }
+        }
+    }
+    let grid = |l: &crate::css::style::Line| match l {
+        Line::Auto => "auto".to_string(),
+        Line::Num(n) => n.to_string(),
+        Line::Span(n) => format!("span {n}"),
+        Line::Name(a) => a.as_str().to_string(),
+    };
+    match p {
+        "paint-order" => if s.ink.line_first { "stroke" } else { "normal" }.into(),
+        "-webkit-text-stroke-width" => px(s.ink.text_line),
+        "-webkit-text-stroke-color" => s.ink.text_line_c.unwrap_or(s.color).to_css(),
+        "accent-color" => s.ink.accent.map_or("auto".into(), |c| c.to_css()),
+        "align-content" => s.align_content.css().into(),
+        "align-items" => s.align_items.css().into(),
+        "align-self" => if s.align_self == Align::Normal { "auto".into() } else { s.align_self.css().into() },
+        "justify-content" => s.justify_content.css().into(),
+        "justify-items" => s.justify_items.css().into(),
+        "justify-self" => if s.justify_self == Align::Normal { "auto".into() } else { s.justify_self.css().into() },
+        "animation-name" => if s.animation.is_empty() { "none".into() } else { list(&s.animation, |a| a.name.as_str().into()) },
+        "animation-duration" => if s.animation.is_empty() { "0s".into() } else { list(&s.animation, |a| format!("{}s", num(a.dur))) },
+        "animation-delay" => if s.animation.is_empty() { "0s".into() } else { list(&s.animation, |a| format!("{}s", num(a.delay))) },
+        "animation-iteration-count" => if s.animation.is_empty() { "1".into() } else { list(&s.animation, |a| if a.count.is_infinite() { "infinite".into() } else { num(a.count) }) },
+        "animation-timing-function" => if s.animation.is_empty() { "ease".into() } else { list(&s.animation, |a| ease(&a.ease)) },
+        "animation-play-state" => if s.animation.iter().any(|a| a.paused) { "paused".into() } else { "running".into() },
+        "animation-direction" => if s.animation.is_empty() { "normal".into() } else { list(&s.animation, |a| match (a.reverse, a.alternate) { (true, true) => "alternate-reverse", (true, _) => "reverse", (_, true) => "alternate", _ => "normal" }.into()) },
+        "animation" => if s.animation.is_empty() { "none".into() } else { list(&s.animation, |a| format!("{}s {} {}s {} {}", num(a.dur), ease(&a.ease), num(a.delay), if a.count.is_infinite() { "infinite".into() } else { num(a.count) }, a.name.as_str())) },
+        "animation-fill-mode" => if s.animation.is_empty() { "none".into() } else { list(&s.animation, |a| match (a.fill_fwd, a.fill_back) { (true, true) => "both", (true, _) => "forwards", (_, true) => "backwards", _ => "none" }.into()) },
+        "transition-property" => if s.transition.is_empty() { "all".into() } else { list(&s.transition, |a| a.prop.as_str().into()) },
+        "transition-duration" => if s.transition.is_empty() { "0s".into() } else { list(&s.transition, |a| format!("{}s", num(a.dur))) },
+        "transition-delay" => if s.transition.is_empty() { "0s".into() } else { list(&s.transition, |a| format!("{}s", num(a.delay))) },
+        "transition-timing-function" => if s.transition.is_empty() { "ease".into() } else { list(&s.transition, |a| ease(&a.ease)) },
+        "transition" => if s.transition.is_empty() { "all".into() } else { list(&s.transition, |a| format!("{} {}s {} {}s", a.prop.as_str(), num(a.dur), ease(&a.ease), num(a.delay))) },
+        "appearance" | "-webkit-appearance" => if s.appearance { "auto".into() } else { "none".into() },
+        "aspect-ratio" => s.aspect.map_or("auto".into(), |a| format!("{}{} / 1", if s.aspect_auto { "auto " } else { "" }, num(a))),
+        "backdrop-filter" => filter(&s.backdrop),
+        "filter" => filter(&s.filter),
+        "background-attachment" => if s.bg_fixed { "fixed".into() } else { "scroll".into() },
+        "background-clip" => list(&s.bg_clip, |b| b.css().into()),
+        "mask-clip" => list(&s.mask_clip, |b| b.css().into()),
+        "mask-origin" => list(&s.mask_origin, |b| b.css().into()),
+        "mask-composite" => list(&s.mask_comp, |b| b.css().into()),
+        "background-origin" => list(&s.bg_origin, |b| b.css().into()),
+        "background-color" => s.bg_color.to_css(),
+        "background" => {
+            let v = |p| value(s, p, None);
+            format!("{} {} {} {} {} / {} {} {}", s.bg_color.to_css(), v("background-image"), v("background-repeat"), v("background-attachment"), v("background-position"), v("background-size"), v("background-origin"), v("background-clip"))
+        }
+        "background-image" => if s.bg_image.is_empty() { "none".into() } else { list(&s.bg_image, image) },
+        "background-position" => if s.bg_pos.is_empty() { "0% 0%".into() } else { list(&s.bg_pos, |p| format!("{} {}", p.0.to_css(), p.1.to_css())) },
+        "background-size" => if s.bg_size.is_empty() { "auto".into() } else { list(&s.bg_size, |b| match b { BgSize::Cover => "cover".into(), BgSize::Contain => "contain".into(), BgSize::Len(a, b) if a.is_auto() && b.is_auto() => "auto".into(), BgSize::Len(a, b) => format!("{} {}", a.to_css(), b.to_css()) }) },
+        "background-repeat" => if s.bg_repeat.is_empty() { "repeat".into() } else { list(&s.bg_repeat, |r| match r { (Repeat::Yes, Repeat::No) => "repeat-x".into(), (Repeat::No, Repeat::Yes) => "repeat-y".into(), r => pair(r.0.css().into(), r.1.css().into()) }) },
+        "border-width" => sides(s.border_w),
+        "border-style" => four(s.border_s.map(|b| b.css().to_string())),
+        "border-color" => four(s.border_c.map(col)),
+        "border" | "border-top" => format!("{} {} {}", px(s.border_w[0]), s.border_s[0].css(), col(s.border_c[0])),
+        "border-right" => format!("{} {} {}", px(s.border_w[1]), s.border_s[1].css(), col(s.border_c[1])),
+        "border-bottom" => format!("{} {} {}", px(s.border_w[2]), s.border_s[2].css(), col(s.border_c[2])),
+        "border-left" => format!("{} {} {}", px(s.border_w[3]), s.border_s[3].css(), col(s.border_c[3])),
+        "border-top-left-radius" => rad(0),
+        "border-top-right-radius" => rad(1),
+        "border-bottom-right-radius" => rad(2),
+        "border-bottom-left-radius" => rad(3),
+        "border-radius" => four([rad(0), rad(1), rad(2), rad(3)]),
+        "border-collapse" => if s.border_collapse { "collapse".into() } else { "separate".into() },
+        "caption-side" => if s.caption_bottom { "bottom".into() } else { "top".into() },
+        "border-spacing" => pair(px(s.ink.border_spacing.0), px(s.ink.border_spacing.1)),
+        "top" => side(0, 2),
+        "right" => side(1, 2),
+        "bottom" => side(2, 2),
+        "left" => side(3, 2),
+        "inset" => four([side(0, 2), side(1, 2), side(2, 2), side(3, 2)]),
+        "margin" => four([side(0, 0), side(1, 0), side(2, 0), side(3, 0)]),
+        "padding" => four([side(0, 1), side(1, 1), side(2, 1), side(3, 1)]),
+        "box-shadow" => shadow(&s.shadow, true),
+        "text-shadow" => shadow(&s.ink.text_shadow, false),
+        "box-sizing" => if s.border_box { "border-box".into() } else { "content-box".into() },
+        "clear" => s.clear.css().into(),
+        "clip-path" => {
+            let at = |p: &(Len, Len)| format!("at {} {}", p.0.to_css(), p.1.to_css());
+            match &s.clip_path {
+                ClipPath::None => "none".into(),
+                ClipPath::Inset(v, r) => format!("inset({}{})", four([0, 1, 2, 3].map(|i| v[i].to_css())), if *r == Len::ZERO { String::new() } else { format!(" round {}", r.to_css()) }),
+                ClipPath::Circle(r, p) => format!("circle({}{})", r.as_ref().map_or(String::new(), |r| r.to_css() + " "), at(p)),
+                ClipPath::Ellipse(a, b, p) => format!("ellipse({} {} {})", a.to_css(), b.to_css(), at(p)),
+                ClipPath::Polygon(v) => format!("polygon({})", list(v, |p| format!("{} {}", p.0.to_css(), p.1.to_css()))),
+                ClipPath::Path(d) => format!("path({d:?})"),
+                ClipPath::Url(a) => format!("url(\"#{}\")", a.as_str()),
+            }
+        }
+        "color" => s.color.to_css(),
+        "column-gap" | "row-gap" | "gap" => {
+            let g = |l: &Len| if l.is_auto() { "normal".to_string() } else { l.to_css() };
+            match p {
+                "column-gap" => g(&s.col_gap),
+                "row-gap" => g(&s.row_gap),
+                _ => pair(g(&s.row_gap), g(&s.col_gap)),
+            }
+        }
+        "content" => s.content.as_ref().map_or("normal".into(), |c| c.iter().map(|c| match c { Content::Str(s) => format!("{s:?}"), Content::Attr(a) => format!("attr({})", a.as_str()), Content::Counter(a, None, _) => format!("counter({})", a.as_str()), Content::Counter(a, Some(s), _) => format!("counters({}, {s:?})", a.as_str()), Content::Img(i) => image(&Some(i.clone())) }).collect::<Vec<_>>().join(" ")),
+        "cursor" => s.cursor.css().into(),
+        "direction" => if s.rtl { "rtl".into() } else { "ltr".into() },
+        "display" => s.display.css().into(),
+        "fill" | "stroke" => match if p == "fill" { s.ink.fill } else { s.ink.stroke } {
+            SvgPaint::None => "none".into(),
+            SvgPaint::Color(c) => c.to_css(),
+            SvgPaint::Current => s.color.to_css(),
+            SvgPaint::Url(a) => format!("url(\"#{}\")", a.as_str()),
+        },
+        "fill-opacity" => num(s.ink.fill_opacity),
+        "stroke-opacity" => num(s.ink.stroke_opacity),
+        "stroke-width" => s.ink.stroke_width.to_css(),
+        "stroke-dasharray" => if s.ink.stroke_dash.is_empty() { "none".into() } else { list(&s.ink.stroke_dash, |v| px(*v)) },
+        "stroke-dashoffset" => px(s.ink.stroke_offset),
+        "flex-basis" => if s.basis.is_auto() { "auto".into() } else { s.basis.to_css() },
+        "flex-direction" => s.flex_dir.css().into(),
+        "flex-wrap" => s.flex_wrap.css().into(),
+        "flex-grow" => num(s.grow),
+        "flex-flow" => format!("{} {}", s.flex_dir.css(), s.flex_wrap.css()),
+        "grid-auto-flow" => match (s.grid_flow_col, s.grid_dense) { (c, true) => if c { "column dense" } else { "row dense" }, (c, _) => if c { "column" } else { "row" } }.into(),
+        "grid-auto-columns" | "grid-auto-rows" => {
+            let t = if p.ends_with("columns") { &s.auto_cols } else { &s.auto_rows };
+            if t.is_empty() { "auto".into() } else { t.iter().map(track).collect::<Vec<_>>().join(" ") }
+        }
+        "grid-area" => format!("{} / {} / {} / {}", grid(&s.grid_row[0]), grid(&s.grid_col[0]), grid(&s.grid_row[1]), grid(&s.grid_col[1])),
+        "place-content" => pair(s.align_content.css().into(), s.justify_content.css().into()),
+        "place-items" => pair(s.align_items.css().into(), s.justify_items.css().into()),
+        "place-self" => pair(value(s, "align-self", None), value(s, "justify-self", None)),
+        "flex-shrink" => num(s.shrink),
+        "flex" => format!("{} {} {}", num(s.grow), num(s.shrink), if s.basis.is_auto() { "auto".into() } else { s.basis.to_css() }),
+        "float" => s.float.css().into(),
+        "font-family" => list(&s.font_family, |f| if f.contains(' ') { format!("\"{f}\"") } else { f.to_string() }),
+        "font-size" => px(s.font_size),
+        "font-style" => if s.italic { "italic".into() } else { "normal".into() },
+        "font-weight" => s.font_weight.to_string(),
+        "font" => format!("{}{} {} {}", if s.italic { "italic " } else { "" }, s.font_weight, px(s.font_size), value(s, "font-family", None)),
+        "grid-template-columns" | "grid-template-rows" => {
+            // Scripts count the columns by this.
+            let real = used.map(|u| if p.ends_with("columns") { &u.tracks.0 } else { &u.tracks.1 }).filter(|t| !t.is_empty());
+            if let Some(t) = real {
+                return t.iter().map(|v| px(*v)).collect::<Vec<_>>().join(" ");
+            }
+            let t = if p.ends_with("columns") { &s.grid_cols } else { &s.grid_rows };
+            if t.list.is_empty() { "none".into() } else { t.list.iter().map(track).collect::<Vec<_>>().join(" ") }
+        }
+        "grid-column-start" => grid(&s.grid_col[0]),
+        "grid-column-end" => grid(&s.grid_col[1]),
+        "grid-row-start" => grid(&s.grid_row[0]),
+        "grid-row-end" => grid(&s.grid_row[1]),
+        "grid-column" => format!("{} / {}", grid(&s.grid_col[0]), grid(&s.grid_col[1])),
+        "grid-row" => format!("{} / {}", grid(&s.grid_row[0]), grid(&s.grid_row[1])),
+        "width" | "inline-size" => size(&s.width, w.filter(|_| s.display != Display::Inline), "auto"),
+        "height" | "block-size" => size(&s.height, h.filter(|_| s.display != Display::Inline), "auto"),
+        "min-width" => if s.min_w.is_auto() { "0px".into() } else { s.min_w.to_css() },
+        "min-height" => if s.min_h.is_auto() { "0px".into() } else { s.min_h.to_css() },
+        "max-width" => if s.max_w.is_auto() { "none".into() } else { s.max_w.to_css() },
+        "max-height" => if s.max_h.is_auto() { "none".into() } else { s.max_h.to_css() },
+        "isolation" => if s.isolate { "isolate".into() } else { "auto".into() },
+        "letter-spacing" => if s.letter_spacing == 0. { "normal".into() } else { px(s.letter_spacing) },
+        "word-spacing" => px(s.word_spacing),
+        "line-height" => match s.line_height {
+            LineHeight::Normal => "normal".into(),
+            LineHeight::Mul(k) => px(k * s.font_size),
+            LineHeight::Px(v) => px(v),
+        },
+        "list-style-type" => s.list_style.css().into(),
+        "list-style" => format!("{} none {}", if s.list_inside { "inside" } else { "outside" }, s.list_style.css()),
+        "list-style-image" | "border-image" | "border-image-source" | "perspective" | "contain" | "scroll-snap-type" => "none".into(),
+        "writing-mode" => "horizontal-tb".into(),
+        "font-variant" | "color-scheme" => "normal".into(),
+        "font-stretch" => "100%".into(),
+        "tab-size" => num(s.ink.tab_size),
+        "background-position-x" | "background-position-y" => if s.bg_pos.is_empty() { "0%".into() } else { list(&s.bg_pos, |a| if p.ends_with('x') { a.0.to_css() } else { a.1.to_css() }) },
+        "mask-image" => if s.mask_image.is_empty() { "none".into() } else { list(&s.mask_image, image) },
+        "-webkit-line-clamp" | "line-clamp" => if s.line_clamp == 0 { "none".into() } else { s.line_clamp.to_string() },
+        "-webkit-text-fill-color" => col(s.ink.text_fill),
+        "caret-color" => s.color.to_css(),
+        "grid-gap" => value(s, "gap", used),
+        "inset-block-start" => side(0, 2),
+        "inset-inline-end" => side(1, 2),
+        "inset-block-end" => side(2, 2),
+        "inset-inline-start" => side(3, 2),
+        "min-inline-size" => value(s, "min-width", used),
+        "max-inline-size" => value(s, "max-width", used),
+        "min-block-size" => value(s, "min-height", used),
+        "max-block-size" => value(s, "max-height", used),
+        "list-style-position" => if s.list_inside { "inside".into() } else { "outside".into() },
+        "mix-blend-mode" => s.blend.css().into(),
+        "object-fit" => s.object_fit.css().into(),
+        "object-position" => format!("{} {}", s.object_pos.0.to_css(), s.object_pos.1.to_css()),
+        "opacity" => num(s.opacity),
+        "order" => s.order.to_string(),
+        "outline" => format!("{} {} {}", px(s.outline_w), s.outline_s.css(), col(s.outline_c)),
+        "outline-color" => col(s.outline_c),
+        "outline-style" => if s.outline_s == BorderStyle::Hidden { "auto" } else { s.outline_s.css() }.into(),
+        "outline-width" => px(s.outline_w),
+        "outline-offset" => px(s.outline_off),
+        "overflow-x" => s.overflow_x.css().into(),
+        "overflow-y" => s.overflow_y.css().into(),
+        "overflow" => pair(s.overflow_x.css().into(), s.overflow_y.css().into()),
+        "overflow-wrap" | "word-wrap" => s.overflow_wrap.css().into(),
+        "pointer-events" => if s.pointer_events { "auto".into() } else { "none".into() },
+        "position" => s.position.css().into(),
+        "table-layout" => if s.table_fixed { "fixed".into() } else { "auto".into() },
+        "text-align" => s.text_align.css().into(),
+        "text-decoration-color" => col(s.deco_color),
+        "text-decoration-style" => s.deco_style.css().into(),
+        "text-decoration" | "text-decoration-line" => {
+            let v: Vec<_> = [(UNDERLINE, "underline"), (OVERLINE, "overline"), (LINE_THROUGH, "line-through")].iter().filter(|x| s.deco_line & x.0 != 0).map(|x| x.1).collect();
+            if v.is_empty() { "none".into() } else { v.join(" ") }
+        }
+        "text-indent" => s.text_indent.to_css(),
+        "text-overflow" => if s.text_overflow { "ellipsis".into() } else { "clip".into() },
+        "text-transform" => s.text_transform.css().into(),
+        "transform" => {
+            if s.transform.is_empty() {
+                return "none".into();
+            }
+            let (w, h) = used.map_or((0., 0.), |u| (u.w, u.h));
+            let m = crate::layout::ops_matrix(&s.transform, w, h);
+            let r = |v: f32| num((v * 1e5).round() / 1e5);
+            format!("matrix({}, {}, {}, {}, {}, {})", r(m.0[0]), r(m.0[1]), r(m.0[2]), r(m.0[3]), r(m.0[4]), r(m.0[5]))
+        }
+        "transform-origin" => match used {
+            Some(u) => format!("{} {}", px(s.pivot().0.px(u.w)), px(s.pivot().1.px(u.h))),
+            None => format!("{} {}", s.pivot().0.to_css(), s.pivot().1.to_css()),
+        },
+        "translate" => s.translate.as_ref().map_or("none".into(), |t| pair(t.0.to_css(), t.1.to_css())),
+        "rotate" => if s.rotate == 0. { "none".into() } else { format!("{}deg", num(s.rotate)) },
+        "scale" => if s.scale == (1., 1.) { "none".into() } else { pair(num(s.scale.0), num(s.scale.1)) },
+        "user-select" | "-webkit-user-select" => if s.user_select { "auto".into() } else { "none".into() },
+        "vertical-align" => s.valign_len.as_ref().map_or(s.vertical_align.css().into(), |l| l.to_css()),
+        "visibility" => if s.visible { "visible".into() } else { "hidden".into() },
+        "white-space" => match (s.ws_pre, s.ws_lines, s.ws_wrap) {
+            (true, _, true) => "pre-wrap",
+            (true, _, false) => "pre",
+            (false, true, _) => "pre-line",
+            (false, false, false) => "nowrap",
+            _ => "normal",
+        }
+        .into(),
+        "backface-visibility" => if s.back_hidden { "hidden" } else { "visible" }.into(),
+        "transform-style" => if s.deep { "preserve-3d" } else { "flat" }.into(),
+        "will-change" => if s.will_hold { "transform".into() } else if s.will_change { "opacity".into() } else { "auto".into() },
+        "word-break" => s.word_break.css().into(),
+        "z-index" => s.z.map_or("auto".into(), |z| z.to_string()),
+        "zoom" => num(s.zoom),
+        "scroll-behavior" => "auto".into(),
+        "resize" | "touch-action" => "auto".into(),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_are_sorted() {
+        assert!(super::NAMES.windows(2).all(|w| w[0] < w[1]), "{:?}", super::NAMES.windows(2).find(|w| w[0] >= w[1]));
+    }
+}

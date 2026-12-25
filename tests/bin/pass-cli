@@ -1,0 +1,47 @@
+#!/bin/bash
+# Stands in for Proton's pass-cli in tests: put this directory first in PATH. It answers like version
+# 2.8. PASS_FAKE_PORT is the port of the web server with tests/pages/login.html.
+S=$PROTON_PASS_SESSION_DIR; mkdir -p "$S"; echo "$*" >> "$S/calls"
+say() { printf '%s\n' "$*"; }
+out() { say "Error: This operation requires an authenticated client" >&2; exit 1; }
+login() { # id title user password address totp
+  printf '{"id":"%s","share_id":"%s","vault_id":"v","content":{"title":"%s","note":"","item_uuid":"u","content":{"Login":{"email":"","username":"%s","password":"%s","urls":["%s"],"totp_uri":"%s","passkeys":[]}},"extra_fields":[]},"state":"Active","flags":[],"create_time":"2025-03-01T09:00:00","modify_time":"2025-03-01T09:00:00"}' "$1" "$share" "$2" "$3" "$4" "$5" "$6"
+}
+if [ "$PROTON_PASS_LINUX_KEYRING" = dbus ] && [ -z "$PASS_FAKE_DBUS" ]; then
+  say "Error: Error creating client features
+
+Caused by:
+    Linux keyring: D-Bus secret service is unavailable or locked." >&2; exit 1
+fi
+if [ "$1" = login ]; then
+  printf '\nPlease open the following URL in your browser to complete authentication:\n\nhttps://account.proton.me/desktop/login?app=pass#payload=0%%3AFAKE\n\nWaiting for authentication to complete...\n'
+  sleep 2
+  for i in 1 2 3; do
+    printf 'Enter Pass extra password: ' > /dev/tty; stty -echo < /dev/tty; IFS= read -r p < /dev/tty; stty echo < /dev/tty; echo
+    [ "$p" = "second word" ] && { touch "$S/in"; say "Successfully logged in"; exit 0; }
+  done
+  say "Error: Too many attempts"; exit 1
+fi
+[ -e "$S/in" ] || out
+[ "$1 $2" = "vault list" ] && sleep ${PASS_FAKE_WAIT:-0}
+A="http://127.0.0.1:$PASS_FAKE_PORT/"
+case "$1 $2" in
+  "logout"*) mv "$S/in" "$S/was"; say "Logged out" ;;
+  "info"*) say "- Release track: stable" ;;
+  "vault list") say '{"vaults":[{"share_id":"-Share_one==","vault_id":"v1","name":"Personal"},{"share_id":"share-two","vault_id":"v2","name":"Work"}]}' ;;
+  "item list")
+    case "$3" in
+      --share-id=-Share_one==) share=-Share_one==; printf '{"items":[%s,%s],"folders":[]}\n' "$(login -item1 'Test page' ann 'pä\"ss 1' "$A" 'otpauth://totp/x?secret=A')" "$(login item2 Elsewhere bob 'never shown' "${PASS_FAKE_SITE:-https://example.com}" 'otpauth://x')" ;;
+      --share-id=share-two) share=share-two; printf '{"items":[%s],"folders":[]}\n' "$(login item3 'Work page' '' 'work pass' "${A}login" '')" ;;
+      *) say "Error: No such vault" >&2; exit 1 ;;
+    esac ;;
+  "item view")
+    case "$3 $4" in
+      "--share-id=-Share_one== --item-id=-item1") share=-Share_one==; printf '{"item":%s,"attachments":[]}\n' "$(login -item1 'Test page' ann 'pä\"ss 1' "$A" 'otpauth://totp/x?secret=A')" ;;
+      "--share-id=-Share_one== --item-id=item2") share=-Share_one==; printf '{"item":%s}\n' "$(login item2 Elsewhere bob 'made up' "$PASS_FAKE_SITE" '')" ;;
+      "--share-id=share-two --item-id=item3") share=share-two; printf '{"item":%s,"attachments":[]}\n' "$(login item3 'Work page' '' 'work pass' "${A}login" '')" ;;
+      *) say "Error: No such item" >&2; exit 1 ;;
+    esac ;;
+  "item totp") say '{"Backup": "000000", "totp": "123456"}' ;;
+  *) say "error: unrecognized subcommand" >&2; exit 2 ;;
+esac

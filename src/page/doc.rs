@@ -1,0 +1,1545 @@
+//! One loaded document: DOM, styles, layout, pictures and interaction state.
+//! Script bindings and the event loop both work on this; nothing here calls into JS.
+use super::early::Early;
+use super::images::{self, Images};
+use super::stage::{Drawn, Stage};
+use super::{Msg, Open, Part};
+use crate::css::cascade::{media_matches, Env, Sheet, Stylist};
+use crate::css::parse::{forget_sheets, linked_sheet, parse_sheet_at, tokenize, Import, Rule, Tok};
+use crate::css::style::*;
+use crate::css::values::{Image, Len, Rgba};
+use crate::dom::*;
+use crate::gfx::font::{Fonts, WebFont, WebState};
+use crate::gfx::damage::{compare, compare_moved};
+use crate::gfx::list::List;
+use crate::gfx::*;
+use crate::layout::{BoxId, LBox, Layout, Res};
+use crate::net::url::Url;
+use crate::net::{self, Kind, Request, Response};
+use crate::paint::{Icons, Painter, Tiles};
+
+/// What dark pages show where they paint nothing.
+pub const DARK: u32 = 0xff12_1212;
+use crate::util::{timed, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// What a finished request is for.
+#[derive(Clone, Debug)]
+pub enum Want {
+    Sheet(NodeId),
+    /// Address and cascade layer of an `@import`.
+    Import(String, Option<u32>),
+    Image(Rc<str>),
+    Font(String),
+    Module(String),
+    Js(u32),
+    Icon,
+}
+
+fn hash(t: &(impl Hash + ?Sized)) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    t.hash(&mut h);
+    h.finish()
+}
+
+#[derive(Default)]
+struct Source {
+    /// URL of a `<link>`, or empty for `<style>`.
+    url: String,
+    /// Hash of the text of a `<style>`.
+    text: u64,
+    /// The same text, if it is in one piece: comparing the address is enough for most.
+    seen: Option<Rc<str>>,
+    rules: Option<Rc<Vec<Rule>>>,
+    /// Rules after CSSOM edits; replaces the text of `<style>`, extends a `<link>`.
+    edited: Option<Vec<String>>,
+    /// Those rules, parsed on their own so that a change concerns just one of them.
+    parts: Vec<Rc<Vec<Rule>>>,
+    dirty: bool,
+    /// Scripts said `sheet.disabled = true`.
+    off: bool,
+}
+
+pub struct Painted {
+    pub size: (i32, i32),
+    pub film: Option<(i64, Instant)>,
+    pub full: bool,
+    pub moved: Option<(IRect, (i32, i32))>,
+    pub parts: Vec<Part>,
+}
+
+/// Finds the pixels to paint, and those that only have to be moved because something scrolled.
+fn changes(old: &Drawn, new: &List, open: Option<&Open>) -> (Option<(IRect, (i32, i32))>, Vec<IRect>) {
+    let px = |v: &[IRect]| v.iter().map(|r| r.w() as i64 * r.h() as i64).sum::<i64>();
+    let still = compare(&old.items, &new.items);
+    if let Some((r, d)) = new.moved(&old.scrolls).filter(|m| px(&still) > 20_000 && open.is_none_or(|o| o.holds(&m.0))) {
+        let v = compare_moved(&old.items, &new.items, &r, d);
+        if px(&v) * 4 < px(&still) * 3 {
+            return (Some((r, d)), v);
+        }
+    }
+    (None, still)
+}
+
+pub struct Doc {
+    pub d: Dom,
+    pub st: Stylist,
+    pub fonts: Fonts,
+    pub l: Layout,
+    pub imgs: Images,
+    pub url: Url,
+    pub base: Url,
+    pub referrer: String,
+    /// How it has been opened, as `performance.navigation` numbers it: a link, again, by going back.
+    pub opened: u8,
+    pub vw: f32,
+    pub vh: f32,
+    /// Device pixels per CSS pixel, zoom included.
+    pub scale: f32,
+    pub sheets_dirty: bool,
+    /// How often the text of a `<style>` changed.
+    pub style_texts: u32,
+    /// Layout has to start over. Changes of single nodes go to `Dom::lay` instead.
+    pub need_layout: bool,
+    /// Fonts came or went since the last styling.
+    new_fonts: bool,
+    pub need_paint: bool,
+    /// Only videos have new pictures.
+    pub need_film: bool,
+    /// Media elements that may have something to load.
+    pub media: Vec<NodeId>,
+    /// Drawing operations of the last frame, which players can change.
+    pub stage: Arc<Stage>,
+    /// Something has been painted since the page can be seen.
+    pub painted: bool,
+    /// What times of animations count from.
+    pub t0: Instant,
+    /// When the last frame knew what had to be drawn.
+    pub recorded: Instant,
+    tiles: Tiles,
+    icons: Icons,
+    /// Darkens pages that have no dark design of their own.
+    pub force_dark: bool,
+    /// The caret that was scrolled into view last: field, position and size of the field.
+    caret: Option<(NodeId, u32, f32, f32)>,
+    shadows: Shadows,
+    figures: Figures,
+    sources: HashMap<NodeId, Source>,
+    imports: HashMap<String, Option<Rc<Vec<Rule>>>>,
+    /// Stylesheets that nothing waits for: they are not for this screen, or script has asked for them.
+    loose: HashSet<NodeId>,
+    /// New elements come from the parser at the moment.
+    pub parsing: bool,
+    pub adopted: HashMap<NodeId, Vec<Rc<Vec<Rule>>>>,
+    /// Rules in use by a hash of their text.
+    parsed: HashMap<u64, std::rc::Weak<Vec<Rule>>>,
+    parsed_max: usize,
+    pub tx: Sender<Msg>,
+    pub gen: u32,
+    next: u32,
+    pub wants: HashMap<u32, (Want, Arc<AtomicBool>)>,
+    pub blobs: Blobs,
+    pub lent: Lent,
+    /// What has been asked for before the parser got there.
+    pub early: Option<Arc<Early>>,
+    /// Stops the page itself from arriving.
+    pub stop: Arc<AtomicBool>,
+    /// `loading=lazy` images waiting to come near the viewport.
+    lazy: Vec<NodeId>,
+    pub caret_on: bool,
+    pub focused: bool,
+    pub visible: bool,
+    /// Page background is left transparent (browser chrome).
+    pub transparent: bool,
+    /// For frames: whether the page around it is dark.
+    pub framed: Option<bool>,
+    /// The page it belongs to, if it has no address of its own.
+    pub from: Option<Url>,
+    /// `<iframe>` elements that are new, or have got another address.
+    pub frame_news: Vec<(NodeId, bool)>,
+    pub icon: Option<String>,
+    /// After how many seconds the page wants to go where, or load again, and whether scripts know.
+    pub refresh: Option<(f64, String, bool)>,
+    /// Image elements with a finished load: (node, ok).
+    pub img_events: Vec<(NodeId, bool)>,
+    pub sheet_events: Vec<(NodeId, bool)>,
+    pub scroll_events: Vec<NodeId>,
+    /// Running smooth scrolls: node → (from, to, start time).
+    pub glides: HashMap<NodeId, ((f32, f32), (f32, f32), f64)>,
+    pub layouts: u32,
+    /// Highlighted find-in-page matches: text node ranges.
+    pub finds: Vec<(NodeId, u32, u32)>,
+}
+
+/// The seconds and the address in `5; url=/next`.
+fn refresh(v: &str) -> Option<(f64, String)> {
+    let v = v.trim_start();
+    let n = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
+    // The standard only looks at whole seconds.
+    let secs = if v.starts_with('.') { 0. } else { v[..n].split('.').next()?.parse::<f64>().ok()? };
+    let rest = &v[n..];
+    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | ',')) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix([';', ',']).unwrap_or(rest).trim();
+    let named = rest.get(..3).filter(|k| k.eq_ignore_ascii_case("url")).and_then(|_| rest[3..].trim_start().strip_prefix('='));
+    let u = named.unwrap_or(rest).trim_start();
+    let u = match u.chars().next() {
+        Some(q @ ('"' | '\'')) => u[1..].split(q).next()?,
+        _ => u,
+    };
+    Some((secs, u.to_string()))
+}
+
+/// Bytes and type behind `blob:` addresses. A page shares them with its workers.
+pub type Blobs = Arc<std::sync::Mutex<std::collections::HashMap<String, (Arc<Vec<u8>>, String)>>>;
+/// The blobs a frame has put among those of the page around it: they go when it goes.
+#[derive(Default)]
+pub struct Lent {
+    pub to: Blobs,
+    pub names: HashSet<String>,
+}
+impl Drop for Lent {
+    fn drop(&mut self) {
+        self.to.lock().unwrap().retain(|k, _| !self.names.contains(k));
+    }
+}
+
+pub fn env_for(w: f32, h: f32, dpr: f32, dark: bool) -> Env {
+    Env { vw: w, vh: h, dpr, dark, reduced_motion: false }
+}
+
+impl Doc {
+    pub fn new(url: Url, env: Env, tx: Sender<Msg>, gen: u32) -> Doc {
+        let (vw, vh, scale) = (env.vw, env.vh, env.dpr);
+        let mut d = Dom::new();
+        let st = Stylist::new(env);
+        let mut fonts = Fonts::default();
+        let imgs = Images::new(url.clone(), tx.clone(), gen);
+        let mut l = Layout::default();
+        l.update(&mut d, &st, &mut fonts, &imgs, (vw, vh), true);
+        Doc {
+            d,
+            st,
+            fonts,
+            l,
+            imgs,
+            base: url.clone(),
+            url,
+            referrer: String::new(),
+            opened: 0,
+            vw,
+            vh,
+            scale,
+            sheets_dirty: true,
+            style_texts: 0,
+            need_layout: true,
+            new_fonts: false,
+            need_paint: true,
+            t0: Instant::now(),
+            need_film: false,
+            media: vec![],
+            stage: Arc::default(),
+            painted: false,
+            recorded: Instant::now(),
+            tiles: Tiles::default(),
+            icons: Icons::default(),
+            force_dark: false,
+            caret: None,
+            shadows: Shadows::default(),
+            figures: Figures::default(),
+            sources: HashMap::default(),
+            imports: HashMap::default(),
+            loose: HashSet::default(),
+            parsing: false,
+            adopted: HashMap::default(),
+            parsed: HashMap::default(),
+            parsed_max: 256,
+            tx,
+            gen,
+            next: 1,
+            wants: HashMap::default(),
+            blobs: Default::default(),
+            lent: Default::default(),
+            early: None,
+            stop: Arc::default(),
+            lazy: vec![],
+            caret_on: true,
+            focused: true,
+            visible: true,
+            transparent: false,
+            framed: None,
+            from: None,
+            frame_news: vec![],
+            icon: None,
+            refresh: None,
+            img_events: vec![],
+            sheet_events: vec![],
+            scroll_events: vec![],
+            glides: HashMap::default(),
+            layouts: 0,
+            finds: vec![],
+        }
+    }
+
+    // ---------------------------------------------------------------- requests
+
+    /// Who asks for things: the page's address and what is around it.
+    pub fn site(&self) -> Url {
+        self.from.as_ref().unwrap_or(&self.url).clone()
+    }
+    /// The address changes, but the document stays.
+    pub fn move_to(&mut self, u: Url) {
+        if self.base == self.url {
+            self.base = u.clone();
+            self.imgs.base = u.clone();
+        }
+        self.url = Url { around: self.url.around.clone(), ..u };
+    }
+    pub fn resolve(&self, u: &str) -> Option<Url> {
+        self.base.join(u.trim())
+    }
+
+    /// What a `blob:` address stands for, as an answer to a request.
+    pub fn blob(&self, u: &Url) -> Option<Response> {
+        let (body, mime) = self.blobs.lock().unwrap().get(&u.without_fragment().to_string())?.clone();
+        Some(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-length".into(), body.len().to_string()), ("content-type".into(), mime)], body, redirected: false })
+    }
+
+    /// Registers something to wait for; the result must arrive as `Msg::Net` with this id.
+    pub fn begin(&mut self, want: Want) -> (u32, Arc<AtomicBool>) {
+        let id = self.next;
+        self.next += 1;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.wants.insert(id, (want, stop.clone()));
+        (id, stop)
+    }
+    /// Starts a request; its result comes back as `Msg::Net`.
+    pub fn request(&mut self, req: Request, want: Want) {
+        self.request_as(req, want, |gen, id, res| Msg::Net { gen, id, res })
+    }
+    /// The same, but `msg` makes a message of the answer, on a thread of the network.
+    pub fn request_as(&mut self, mut req: Request, want: Want, msg: impl FnOnce(u32, u32, Result<Response, String>) -> Msg + Send + 'static) {
+        let (id, stop) = self.begin(want);
+        let (tx, gen) = (self.tx.clone(), self.gen);
+        let done = move |res| drop(tx.send(msg(gen, id, res)));
+        match req.url.scheme.as_str() {
+            "blob" => done(self.blob(&req.url).ok_or("blob not found".into())),
+            "file" | "graviton" => done(if self.url.scheme == req.url.scheme { super::local(&req.url) } else { Err("not allowed to load local resource".into()) }),
+            _ => {
+                if let Some(stop) = self.early.as_ref().and_then(|e| e.claim(&req, &self.tx, gen, id)) {
+                    if let Some(w) = self.wants.get_mut(&id) {
+                        w.1 = stop;
+                    }
+                    return;
+                }
+                req.cancel = Some(stop);
+                net::net().fetch(req, done);
+            }
+        }
+    }
+    pub fn get(&mut self, u: &str, kind: Kind, want: Want) -> bool {
+        let Some(u) = self.resolve(u) else { return false };
+        self.request(Request::get(u, kind, Some(self.site())), want);
+        true
+    }
+    pub fn cancel_all(&mut self) {
+        for (_, (_, c)) in self.wants.drain() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.stop.store(true, Ordering::Relaxed);
+    }
+    /// Stops everything except requests made by script, which may be farewell beacons.
+    pub fn cancel_loads(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for (w, c) in self.wants.values() {
+            if !matches!(w, Want::Js(_)) {
+                c.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    pub fn abort(&mut self, js: u32) {
+        self.wants.retain(|_, (w, c)| {
+            let hit = matches!(w, Want::Js(i) if *i == js);
+            if hit {
+                c.store(true, Ordering::Relaxed);
+            }
+            !hit
+        });
+    }
+    pub fn fonts_busy(&self) -> bool {
+        self.wants.values().any(|(w, _)| matches!(w, Want::Font(_)))
+    }
+    /// Web fonts for a text in a font, or all: family, weight, style and state of each. With `ask`
+    /// those that are not there yet get loaded.
+    pub fn font_faces(&mut self, font: &str, text: &str, ask: bool) -> Vec<String> {
+        self.flush_style();
+        let v = if font.is_empty() {
+            (0..self.fonts.web.len()).collect()
+        } else {
+            let s = super::canvas2d::text_style(font, "", "");
+            let set = self.fonts.set(&s.font_family, s.font_weight, s.italic);
+            self.fonts.needed(&set, text, ask)
+        };
+        self.load_fonts();
+        let state = |s: &WebState| match s {
+            WebState::Idle => "unloaded",
+            WebState::Loading => "loading",
+            WebState::Ready(_) => "loaded",
+            WebState::Failed => "error",
+        };
+        v.into_iter().map(|i| &self.fonts.web[i]).flat_map(|w| {
+            let weight = if w.weight.0 == w.weight.1 { w.weight.0.to_string() } else { format!("{} {}", w.weight.0, w.weight.1) };
+            [w.family.clone(), weight, if w.italic { "italic" } else { "normal" }.into(), state(&w.state).into()]
+        }).collect()
+    }
+    /// The contents of a font that script has, which its rule calls `u`.
+    pub fn give_font(&mut self, u: &str, b: &[u8]) {
+        self.flush_style();
+        let data = crate::gfx::woff::to_sfnt(b).map(Arc::new);
+        for w in self.fonts.web.iter_mut().filter(|w| w.srcs.first().is_some_and(|s| s.0 == u)) {
+            w.state = data.clone().map_or(WebState::Failed, WebState::Ready);
+        }
+        self.fonts.invalidate();
+        self.need_layout = true;
+    }
+    /// Whether anything changed since the last frame.
+    pub fn wants_frame(&self) -> bool {
+        self.need_paint || self.need_layout || self.sheets_dirty || self.d.relayout || self.d.full_restyle || !self.d.moved.is_empty() || !self.d.dirty.is_empty() || !self.d.dirty_kids.is_empty() || !self.d.has_checks.is_empty() || !self.d.has_rows.is_empty() || !self.scroll_events.is_empty() || !self.st.events.is_empty()
+    }
+    /// Stylesheets still loading: these hold back scripts and the first paint.
+    pub fn sheets_pending(&self) -> bool {
+        self.wants.values().any(|(w, _)| match w {
+            Want::Sheet(n) => !self.loose.contains(n),
+            w => matches!(w, Want::Import(..)),
+        })
+    }
+    /// Subresources that delay the `load` event.
+    pub fn busy(&self) -> bool {
+        self.wants.values().any(|(w, _)| !matches!(w, Want::Js(_) | Want::Icon))
+    }
+
+    // ---------------------------------------------------------------- resources in the tree
+
+    /// Looks at a newly inserted or changed element that may refer to a resource.
+    pub fn discover_one(&mut self, n: NodeId) {
+        match self.d.tag(n) {
+            "img" | "input" => self.image_changed(n),
+            "video" => {
+                self.image_changed(n);
+                self.media.push(n);
+            }
+            "audio" => self.media.push(n),
+            "iframe" => {
+                self.frame_news.push((n, true));
+                self.frame_named(n);
+            }
+            "source" => {
+                let p = self.d.n(n).parent;
+                if matches!(self.d.tag(p), "video" | "audio") {
+                    self.media.push(p);
+                }
+                if self.d.tag(p) == "picture" {
+                    let kids: Vec<_> = self.d.children(p).filter(|&c| self.d.tag(c) == "img").collect();
+                    kids.into_iter().for_each(|k| self.image_changed(k));
+                }
+            }
+            "style" => self.sheets_dirty |= self.d.connected(n),
+            "meta" if self.d.attr(n, "name").is_some_and(|k| k.eq_ignore_ascii_case("color-scheme")) && self.d.connected(n) => {
+                let v = self.d.attr(n, "content").unwrap_or("").to_ascii_lowercase();
+                let has = |k: &str| v.split_ascii_whitespace().any(|x| x == k);
+                let s = (has("light") || !has("dark"), has("dark"));
+                if self.st.scheme != s {
+                    self.st.scheme = s;
+                    self.d.full_restyle = true;
+                }
+            }
+            "meta" if self.d.attr(n, "http-equiv").is_some_and(|k| k.trim().eq_ignore_ascii_case("refresh")) && self.d.connected(n) => {
+                let v = self.d.attr(n, "content").unwrap_or("").to_string();
+                self.refresh_from(&v);
+            }
+            "link" => self.link_changed(n),
+            // Not one of a document that a script has parsed.
+            "base" if self.d.connected(n) => {
+                if let Some(u) = self.base_says("href").and_then(|h| self.url.join(&h)) {
+                    self.imgs.base = u.clone();
+                    self.base = u;
+                }
+            }
+            _ => {}
+        }
+    }
+    /// From a `<meta>` or a header. The one that comes first counts.
+    pub fn refresh_from(&mut self, v: &str) {
+        if let Some((t, u)) = refresh(v).filter(|r| self.refresh.as_ref().is_none_or(|o| r.0 <= o.0)) {
+            let to = if u.is_empty() { Some(u) } else { self.resolve(&u).filter(|u| u.scheme != "javascript").map(|u| u.to_string()) };
+            self.refresh = to.map(|u| (t, u, false));
+        }
+    }
+    /// The window of a frame is a global variable with its name.
+    fn frame_named(&mut self, n: NodeId) {
+        if let Some(k) = self.d.attr(n, "name").filter(|_| self.d.connected(n)).map(Atom::new) {
+            self.d.new_ids.push(k);
+        }
+    }
+    pub fn attr_changed(&mut self, n: NodeId, k: &str) {
+        match (self.d.tag(n), k) {
+            // The same address once more is loaded once more, as far as anyone can see.
+            ("img", "src") if self.d.attr(n, k).is_none_or(|v| v.trim().is_empty()) || self.imgs.of.contains_key(&n) => {
+                let was = self.imgs.of.get(&n).cloned();
+                self.image_changed(n);
+                let now = self.imgs.of.get(&n);
+                if now.is_none() && self.d.attr(n, k).is_some() {
+                    self.img_events.push((n, false));
+                } else if now.is_some_and(|u| Some(u) == was.as_ref()) && self.imgs.natural(n).is_some() {
+                    self.img_events.push((n, true));
+                }
+            }
+            ("img" | "input" | "video" | "audio" | "source", "src" | "srcset" | "sizes" | "media" | "type" | "poster" | "loading" | "crossorigin") => self.discover_one(n),
+            ("iframe", "name") => self.frame_named(n),
+            ("iframe", "src" | "srcdoc") if self.d.connected(n) => self.frame_news.push((n, false)),
+            ("link", "href" | "rel" | "as") => self.link_changed(n),
+            ("link", "media" | "disabled") => {
+                self.link_changed(n);
+                self.sheets_dirty |= self.d.connected(n);
+            }
+            ("style", "media" | "type") | ("base", "href") | ("meta", "content" | "name") => self.discover_one(n),
+            _ => {}
+        }
+    }
+
+    pub fn image_changed(&mut self, n: NodeId) {
+        let Some((u, k)) = images::pick(&self.d, n, &self.st.env) else {
+            if self.imgs.of.remove(&n).is_some() {
+                self.d.lay(n, BUILD);
+            }
+            return;
+        };
+        let u = self.imgs.key(&self.d, n, &u);
+        if self.imgs.of.get(&n).is_some_and(|o| o.0 == u) {
+            return;
+        }
+        self.d.lay(n, BUILD);
+        // Without a place on the page, a lazy picture would never come into sight.
+        if self.imgs.gone(n) {
+            self.imgs.of.remove(&n);
+        }
+        if self.d.attr(n, "loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy")) && !self.imgs.map.contains_key(&u) {
+            if !self.lazy.contains(&n) {
+                self.lazy.push(n);
+            }
+            return;
+        }
+        self.start_image(n, u, k);
+    }
+    fn start_image(&mut self, n: NodeId, u: Rc<str>, k: f32) {
+        self.imgs.of.insert(n, (u.clone(), k));
+        if self.imgs.begin(u.clone()) {
+            if !self.get_image(&u) {
+                self.imgs.loaded(&u, None);
+                self.img_events.push((n, false));
+            }
+        } else if let Some(i) = self.imgs.map.get(&u) {
+            match i.state {
+                images::State::Loading => {}
+                images::State::Failed => self.img_events.push((n, false)),
+                _ => self.img_events.push((n, true)),
+            }
+        }
+    }
+    /// Whether an image is only loaded when it comes close.
+    pub fn waits(&self, n: NodeId) -> bool {
+        self.lazy.contains(&n)
+    }
+    /// Starts lazy images that are close to the viewport, and pictures CSS asked for.
+    fn load_visible(&mut self) {
+        let list = std::mem::take(&mut self.lazy);
+        for n in list {
+            if !self.d.connected(n) {
+                continue;
+            }
+            let r = self.l.bounding(&self.d, n);
+            let near = self.l.box_of(n) != 0 && r.y < self.vh * 2. + 400. && r.y + r.h > -self.vh - 400. && r.x < self.vw * 2. && r.x + r.w > -self.vw;
+            if !near {
+                self.lazy.push(n);
+                continue;
+            }
+            if let Some((u, k)) = images::pick(&self.d, n, &self.st.env) {
+                let u = self.imgs.key(&self.d, n, &u);
+                self.start_image(n, u, k);
+                if self.imgs.natural(n).is_some() {
+                    self.d.lay(n, BUILD);
+                }
+            }
+        }
+        self.load_asked();
+    }
+    fn load_asked(&mut self) {
+        let asked = std::mem::take(&mut *self.imgs.asked.borrow_mut());
+        for u in asked {
+            if self.imgs.begin(u.clone()) && !self.get_image(&u) {
+                self.imgs.loaded(&u, None);
+            }
+        }
+    }
+
+    fn get_image(&mut self, key: &Rc<str>) -> bool {
+        let (u, how) = key.split_once(images::CORS).unwrap_or((&**key, ""));
+        let Some(u) = self.resolve(u) else { return false };
+        let r = Request { cors: !how.is_empty(), credentials: how != "a" || super::fetch::same(&self.site(), &u), ..Request::get(u, Kind::Image, Some(self.site())) };
+        self.request(r, Want::Image(key.clone()));
+        true
+    }
+    pub fn image_done(&mut self, u: &str, r: Option<Response>) {
+        let page = self.site();
+        let (from, how) = u.split_once(images::CORS).unwrap_or((u, ""));
+        let own = |u: &Url| super::fetch::same(&page, u);
+        let own = Url::parse(from).is_some_and(|u| own(&u)) && r.as_ref().is_some_and(|r| own(&r.url));
+        let r = r.filter(|r| own || how.is_empty() || super::fetch::allowed(r, &page.origin(), how == "c"));
+        if let Some(i) = self.imgs.map.get_mut(u) {
+            i.open = own || !how.is_empty();
+        }
+        let body = r.map(|r| r.body);
+        let ok = self.imgs.loaded(u, body);
+        let nodes: Vec<_> = self.imgs.of.iter().filter(|(_, s)| &*s.0 == u).map(|(n, _)| *n).collect();
+        // Images with fixed dimensions only need a repaint.
+        for &n in &nodes {
+            if !ok || self.moves_layout(n) {
+                self.d.lay(n, BUILD);
+            }
+        }
+        // `content: url(…)`, maybe of a picture that an element shows too.
+        let made = |b: &LBox| b.node == 0 && matches!(b.style.bg_image.first(), Some(Some(Image::Url(v))) if *self.imgs.resolve(v) == *u);
+        self.need_layout |= self.l.gen_images && (nodes.is_empty() || self.l.b.iter().any(made));
+        self.need_paint = true;
+        // Nobody hears about posters. Without one, the first picture shows.
+        for n in &nodes {
+            if let Some(f) = self.imgs.film.get_mut(n).filter(|_| !ok) {
+                f.show = true;
+            }
+        }
+        self.img_events.extend(nodes.into_iter().filter(|n| self.d.tag(*n) != "video").map(|n| (n, ok)));
+    }
+    fn moves_layout(&self, n: NodeId) -> bool {
+        let b = self.l.box_of(n);
+        if b == 0 {
+            return self.st.styles.get(n as usize).is_some_and(|s| s.as_ref().is_some_and(|s| s.display != Display::None));
+        }
+        let s = &self.l.b[b as usize].style;
+        let (w, h) = (matches!(s.width, Len::Px(_) | Len::Pct(_)), matches!(s.height, Len::Px(_)));
+        // Percentages of a height may come to nothing.
+        !(w && (h || s.height.is_auto() && s.aspect.is_some() && !s.aspect_auto))
+    }
+
+    pub fn rel(&self, n: NodeId, want: &str) -> bool {
+        self.d.attr(n, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(want)))
+    }
+    fn link_changed(&mut self, n: NodeId) {
+        if !self.d.connected(n) {
+            return;
+        }
+        let href = self.d.attr(n, "href").unwrap_or("").to_string();
+        if self.rel(n, "icon") && !href.is_empty() {
+            let svg = href.contains(".svg");
+            // Prefer a mid-sized PNG or an SVG over the default .ico.
+            let size = self.d.attr(n, "sizes").and_then(|s| s.split(['x', 'X']).next()?.parse::<u32>().ok()).unwrap_or(0);
+            if self.icon.is_none() || svg || (32..=96).contains(&size) {
+                self.icon = self.resolve(&href).map(|u| u.to_string());
+            }
+        }
+        // `rel="preload stylesheet"` is both; VitePress writes it like that.
+        if (self.rel(n, "preload") || self.rel(n, "prefetch")) && !self.rel(n, "stylesheet") {
+            // A preload fires `load` so that the rel-swap pattern works.
+            if self.d.attr(n, "as").is_some_and(|a| a == "style") {
+                self.sheet_events.push((n, true));
+            }
+            return;
+        }
+        let off = self.d.attr(n, "disabled").is_some();
+        if off && self.sources.get(&n).is_some_and(|s| s.rules.is_some() && self.resolve(&href).is_some_and(|u| s.url == u.to_string())) {
+            // Kept for when it is wanted again.
+            self.sheets_dirty = true;
+            return;
+        }
+        let on = self.rel(n, "stylesheet") && !self.rel(n, "alternate") && !off;
+        if !on || href.is_empty() {
+            if self.sources.remove(&n).is_some() {
+                self.sheets_dirty = true;
+            }
+            return;
+        }
+        let Some(u) = self.resolve(&href) else { return };
+        self.sheets_dirty = true;
+        if self.sources.get(&n).is_some_and(|s| s.url == u.to_string()) {
+            return;
+        }
+        self.sources.insert(n, Source { url: u.to_string(), ..Default::default() });
+        if self.parsing && self.d.attr(n, "media").is_none_or(|m| media_matches(&tokenize(m), &self.st.env)) {
+            self.loose.remove(&n);
+        } else {
+            self.loose.insert(n);
+        }
+        let late = self.loose.contains(&n);
+        self.request(Request { late, ..Request::get(u, Kind::Style, Some(self.site())) }, Want::Sheet(n));
+    }
+
+    pub fn sheet_done(&mut self, n: NodeId, r: Result<Response, String>) {
+        let ok = matches!(&r, Ok(r) if r.status < 400 && (r.mime() == "text/css" || r.mime().is_empty() || self.d.quirks));
+        if let (true, Ok(r)) = (ok, r) {
+            let rules = timed(format_args!("parse {}", r.url), || linked_sheet(&r.text(), &r.url, &mut self.st.layers, None));
+            self.find_imports(&rules);
+            if let Some(s) = self.sources.get_mut(&n) {
+                s.rules = Some(rules);
+            }
+            self.sheets_dirty = true;
+        }
+        self.sheet_events.push((n, ok));
+    }
+    pub fn import_done(&mut self, u: String, layer: Option<u32>, r: Result<Response, String>) {
+        let rules = match r {
+            Ok(r) if r.status < 400 => linked_sheet(&r.text(), &r.url, &mut self.st.layers, layer),
+            _ => Rc::default(),
+        };
+        self.find_imports(&rules);
+        self.imports.insert(u, Some(rules));
+        self.sheets_dirty = true;
+    }
+    fn find_imports(&mut self, rules: &[Rule]) {
+        for r in rules {
+            if let Rule::Import(i) = r {
+                let Import { url, layer, .. } = &**i;
+                if let Some(u) = self.resolve(url).map(|u| u.to_string()) {
+                    if !self.imports.contains_key(&u) && self.imports.len() < 64 {
+                        self.imports.insert(u.clone(), None);
+                        self.get(&u, Kind::Style, Want::Import(u.clone(), *layer));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- CSSOM
+    pub fn sheet_list(&mut self, n: NodeId) -> Vec<String> {
+        if let Some(e) = self.sources.get(&n).and_then(|s| s.edited.clone()) {
+            return e;
+        }
+        if self.d.tag(n) == "style" { split_rules(&self.d.text_content(n)) } else { vec![] }
+    }
+    pub fn sheet_edit(&mut self, n: NodeId, f: impl FnOnce(&mut Vec<String>)) {
+        let mut l = self.sheet_list(n);
+        // Move the list out and back so appending many rules stays linear.
+        if let Some(s) = self.sources.get_mut(&n) {
+            s.edited = None;
+        }
+        f(&mut l);
+        let s = self.sources.entry(n).or_default();
+        s.edited = Some(l);
+        s.dirty = true;
+        self.sheets_dirty = true;
+    }
+    /// Whether a sheet is off, after switching it if `v` says so.
+    pub fn sheet_off(&mut self, n: NodeId, v: Option<bool>) -> bool {
+        if let Some(v) = v {
+            if self.d.tag(n) == "style" || self.sources.contains_key(&n) {
+                self.sources.entry(n).or_default().off = v;
+                self.sheets_dirty = true;
+            }
+        }
+        self.sources.get(&n).is_some_and(|s| s.off)
+    }
+    /// What is in `n` changes. If it is a `<style>`, that makes a new sheet, without the edits of the old one.
+    pub fn style_text(&mut self, n: NodeId) {
+        if self.d.tag(n) == "style" {
+            if self.sources.get(&n).is_some_and(|s| s.off || s.edited.is_some()) {
+                self.sources.remove(&n);
+            }
+            self.style_texts += 1;
+            self.sheets_dirty = true;
+        }
+    }
+
+    fn collect(&mut self, root: NodeId, scope: NodeId, out: &mut Vec<Sheet>) {
+        let mut n = self.d.next_in(root, root);
+        while n != 0 {
+            let (tag, sh) = self.d.el(n).map_or(("", 0), |e| (e.tag.as_str(), e.shadow));
+            if tag == "style" || tag == "link" && self.d.attr(n, "disabled").is_none() {
+                self.collect_one(n, tag == "style", scope, out);
+            }
+            if sh != 0 {
+                self.collect(sh, sh, out);
+            }
+            n = self.d.next_in(n, root);
+        }
+        for r in self.adopted.get(&scope).cloned().unwrap_or_default() {
+            r.iter().for_each(|r| self.st.name_layers(r));
+            out.push(Sheet { scope, rules: r, media: vec![] });
+        }
+    }
+    /// Parses CSS from script. Components bring the same text along again and again.
+    pub fn parse_shared(&mut self, t: &str, base: Option<&Url>) -> Rc<Vec<Rule>> {
+        let k = hash(&(t, base.is_some()));
+        if let Some(r) = self.parsed.get(&k).and_then(|w| w.upgrade()) {
+            return r;
+        }
+        let r = Rc::new(parse_sheet_at(t, base, &mut self.st.layers, None));
+        if self.parsed.len() >= self.parsed_max {
+            self.parsed.retain(|_, w| w.strong_count() > 0);
+            self.parsed_max = (self.parsed.len() * 2).max(256);
+        }
+        self.parsed.insert(k, Rc::downgrade(&r));
+        r
+    }
+
+    fn collect_one(&mut self, n: NodeId, style: bool, scope: NodeId, out: &mut Vec<Sheet>) {
+        let media: Vec<Tok> = self.d.attr(n, "media").map_or(vec![], tokenize);
+        if style {
+            if self.d.attr(n, "type").is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("text/css")) {
+                return;
+            }
+            let one = match &self.d.n(self.d.n(n).first) {
+                crate::dom::Node { data: Data::Text(t), next: 0, .. } => Some(t.clone()),
+                _ => None,
+            };
+            let text = match self.sources.get_mut(&n) {
+                Some(Source { edited: Some(_), .. }) => None,
+                Some(s) if one.as_ref().zip(s.seen.as_ref()).is_some_and(|(a, b)| Rc::ptr_eq(a, b)) => None,
+                Some(s) => {
+                    s.seen = one;
+                    Some(self.d.text_content(n)).filter(|t| hash(t) != s.text)
+                }
+                None => Some(self.d.text_content(n)),
+            };
+            if let Some(t) = text {
+                let base = self.base.clone();
+                let rules = parse_sheet_at(&t, Some(&base), &mut self.st.layers, None);
+                self.find_imports(&rules);
+                let s = self.sources.entry(n).or_default();
+                s.rules = Some(Rc::new(rules));
+                s.text = hash(&t);
+            }
+        }
+        let Some(s) = self.sources.get_mut(&n).filter(|s| !s.off) else { return };
+        // Scripts change the rules of a `<style>` one by one, and only add to linked sheets.
+        let whole = s.rules.clone().filter(|_| !style || s.edited.is_none());
+        if let (Some(l), true) = (s.edited.clone(), s.dirty) {
+            s.dirty = false;
+            if style {
+                s.rules = None;
+            }
+            let base = self.base.clone();
+            let parts: Vec<_> = l.iter().map(|t| self.parse_shared(t, Some(&base).filter(|_| style))).collect();
+            parts.iter().for_each(|r| self.find_imports(r));
+            self.sources.get_mut(&n).unwrap().parts = parts;
+        }
+        let parts = self.sources[&n].parts.clone();
+        for rules in whole.into_iter().chain(parts) {
+            self.push(scope, rules, media.clone(), out, 0);
+        }
+    }
+    fn push(&mut self, scope: NodeId, rules: Rc<Vec<Rule>>, media: Vec<Tok>, out: &mut Vec<Sheet>, depth: u32) {
+        if depth < 8 {
+            let on = media_matches(&media, &self.st.env);
+            for r in rules.iter() {
+                if on {
+                    self.st.name_layers(r);
+                }
+                if let Rule::Import(i) = r {
+                    let Import { url, media: m, .. } = &**i;
+                    if let Some(Some(sub)) = self.resolve(url).and_then(|u| self.imports.get(&u.to_string()).cloned()) {
+                        self.push(scope, sub, if m.is_empty() { media.clone() } else { m.to_vec() }, out, depth + 1);
+                    }
+                }
+            }
+        }
+        out.push(Sheet { scope, rules, media });
+    }
+
+    fn rebuild(&mut self) {
+        self.sheets_dirty = false;
+        let mut out = vec![];
+        self.st.layers.order.clear();
+        self.collect(self.d.root, 0, &mut out);
+        self.st.sheets = out;
+        let Some(faces) = self.st.rebuild(&mut self.d) else { return };
+        let mut old = std::mem::take(&mut self.fonts.web);
+        for f in faces {
+            let (state, tried) = match old.iter().position(|o| o.family == f.family && o.weight == f.weight && o.italic == f.italic && o.srcs == f.srcs) {
+                Some(i) => {
+                    let o = old.swap_remove(i);
+                    (o.state, o.tried)
+                }
+                None => (WebState::Idle, 0),
+            };
+            self.fonts.web.push(WebFont { family: f.family, weight: f.weight, italic: f.italic, ranges: f.ranges, srcs: f.srcs, tried, state });
+        }
+        self.fonts.wanted.clear();
+        self.fonts.invalidate();
+        self.new_fonts = true;
+        self.need_layout = true;
+    }
+
+    fn load_fonts(&mut self) {
+        for i in std::mem::take(&mut self.fonts.wanted) {
+            let Some(w) = self.fonts.web.get_mut(i) else { continue };
+            if matches!(w.state, WebState::Ready(_) | WebState::Failed) {
+                continue;
+            }
+            let ok = |f: &Option<String>| f.as_ref().is_none_or(|f| matches!(f.trim_end_matches("-variations"), "woff2" | "woff" | "truetype" | "opentype"));
+            let Some((i, src)) = w.srcs.iter().enumerate().skip(w.tried).find(|(_, s)| ok(&s.1)).map(|(i, s)| (i, s.0.clone())) else {
+                w.state = WebState::Failed;
+                continue;
+            };
+            w.tried = i;
+            w.state = WebState::Loading;
+            if self.wants.values().any(|(w, _)| matches!(w, Want::Font(u) if *u == src)) {
+                continue;
+            }
+            if !self.get(&src, Kind::Font, Want::Font(src.clone())) {
+                self.font_done(&src, None);
+            }
+        }
+    }
+    pub fn font_done(&mut self, u: &str, b: Option<Vec<u8>>) {
+        let data = b.map(Arc::new);
+        for w in self.fonts.web.iter_mut() {
+            if matches!(w.state, WebState::Loading) && w.srcs.get(w.tried).is_some_and(|s| s.0 == u) {
+                // If this one does not work, the next may.
+                w.tried += data.is_none() as usize;
+                w.state = data.clone().map_or(if w.tried < w.srcs.len() { WebState::Idle } else { WebState::Failed }, WebState::Ready);
+            }
+        }
+        self.new_fonts = true;
+        self.fonts.invalidate();
+        self.need_layout = true;
+    }
+
+    // ---------------------------------------------------------------- style, layout, paint
+
+    pub fn flush_style(&mut self) {
+        if self.st.look() || self.sheets_dirty {
+            timed("sheets", || self.rebuild());
+        }
+        // The last frame may be long ago: what starts to move does so now.
+        self.st.now = self.st.now.max(self.t0.elapsed().as_secs_f64());
+        timed("style", || self.st.restyle(&mut self.d));
+        let again = std::mem::take(&mut self.new_fonts);
+        let fonts = &mut self.fonts;
+        if self.st.measure(again, |(f, w, i)| {
+            let s = fonts.set(f, *w, *i);
+            fonts.shape(&s, 100., "0").iter().map(|g| g.adv).sum::<f32>() / 100.
+        }) {
+            self.d.full_restyle = true;
+            self.st.restyle(&mut self.d);
+        }
+    }
+
+    /// One line on what the document takes, for `mem:` in the test driver.
+    pub fn memory(&self) -> String {
+        let mb = |n: usize| n as f32 / (1 << 20) as f32;
+        let (enc, dec) = self.imgs.bytes();
+        let (items, kept) = {
+            let s = self.stage.lock();
+            (s.drawn.as_ref().map_or(0, |d| d.items.len()), s.kept.bytes())
+        };
+        let sheets = crate::css::parse::text_bytes();
+        format!(
+            "nodes {} ({} free), {} styles, {} boxes; images {:.1} MB encoded, {:.1} decoded; style sheets {:.1}; fonts {:.1}; paint {} items, layers {:.1}",
+            self.d.nodes.len(), self.d.free.len(), self.st.styles.iter().flatten().map(std::rc::Rc::as_ptr).collect::<std::collections::HashSet<_>>().len(), self.l.b.len(), mb(enc), mb(dec), mb(sheets), mb(self.fonts.bytes()),
+            items, mb(kept + self.tiles.values().map(|t| t.0.px.len() * 4).sum::<usize>())
+        )
+    }
+
+    /// Computes styles and layout from scratch and tells where they had been different. Only for
+    /// tests: updating step by step must give the same.
+    pub fn verify(&mut self) -> String {
+        self.flush();
+        // Both times what moves is seen at the same moment.
+        let t0 = std::mem::replace(&mut self.t0, Instant::now());
+        self.tick(self.st.now);
+        self.flush();
+        let state = |s: &Doc| -> Vec<_> {
+            let at = |n: usize| Some(&s.l.b[s.l.box_of(n as NodeId) as usize]).filter(|b| b.node == n as NodeId && n != 0).map(|b| [b.x, b.y, b.w, b.h, b.sw, b.sh]);
+            (0..s.d.nodes.len()).map(|n| (s.st.styles.get(n).cloned().flatten(), at(n))).collect()
+        };
+        let old = state(self);
+        let moving = self.animating();
+        (self.d.full_restyle, self.need_layout) = (true, true);
+        self.flush();
+        self.t0 = t0;
+        let new = state(self);
+        let name = |n: usize| {
+            let up = std::iter::successors(Some(n as NodeId), |n| Some(self.d.nodes[*n as usize].parent).filter(|p| *p != 0));
+            let one = |n: NodeId| format!("{}{}", self.d.tag(n), self.d.attr(n, "class").map_or(String::new(), |c| format!(".{:.24}", c.replace(' ', "."))));
+            format!("#{n} {}", up.take(3).map(one).collect::<Vec<_>>().join(" < "))
+        };
+        // The first words that are different.
+        let words = |s: &Style| format!("{s:?}");
+        let style = |a: &Style, b: &Style| {
+            let (a, b) = (words(a), words(b));
+            let at = a.bytes().zip(b.bytes()).position(|(a, b)| a != b).unwrap_or(0);
+            let cut = |s: &str| String::from_utf8_lossy(&s.as_bytes()[at.saturating_sub(40)..(at + 40).min(s.len())]).into_owned();
+            format!("{:?} is {:?}", cut(&a), cut(&b))
+        };
+        let (mut styles, mut boxes, mut outer) = (vec![], vec![], HashSet::default());
+        for (n, (a, b)) in old.iter().zip(&new).enumerate() {
+            match (&a.0, &b.0) {
+                (Some(x), Some(y)) if x != y => styles.push(format!("{}: {}", name(n), style(x, y))),
+                (Some(_), None) | (None, Some(_)) => styles.push(format!("{}: had {}", name(n), a.0.is_some())),
+                _ => {}
+            }
+            // Nobody sees where something empty is.
+            let near = |a: &[f32; 6], b: &[f32; 6]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02) || [a[2], a[3], b[2], b[3]] == [0.; 4];
+            if a.1.is_some() != b.1.is_some() || a.1.zip(b.1).is_some_and(|(a, b)| !near(&a, &b)) {
+                boxes.push((n, format!("{}: {:?} is {:?}", name(n), a.1, b.1)));
+                let size = |s: &Option<[f32; 6]>| s.map(|s| (s[2], s[3]));
+                if size(&a.1) != size(&b.1) {
+                    outer.extend(std::iter::successors(Some(self.d.nodes[n].parent), |n| Some(self.d.nodes[*n as usize].parent)).take_while(|n| *n != 0));
+                }
+            }
+        }
+        // The innermost ones tell more.
+        boxes.sort_by_key(|(n, _)| outer.contains(&(*n as NodeId)));
+        let boxes: Vec<String> = boxes.into_iter().map(|b| b.1).collect();
+        let list = |l: &[String]| l.iter().take(6).map(|s| format!("\n  {s}")).collect::<String>();
+        format!("verify: {} nodes{}, {} wrong styles, {} wrong boxes{}{}", old.len(), if moving { ", animations running" } else { "" }, styles.len(), boxes.len(), list(&styles), list(&boxes))
+    }
+
+    /// Brings layout up to date with the tree and styles.
+    pub fn flush(&mut self) {
+        self.flush_style();
+        if !self.need_layout && !self.d.relayout && self.d.moved.is_empty() {
+            return;
+        }
+        self.need_paint = true;
+        let all = std::mem::take(&mut self.need_layout);
+        if !timed("layout", || self.l.flush(&mut self.d, &mut self.st, &mut self.fonts, &self.imgs, (self.vw, self.vh), all)) {
+            return;
+        }
+        self.layouts += 1;
+        self.load_fonts();
+        self.load_visible();
+        self.show_caret();
+    }
+
+    /// Scrolls a text field whose caret or size has changed so that the caret can be seen.
+    pub fn show_caret(&mut self) {
+        let n = self.d.focus;
+        let (b, t) = (self.l.box_of(n), self.l.field_text(n));
+        if n == 0 || t == 0 || !crate::css::select::is_text_input(&self.d, n) {
+            self.caret = None;
+            return;
+        }
+        let Some((_, at)) = self.l.input_sel(&self.d, n) else { return };
+        let e = &self.l.b[b as usize];
+        let (w, h) = (e.w - e.bw[1] - e.bw[3] - e.pad[1] - e.pad[3], e.h - e.bw[0] - e.bw[2] - e.pad[0] - e.pad[2]);
+        let now = Some((n, at, w, h));
+        if self.caret == now {
+            return;
+        }
+        self.caret = now;
+        let (x, y, lh) = self.l.caret(t, at);
+        let end = self.l.b[t as usize].inl.iter().flat_map(|i| i.lines.last()).flat_map(|l| l.frags.last()).map(|f| f.x + f.w).fold(0., f32::max);
+        let near = |s: f32, a: f32, z: f32, size: f32| s.min(a).max(z - size);
+        let s = self.d.el(n).unwrap().scroll;
+        if self.d.is_field(n) {
+            let k = self.scale;
+            let sx = (near(s.0.min(end + 1. - w), x, x + 1., w).max(0.) * k).round() / k;
+            if sx != s.0 {
+                self.d.el_mut(n).unwrap().scroll.0 = sx;
+                self.need_paint = true;
+            }
+        } else {
+            self.set_scroll(n, s.0, near(s.1, y, y + lh, h));
+        }
+    }
+
+    /// The size of the view in device pixels.
+    pub fn pixels(&self) -> (i32, i32) {
+        (((self.vw * self.scale).round() as i32).max(1), ((self.vh * self.scale).round() as i32).max(1))
+    }
+
+    /// Paints what changed since the last frame. `extra` draws on top of the page.
+    /// `send` has to pass it on right away, so that nothing newer from a player gets there first.
+    /// `open` tells what can be seen of the browser page.
+    pub fn paint(&mut self, extra: &dyn Fn(&mut Canvas, &mut Fonts), open: Option<&Open>, send: &mut dyn FnMut(Painted)) {
+        self.flush();
+        self.show_caret();
+        (self.need_paint, self.need_film, self.painted) = (false, false, true);
+        self.imgs.film.values_mut().for_each(|f| (f.seen, f.drawn, f.dims) = (false, None, None));
+        let (vw, vh) = self.pixels();
+        let view = IRect { x0: 0, y0: 0, x1: vw, y1: vh };
+        let sel = super::caret::ranges(self);
+        let mut c = Canvas::recorder(view.x1, view.y1);
+        let html = self.d.html();
+        let dark = html != 0 && self.st.style_of(&self.d, html).dark;
+        c.dark = self.force_dark && !dark;
+        (c.shadows, c.figures) = (std::mem::take(&mut self.shadows), std::mem::take(&mut self.figures));
+        self.record(&mut c, &sel, extra);
+        // A dark page within a light one brings its own background.
+        let blank = if self.transparent && !(self.framed == Some(false) && (dark || c.dark)) {
+            0
+        } else if dark || c.dark {
+            DARK
+        } else {
+            0xffff_ffff
+        };
+        let stage = self.stage.clone();
+        let mut set = stage.lock();
+        // Players may have shown newer pictures than those that the page knows.
+        let mut films = vec![];
+        let mut film = None;
+        let mut news = vec![];
+        for f in self.imgs.film.values_mut() {
+            let Some(old) = f.drawn.take() else { continue };
+            f.dims = Some((old.w, old.h));
+            let new = f.newest().filter(|n| (n.bm.w, n.bm.h) == (old.w, old.h));
+            if let Some(n) = &new {
+                film = Some((n.pts, n.due)).filter(|_| !set.films.iter().any(|s| Arc::ptr_eq(&s.1, &n.bm)));
+            }
+            let bm = new.map_or(old.clone(), |n| n.bm);
+            if !Arc::ptr_eq(&old, &bm) {
+                news.push((old, bm.clone()));
+            }
+            films.push((f.no, bm));
+        }
+        let mut list = List::new(&mut c, blank, &set.kept, &news);
+        drop(news);
+        let (moved, areas) = match set.drawn.take().filter(|d| d.view == view && d.blank == blank) {
+            Some(d) => changes(&d, &list, open),
+            _ => (None, vec![view]),
+        };
+        self.recorded = Instant::now();
+        let areas: Vec<IRect> = areas.iter().map(|r| r.and(&view)).filter(|r| !r.is_empty()).collect();
+        let full = areas.first() == Some(&view);
+        let areas = open.map_or_else(|| areas.clone(), |o| o.limit(areas.clone()));
+        let parts = set.draw(&mut list, &areas);
+        let (items, scrolls) = (std::mem::take(&mut list.items), std::mem::take(&mut list.scrolls));
+        set.drawn = Some(Drawn { view, blank, items, scrolls, list: (!films.is_empty()).then_some(list) });
+        set.films = films;
+        send(Painted { size: (view.x1, view.y1), film, full, moved, parts });
+        drop(set);
+        (self.shadows, self.figures) = (c.shadows, c.figures);
+        self.figures.trim();
+        self.shadows.retain(|_, s| std::mem::take(&mut s.1));
+        self.tiles.retain(|_, t| std::mem::take(&mut t.1));
+        self.icons.retain(|_, t| std::mem::take(&mut t.2));
+        self.imgs.end_frame();
+        self.fonts.trim();
+        self.load_asked();
+        self.load_fonts();
+    }
+
+    /// Drops pictures that only make the next frame faster, once the page has come to rest. While
+    /// it can be seen, small ones stay: they take little room but may stand for a lot of work.
+    pub fn rest(&mut self, seen: bool) {
+        self.l.rest();
+        self.st.rest();
+        forget_sheets();
+        let max = if seen { 1 << 16 } else { 0 };
+        let mut s = self.stage.lock();
+        match Arc::get_mut(&mut s.kept) {
+            Some(k) => k.trim(max),
+            None => s.kept = Arc::default(),
+        }
+        self.tiles.retain(|_, t| t.0.px.len() * 4 <= max);
+        self.icons.retain(|_, t| t.0.px.len() * 4 <= max);
+        self.shadows.retain(|_, s| s.0.a.len() <= max);
+        if !seen {
+            self.figures = Figures::default();
+        }
+    }
+
+    fn record(&mut self, c: &mut Canvas, sel: &[(crate::layout::BoxId, u32, u32)], extra: &dyn Fn(&mut Canvas, &mut Fonts)) {
+        let mut p = Painter::new(&self.d, &mut self.st, &self.l, &mut self.fonts, &mut self.imgs, std::mem::replace(c, Canvas::new(0, 0)));
+        p.caret = (self.focused, self.caret_on);
+        p.sel = sel.to_vec();
+        p.tiles = std::mem::take(&mut self.tiles);
+        p.icons = std::mem::take(&mut self.icons);
+        p.run(self.scale);
+        (self.tiles, self.icons) = (p.tiles, p.icons);
+        *c = p.c;
+        self.paint_finds(c);
+        if self.caret_on && self.focused {
+            if let Some(r) = self.caret_line() {
+                let color = self.st.style_of(&self.d, self.d.focus).color;
+                c.fill_rect(&Rect::new(r.x.round(), r.y, 1., r.h), &Paint::color(color));
+            }
+        }
+        extra(c, &mut self.fonts);
+    }
+
+    fn paint_finds(&mut self, c: &mut Canvas) {
+        c.m = Mat::scale(self.scale, self.scale);
+        for (i, &(n, a, z)) in self.finds.iter().enumerate() {
+            for r in self.text_rects(n, a, z) {
+                if r.y < self.vh && r.y + r.h > 0. {
+                    c.fill_rect(&r, &Paint::color(if i == 0 { Rgba::u8(255, 140, 0, 0.5) } else { Rgba::u8(255, 220, 0, 0.35) }));
+                }
+            }
+        }
+    }
+
+    /// Client rects as scripts see them. An element without a box has none, unless it is
+    /// `display: contents`; what is in a hidden one isn't looked at, there can be thousands.
+    pub fn rects(&self, n: NodeId) -> Vec<Rect> {
+        if self.l.box_of(n) != 0 {
+            return self.l.rects(&self.d, n);
+        }
+        if !self.st.styles.get(n as usize).is_some_and(|s| s.as_ref().is_some_and(|s| s.display == Display::Contents)) {
+            return vec![];
+        }
+        self.d.flat_children(n).into_iter().flat_map(|c| self.rects(c)).collect()
+    }
+    pub fn bounding(&self, n: NodeId) -> Rect {
+        Layout::union(&self.rects(n))
+    }
+
+    /// The box around an element inside an `<svg>` in its own coordinates, and the way to the viewport.
+    pub fn svg_box(&mut self, n: NodeId) -> Option<(Rect, Mat)> {
+        if self.d.el(n)?.ns != Ns::Svg {
+            return None;
+        }
+        let mut root = n;
+        while self.d.el(self.d.n(root).parent).is_some_and(|e| e.ns == Ns::Svg) {
+            root = self.d.n(root).parent;
+        }
+        let b = self.l.box_of(root);
+        if root == n || b == 0 {
+            return None;
+        }
+        let q = &self.l.b[b as usize];
+        let area = Rect::new(0., 0., q.w, q.h).inset(std::array::from_fn(|k| q.bw[k] + q.pad[k]));
+        let (r, m) = crate::svg::Ruler { d: &self.d, st: &mut self.st, fonts: &mut self.fonts }.measure(root, n, &area);
+        Some((r, self.l.to_view(&self.d, b).mul(&m)))
+    }
+
+    /// Viewport rectangles of a rendered-text range within one text node, as high as its lines.
+    pub fn text_rects(&self, n: NodeId, a: u32, z: u32) -> Vec<Rect> {
+        self.text_boxes(n, a, z, true)
+    }
+    /// The same, or only as high as the letters.
+    pub fn text_boxes(&self, n: NodeId, a: u32, z: u32, lines: bool) -> Vec<Rect> {
+        let b = self.l.box_of(n);
+        if b == 0 {
+            return vec![];
+        }
+        let c = self.l.b[b as usize].cp;
+        let Some(i) = &self.l.b[c as usize].inl else { return vec![] };
+        let m = self.l.to_view(&self.d, c);
+        // Where the range only touches a line counts if it has nothing else.
+        let (mut out, mut edge) = (vec![], None);
+        for (l, f) in i.lines.iter().flat_map(|l| l.frags.iter().map(move |f| (l, f))) {
+            if let crate::layout::FragKind::Text { s, e, g, .. } = &f.k {
+                if f.b != b {
+                    continue;
+                }
+                let at = |o: u32| g.iter().take_while(|q| s + q.cl < o).map(|q| q.adv).sum::<f32>();
+                // Offsets are relative to the start of this text box.
+                let st = i.items.iter().find_map(|t| if let crate::layout::Item::Text { b: k, s, .. } = t { (*k == b).then_some(*s) } else { None }).unwrap_or(0);
+                let (a, z) = (a.saturating_add(st).max(*s), z.saturating_add(st).min(*e));
+                if a <= z {
+                    let (x0, x1) = (at(a), at(z));
+                    let (y, h) = if lines { (l.y, l.h) } else { (f.y, f.h) };
+                    let r = m.map_rect(&Rect::new(f.x + x0, y, x1 - x0, h));
+                    if a < z { out.push(r) } else { edge = edge.or(Some(r)) }
+                }
+            }
+        }
+        if out.is_empty() { edge.into_iter().collect() } else { out }
+    }
+
+    /// Advances CSS animations and smooth scrolling.
+    pub fn tick(&mut self, now: f64) {
+        let now = now.max(self.st.now);
+        self.st.now = now;
+        if self.st.animating() {
+            self.st.tick(&mut self.d, now);
+        }
+        let g: Vec<_> = self.glides.iter().map(|(n, g)| (*n, *g)).collect();
+        for (n, (a, z, t0)) in g {
+            let t = ((now - t0) / 0.32).clamp(0., 1.) as f32;
+            let k = 1. - (1. - t).powi(3);
+            self.set_scroll(n, a.0 + (z.0 - a.0) * k, a.1 + (z.1 - a.1) * k);
+            if t >= 1. {
+                self.glides.remove(&n);
+            }
+        }
+    }
+    pub fn animating(&self) -> bool {
+        self.st.animating() || !self.glides.is_empty()
+    }
+    pub fn frame_interval(&self) -> f64 {
+        if self.glides.is_empty() { self.st.frame_interval() } else { 1. / 60. }
+    }
+
+    // ---------------------------------------------------------------- scrolling
+
+    /// Box whose scroll position belongs to `n`; the viewport for the root element.
+    pub fn scroll_box(&self, n: NodeId) -> Option<BoxId> {
+        if n == 0 || n == self.d.html() || (n == self.d.body() && self.d.quirks) {
+            return Some(0);
+        }
+        let b = self.l.box_of(n);
+        (b != 0 && self.l.b[b as usize].style.scrolls()).then_some(b)
+    }
+    pub fn scroll(&self, n: NodeId) -> (f32, f32) {
+        self.scroll_box(n).map_or((0., 0.), |b| self.l.scroll_of(&self.d, b))
+    }
+    pub fn set_scroll(&mut self, n: NodeId, x: f32, y: f32) -> bool {
+        let Some(b) = self.scroll_box(n) else { return false };
+        let n = if b == 0 { self.d.html() } else { n };
+        let (mx, my) = self.l.max_scroll(b);
+        let k = self.scale;
+        let v = ((x.clamp(0., mx) * k).round() / k, (y.clamp(0., my) * k).round() / k);
+        let old = self.l.scroll_of(&self.d, b);
+        let Some(e) = self.d.el_mut(n) else { return false };
+        e.scroll = v;
+        if v == old {
+            return false;
+        }
+        self.need_paint = true;
+        if !self.scroll_events.contains(&n) {
+            self.scroll_events.push(n);
+        }
+        self.load_visible();
+        true
+    }
+    pub fn scroll_to(&mut self, n: NodeId, x: f32, y: f32, smooth: bool) {
+        let from = self.scroll(n);
+        let to = (if x.is_nan() { from.0 } else { x }, if y.is_nan() { from.1 } else { y });
+        self.glides.remove(&n);
+        if smooth && self.visible && !self.st.env.reduced_motion {
+            if let Some(b) = self.scroll_box(n) {
+                let (mx, my) = self.l.max_scroll(b);
+                self.glides.insert(n, (from, (to.0.clamp(0., mx), to.1.clamp(0., my)), self.st.now));
+            }
+        } else {
+            self.set_scroll(n, to.0, to.1);
+        }
+    }
+
+    pub fn scroll_into_view(&mut self, n: NodeId, block: &str, inline: &str, smooth: bool) {
+        self.flush();
+        let b = self.l.box_of(n);
+        if b != 0 {
+            self.bring(b, |d| d.l.bounding(&d.d, n), block, inline, smooth);
+        }
+    }
+    /// Scrolls whatever is around the box `b` so that `what` can be seen.
+    pub(super) fn bring(&mut self, mut b: BoxId, what: impl Fn(&Self) -> Rect, block: &str, inline: &str, smooth: bool) {
+        loop {
+            b = self.l.b[b as usize].cp;
+            if b != 0 && !self.l.b[b as usize].style.scrolls() {
+                continue;
+            }
+            let r = what(self);
+            let port = if b == 0 { Rect::new(0., 0., self.vw, self.vh) } else { self.l.rect(&self.d, b) };
+            let node = if b == 0 { 0 } else { self.l.b[b as usize].node };
+            let (sx, sy) = self.scroll(node);
+            let ax = |how: &str, p: f32, s: f32, vp: f32, vs: f32| match how {
+                "start" => p - vp,
+                "end" => p + s - vp - vs,
+                "center" => p + s / 2. - vp - vs / 2.,
+                _ if p < vp => p - vp,
+                _ if p + s > vp + vs => (p + s - vp - vs).min(p - vp),
+                _ => 0.,
+            };
+            let (dx, dy) = (ax(inline, r.x, r.w, port.x, port.w), ax(block, r.y, r.h, port.y, port.h));
+            if dx != 0. || dy != 0. {
+                self.scroll_to(node, sx + dx, sy + dy, smooth);
+            }
+            if b == 0 {
+                return;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- misc
+
+    pub fn resize(&mut self, env: Env) {
+        if env == self.st.env {
+            return;
+        }
+        (self.vw, self.vh, self.scale) = (env.vw, env.vh, env.dpr);
+        self.st.env = env;
+        self.sheets_dirty = true;
+        self.need_layout = true;
+        let imgs: Vec<_> = self.imgs.of.keys().copied().collect();
+        imgs.into_iter().filter(|&n| self.d.attr(n, "srcset").is_some() || self.d.tag(self.d.n(n).parent) == "picture").collect::<Vec<_>>().into_iter().for_each(|n| self.image_changed(n));
+    }
+
+    /// An attribute of the first `<base>` that has it. Others do not count.
+    pub fn base_says(&self, name: &str) -> Option<String> {
+        let mut n = self.d.next_in(self.d.root, self.d.root);
+        while n != 0 {
+            if let Some(v) = self.d.attr(n, name).filter(|_| self.d.is_html(n, "base")) {
+                return Some(v.to_string());
+            }
+            n = self.d.next_in(n, self.d.root);
+        }
+        None
+    }
+
+    pub fn title(&self) -> String {
+        let mut n = self.d.next_in(self.d.root, self.d.root);
+        while n != 0 {
+            if self.d.is_html(n, "title") {
+                return self.d.text_content(n).split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+            n = self.d.next_in(n, self.d.root);
+        }
+        String::new()
+    }
+
+    pub fn selected_text(&self) -> String {
+        if self.d.focus != 0 && crate::css::select::is_text_input(&self.d, self.d.focus) {
+            let v = crate::css::select::control_value(&self.d, self.d.focus);
+            let e = self.d.el(self.d.focus).unwrap();
+            let (a, z) = (e.sel.0.min(e.sel.1), e.sel.0.max(e.sel.1));
+            if a != z && !self.d.attr(self.d.focus, "type").is_some_and(|t| t.eq_ignore_ascii_case("password")) {
+                return v.chars().skip(a).take(z - a).collect();
+            }
+        }
+        self.l.text_of_ranges(&super::caret::ranges(self))
+    }
+
+    /// Highlights matches of `q`; `step` moves between them. Returns the count and the current match.
+    pub fn find(&mut self, q: &str, step: i32) -> (usize, usize) {
+        self.flush();
+        self.need_paint = true;
+        let q = q.to_lowercase();
+        let cur = self.finds.first().copied();
+        self.finds.clear();
+        if q.is_empty() {
+            return (0, 0);
+        }
+        let mut n = self.d.next_in(self.d.root, self.d.root);
+        while n != 0 {
+            let b = self.l.box_of(n);
+            if b != 0 && self.d.text_of(n).is_some() {
+                let t = self.l.text_of_ranges(&[(b, 0, u32::MAX)]);
+                let low = t.to_lowercase();
+                // Case folding can change lengths; skip the rare text where it does.
+                if low.len() == t.len() {
+                    let mut at = 0;
+                    while let Some(i) = low[at..].find(&q) {
+                        self.finds.push((n, (at + i) as u32, (at + i + q.len()) as u32));
+                        at += i + q.len();
+                    }
+                }
+            }
+            n = self.d.next_in(n, self.d.root);
+        }
+        let len = self.finds.len();
+        if len == 0 {
+            return (0, 0);
+        }
+        let i = cur.and_then(|c| self.finds.iter().position(|f| (f.0, f.1) == (c.0, c.1))).map_or(0, |i| (i as i32 + step).rem_euclid(len as i32) as usize);
+        // The current match is kept first, which is also how it is painted.
+        self.finds.rotate_left(i);
+        let (n, a, z) = self.finds[0];
+        if let Some(r) = self.text_rects(n, a, z).first() {
+            if r.y < 40. || r.bottom() > self.vh - 40. {
+                let (x, y) = self.scroll(0);
+                self.set_scroll(0, x, y + r.y - self.vh / 2.);
+            }
+        }
+        (len, i + 1)
+    }
+
+    /// Forgets everything kept for freed nodes.
+    pub fn free(&mut self, root: NodeId) {
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            self.st.forget(n);
+            self.imgs.of.remove(&n);
+            self.imgs.shut.retain(|s| *s != n);
+            self.imgs.canvas.remove(&n);
+            self.imgs.film.remove(&n);
+            self.sources.remove(&n);
+            self.adopted.remove(&n);
+            self.glides.remove(&n);
+            stack.extend(self.d.children(n));
+            if let Some(e) = self.d.el(n) {
+                stack.extend([e.shadow, e.content].into_iter().filter(|&x| x != 0));
+            }
+        }
+        self.d.free(root);
+    }
+
+    /// Downloads nothing twice: images that no element shows any more are dropped.
+    pub fn gc_images(&mut self) {
+        let used: HashSet<Rc<str>> = self.imgs.of.values().map(|v| v.0.clone()).collect();
+        let css: HashSet<Rc<str>> = self.l.b.iter().flat_map(|b| b.style.bg_image.iter().chain(b.style.mask_image.iter()).flatten().filter_map(|i| if let crate::css::values::Image::Url(u) = i { Some(self.imgs.resolve(u)) } else { None }).collect::<Vec<_>>()).collect();
+        self.imgs.map.retain(|u, i| matches!(i.state, images::State::Loading) || used.contains(u) || css.contains(u));
+    }
+}
+
+/// Splits stylesheet text into top-level rules, without comments.
+pub fn split_rules(css: &str) -> Vec<String> {
+    let b = css.as_bytes();
+    let (mut out, mut cur, mut depth, mut i, mut st) = (vec![], String::new(), 0, 0, 0);
+    let mut flush = |cur: &mut String| {
+        let t = cur.trim();
+        if !t.is_empty() && t != ";" {
+            out.push(t.to_string());
+        }
+        cur.clear();
+    };
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                cur.push_str(&css[st..i]);
+                i = css[i + 2..].find("*/").map_or(b.len(), |e| i + e + 4);
+                st = i;
+                continue;
+            }
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += 1 + (b[i] == b'\\') as usize;
+                }
+            }
+            b'\\' => i += 1,
+            b'{' | b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            c @ (b'}' | b';') => {
+                depth -= (c == b'}') as i32;
+                if depth <= 0 {
+                    depth = 0;
+                    cur.push_str(&css[st..=i]);
+                    st = i + 1;
+                    flush(&mut cur);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    cur.push_str(css.get(st..).unwrap_or(""));
+    flush(&mut cur);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refreshing() {
+        let r = |s: &str| refresh(s).map(|(t, u)| format!("{t} {u}"));
+        for (s, want) in [("5", "5 "), (" 0;url=/a", "0 /a"), ("0; URL = '/a b' x", "0 /a b"), ("3,\"c", "3 c"), ("1.9 /d", "1 /d"), ("0;", "0 "), ("0;urlx", "0 urlx"), (".5;url=x", "0 x")] {
+            assert_eq!(r(s).as_deref(), Some(want), "{s}");
+        }
+        assert_eq!((r("x"), r("5x"), r("")), (None, None, None));
+    }
+    #[test]
+    fn rule_splitting() {
+        assert_eq!(split_rules("/*x*/a{b:c}@media x{d{e:f}g{}} @import 'q;}';h{content:'}'}"), ["a{b:c}", "@media x{d{e:f}g{}}", "@import 'q;}';", "h{content:'}'}"]);
+    }
+}

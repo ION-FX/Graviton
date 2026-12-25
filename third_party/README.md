@@ -1,0 +1,85 @@
+# Third-party code with changes of ours
+
+## rquickjs-sys
+
+The JavaScript engine: [rquickjs-sys](https://github.com/DelSkayn/rquickjs) 0.15.0 from crates.io
+(commit 65683b3), which contains [QuickJS-ng](https://github.com/quickjs-ng/quickjs) 0.18.0.
+Both are under the MIT license, see `rquickjs-sys/LICENSE` and `rquickjs-sys/quickjs/LICENSE`.
+`Cargo.toml` puts it in the place of the published crate with `[patch.crates-io]`.
+
+Left out: tests, documentation, examples, command line tools, and support for WebAssembly,
+Windows, macOS and 32-bit systems. `build.rs` is new; `tools/release.sh` uses it
+to optimise the engine with counts of what runs.
+
+Changes to the C code are marked with `graviton:`:
+
+- Functions refer to one shared text of their script instead of holding a copy each. Bytecode
+  contains that text once.
+- Functions out of bytecode are made when they are first called; until then the part that only a
+  call needs stays in the bytecode (`JSCode`, `js_load_function`). `JS_RestFunctions` puts those
+  away again that have not been called for a while. `JS_READ_OBJ_STATIC` says that the bytecode
+  stays where it is, so that it need not be copied.
+- Texts and bytecode are in compressed parts (`JSBlob`) if the host has set `JS_SetSourcePacker`.
+  `JS_PackSources` lets go of unpacked parts and compresses the texts of other scripts.
+- Bytecode of modules keeps import attributes, and the imports are looked up once the module is
+  complete, so that import cycles work. `JS_EVAL_FLAG_NO_RESOLVE` compiles without looking them up.
+- Debugging output needs `JS_ENABLE_DUMPS`; it used to cost 16 bytes in every string.
+- `Date.parse` takes a minus after a time for an offset from UTC instead of skipping it.
+- `JS_SetImportFunction` lets the host answer `import()`.
+- `JS_NewListFrom` makes lists like `NodeList` that are as fast as arrays.
+- Values take 8 bytes on 64-bit systems too (NaN boxing), and so do properties: accessors and
+  properties made on demand are in a block of their own. `src/bindings.rs` and
+  `src/inlines/ptr_64.rs` follow.
+- Every runtime has a heap of its own (`quickjs-heap.h`, new) instead of calling `malloc`. Blocks
+  have no header, objects are found through the heap instead of a linked list, and
+  `JS_TrimHeap` returns unused pages to the system. The rest of the browser shares another heap of
+  this kind (`JS_HostTake` and so on, see `src/heap.rs`). With `-DFORCE_GC_AT_MALLOC` and the
+  address sanitizer every block comes from `malloc`, so that wrong uses are noticed.
+- `JS_GetHeapParts` tells what the memory is used for.
+- Objects have only the fields that their class needs. Small ones hold their properties, functions
+  their closure variables. `length`, `name` and `prototype` of a function are made when somebody
+  asks for them. Weak references are in a table of the runtime.
+- Objects whose properties or prototype are changed in the same way go on sharing their shape.
+- `Map` and `Set` keep their records in one block instead of a block for each.
+- Regular expressions can have 65534 groups instead of 254.
+- The next garbage collection is due later if the last one found little garbage.
+- The parser finds all pairs of brackets in one pass (`js_scan_brackets`) instead of reading ahead
+  from each `(`, `[` and `{` to see whether an arrow function or a pattern begins. Names that were
+  used before are found without looking them up in the table of atoms.
+- Lookups along the prototype chain are remembered, also that there is no such property: 512 entries
+  per runtime (`js_prop_cache_get`), found by the number of the object's shape (`JSShape.id`) and
+  the atom. A shape loses its number when it is changed in place. Any change to the shape of an
+  object that is a prototype makes all entries but those for own properties invalid
+  (`js_proto_changed`); code that changes such an object in another way than `add_property`,
+  `js_shape_prepare_update` or `js_change_shape` has to call it. What a new property or prototype
+  does to a shape is remembered too (`js_next_shape`), until the next garbage collection.
+- The interpreter calls functions that are not written in JavaScript without a frame of its own.
+- The garbage collector fetches objects into the cache before it looks at them, and
+  `JS_FreeRuntime` does not look for garbage first: everything is.
+- `for`-`of`, destructuring and spread go over arrays without an iterator while nobody has changed how
+  that works. The place of `next` on the stack then holds the index (`js_is_array_iteration`).
+- The methods of `RegExp.prototype` do not ask a regular expression for its flags and `exec` if
+  nobody has changed them (`js_regexp_is_plain`), and make no arrays for matches that only they see.
+- `Object.assign` and `{...o}` copy objects of plain values without a list of their names; an empty
+  target gets the shape of the source (`js_copy_plain_object`).
+- Regular expressions count their steps across calls, so that many short matches can be interrupted too.
+- Running out of memory while an array of a subclass, or a bound function, is made, or while a script
+  is compiled, does not crash.
+- Strings of one ASCII character exist once per runtime.
+- `sort` with a function gives the order that Chrome gives, also if the function never returns 1 or 0.
+- Dates as text end in the name of the time zone (`js_zone_name`).
+- An asynchronous generator that has ended answers all requests that wait, not only the next one.
+- Outside of `[ ]` the flag `v` of a regular expression forbids nothing more than `u`.
+- `f(...x)` and `apply` take 131072 arguments instead of 65535.
+- Scripts can catch that a string or a buffer would be too large.
+- `{...'ab'}` has the characters of the string.
+- An array that cannot get another element keeps its length.
+- The `stack` of an error begins with what the error says, as in Chrome, and can be set to anything. The first line
+  is added when `stack` is read (`js_error_stack_text`).
+- A `FinalizationRegistry` does not keep an object alive that is registered as its own token.
+
+`tests/props.js` checks that none of these shortcuts can be noticed.
+
+`builtin-*.h` hold bytecode, made with `qjsc -C -ss -o builtin-x.h builtin-x.js` from a build of
+this copy. They have to be made anew when the bytecode format, the opcodes or the list of
+predefined atoms changes.

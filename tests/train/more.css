@@ -1,0 +1,1 @@
+@layer base, parts; @layer base { p { margin: 0 0 1em } img { max-width: 100% } } @layer parts { .lead { font-size: 1.15em; color: var(--dim); max-width: 70ch } } .bar { min-width: 0 } @container (min-width: 400px) { .wide { color: red } }

@@ -1,0 +1,49 @@
+#![allow(non_upper_case_globals)]
+#![allow(non_camel_case_types)]
+#![allow(non_snake_case)]
+#![allow(clippy::unreadable_literal)]
+#![allow(clippy::missing_safety_doc)]
+#![allow(clippy::upper_case_acronyms)]
+#![allow(clippy::uninlined_format_args)]
+#![no_std]
+
+use ::core::ptr;
+
+/// Common error message for converting between C `size_t` and Rust `usize`;
+pub const SIZE_T_ERROR: &str =
+    "conversion between C type 'size_t' and Rust type 'usize' overflowed.";
+
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("the bindings of this copy are for 64-bit systems");
+
+include!("bindings.rs");
+include!("inlines/ptr_64.rs");
+include!("inlines/common.rs");
+
+// Changes of the engine, see ../README.md.
+pub const JS_EVAL_FLAG_NO_RESOLVE: u32 = 256;
+/// The bytecode outlives the runtime, so that it does not have to be copied.
+pub const JS_READ_OBJ_STATIC: u32 = 1 << 4;
+pub type JSSourcePackFunc = Option<unsafe extern "C" fn(from: *const u8, from_len: usize, to: *mut u8, size: usize) -> usize>;
+pub type JSSourceUnpackFunc = Option<unsafe extern "C" fn(from: *const u8, from_len: usize, to: *mut u8, len: usize) -> bool>;
+extern "C" {
+    pub fn JS_SetSourcePacker(rt: *mut JSRuntime, pack: JSSourcePackFunc, unpack: JSSourceUnpackFunc);
+    pub fn JS_PackSources(rt: *mut JSRuntime, max: usize) -> bool;
+    pub fn JS_GetUnpackedSize(rt: *mut JSRuntime) -> usize;
+    pub fn JS_RestFunctions(rt: *mut JSRuntime);
+    pub fn JS_GetSourceSize(rt: *mut JSRuntime) -> usize;
+    pub fn JS_GetCodeSize(rt: *mut JSRuntime) -> usize;
+    pub fn JS_TrimHeap(rt: *mut JSRuntime);
+    pub fn JS_GetHeapUse(used: *mut usize, kept: *mut usize);
+    pub fn JS_GetHeapParts(rt: *mut JSRuntime, parts: *mut [usize; 2]);
+    pub fn JS_HostIsPlain() -> bool;
+    pub fn JS_HostSize(size_idx: u32) -> usize;
+    pub fn JS_HostTake(size_idx: u32, count: u32, first: *mut *mut u8) -> u32;
+    pub fn JS_HostGive(first: *mut u8, count: u32);
+    pub fn JS_HostLarge(size: usize, zero: bool) -> *mut u8;
+    pub fn JS_HostFreeLarge(p: *mut u8);
+    pub fn JS_HostResize(p: *mut u8, size: usize) -> *mut u8;
+    pub fn JS_HostTrim();
+    pub fn JS_SetImportFunction(ctx: *mut JSContext, func: JSValue);
+    pub fn JS_NewListFrom(ctx: *mut JSContext, proto: JSValue, count: c_int, values: *const JSValue) -> JSValue;
+}

@@ -1,0 +1,38 @@
+<!doctype html><meta charset=utf-8><title>shield</title>
+<style>.styled { width: 50px !important } .generic-ad { display: block !important }</style>
+<p class=here><b>x</b></p><p class="styled">y</p><p class=kept>z</p><i data-ad=1>w</i>
+<div id=player><video></video><button class=skip2 onclick="skipped = true">Skip</button></div>
+<script>
+// Open through a web server at 127.0.0.1, with shield.txt as the only filter list in the settings.
+var skipped = false, ran = [], lines = [], bad = 0;
+const ok = (n, a, b) => { const x = JSON.stringify(a), y = JSON.stringify(b); if (x !== y) { bad++; lines.push(`${n}: got ${x}, want ${y}`); } };
+const shown = q => { const e = document.querySelector(q); return !!e && e.offsetHeight > 0; }, wait = ms => new Promise(r => setTimeout(r, ms));
+var conf = { ads: { enabled: true } }; var evil = { run: 1 };
+</script>
+<script>ran.push('before'); wanted; ran.push('badword');</script>
+<script>var wanted = 3; ran.push(wanted);</script>
+<script>try { evil.run; ran.push('evil'); } catch (e) { ran.push('stopped'); }</script>
+<script src=shield-blocked.js onerror="ran.push('blocked')"></script><script src=shield-stub.js onload="ran.push('stub')" onerror="ran.push('no stub')"></script>
+<script>
+addEventListener('DOMContentLoaded', async () => {
+  ok('scripts', ran, ['before', 3, 'stopped', 'blocked', 'stub']);
+  ok('set', conf.ads.enabled, false); window.late = {}; ok('set later', late.flag, true); late.flag = false; ok('set stays', late.flag, true); late.flag = 'mine'; ok('unless it is something else', late.flag, 'mine');
+  const keys = []; for (const k in {}) keys.push(k); ok('nothing new in for…in', [keys, ({}).adFlag, Object.keys(globalThis).includes('Object')], [[], false, false]); ok('no such value', typeof odd, 'undefined');
+  ok('prune', JSON.parse('{"id":1,"ads":[1],"list":[{"a":1},{"isAd":true},{"a":2}],"deep":{"x":{"ad":1,"b":2}}}'), { id: 1, list: [{ a: 1 }, { a: 2 }], deep: { x: { b: 2 } } });
+  ok('prune needs', JSON.parse('{"ads":[1]}'), { ads: [1] }); ok('prune all', JSON.parse('{"id":1,"all":{"a":1,"b":2},"some":{"a":{"ad":1},"b":{}}}'), { id: 1, all: {}, some: { b: {} } }); ok('native', String(JSON.parse).includes('[native code]'), true);
+  const u = 'shield.json', x = type => new Promise(r => { const q = new XMLHttpRequest(); q.open('GET', u); q.responseType = type; q.onload = () => r(q.response); q.send(); });
+  ok('fetch json', await (await fetch(u)).json(), { id: 1, ok: true }); ok('fetch text', JSON.parse(await (await fetch(u)).text()), { id: 1, ok: true });
+  ok('xhr json', await x('json'), { id: 1, ok: true }); ok('xhr text', JSON.parse(await x('')), { id: 1, ok: true });
+  let n = 0; setTimeout(() => { n++; 'popunder'; }, 1); setTimeout(() => { n += 10; }, 1); setTimeout(() => { n += 100; 'late'; }, 20); setTimeout(() => { n += 1000; 'late'; }, 40); document.body.addEventListener('click', () => { n++; 'popunder'; }); document.body.click(); await wait(90); ok('timers and listeners', n, 1010);
+  const hear = q => { let n = 0; const e = document.querySelector(q); e.addEventListener('ping', () => { n++; }); e.dispatchEvent(new Event('ping')); return n; }; ok('listeners of some elements', [hear('.kept'), hear('.styled')], [1, 0]);
+  ok('no fetch', await (await fetch('/tracker.js')).text(), ''); ok('no window', window.open('https://example.com/', 'popname'), null);
+  const i = document.querySelector('i'); ok('attribute', i.hasAttribute('data-ad'), false); i.setAttribute('data-ad', 2); await wait(50); ok('only once', i.hasAttribute('data-ad'), true); i.title = 'ad'; await wait(50); ok('again and again', i.title, '');
+  ok('hidden', [shown('.here'), shown('.kept'), document.querySelector('.styled').offsetWidth], [false, true, 7]);
+  const h = document.createElement('div'); h.innerHTML = '<img src=shield-ad.gif loading=lazy width=9 height=9 alt=ad><iframe src=shield-ad.html loading=lazy></iframe><img src=shield-none.gif width=9 height=9>'; document.body.append(h); await wait(90);
+  const sizes = () => [...h.children].map(e => e.offsetHeight > 0); ok('no holes', sizes(), [false, false, true]); h.children[0].src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'; h.children[1].src = 'shield.json'; await wait(90); ok('something else', sizes(), [true, true, true]);
+  const d = document.createElement('div'); d.innerHTML = '<p class=generic-ad>ad</p><p class="outer inner-ad"><u>ad</u></p>'; document.body.append(d); await wait(50); ok('names that turn up', [shown('.generic-ad'), shown('u')], [false, false]);
+  await wait(450); document.querySelector('#player').className = 'ad-showing'; await wait(100); ok('player ad', [skipped, document.querySelector('video').muted], [true, true]);
+  document.querySelector('#player').className = ''; await wait(100); ok('sound again', document.querySelector('video').muted, false);
+  document.title = bad ? 'FAIL' : 'PASS'; window.summary = `${document.title} ${lines.join('\n')}`;
+});
+</script>

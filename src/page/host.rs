@@ -1,0 +1,1283 @@
+//! State shared between the event loop and the script bindings of one document,
+//! and the HTML script scheduling rules.
+//! Borrows of `doc` and `s` are always short: nothing is borrowed while script runs.
+use super::doc::{Doc, Want};
+use super::js::{self, call, fire};
+use super::compile::Loaded;
+use super::early::Found;
+use super::{modules, Msg, Out, Sink};
+use crate::dom::*;
+use crate::html::{Parser, Step};
+use crate::net::url::Url;
+use crate::util::timed;
+use crate::net::{Kind, Request};
+use rquickjs::{Ctx, Module, Object, Persistent, Promise, Value};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub type Sessions = Arc<std::sync::Mutex<HashMap<String, super::storage::Map>>>;
+
+#[derive(Clone, Debug, Default)]
+pub struct Nav {
+    pub url: String,
+    pub replace: bool,
+    /// Content type and body of a POST.
+    pub post: Option<(String, Vec<u8>)>,
+    pub target: String,
+}
+
+/// A new place in the history for the same page.
+pub struct Push {
+    pub url: String,
+    pub replace: bool,
+    pub state: String,
+    /// How far the page was scrolled before.
+    pub scroll: (f32, f32),
+}
+
+struct Timer {
+    due: u64,
+    every: Option<u64>,
+    nest: u8,
+    /// Not a timer in truth, but a message to the page itself.
+    task: bool,
+}
+
+/// Which timers may run in a page that nobody sees.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Due {
+    /// Only the messages among them.
+    Tasks,
+    /// Not those that repeat, or that have been started by each other again and again.
+    Single,
+    All,
+}
+
+/// Source of a script URL. The text is dropped once compiled.
+enum Src {
+    Loading,
+    /// `json`: served as JSON, which a module graph sees as a default export and a classic script as it is.
+    Ready { text: Arc<String>, deps: Vec<String>, json: bool, module: bool },
+    /// Already compiled as a module.
+    Declared { deps: Vec<String> },
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Order {
+    /// The parser waits for it.
+    Block,
+    Defer,
+    /// Script-inserted with `async = false`.
+    Ordered,
+    Async,
+}
+#[derive(Clone)]
+enum What {
+    Inline(Rc<str>),
+    File(String),
+    Module { url: String, inline: Option<Arc<String>> },
+    /// Dynamic `import()` with its promise id.
+    Import(u32, String),
+}
+struct Job {
+    node: NodeId,
+    order: Order,
+    what: What,
+}
+
+pub struct State {
+    timers: HashMap<u32, Timer>,
+    due: BTreeSet<(u64, u32)>,
+    next_timer: u32,
+    nest: u8,
+    pub raf: bool,
+    pub nav: Option<Nav>,
+    pub go: Vec<i32>,
+    pub reload: bool,
+    pub close: bool,
+    /// From `pushState`, `replaceState` and going to another fragment.
+    pub pushes: Vec<Push>,
+    pub hist_len: usize,
+    /// The page scrolls by itself when somebody goes back (`history.scrollRestoration`).
+    pub manual: bool,
+    pub parser: Option<Parser>,
+    /// 0 loading, 1 interactive, 2 DOMContentLoaded done, 3 complete.
+    pub ready: u8,
+    pub cur_script: NodeId,
+    /// A module is being run. They cannot write.
+    module: bool,
+    /// `document.open()` has been called and `close()` has not.
+    written: bool,
+    pub started: HashSet<NodeId>,
+    /// Dynamic scripts whose `async` was switched off.
+    force_sync: HashSet<NodeId>,
+    parser_scripts: HashSet<NodeId>,
+    pub inserted: Vec<NodeId>,
+    jobs: Vec<Job>,
+    src: HashMap<String, Src>,
+    imports: super::importmap::ImportMap,
+    /// What imports of a script are relative to, if that is not its name.
+    bases: HashMap<String, String>,
+    inline_no: u32,
+    /// Bumped by changes that did not come from script.
+    pub epoch: u32,
+    /// Roots of trees that may be garbage.
+    pub orphans: Vec<NodeId>,
+    /// A size or intersection observer has got something new to watch.
+    pub watch: bool,
+    pub canvases: HashMap<NodeId, super::canvas2d::Ctx2d>,
+    pub players: HashMap<NodeId, super::media::Elem>,
+    pub selectors: HashMap<String, Option<crate::css::select::Sels>>,
+    pub capture: NodeId,
+    pub listens: HashSet<String>,
+    pub anim_id: u32,
+    /// The address has a fragment that still has to be scrolled to.
+    pub fragment: bool,
+    /// The first element that wants the focus from the start.
+    pub auto: NodeId,
+}
+
+impl State {
+    /// The timer that is due first: when, and its number.
+    fn next(&self, which: Due) -> Option<(u64, u32)> {
+        let may = |t: &Timer| match which {
+            Due::Tasks => t.task,
+            Due::Single => t.every.is_none() && t.nest < 5,
+            Due::All => true,
+        };
+        self.due.iter().find(|d| self.timers.get(&d.1).is_none_or(may)).copied()
+    }
+}
+
+pub struct Host {
+    pub doc: RefCell<Doc>,
+    pub s: RefCell<State>,
+    pub ui: RefCell<super::input::Ui>,
+    pub out: Sink,
+    pub entry: RefCell<Option<Persistent<Object<'static>>>>,
+    /// The last errors and warnings, for reports.
+    pub said: RefCell<std::collections::VecDeque<String>>,
+    pub rejections: RefCell<Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)>>,
+    /// The nodes that a `MutationObserver` looks at: a bit each for children, attributes and
+    /// texts, and three more if that is meant for everything below as well.
+    observed: RefCell<crate::util::HashMap<NodeId, u8>>,
+    pub fetches: RefCell<HashMap<u32, super::fetch::Info>>,
+    pub sockets: RefCell<HashMap<u32, crate::net::ws::Ws>>,
+    pub workers: RefCell<HashMap<u32, super::worker::Worker>>,
+    /// Set if this is no page but a worker.
+    pub worker: Option<super::worker::Inside>,
+    pub wasm: super::wasm::Wasm,
+    /// The number of this window, and its place if it is a frame.
+    pub win: u32,
+    pub within: Option<Arc<super::frames::Within>>,
+    pub frames: RefCell<super::frames::Frames>,
+    pub ports: super::ports::Mine,
+    pub ears: super::ports::Ears,
+    /// What `sandbox` allows, which is everything if it is not there.
+    pub allow: Cell<Option<super::frames::Allow>>,
+    pub scripts: RefCell<super::compile::Scripts>,
+    pub sessions: Sessions,
+    pub privileged: bool,
+    pub headless: bool,
+    pub screen: (f32, f32),
+    pub start: Instant,
+    /// Script called into native code that dispatches events.
+    pub nested: Cell<bool>,
+    /// The page has had the chance to be shown.
+    shown: Cell<bool>,
+    /// The click or key that already opened a tab, and whether the user was told about a blocked one.
+    popped: Cell<(Option<Instant>, bool)>,
+    pub stop: Arc<AtomicBool>,
+    pub deadline: Cell<Option<Instant>>,
+    /// How long a script may run.
+    pub limit: Cell<Duration>,
+    /// The selection that scripts were last told about.
+    chosen: Cell<(super::caret::Place, super::caret::Place)>,
+}
+
+/// How a script file is asked for by a page at `site`.
+pub fn script_request(u: Url, module: bool, site: &Url) -> Request {
+    let cors = module && u.origin() != site.origin();
+    Request { cors, credentials: !cors, late: module, ..Request::get(u, Kind::Script, Some(site.clone())) }
+}
+
+impl Host {
+    pub fn observe(&self, n: NodeId, what: u8) {
+        let mut l = self.observed.borrow_mut();
+        if what == 0 { l.remove(&n) } else { l.insert(n, what) };
+    }
+    /// The nodes where somebody asked about a change of `n`, for the change with that number.
+    pub fn askers(&self, n: NodeId, what: u32) -> Option<Vec<NodeId>> {
+        let l = self.observed.borrow();
+        if l.is_empty() || n == 0 {
+            return None;
+        }
+        let d = &self.doc.borrow().d;
+        let (mut out, mut c, mut bits) = (vec![], n, 9 << what);
+        while c != 0 {
+            if l.get(&c).is_some_and(|b| b & bits != 0) {
+                out.push(c);
+            }
+            (c, bits) = (d.n(c).parent, 8 << what);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    pub fn new(doc: Doc, parser: Option<Parser>, out: Sink, sessions: Sessions, privileged: bool, headless: bool, screen: (f32, f32), stop: Arc<AtomicBool>) -> Host {
+        Host {
+            doc: RefCell::new(doc),
+            s: RefCell::new(State {
+                timers: HashMap::new(),
+                due: BTreeSet::new(),
+                next_timer: 1,
+                nest: 0,
+                raf: false,
+                nav: None,
+                go: vec![],
+                reload: false,
+                close: false,
+                pushes: vec![],
+                hist_len: 1,
+                manual: false,
+                parser,
+                ready: 0,
+                cur_script: 0,
+                module: false,
+                written: false,
+                started: HashSet::new(),
+                force_sync: HashSet::new(),
+                parser_scripts: HashSet::new(),
+                inserted: vec![],
+                jobs: vec![],
+                src: HashMap::new(),
+                imports: Default::default(),
+                bases: HashMap::new(),
+                inline_no: 0,
+                epoch: 0,
+                orphans: vec![],
+                watch: false,
+                canvases: HashMap::new(),
+                players: HashMap::new(),
+                selectors: HashMap::new(),
+                capture: 0,
+                listens: HashSet::new(),
+                anim_id: 0,
+                fragment: false,
+                auto: 0,
+            }),
+            ui: Default::default(),
+            out,
+            entry: RefCell::new(None),
+            said: Default::default(),
+            rejections: RefCell::new(vec![]),
+            observed: Default::default(),
+            fetches: Default::default(),
+            sockets: Default::default(),
+            workers: Default::default(),
+            worker: None,
+            scripts: Default::default(),
+            sessions,
+            privileged,
+            headless,
+            screen,
+            start: Instant::now(),
+            shown: Cell::new(false),
+            popped: Cell::new((None, false)),
+            wasm: Default::default(),
+            win: 0,
+            within: None,
+            frames: Default::default(),
+            ports: Default::default(),
+            ears: Default::default(),
+            allow: Cell::new(None),
+            nested: Cell::new(false),
+            stop,
+            deadline: Cell::new(None),
+            limit: Cell::new(Duration::from_secs(60)),
+            chosen: Default::default(),
+        }
+    }
+
+    pub fn now(&self) -> f64 {
+        (self.start.elapsed().as_micros() as f64) / 1000.
+    }
+    /// Script wants a new tab. It gets one for each click or key, and not for ads.
+    pub fn popup(&self, url: String, quiet: bool) {
+        let input = self.ui.borrow().last_input.filter(|t| t.elapsed() < Duration::from_secs(5));
+        let (used, told) = self.popped.get();
+        if !self.allowed(|a| a.popups) {
+            return self.log("warn", format!("A frame without permission tried to open a tab: {url}"));
+        }
+        if !self.privileged {
+            let page = self.doc.borrow().url.to_string();
+            let ad = super::POPUP.lock().unwrap().is_some_and(|f| f(&url, &page));
+            if ad || input.is_none() || input == used {
+                self.log("warn", format!("Blocked a pop-up: {url}"));
+                if !ad && !told {
+                    self.popped.set((used, true));
+                    self.send(Out::Notify("This page tried to open a new tab by itself. Graviton blocked it.".into()));
+                }
+                return;
+            }
+            self.popped.set((input, told));
+        }
+        self.open_tab(url, false, quiet);
+    }
+    /// `quiet`: the page there must not learn where it has been opened (`noreferrer`).
+    pub fn open_tab(&self, url: String, background: bool, quiet: bool) {
+        if url.starts_with("blob:") {
+            // Only this page knows what that is, which is mostly a document that it has made.
+            let r = Url::parse(&url).and_then(|u| self.doc.borrow().blob(&u));
+            return r.map_or((), |r| self.send(Out::Download { name: r.file_name(""), url, body: Some(r.body) }));
+        }
+        let me = self.site();
+        // For pages of the same site it is then as if the user had typed the address.
+        let same = Url::parse(&url).is_some_and(|u| u.site() == me.site());
+        let from = if !quiet { Some(me) } else if same { None } else { Url::parse("about:blank") };
+        self.send(Out::OpenTab { url, background, from });
+    }
+    /// Lets people save what is at an address, which may be a file that the page has made.
+    pub fn save(&self, url: String, name: String) {
+        let blob = self.doc.borrow().blobs.lock().unwrap().get(&url).cloned();
+        let name = if let (Some(b), "") = (&blob, name.trim()) { format!("download{}", crate::net::ending(&b.1)) } else { name };
+        self.send(Out::Download { url, name, body: blob.map(|b| b.0) })
+    }
+    pub fn send(&self, o: Out) {
+        match o {
+            // No other tab can see it.
+            Out::OpenTab { url, .. } if url.starts_with("blob:") => self.save(url, String::new()),
+            o => (self.out)(o),
+        }
+    }
+
+    /// Whether the page goes somewhere by itself before it is complete. That leaves no entry in the history.
+    pub fn hasty(&self) -> bool {
+        self.s.borrow().ready < 3 && self.ui.borrow().last_input.is_none()
+    }
+    pub fn add_place(&self, url: Url, replace: bool, state: String) {
+        let (mut d, mut s) = (self.doc.borrow_mut(), self.s.borrow_mut());
+        let (text, scroll) = (url.to_string(), if s.manual { (0., 0.) } else { d.scroll(0) });
+        d.move_to(url);
+        s.hist_len += !replace as usize;
+        s.pushes.push(Push { url: text, replace, state, scroll });
+    }
+    /// Goes to an address. Another fragment of the page is there when this returns, as scripts expect.
+    pub fn go_to(&self, cx: &Ctx, n: Nav) {
+        let own = match n.target.to_ascii_lowercase().as_str() {
+            "" | "_self" => true,
+            "_top" | "_parent" => self.within.is_none(),
+            _ => false,
+        };
+        let old = self.doc.borrow().url.clone();
+        let Some(u) = Url::parse(&n.url).filter(|u| own && n.post.is_none() && u.fragment.is_some() && u.without_fragment() == old.without_fragment()) else {
+            self.s.borrow_mut().nav = Some(n);
+            return;
+        };
+        let (from, to) = (old.to_string(), u.to_string());
+        self.add_place(u.clone(), n.replace || from == to || self.hasty(), "null".into());
+        super::tab::scroll_to_fragment(&mut self.doc.borrow_mut(), &u);
+        {
+            let s = &mut *self.s.borrow_mut();
+            // What it is about may be still to come.
+            s.fragment |= s.ready < 3;
+        }
+        call::<_, ()>(cx, self, "popstate", ("null",));
+        if from != to {
+            call::<_, ()>(cx, self, "hashchange", (from, to));
+        }
+        if !self.nested.get() {
+            js::checkpoint(cx, self);
+        }
+    }
+    pub fn log(&self, level: &str, text: String) {
+        // Errors that the page caught itself are only of interest for reports.
+        if matches!(level, "error" | "warn" | "caught") {
+            let mut l = self.said.borrow_mut();
+            if l.len() >= 40 {
+                l.pop_front();
+            }
+            l.push_back(super::report::discreet(&format!("{:.0} s {level}: {:.600}", self.now() / 1000., text)).replace('\n', "\n    "));
+        }
+        if level != "caught" {
+            self.send(Out::Console(level.into(), text));
+        }
+    }
+    /// Who requests come from. The address of a worker may not tell.
+    pub fn site(&self) -> Url {
+        match &self.worker {
+            Some(w) if self.doc.borrow().url.scheme == "blob" => w.site.clone(),
+            _ => self.doc.borrow().site(),
+        }
+    }
+    pub fn origin(&self) -> String {
+        self.doc.borrow().site().origin()
+    }
+    /// The site around, if this is a frame that is foreign to it.
+    pub fn part(&self) -> String {
+        let u = self.doc.borrow().site();
+        u.around.top.as_deref().filter(|t| **t != u.site()).unwrap_or_default().into()
+    }
+    /// How far the page's own cookies reach.
+    pub fn reach(&self) -> crate::net::cookies::Reach {
+        if self.part().is_empty() { crate::net::cookies::Reach::Same } else { crate::net::cookies::Reach::Any }
+    }
+    pub fn allowed(&self, f: impl Fn(&super::frames::Allow) -> bool) -> bool {
+        self.allow.get().is_none_or(|a| f(&a))
+    }
+
+    // ---------------------------------------------------------------- timers
+
+    fn us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+    /// A negative time makes a task, which goes ahead even where timers have to wait.
+    pub fn add_timer(&self, ms: f64, rep: bool) -> u32 {
+        let mut s = self.s.borrow_mut();
+        let id = s.next_timer;
+        s.next_timer += 1;
+        let task = ms < 0.;
+        let nest = if task { 0 } else { s.nest.saturating_add(1) };
+        let ms = if nest > 5 { ms.max(4.) } else { ms };
+        let every = (ms.clamp(0., 2147483647.) * 1000.) as u64;
+        let due = self.us() + every;
+        s.timers.insert(id, Timer { due, every: rep.then_some(every.max(4000)), nest, task });
+        s.due.insert((due, id));
+        id
+    }
+    pub fn clear_timer(&self, id: u32) {
+        let mut s = self.s.borrow_mut();
+        if let Some(t) = s.timers.remove(&id) {
+            s.due.remove(&(t.due, id));
+        }
+    }
+    /// Time until the next timer.
+    pub fn next_timer(&self, which: Due) -> Option<Duration> {
+        let s = self.s.borrow();
+        Some(Duration::from_micros(s.next(which)?.0.saturating_sub(self.us())))
+    }
+    /// Runs due timers for up to ~12 ms. Returns whether there was no time for some.
+    pub fn run_timers(&self, cx: &Ctx, which: Due) -> bool {
+        let (now, t0) = (self.us(), Instant::now());
+        loop {
+            let id = {
+                let mut s = self.s.borrow_mut();
+                let Some((due, id)) = s.next(which).filter(|d| d.0 <= now) else { return false };
+                if t0.elapsed() > Duration::from_millis(12) {
+                    return true;
+                }
+                s.due.remove(&(due, id));
+                let us = self.us();
+                let Some(t) = s.timers.get_mut(&id) else { continue };
+                let nest = t.nest;
+                if let Some(e) = t.every {
+                    t.due = us + e;
+                    let d = t.due;
+                    s.due.insert((d, id));
+                } else {
+                    s.timers.remove(&id);
+                }
+                s.nest = nest;
+                id
+            };
+            self.arm();
+            call::<_, ()>(cx, self, "timer", (id,));
+            js::checkpoint(cx, self);
+            self.s.borrow_mut().nest = 0;
+            if self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+        }
+    }
+    /// Starts the clock that stops runaway scripts.
+    pub fn arm(&self) {
+        // Workers hold up nobody.
+        if self.worker.is_some() {
+            return;
+        }
+        self.deadline.set(Some(Instant::now() + self.limit.get()));
+    }
+
+    // ---------------------------------------------------------------- script sources
+
+    fn resolve_module(&self, base: &str, spec: &str) -> Option<String> {
+        self.s.borrow().imports.resolve(base, spec)
+    }
+    /// The files that a module at `base` with these imports needs.
+    fn needs(&self, imports: &[String], base: &str) -> Vec<String> {
+        imports.iter().map(|s| self.resolve_module(base, s).unwrap_or_else(|| format!("invalid:{s}"))).collect()
+    }
+    /// `script` is the name of the importing script; code from `eval` has none that means anything.
+    pub fn module_name(&self, script: &str, spec: &str) -> Option<String> {
+        let name = script.split("#inline").next().unwrap_or(script);
+        let base = self.s.borrow().bases.get(name).cloned();
+        let base = base.or_else(|| Url::parse(name).map(|_| name.into())).unwrap_or_else(|| self.doc.borrow().base.to_string());
+        self.resolve_module(&base, spec)
+    }
+
+    fn want_src(&self, url: &str, module: bool) {
+        let imported = match self.s.borrow().src.get(url) {
+            None => None,
+            // What a classic script would import is of no interest until it is used as a module.
+            Some(Src::Ready { text, module: false, json: false, .. }) if module => Some(text.clone()),
+            Some(_) => return,
+        };
+        if let Some(t) = imported {
+            let new = self.needs(&modules::imports(&t), &self.base_of(url));
+            if let Some(Src::Ready { deps, module, .. }) = self.s.borrow_mut().src.get_mut(url) {
+                (*deps, *module) = (new.clone(), true);
+            }
+            return new.iter().for_each(|d| self.want_src(d, true));
+        }
+        self.s.borrow_mut().src.insert(url.into(), Src::Loading);
+        let (site, name, from) = (self.site(), url.to_string(), self.origin());
+        let mut d = self.doc.borrow_mut();
+        let Some(u) = Url::parse(url) else {
+            drop(d);
+            self.s.borrow_mut().src.insert(url.into(), Src::Failed);
+            return;
+        };
+        d.request_as(script_request(u, module, &site), Want::Module(url.into()), move |gen, id, r| Msg::Script { gen, id, res: Loaded::new(r, &name, module, &from).map(Box::new) });
+    }
+    /// What imports of a script are relative to.
+    fn base_of(&self, url: &str) -> String {
+        let name = url.split("#inline").next().unwrap_or(url);
+        self.s.borrow().bases.get(name).cloned().unwrap_or_else(|| name.into())
+    }
+
+    /// A script file arrived.
+    pub fn src_done(&self, url: String, r: Result<Box<Loaded>, String>) {
+        let src = match r {
+            Ok(mut l) => {
+                if l.url != url {
+                    self.s.borrow_mut().bases.insert(url.clone(), l.url.clone());
+                }
+                let deps = self.needs(&l.imports, &l.url);
+                self.scripts.borrow_mut().add(&url, &mut l);
+                Src::Ready { text: l.text, deps, json: l.json, module: l.module }
+            }
+            Err(why) => {
+                // Who wanted it tells whether the address or the server is wrong.
+                let by = self.s.borrow().src.iter().find(|(_, s)| matches!(s, Src::Ready { deps, .. } | Src::Declared { deps } if deps.contains(&url))).map_or(String::new(), |(k, _)| format!(" (needed by {k})"));
+                self.log("error", format!("Failed to load script {url}: {why}{by}"));
+                Src::Failed
+            }
+        };
+        // Fetch dependencies right away instead of waiting for the graph walk.
+        let deps = if let Src::Ready { deps, .. } = &src { deps.clone() } else { vec![] };
+        self.s.borrow_mut().src.insert(url, src);
+        for d in deps {
+            self.want_src(&d, true);
+        }
+    }
+
+    fn graph_ready(&self, url: &str) -> bool {
+        self.graph(url).0
+    }
+    /// Whether a module and everything it imports statically has arrived, and whether some of it cannot be had.
+    fn graph(&self, url: &str) -> (bool, bool) {
+        let mut seen = HashSet::new();
+        let mut stack = vec![url.to_string()];
+        let (mut ok, mut lost) = (true, false);
+        while let Some(u) = stack.pop() {
+            if !seen.insert(u.clone()) {
+                continue;
+            }
+            if matches!(self.s.borrow().src.get(&u), Some(Src::Ready { module: false, json: false, .. })) {
+                self.want_src(&u, true);
+            }
+            let next = match self.s.borrow().src.get(&u) {
+                None => None,
+                Some(Src::Loading) => {
+                    ok = false;
+                    continue;
+                }
+                Some(Src::Ready { deps, .. } | Src::Declared { deps }) => Some(deps.clone()),
+                Some(Src::Failed) => {
+                    lost = true;
+                    Some(vec![])
+                }
+            };
+            match next {
+                None => {
+                    self.want_src(&u, true);
+                    ok = false;
+                }
+                Some(d) => stack.extend(d),
+            }
+        }
+        (ok, lost)
+    }
+    /// Hands module text to the compiler.
+    pub fn take_module(&self, url: &str) -> Option<Arc<String>> {
+        let mut s = self.s.borrow_mut();
+        let e = s.src.get_mut(url)?;
+        let Src::Ready { text, deps, json, .. } = e else { return None };
+        let t = if *json { Arc::new(format!("export default {text}")) } else { text.clone() };
+        let deps = std::mem::take(deps);
+        *e = Src::Declared { deps };
+        Some(t)
+    }
+    /// Synchronous fallback for `import()` in code that was not rewritten (such as `eval`).
+    pub fn fetch_module(&self, url: &str) -> Option<Arc<String>> {
+        if !self.s.borrow().src.contains_key(url) {
+            let u = Url::parse(url)?;
+            let from = self.site();
+            let r = if u.is_http() || u.scheme == "data" { crate::net::net().fetch_blocking(Request::get(u, Kind::Script, Some(from))) } else { super::local(&u) };
+            self.src_done(url.into(), Loaded::new(r, url, true, &self.origin()).map(Box::new));
+        }
+        self.take_module(url)
+    }
+
+    pub fn start_import(&self, id: u32, base: &str, spec: &str) -> Result<(), String> {
+        let u = self.module_name(base, spec).ok_or_else(|| format!("Failed to resolve module specifier '{spec}'"))?;
+        self.s.borrow_mut().jobs.push(Job { node: 0, order: Order::Async, what: What::Import(id, u.clone()) });
+        if self.graph_ready(&u) {
+            // Nothing else may come that wakes up the loop, which runs the job.
+            let d = self.doc.borrow();
+            let _ = d.tx.send(Msg::More { gen: d.gen });
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- script elements
+
+    pub fn mark_started(&self, root: NodeId) {
+        let d = self.doc.borrow();
+        let mut s = self.s.borrow_mut();
+        let mut n = root;
+        while n != 0 {
+            if d.d.tag(n) == "script" {
+                s.started.insert(n);
+            }
+            n = d.d.next_in(n, root);
+        }
+    }
+    pub fn is_started(&self, n: NodeId) -> bool {
+        self.s.borrow().started.contains(&n)
+    }
+    pub fn copy_started(&self, from: NodeId, to: NodeId) {
+        let d = self.doc.borrow();
+        let mut s = self.s.borrow_mut();
+        if s.started.is_empty() {
+            return;
+        }
+        let (mut a, mut b) = (from, to);
+        while a != 0 && b != 0 {
+            if s.started.contains(&a) {
+                s.started.insert(b);
+            }
+            (a, b) = (d.d.next_in(a, from), d.d.next_in(b, to));
+        }
+    }
+    pub fn dyn_script(&self, n: NodeId) -> bool {
+        let s = self.s.borrow();
+        !s.parser_scripts.contains(&n) && !s.force_sync.contains(&n)
+    }
+    pub fn set_async(&self, n: NodeId, on: bool) {
+        let mut s = self.s.borrow_mut();
+        if on {
+            s.force_sync.remove(&n);
+        } else {
+            s.force_sync.insert(n);
+        }
+    }
+
+    /// Turns a script element into a job, or nothing if it must not run.
+    fn prepare(&self, n: NodeId, by_parser: bool) -> Option<Job> {
+        if self.is_started(n) || !self.allowed(|a| a.scripts) {
+            return None;
+        }
+        let d = self.doc.borrow();
+        let a = |k: &str| d.d.attr(n, k).map(str::to_string);
+        let ty = a("type").or_else(|| a("language").filter(|l| !l.is_empty()).map(|l| format!("text/{l}"))).unwrap_or_default().trim().to_ascii_lowercase();
+        let ty = ty.split(';').next().unwrap_or("").to_string();
+        let (src, text) = (a("src"), d.d.text_content(n));
+        if src.is_none() && text.trim().is_empty() || !d.d.connected(n) {
+            return None;
+        }
+        let module = ty == "module";
+        let classic = ty.is_empty() || matches!(ty.as_str(), "text/javascript" | "application/javascript" | "application/x-javascript" | "text/ecmascript" | "application/ecmascript" | "text/jscript" | "text/javascript1.5" | "text/x-javascript");
+        let (is_async, defer, nomodule) = (a("async").is_some(), a("defer").is_some(), a("nomodule").is_some());
+        let full = src.as_ref().map(|s| d.resolve(s).map(|u| u.to_string()).filter(|_| !s.trim().is_empty()));
+        let (base, page) = (d.base.to_string(), d.url.to_string());
+        drop(d);
+        {
+            let mut s = self.s.borrow_mut();
+            s.started.insert(n);
+            if src.is_none() && base != page {
+                s.bases.insert(page.clone(), base.clone());
+            }
+        }
+        if ty == "importmap" {
+            self.import_map(&text, &base);
+            return None;
+        }
+        if !module && !classic || classic && nomodule {
+            return None;
+        }
+        if by_parser {
+            self.s.borrow_mut().parser_scripts.insert(n);
+        }
+        let dynamic = !by_parser && self.dyn_script(n);
+        let (what, file) = match (full, module) {
+            (Some(None), _) => {
+                self.log("error", "Invalid script URL".into());
+                self.doc.borrow_mut().sheet_events.push((n, false));
+                return None;
+            }
+            (Some(Some(u)), true) => (What::Module { url: u, inline: None }, true),
+            (Some(Some(u)), false) => (What::File(u), true),
+            (None, true) => {
+                let mut s = self.s.borrow_mut();
+                s.inline_no += 1;
+                (What::Module { url: format!("{page}#inline{}", s.inline_no), inline: Some(Arc::new(text)) }, true)
+            }
+            (None, false) => (What::Inline(text.into()), false),
+        };
+        let order = if is_async && file || dynamic && file {
+            Order::Async
+        } else if !by_parser {
+            Order::Ordered
+        } else if module || defer && file {
+            Order::Defer
+        } else {
+            Order::Block
+        };
+        match &what {
+            What::File(u) => self.want_src(u, false),
+            What::Module { url, inline: None } => {
+                self.graph_ready(url);
+            }
+            What::Module { url, inline: Some(t) } => {
+                let deps = self.needs(&modules::imports(t), &base);
+                self.s.borrow_mut().src.insert(url.clone(), Src::Ready { text: t.clone(), deps, json: false, module: true });
+                self.graph_ready(url);
+            }
+            _ => {}
+        }
+        Some(Job { node: n, order, what })
+    }
+
+    fn import_map(&self, text: &str, base: &str) {
+        let Some(b) = Url::parse(base) else { return };
+        if !self.s.borrow_mut().imports.add(text, &b) {
+            return;
+        }
+        // Modules that arrived earlier may now need other files.
+        let l: Vec<(String, Arc<String>)> = self.s.borrow().src.iter().filter_map(|(k, s)| match s {
+            Src::Ready { text, deps, .. } if !deps.is_empty() => Some((k.clone(), text.clone())),
+            _ => None,
+        }).collect();
+        for (k, t) in l {
+            let new = self.needs(&modules::imports(&t), &self.base_of(&k));
+            if let Some(Src::Ready { deps, .. }) = self.s.borrow_mut().src.get_mut(&k) {
+                *deps = new;
+            }
+        }
+    }
+    /// How many rules import maps have given for names, addresses and parts of the site.
+    pub fn import_rules(&self) -> (usize, usize, usize) {
+        self.s.borrow().imports.count()
+    }
+
+    fn job_ready(&self, j: &What) -> bool {
+        match j {
+            What::Inline(_) => true,
+            What::File(u) => !matches!(self.s.borrow().src.get(u), Some(Src::Loading)),
+            What::Module { url, .. } | What::Import(_, url) => self.graph_ready(url),
+        }
+    }
+    /// Takes the first ready job of the given order; `strict` only looks at the queue's head.
+    fn take_job(&self, order: Order, strict: bool) -> Option<Job> {
+        let l: Vec<(usize, What)> = self.s.borrow().jobs.iter().enumerate().filter(|(_, j)| j.order == order).map(|(i, j)| (i, j.what.clone())).collect();
+        for (i, w) in l {
+            if self.job_ready(&w) {
+                return Some(self.s.borrow_mut().jobs.remove(i));
+            }
+            if strict {
+                return None;
+            }
+        }
+        None
+    }
+    fn has_job(&self, order: Order) -> bool {
+        self.s.borrow().jobs.iter().any(|j| j.order == order && !matches!(j.what, What::Import(..)))
+    }
+
+    /// Elements with an id are also global variables, and forms and pictures with a name.
+    pub fn name_ids(&self, cx: &Ctx) {
+        if self.doc.borrow().d.new_ids.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.doc.borrow_mut().d.new_ids);
+        let ids: Vec<&str> = ids.iter().map(|a| a.as_str()).filter(|a| a.len() < 40 && a.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$')).collect();
+        if !ids.is_empty() {
+            call::<_, ()>(cx, self, "named", (ids,));
+        }
+    }
+
+    fn run_job(&self, cx: &Ctx, j: Job) {
+        let name = match &j.what {
+            What::Inline(_) => "inline script".into(),
+            What::File(u) | What::Module { url: u, .. } | What::Import(_, u) => u.clone(),
+        };
+        timed(name, || self.run_job_now(cx, j))
+    }
+    fn run_job_now(&self, cx: &Ctx, j: Job) {
+        self.arm();
+        if !matches!(j.what, What::Module { .. }) {
+            self.name_ids(cx);
+        }
+        match j.what {
+            What::Inline(t) => {
+                let name = self.doc.borrow().url.to_string();
+                self.eval(cx, &t, &name, j.node);
+            }
+            What::File(u) => {
+                let e = {
+                    let s = &mut *self.s.borrow_mut();
+                    // The page may have the same file twice.
+                    let again = s.jobs.iter().any(|j| matches!(&j.what, What::File(f) if *f == u));
+                    match s.src.get(&u) {
+                        Some(Src::Ready { text, .. }) if again => Some(text.clone()),
+                        Some(_) if again => None,
+                        _ => s.src.remove(&u).and_then(|e| if let Src::Ready { text, .. } = e { Some(text) } else { None }),
+                    }
+                };
+                match e {
+                    Some(text) => {
+                        self.eval(cx, &text, &u, j.node);
+                        fire(cx, self, j.node as i64, "Event", "load", false, false, None);
+                    }
+                    _ => {
+                        fire(cx, self, j.node as i64, "Event", "error", false, false, None);
+                    }
+                }
+            }
+            What::Module { url, inline } => {
+                if self.graph(&url).1 {
+                    fire(cx, self, j.node as i64, "Event", "error", false, false, None);
+                } else {
+                    let node = if inline.is_some() { 0 } else { j.node };
+                    match self.import(cx, &url) {
+                        Ok(p) => {
+                            call::<_, ()>(cx, self, "moduleDone", (p, node));
+                        }
+                        Err(e) => self.log("error", e),
+                    }
+                }
+            }
+            What::Import(id, url) => {
+                let none = Value::new_null(cx.clone());
+                if self.graph(&url).1 {
+                    call::<_, ()>(cx, self, "imported", (id, none, format!("Failed to fetch dynamically imported module: {url}")));
+                } else {
+                    match self.import(cx, &url) {
+                        Ok(p) => call::<_, ()>(cx, self, "imported", (id, p.into_value(), none)),
+                        Err(e) => call::<_, ()>(cx, self, "imported", (id, none, e)),
+                    };
+                }
+            }
+        }
+        js::checkpoint(cx, self);
+    }
+    fn import<'js>(&self, cx: &Ctx<'js>, url: &str) -> Result<Promise<'js>, String> {
+        self.s.borrow_mut().module = true;
+        let r = Module::import(cx, url).map_err(|e| js::error_text(cx, e));
+        self.s.borrow_mut().module = false;
+        r
+    }
+
+    fn eval(&self, cx: &Ctx, text: &str, name: &str, node: NodeId) {
+        let (old, left) = {
+            let mut s = self.s.borrow_mut();
+            // Where `document.write()` puts something is up to the scripts that the parser has come across.
+            let left = if s.parser_scripts.contains(&node) { s.parser.as_mut().map(|p| p.script_starts()) } else { None };
+            (std::mem::replace(&mut s.cur_script, node), left)
+        };
+        js::eval(cx, self, text, name);
+        let mut s = self.s.borrow_mut();
+        s.cur_script = old;
+        if let (Some(p), Some(n)) = (&mut s.parser, left) {
+            p.script_ends(n);
+        }
+        drop(s);
+        if !self.nested.get() {
+            js::checkpoint(cx, self);
+        }
+    }
+
+    /// `document.open()` when the page is there already empties it, for `write()` to make a new one.
+    pub fn open(&self) -> bool {
+        if self.s.borrow().parser.is_some() {
+            return false;
+        }
+        let l: Vec<NodeId> = { let d = self.doc.borrow(); d.d.children(d.d.root).collect() };
+        for c in l {
+            js::before_remove(self, c);
+            self.doc.borrow_mut().d.detach(c);
+        }
+        self.doc.borrow_mut().early = None;
+        let mut s = self.s.borrow_mut();
+        s.jobs.retain(|j| matches!(j.what, What::Import(..)));
+        (s.parser, s.ready, s.written) = (Some(Parser::new(String::new()).open()), 0, true);
+        true
+    }
+    /// `document.close()`: nothing more is going to be written.
+    pub fn close_text(&self) {
+        let mut s = self.s.borrow_mut();
+        if std::mem::take(&mut s.written) {
+            if let Some(p) = &mut s.parser {
+                p.push("", true);
+            }
+        }
+    }
+    /// The parser could go on although nothing has arrived.
+    pub fn waits(&self) -> bool {
+        self.s.borrow().parser.as_ref().is_some_and(|p| !p.is_open()) && !self.has_job(Order::Block)
+    }
+
+    /// `document.write()`: whatever is complete of it becomes part of the page at once. False if the page
+    /// has to be opened first.
+    pub fn write(&self, cx: &Ctx, text: &str) -> bool {
+        {
+            let (mut s, d) = (self.s.borrow_mut(), self.doc.borrow());
+            let has = |k: &str| d.d.attr(s.cur_script, k).is_some();
+            // Files that the parser does not wait for could write anywhere, so they cannot.
+            if s.module || has("src") && (has("async") || has("defer") || !s.parser_scripts.contains(&s.cur_script)) {
+                return true;
+            }
+            s.epoch += 1;
+            let Some(p) = &mut s.parser else { return false };
+            p.write(text);
+        }
+        // The parser goes on when the script has arrived that it waits for.
+        while !self.has_job(Order::Block) {
+            let Some(mut p) = self.s.borrow_mut().parser.take() else { break };
+            let (step, fresh) = {
+                let mut d = self.doc.borrow_mut();
+                d.d.fresh.clear();
+                (p.run_written(&mut d.d), std::mem::take(&mut d.d.fresh))
+            };
+            {
+                let mut s = self.s.borrow_mut();
+                s.epoch += 1;
+                s.parser = Some(p);
+            }
+            self.adopt(cx, fresh);
+            let Step::Script(n) = step else { break };
+            let Some(j) = self.prepare(n, true) else { continue };
+            match &j.what {
+                What::Inline(t) if j.order == Order::Block && !self.doc.borrow().sheets_pending() => {
+                    self.name_ids(cx);
+                    let name = self.doc.borrow().url.to_string();
+                    let was = self.nested.replace(true);
+                    self.eval(cx, t, &name, n);
+                    self.nested.set(was);
+                }
+                _ => self.s.borrow_mut().jobs.push(j),
+            }
+        }
+        true
+    }
+
+    /// Scripts that were just inserted by script.
+    pub fn run_inserted(&self, cx: &Ctx) {
+        let l = std::mem::take(&mut self.s.borrow_mut().inserted);
+        for n in l {
+            let Some(j) = self.prepare(n, false) else { continue };
+            if let What::Inline(t) = &j.what {
+                let name = self.doc.borrow().url.to_string();
+                let was = self.nested.replace(true);
+                self.eval(cx, t, &name, n);
+                self.nested.set(was);
+            } else {
+                self.s.borrow_mut().jobs.push(j);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- parsing and loading
+
+    /// Looks ahead for files that will be needed while the parser waits.
+    fn look_ahead(&self) {
+        let Some(at) = self.s.borrow().parser.as_ref().map(|p| p.at()) else { return };
+        let Some(l) = self.doc.borrow().early.as_ref().map(|e| e.scripts(at)) else { return };
+        // The files may arrive before the parser gets to the map.
+        let (maps, files): (Vec<_>, Vec<_>) = l.into_iter().partition(|f| matches!(f, Found::Map(..)));
+        for f in maps.into_iter().chain(files) {
+            match f {
+                Found::Map(t, base) => self.import_map(&t, &base.to_string()),
+                Found::Script(u, module) => self.want_src(&u, module),
+            }
+        }
+    }
+
+    /// The page has been left: nothing of it goes on, even if it has not been taken apart yet.
+    pub fn close(&self) {
+        self.workers.borrow_mut().clear();
+        self.sockets.borrow_mut().clear();
+        self.frames.borrow_mut().kids.clear();
+        self.s.borrow_mut().players.clear();
+    }
+
+    /// Whether the text that has arrived so far has nothing to show.
+    pub fn blank(&self, d: &Doc) -> bool {
+        if !self.s.borrow().parser.as_ref().is_some_and(|p| p.is_open()) {
+            return false;
+        }
+        let (body, mut n) = (d.d.body(), d.d.body());
+        while n != 0 {
+            let skip = match &d.d.n(n).data {
+                Data::Text(t) if !t.trim().is_empty() => return false,
+                Data::Element(e) => match e.tag.as_str() {
+                    "img" | "svg" | "canvas" | "video" | "input" | "iframe" => return false,
+                    t => matches!(t, "script" | "style" | "noscript" | "template"),
+                },
+                _ => false,
+            };
+            n = if skip { d.d.next_skip(n, body) } else { d.d.next_in(n, body) };
+        }
+        true
+    }
+
+    /// More of the text of the page has arrived.
+    pub fn more_text(&self) {
+        let Some((t, last)) = self.doc.borrow().early.as_ref().map(|e| e.take()) else { return };
+        if let Some(p) = self.s.borrow_mut().parser.as_mut().filter(|p| p.is_open()) {
+            p.push(&t, last);
+        }
+    }
+    /// The user does not want to wait for the rest of it.
+    pub fn no_more_text(&self) {
+        if let Some(p) = &mut self.s.borrow_mut().parser {
+            p.push("", true);
+        }
+    }
+
+    /// Runs the parser and ready scripts for a while. Returns true if there is more to do right away.
+    pub fn progress(&self, cx: &Ctx) -> bool {
+        let t0 = Instant::now();
+        loop {
+            if self.stop.load(Ordering::Relaxed) || self.s.borrow().nav.is_some() && self.s.borrow().ready >= 2 {
+                return false;
+            }
+            if t0.elapsed() > Duration::from_millis(25) {
+                return true;
+            }
+            // Whatever can be seen without the remaining scripts is shown before they run.
+            if !self.shown.get() && (self.s.borrow().ready > 0 || self.has_job(Order::Block)) {
+                let d = self.doc.borrow();
+                if d.d.body() != 0 && !d.sheets_pending() && !self.blank(&d) {
+                    self.shown.set(true);
+                    return true;
+                }
+            }
+            if let Some(j) = self.take_job(Order::Async, false).or_else(|| self.take_job(Order::Ordered, true)) {
+                self.run_job(cx, j);
+                continue;
+            }
+            let ready = self.s.borrow().ready;
+            if ready == 0 {
+                if self.has_job(Order::Block) {
+                    self.look_ahead();
+                    if self.doc.borrow().sheets_pending() {
+                        return false;
+                    }
+                    let Some(j) = self.take_job(Order::Block, true) else { return false };
+                    self.run_job(cx, j);
+                    continue;
+                }
+                let parser = self.s.borrow_mut().parser.take();
+                if let Some(mut p) = parser {
+                    let mut d = self.doc.borrow_mut();
+                    d.d.fresh.clear();
+                    let step = timed("parse page", || p.run(&mut d.d));
+                    let fresh = std::mem::take(&mut d.d.fresh);
+                    drop(d);
+                    self.s.borrow_mut().epoch += 1;
+                    let done = matches!(step, Step::Done);
+                    if !done {
+                        self.s.borrow_mut().parser = Some(p);
+                    }
+                    timed("adopt", || self.adopt(cx, fresh));
+                    if matches!(step, Step::More) {
+                        return false;
+                    }
+                    if let Step::Script(n) = step {
+                        if let Some(j) = self.prepare(n, true) {
+                            self.s.borrow_mut().jobs.push(j);
+                        }
+                    }
+                    if done {
+                        self.s.borrow_mut().epoch += 1;
+                        self.s.borrow_mut().ready = 1;
+                        fire(cx, self, self.root(), "Event", "readystatechange", false, false, None);
+                    }
+                    continue;
+                }
+                return false;
+            }
+            if ready == 1 {
+                if self.has_job(Order::Defer) {
+                    if self.doc.borrow().sheets_pending() {
+                        return false;
+                    }
+                    let Some(j) = self.take_job(Order::Defer, true) else { return false };
+                    self.run_job(cx, j);
+                    continue;
+                }
+                self.s.borrow_mut().ready = 2;
+                self.arm();
+                self.go_to_fragment();
+                self.mark("DOMContentLoaded");
+                fire(cx, self, self.root(), "Event", "DOMContentLoaded", true, false, None);
+                continue;
+            }
+            if ready == 2 && !self.doc.borrow().busy() && !self.has_job(Order::Async) && !self.has_job(Order::Ordered) && !super::frames::busy(self) {
+                self.s.borrow_mut().ready = 3;
+                self.mark("load");
+                self.doc.borrow().early.iter().for_each(|e| e.end());
+                self.arm();
+                fire(cx, self, self.root(), "Event", "readystatechange", false, false, None);
+                fire(cx, self, -1, "Event", "load", false, false, None);
+                if let Ok(o) = Object::new(cx.clone()) {
+                    let _ = o.set("persisted", false);
+                    fire(cx, self, -1, "PageTransitionEvent", "pageshow", false, false, Some(o));
+                }
+                self.go_to_fragment();
+                self.s.borrow_mut().fragment = false;
+                self.send(Out::Loading(false));
+                continue;
+            }
+            if ready == 3 && self.allowed(|a| a.scripts) {
+                let new = self.doc.borrow_mut().refresh.as_mut().and_then(|r| (!std::mem::replace(&mut r.2, true)).then(|| (r.0 * 1000., r.1.clone())));
+                if let Some(r) = new {
+                    call::<_, ()>(cx, self, "refresh", r);
+                }
+            }
+            return false;
+        }
+    }
+    fn mark(&self, what: &str) {
+        if self.within.is_none() && !self.privileged {
+            crate::util::mark(|| what.into());
+        }
+    }
+    fn go_to_fragment(&self) {
+        if self.s.borrow().fragment && self.ui.borrow().last_input.is_none() {
+            let mut d = self.doc.borrow_mut();
+            let u = d.url.clone();
+            super::tab::scroll_to_fragment(&mut d, &u);
+        }
+    }
+    fn root(&self) -> i64 {
+        self.doc.borrow().d.root as i64
+    }
+
+    /// Resources, inline handlers and custom elements among freshly parsed nodes.
+    pub fn adopt(&self, cx: &Ctx, fresh: Vec<NodeId>) {
+        let (mut on, mut up, mut pre) = (vec![], vec![], vec![]);
+        {
+            let mut d = self.doc.borrow_mut();
+            d.parsing = true;
+            for n in fresh {
+                let Some(e) = d.d.el(n) else { continue };
+                if e.attrs.iter().any(|a| a.0.as_str().starts_with("on")) {
+                    on.push(n);
+                }
+                let tag = e.tag;
+                if tag.as_str().contains('-') && d.d.defined.contains(&tag) {
+                    up.push(n);
+                }
+                if tag.as_str() == "link" && d.d.attr(n, "rel").is_some_and(|r| r.eq_ignore_ascii_case("modulepreload")) {
+                    pre.extend(d.d.attr(n, "href").and_then(|h| d.resolve(h)).map(|u| u.to_string()));
+                }
+                if e.attrs.iter().any(|a| a.0.as_str() == "autofocus") && self.s.borrow().auto == 0 {
+                    self.s.borrow_mut().auto = n;
+                }
+                d.discover_one(n);
+            }
+            d.parsing = false;
+        }
+        for u in pre {
+            self.want_src(&u, true);
+        }
+        if !on.is_empty() && self.allowed(|a| a.scripts) {
+            call::<_, ()>(cx, self, "handlers", (on,));
+        }
+        if !up.is_empty() {
+            call::<_, ()>(cx, self, "upgrade", (up,));
+        }
+    }
+
+    /// Image and stylesheet load events, animation and scroll events collected by the document.
+    /// Whether scripts have not heard yet that something else is selected.
+    pub fn chose(&self) -> bool {
+        self.chosen.get() != self.doc.borrow().d.sel
+    }
+    pub fn deliver(&self, cx: &Ctx) {
+        let (i, s, m) = {
+            let mut d = self.doc.borrow_mut();
+            (std::mem::take(&mut d.img_events), std::mem::take(&mut d.sheet_events), std::mem::take(&mut d.media))
+        };
+        if !m.is_empty() {
+            call::<_, ()>(cx, self, "mediaLoad", (m,));
+            js::checkpoint(cx, self);
+        }
+        let sel = self.doc.borrow().d.sel;
+        if self.chosen.replace(sel) != sel {
+            fire(cx, self, self.root(), "Event", "selectionchange", false, false, None);
+        }
+        for (n, ok) in i.into_iter().chain(s) {
+            if self.doc.borrow().d.el(n).is_some() {
+                fire(cx, self, n as i64, "Event", if ok { "load" } else { "error" }, false, false, None);
+            }
+        }
+    }
+
+    /// Frees detached trees that script can no longer reach. Returns whether that included a
+    /// garbage collection.
+    pub fn sweep(&self, cx: &Ctx) -> bool {
+        // The parser still has elements open that script may have taken out of the page.
+        if self.s.borrow().parser.is_some() || self.s.borrow().ready != 3 {
+            return false;
+        }
+        let mut l = std::mem::take(&mut self.s.borrow_mut().orphans);
+        l.sort_unstable();
+        l.dedup();
+        {
+            let d = self.doc.borrow();
+            let s = self.s.borrow();
+            l.retain(|&n| d.d.n(n).parent == 0 && n != d.d.root && matches!(d.d.n(n).data, Data::Element(_) | Data::Text(_) | Data::Comment(_) | Data::Fragment | Data::Document) && !s.jobs.iter().any(|j| j.node != 0 && d.d.root_of(j.node, true) == n));
+        }
+        if l.is_empty() {
+            return false;
+        }
+        let gc = rquickjs::Function::new(cx.clone(), |c: Ctx| c.run_gc()).unwrap();
+        let Some(dead) = call::<_, Vec<u32>>(cx, self, "sweep", (l.clone(), gc)) else { return true };
+        let set: HashSet<u32> = dead.iter().copied().collect();
+        let mut d = self.doc.borrow_mut();
+        let mut s = self.s.borrow_mut();
+        for r in dead {
+            let mut st = vec![r];
+            while let Some(n) = st.pop() {
+                s.started.remove(&n);
+                s.force_sync.remove(&n);
+                s.parser_scripts.remove(&n);
+                s.canvases.remove(&n);
+                s.players.remove(&n);
+                st.extend(d.d.children(n));
+            }
+            d.free(r);
+        }
+        s.orphans.extend(l.into_iter().filter(|n| !set.contains(n)));
+        d.gc_images();
+        true
+    }
+}

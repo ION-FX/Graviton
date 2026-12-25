@@ -1,0 +1,719 @@
+<!doctype html>
+<html><head><title>dom tests</title>
+<style>#box{width:120px;height:40px;padding:5px;border:1px solid red;margin:0 0 0 10px}.hid{display:none}:root{--c: teal}#abs{position:absolute;left:30px;top:200px;width:50px;height:20px}</style>
+<script>
+window.R = []; window.order = [];
+const ok = (name, got, want) => { const a = JSON.stringify(got), b = JSON.stringify(want); if (a !== b) R.push(`${name}: got ${a}, want ${b}`); T++; }; let T = 0;
+const test = (name, f) => { try { const p = f(); if (p && p.then) { P.push(p.catch(e => R.push(`${name}: threw ${e && e.message}\n${e && e.stack}`))); } } catch (e) { R.push(`${name}: threw ${e && e.message}\n${e && e.stack}`); T++; } }; const P = [];
+order.push('inline-head');
+</script>
+<script defer src="data:text/javascript,order.push('defer')"></script>
+<script type="module">order.push('module')</script>
+<script type="importmap">{"imports":{"lib/":"./","solo":"./mod_b.js","./placeholder-1.js":"./mod_b.js","./gone.js":null},"scopes":{"./mod_c.js":{"who":"./mod_a.js"}}}</script>
+</head><body onclick="window.bodyClicks=(window.bodyClicks||0)+1">
+<div id="box" class="one two" data-foo-bar="1"><b>bold</b> text<!--c--></div>
+<div id="abs"></div>
+<ul id="list"><li>1</li><li class="x">2</li><li>3</li></ul>
+<form id="f" action="/go"><input name="t" value="v"><input type="checkbox" name="c" checked><input type=radio name=r value=1><input type=radio name=r value=2 checked><select name="s"><option value=1>One<option value=2 selected>Two</select><textarea name=ta>x
+y</textarea><button name=b value=9>Go</button></form>
+<script>document.write('<i id="written">w</i>'); window.seen = !!document.getElementById('written'); order.push('inline-body');</script>
+<table hidden><form id=ft><tr><td><input name=q></td></tr></form></table>
+<template id="tpl"><p class="tp">hi <span></span></p></template>
+<script>
+const $ = s => document.querySelector(s);
+test('tree', () => {
+  const box = $('#box');
+  ok('children', [box.childNodes.length, box.children.length, box.firstChild.tagName, box.lastChild.nodeType], [3, 1, 'B', 8]);
+  ok('text', [box.textContent, box.innerText], ['bold text', 'bold text']);
+  ok('class', [box.classList.contains('two'), box.className, [...box.classList]], [true, 'one two', ['one', 'two']]);
+  ok('dataset', [box.dataset.fooBar, (box.dataset.newKey = 'q', box.getAttribute('data-new-key'))], ['1', 'q']);
+  ok('written', [$('#written').textContent, seen], ['w', true]);
+  const d = document.createElement('div'); d.innerHTML = '<p>a<p>b<img src="x:y" alt=z>';
+  ok('innerHTML', d.innerHTML, '<p>a</p><p>b<img src="x:y" alt="z"></p>');
+  d.append('t', document.createElement('br')); d.prepend(new Text('s')); ok('append', [d.childNodes.length, d.firstChild.data], [5, 's']);
+  d.children[0].replaceWith('gone'); ok('replaceWith', d.childNodes[1].data, 'gone');
+  d.insertAdjacentHTML('beforeend', '<u>1</u><u>2</u>'); ok('adjacent', d.querySelectorAll('u').length, 2);
+  const f = document.createDocumentFragment(); f.append(document.createElement('a'), document.createElement('a')); d.append(f); ok('fragment', [d.querySelectorAll('a').length, f.childNodes.length], [2, 0]);
+  const c = $('#tpl').content.cloneNode(true); ok('template', [c.nodeType, c.querySelector('.tp').textContent, $('.tp')], [11, 'hi ', null]);
+  ok('instanceof', [box instanceof HTMLDivElement, box instanceof Node, document instanceof Document, d.firstChild instanceof Text], [true, true, true, true]);
+  ok('toString', [String(box), Object.prototype.toString.call(document), String(window)], ['[object HTMLDivElement]', '[object HTMLDocument]', '[object Window]']);
+  const live = $('#list').getElementsByTagName('li'); const n = live.length; $('#list').append(document.createElement('li')); ok('live', [n, live.length], [3, 4]); $('#list').lastChild.remove();
+  ok('closest', [$('.x').closest('ul').id, $('.x').matches('li:nth-child(2)'), $('.x').previousElementSibling.textContent], ['list', true, '1']);
+  let bad = 0; try { document.querySelector('a:::b'); } catch (e) { bad = e.name; } ok('bad selector', bad, 'SyntaxError');
+  let h = 0; try { box.appendChild(document.body); } catch (e) { h = e.name; } ok('hierarchy', h, 'HierarchyRequestError');
+  const doc = new DOMParser().parseFromString('<title>q</title><p id=box>z', 'text/html'); ok('DOMParser', [doc.querySelector('p').textContent, doc.title, document.getElementById('box') === box], ['z', 'q', true]);
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.innerHTML = '<path d="M0 0H10V10"/>'; ok('svg', [svg.namespaceURI.slice(-3), svg.firstChild.tagName, svg.firstChild.getTotalLength(), svg instanceof SVGSVGElement], ['svg', 'path', 20, true]);
+  const it = document.createTreeWalker($('#list'), NodeFilter.SHOW_TEXT); let s = ''; while (it.nextNode()) s += it.currentNode.data; ok('walker', s, '123');
+});
+test('style', () => {
+  const box = $('#box'), cs = getComputedStyle(box);
+  ok('computed', [cs.width, cs.paddingLeft, cs.borderTopWidth, cs.borderTopColor, cs.display, cs.getPropertyValue('--c').trim(), cs.marginLeft], ['120px', '5px', '1px', 'rgb(255, 0, 0)', 'block', 'teal', '10px']);
+  const r = box.getBoundingClientRect(); ok('rect', [r.left, r.top, r.width, r.height], [18, 8, 132, 52]);
+  ok('metrics', [box.offsetWidth, box.offsetHeight, box.clientWidth, box.offsetLeft, box.offsetTop, box.offsetParent === document.body], [132, 52, 130, 18, 8, true]);
+  box.style.width = '200px'; ok('reflow', [box.offsetWidth, box.getAttribute('style')], [212, 'width: 200px;']);
+  box.style.cssText = 'margin: 1px 2px; color: red'; ok('shorthand', [box.style.marginLeft, box.style.color, box.style.length], ['2px', 'red', 2]);
+  box.style.setProperty('--z', '5px'); ok('custom', [box.style.getPropertyValue('--z'), getComputedStyle(box).getPropertyValue('--z')], ['5px', '5px']);
+  box.style.width = 'nonsense'; ok('invalid ignored', box.style.width, ''); box.removeAttribute('style');
+  const a = getComputedStyle($('#abs')); ok('abs', [a.left, a.top, a.right], ['30px', '200px', innerWidth - 80 + 'px']);
+  const st = document.createElement('style'); st.textContent = '#abs{width:77px}'; document.head.append(st); ok('new sheet', $('#abs').offsetWidth, 77);
+  st.sheet.insertRule('#abs{width:88px}', 1); ok('insertRule', [$('#abs').offsetWidth, st.sheet.cssRules.length], [88, 2]); st.remove(); ok('sheet removed', $('#abs').offsetWidth, 50);
+  ok('matchMedia', [matchMedia('(min-width: 1px)').matches, matchMedia('print').matches, CSS.supports('display', 'grid'), CSS.supports('display', 'blah')], [true, false, true, false]);
+  ok('hidden rect', (() => { const d = document.createElement('div'); d.className = 'hid'; document.body.append(d); const n = d.getClientRects().length; d.remove(); return n; })(), 0);
+});
+test('has', () => {
+  // Restyling around :has() must notice every change of its result, in both directions.
+  const s = document.createElement('style'); s.textContent = 'div:has(.on) u { width: 9px; display: block } div:has(> i + b) u { height: 4px }'; document.head.append(s);
+  const d = document.createElement('div'); d.innerHTML = '<p><i></i></p><u></u>'; document.body.append(d); const u = d.querySelector('u'), i = d.querySelector('i'), w = () => getComputedStyle(u).width;
+  const seen = [w()]; i.className = 'on'; seen.push(w()); i.className = 'x'; seen.push(w()); i.className = 'on'; seen.push(w()); i.remove(); seen.push(w()); d.append(i); seen.push(w()); i.className = ''; seen.push(w());
+  ok('has class', seen.map(x => x === '9px'), [false, true, false, true, false, true, false]);
+  const b = document.createElement('b'); d.append(b); i.className = 'on'; ok('has sibling', getComputedStyle(u).height, '4px'); b.remove(); ok('has sibling gone', u.offsetHeight, 0); d.remove(); s.remove();
+});
+test('custom elements', () => {
+  // upgrade() leaves elements that are already upgraded alone.
+  let n = 0; customElements.define('x-up', class extends HTMLElement { connectedCallback() { n++; customElements.upgrade(this); } });
+  const e = document.createElement('x-up'); document.body.append(e); customElements.upgrade(document.body); ok('connected once', n, 1); e.remove();
+});
+test('frames', () => {
+  const f = document.createElement('iframe'); document.body.append(f); const d = f.contentDocument, s = d.createElement('script');
+  d.getElementsByTagName('head')[0].appendChild(s); ok('inert frame', [s.ownerDocument === document, d.head.contains(s), d.defaultView === f.contentWindow], [false, true, true]); f.remove();
+});
+test('worker', async () => {
+  const w = new Worker('worker.js', { name: 'w1' }), wait = new Map(); let n = 0;
+  w.onmessage = e => wait.get(e.data[0])(e.data[1]);
+  const ask = (...a) => new Promise(r => { wait.set(++n, r); w.postMessage([n, ...a]); });
+  ok('scope', await ask('scope'), ['undefined', 'undefined', 'undefined', 'function', true, true, 'w1', 'worker.js', 'number']);
+  const o = { d: new Date(5), m: new Map([[1, new Set([2])]]), r: /a(?<q>b)/gi, u: undefined, n: NaN, big: 12345678901234567890n, b: new Uint8Array([1, 2, 3]).subarray(1), s: 'ü😀' }; o.self = o;
+  const c = await ask('echo', o);
+  ok('copies', [c.d instanceof Date && +c.d, c.m instanceof Map && c.m.get(1).has(2), String(c.r), c.r.exec('AB').groups.q, 'u' in c, c.n !== c.n, String(c.big), c.b instanceof Uint8Array && [...c.b], c.s, c.self === c], [5, true, '/a(?<q>b)/gi', 'B', true, true, '12345678901234567890', [2, 3], 'ü😀', true]);
+  const f = await ask('echo', { l: [new File(['hey'], 'a.txt', { type: 'text/plain' })], e: new RangeError('far'), x: new DOMException('m', 'AbortError') });
+  ok('built again', [f.l[0] instanceof File, f.l[0].name, f.l[0].type, await f.l[0].text(), f.e instanceof RangeError, f.e.message, f.x instanceof DOMException, f.x.name], [true, 'a.txt', 'text/plain', 'hey', true, 'far', true, 'AbortError']);
+  const b = new ArrayBuffer(8); w.onmessage = e => wait.get(e.data[0])(e.data[1]); const back = new Promise(r => wait.set(++n, r)); w.postMessage([n, 'echo', b], [b]); ok('transfer', [b.byteLength, (await back).byteLength], [0, 8]);
+  let e1; try { w.postMessage(() => 1); } catch (e) { e1 = e.name; } ok('no functions', e1, 'DataCloneError');
+  ok('platform', [await ask('fetch', 'worker.js'), await ask('digest'), await ask('wait'), await ask('frame'), await ask('missing')], ['// The worker o', 202, 'later', 'number', 'NetworkError']);
+  const p = await ask('draw'); ok('draws', [p instanceof ImageData, [...p.data]], [true, [255, 0, 0, 255]]);
+  ok('worker in a worker', await ask('nested'), 'innerblob:');
+  let ticks = 0; const t = setInterval(() => ticks++, 10); ok('busy', [await ask('busy'), ticks > 4], ['done', true]); clearInterval(t);
+  const bad = new Promise(r => w.onerror = e => { e.preventDefault(); r([e.message, e.filename.split('/').pop(), e.lineno]); }); w.postMessage([0, 'fail']); ok('error', await bad, ['TypeError: on purpose', 'worker.js', 19]);
+  ok('close', await ask('stop'), 'closing');
+  const m = new Worker('worker_mod.js', { type: 'module' }); m.postMessage('early'); ok('module', await new Promise(r => m.onmessage = e => r(e.data)), ['string', 'worker_mod.js', 'early']); m.terminate();
+  const u = URL.createObjectURL(new Blob(['fetch(location.origin + "/worker_lib.js").then(r => r.text()).then(postMessage)'])), bl = new Worker(u); URL.revokeObjectURL(u); ok('blob', (await new Promise(r => bl.onmessage = e => r(e.data))).trim(), 'const lib = 1;'); bl.terminate();
+  ok('gone', await new Promise(r => { const g = new Worker('gone.js'); g.onerror = e => r(e.type); g.onmessage = () => r('message'); }), 'error');
+  let e2; try { new Worker('https://elsewhere.test/x.js'); } catch (e) { e2 = e.name; } ok('other site', e2, 'SecurityError');
+});
+test('error events', async () => {
+  const l = []; const on = e => { l.push([e.message, e.filename.split('/').pop(), e.lineno > 0]); e.preventDefault(); }; addEventListener('error', on);
+  const s = document.createElement('script'); s.src = 'data:text/javascript,var%20x%20=%20/(/;'; document.head.append(s); setTimeout(() => { throw new TypeError('late'); }); await new Promise(r => setTimeout(r, 150)); removeEventListener('error', on);
+  ok('where', l.map(e => [e[0].split(':')[0], e[1], e[2]]).sort(), [['SyntaxError', ';', false], ['TypeError', 'dom.html', true]]);
+});
+test('patterns with many groups', () => {
+  const many = n => '(?:' + Array.from({ length: n }, (_, i) => `(x${i}y)`).join('|') + ')';
+  const m = new RegExp(many(700)).exec('--x640y--');
+  ok('found', [m.length, m[0], m[641], m[640], m.index], [701, 'x640y', 'x640y', undefined, 2]);
+  ok('refers back', new RegExp(many(300) + '(z)(?<w>q+)\\301\\k<w>').exec('x299yzqqzqq')?.[0], 'x299yzqqzqq');
+  ok('starts anew in a loop', [...'x1yx2y'.matchAll(new RegExp(many(400) + '+', 'g'))].map(m => [m[0], m[2], m[3]]), [['x1yx2y', undefined, 'x2y']]);
+  ok('as few as before', [/(a)|(b)/.exec('b').length, 'aa'.replace(/(a)(?=\1)/, '[$1]'), /(?<!(x)\1)y/.test('xxy')], [3, '[a]a', false]);
+});
+test('collections of the document', () => {
+  const f = document.forms;
+  ok('forms by name', [f.f === $('#f'), f['f'] === f[0] || f.namedItem('f') === $('#f'), f.nothing, f === document.forms, typeof f.length], [true, true, undefined, true, 'number']);
+  const n = f.length, x = document.body.appendChild(document.createElement('form')); x.name = 'late';
+  ok('forms are live', [f.length - n, f.late === x], [1, true]); x.remove(); ok('and shrink', f.length, n);
+});
+test('frames', async () => {
+  if (!location.protocol.startsWith('http')) return;
+  // Runs in a frame: answers through a port with what it can see.
+  const inner = `<body><script>let up; try { up = parent.document ? 'open' : '' } catch (e) { up = e.name } onmessage = e => { const p = e.ports[0]; p.onmessage = m => p.postMessage(m.data + 1); p.postMessage([origin, e.origin, up, innerWidth, innerHeight, parent === top, document.cookie, location.ancestorOrigins[0], e.data.m instanceof Map]) }; onresize = () => parent.postMessage(['size', innerWidth], '*')<\/script>`;
+  const open = async (o, src) => { const f = Object.assign(document.createElement('iframe'), o); if (src) f.src = src; else f.srcdoc = inner; f.style.cssText = 'width:210px;height:90px;border:5px solid;padding:5px'; document.body.append(f); await new Promise(r => f.onload = r); return f; };
+  const ask = async f => { const c = new MessageChannel(), next = () => new Promise(r => c.port1.onmessage = e => r(e.data)); let p = next(); f.contentWindow.postMessage({ m: new Map() }, '*', [c.port2]); const a = await p; p = next(); c.port1.postMessage(41); return [...a, await p]; };
+  document.cookie = 'around=1'; const here = location.origin;
+  const f = await open({}); ok('own', await ask(f), [here, here, 'SecurityError', 210, 90, true, document.cookie, here, true, 42]); ok('names', [f.contentWindow === frames[[...document.getElementsByTagName('iframe')].indexOf(f)], f.contentWindow.parent === window, f.contentWindow.closed], [true, true, false]);
+  const size = new Promise(r => addEventListener('message', function g(e) { if (e.data[0] === 'size') { removeEventListener('message', g); r([e.data[1], e.source === f.contentWindow]); } })); f.style.width = '120px'; ok('resize', await size, [120, true]);
+  const w = f.contentWindow; f.remove(); const at = w.closed; await new Promise(r => setTimeout(r, 60)); ok('gone', [at, w.closed, f.contentWindow], [true, true, null]);
+  const b = await open({ sandbox: 'allow-scripts' }); const r = await ask(b); ok('sandbox', [r[0], r[6], r[9], b.contentDocument], ['null', '', 42, null]); b.remove();
+  const n = await open({ sandbox: '' }); let heard = false; const l = () => heard = true; addEventListener('message', l); n.contentWindow.postMessage(1, '*'); await new Promise(r => setTimeout(r, 60)); removeEventListener('message', l); ok('no scripts', heard, false); n.remove();
+  if (location.hostname === '127.0.0.1') { const g = await open({}, here.replace('127.0.0.1', 'localhost') + '/frame.html'); let e = ''; try { g.contentWindow.document; } catch (x) { e = x.name; } ok('foreign', [e, g.contentDocument], ['SecurityError', null]); g.remove(); }
+  document.cookie = 'around=; max-age=0';
+});
+test('caches', async () => {
+  if (!location.protocol.startsWith('http')) return;
+  const c = await caches.open('a'); ok('same', [await caches.open('a') === c, await caches.has('a'), await caches.keys()], [true, true, ['a']]);
+  await c.put('/x?1', new Response('one', { status: 201, headers: { a: 'b' } })); await c.add('frame.html'); const m = await c.match('/x?1#z');
+  ok('found', [m.status, m.headers.get('a'), await m.text(), await (await c.match('/x?1')).text(), await c.match('/x'), (await c.match('/x', { ignoreSearch: true })).status, (await (await caches.match('frame.html')).text()).includes('frameOnly')], [201, 'b', 'one', 'one', undefined, 201, true]);
+  await c.put('/x?1', new Response('two')); ok('replaced', [(await c.keys()).length, await (await c.match('/x?1')).text(), await c.delete('/x?1'), await c.delete('/x?1'), await caches.delete('a'), await caches.has('a')], [2, 'two', true, false, true, false]);
+  let e = ''; try { await c.put(new Request('/p', { method: 'POST' }), new Response('')); } catch (x) { e = x.name; } ok('only GET', e, 'TypeError');
+});
+test('talking frame', async () => {
+  // A frame of this site runs its scripts when it gets a message; they have a global scope of their own.
+  if (!location.protocol.startsWith('http')) return; // Pages from disk cannot fetch.
+  const f = document.createElement('iframe'); f.src = 'frame.html'; document.body.append(f); await new Promise(r => f.onload = r);
+  const m = await new Promise(r => { addEventListener('message', function g(e) { if (e.source === f.contentWindow) { removeEventListener('message', g); r(e.data); } }); f.contentWindow.postMessage('hello', location.origin); });
+  ok('answer', m, ['hello', 'frame.html', true, true, true]); ok('own globals', [typeof frameOnly, typeof frameVar], ['undefined', 'undefined']); f.remove();
+});
+test('between documents', async () => {
+  if (!location.protocol.startsWith('http')) return;
+  const said = (t, k = 'message', q = () => true) => new Promise(r => t.addEventListener(k, function l(e) { if (q(e)) { t.removeEventListener(k, l); r(e); } })), end = '<\/script>';
+  const work = (code, o) => new Worker(URL.createObjectURL(new Blob([code])), o), frame = o => document.body.appendChild(Object.assign(document.createElement('iframe'), o));
+  const w = work('onmessage = e => { const l = []; e.ports[0].onmessage = m => { l.push(m.data); if (l.length === 4) postMessage(l); }; }'), c = new MessageChannel(), order = said(w); c.port1.postMessage(1); c.port1.postMessage(2); w.postMessage(0, [c.port2]); c.port1.postMessage(3); c.port1.postMessage(4); ok('order in a port', (await order).data, [1, 2, 3, 4]); w.terminate();
+  const m = work('const b = new BroadcastChannel("dom"); b.onmessage = e => b.postMessage([origin, e.data]); b.postMessage("up")', { type: 'module' }), b = new BroadcastChannel('dom'); ok('module without imports', (await said(b)).data, 'up'); b.postMessage(5); ok('channel', (await said(b)).data, [location.origin, 5]); m.terminate(); b.close();
+  let e1; try { b.postMessage(1); } catch (e) { e1 = e.name; } ok('closed channel', e1, 'InvalidStateError'); const no = v => { try { structuredClone(v); return ''; } catch (e) { return e.name; } }; ok('not cloned', [no(Promise.resolve()), no([new URL('a:b')]), no({ a: new Event('x') }), no(new Date())], ['DataCloneError', 'DataCloneError', 'DataCloneError', '']);
+  const told = said(window, 'storage', e => e.key === 'told'), f = frame({ srcdoc: `<script>localStorage.told = document.compatMode;${end}` }), t = await told; ok('storage event', [t.oldValue, t.newValue, t.url, t.storageArea === localStorage], [null, 'CSS1Compat', 'about:srcdoc', true]); delete localStorage.told; f.remove();
+  const s = localStorage; s.half = '\ud800x\udc00'; ok('halves of characters', [s.half, s.hasOwnProperty('half'), s.hasOwnProperty('other')], ['\ud800x\udc00', true, false]); s.half = 'x'.repeat(3e6); s.half = 'y'.repeat(3e6); ok('room for a new value', s.half[0], 'y'); s.removeItem('half');
+  const g = frame({ name: 'empty1' }), form = document.createElement('form'); form.action = 'frame.html'; form.target = 'empty1'; document.body.append(form); const got = said(g, 'load', () => !g.contentDocument); form.submit(); ok('form into an empty frame', [(await got).target === g, window.empty1 === g.contentWindow], [true, true]); form.remove(); g.remove();
+});
+test('details', () => {
+  const d = document.createElement('div'); d.innerHTML = '<style>.pan { display: flex !important }</style><details><summary>s</summary><p class=pan>x</p></details>'; document.body.append(d);
+  const p = d.querySelector('p'), t = d.querySelector('details'); ok('closed', p.offsetHeight, 0); t.open = true; ok('open', p.offsetHeight > 0, true); d.remove();
+});
+test('function text', () => {
+  // Long scripts run without their text; toString() still has to return it.
+  const s = document.createElement('script'), f = 'function big(a, b = "ü") {\n  return () => a + b; }';
+  s.textContent = `/*${'x'.repeat(9000)}*/ ${f}; class Big { get n() { return 1 } }`; document.head.append(s);
+  ok('restored', [String(big), String(big(1)), eval('String(Big)'), String(fetch), String(Function.prototype.toString)], [f, '() => a + b', 'class Big { get n() { return 1 } }', 'function fetch() {\n    [native code]\n}', 'function toString() {\n    [native code]\n}']);
+});
+test('json scripts', async () => {
+  // JSONP is often served as JSON: a classic script runs it, an import gets the value.
+  const u = 'data:application/json,', load = src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = no; document.head.append(s); });
+  window.jsonp = v => window.gotJson = v.a; await load(u + 'jsonp({"a":7})'); ok('jsonp', window.gotJson, 7);
+  ok('json module', (await import(u + '{"a":8}')).default.a, 8);
+});
+test('element callbacks', () => {
+  const L = [];
+  // The outer element moves its child while the insertion of both is still being reported.
+  customElements.define('q-in', class extends HTMLElement { static observedAttributes = ['a']; connectedCallback() { L.push('C' + this.isConnected); } disconnectedCallback() { L.push('D' + this.isConnected); } attributeChangedCallback(n, o, v) { L.push(n + v); } });
+  customElements.define('q-out', class extends HTMLElement { connectedCallback() { if (this.done) return; this.done = 1; const c = this.firstChild, d = document.createElement('div'); c.setAttribute('b', '1'); L.push('b'); c.setAttribute('a', '2'); this.append(d); d.append(c); L.push('|'); } });
+  const h = document.createElement('div'), o = document.createElement('q-out'), c = document.createElement('q-in'); document.body.append(h);
+  c.setAttribute('a', '1'); o.append(c); h.append(o);
+  ok('nested move', L.join(' '), 'a1 b Ctrue a2 Dtrue Ctrue |'); L.length = 0;
+  h.innerHTML = '<q-out><q-in a=1></q-in></q-out>';
+  ok('upgrade', L.join(' '), 'Dfalse b a2 Ctrue |'); L.length = 0;
+  h.append(h.querySelector('q-in')); ok('move', L.join(' '), 'Dtrue Ctrue'); L.length = 0;
+  h.replaceChildren(); ok('removal', L.join(' '), 'Dfalse'); h.remove();
+});
+test('style sheet rules', () => {
+  const st = document.createElement('style'), d = document.createElement('div'); d.id = 'sr';
+  st.textContent = '#sr{color:red;top:1px} @media (min-width:1px){#sr{left:2px} #sr{right:3px}} @keyframes kk{from{top:0} 50%{top:5px}} @layer a,b; @supports (color:red){}';
+  document.head.append(st); document.body.append(d);
+  const r = st.sheet.cssRules, c = p => getComputedStyle(d)[p];
+  ok('kinds', [...r].map(x => x.constructor.name + x.type).join(' '), 'CSSStyleRule1 CSSMediaRule4 CSSKeyframesRule7 CSSLayerStatementRule0 CSSSupportsRule12');
+  ok('list', [r instanceof CSSRuleList, r.length, r.item(9), r === st.sheet.cssRules, r[1] instanceof CSSConditionRule], [true, 5, null, true, true]);
+  ok('style', [r[0].selectorText, r[0].style.color, r[0].style.length, r[0].style.getPropertyValue('top'), r[0].style.parentRule === r[0]], ['#sr', 'red', 2, '1px', true]);
+  r[0].style.color = 'rgb(0, 0, 255)'; ok('change', c('color'), 'rgb(0, 0, 255)');
+  const m = r[1]; ok('media', [m.conditionText, m.media.mediaText, m.media.length, m.cssRules.length, m.cssRules[1].parentRule === m], ['(min-width:1px)', '(min-width:1px)', 1, 2, true]);
+  d.style.position = 'absolute'; m.cssRules[0].style.left = '7px'; ok('nested change', c('left'), '7px');
+  m.insertRule('#sr{left:9px}', 2); ok('nested insert', [c('left'), m.cssRules.length], ['9px', 3]); m.deleteRule(2); ok('nested delete', c('left'), '7px');
+  ok('keyframes', [r[2].name, r[2].length, r[2].findRule('50%').style.top, r[3].nameList.join()], ['kk', 2, '5px', 'a,b']);
+  st.sheet.insertRule('#sr{bottom:4px}', 0); ok('insert', [st.sheet.cssRules.length, st.sheet.cssRules[0].style.bottom], [6, '4px']);
+  ok('sheets', [document.styleSheets instanceof StyleSheetList, [...document.styleSheets].includes(st.sheet)], [true, true]); st.remove(); d.remove();
+});
+test('interfaces', () => {
+  const f = document.createElement('form'); f.innerHTML = '<input type=radio name=q value=1><input type=radio name=q value=2 checked><select name=s><option>a<option>b</select><table><tbody></table>'; document.body.append(f);
+  ok('form', [f.elements instanceof HTMLFormControlsCollection, f.elements.q instanceof RadioNodeList, f.elements.q.value, f.q.value, f.elements.s === f.s, f.elements.nothing], [true, true, '2', '2', true, undefined]);
+  f.s.length = 3; ok('options', [f.s.options instanceof HTMLOptionsCollection, f.s.options.length, f.s.validity instanceof ValidityState], [true, 3, true]);
+  const t = f.querySelector('table'); t.createCaption().textContent = 'c'; t.createTFoot(); t.createTHead(); t.caption = t.createCaption(); ok('table', [...t.children].map(e => e.localName).join(), 'caption,thead,tbody,tfoot');
+  let e; f.addEventListener('formdata', x => { e = x; x.formData.append('z', '1'); }); const fd = new FormData(f); ok('formdata', [e instanceof FormDataEvent, fd.get('z'), fd.get('q')], [true, '1', '2']); f.remove();
+  ok('objects', [performance instanceof Performance, performance instanceof EventTarget, screen.orientation instanceof ScreenOrientation, visualViewport instanceof VisualViewport, navigator.plugins instanceof PluginArray, navigator.plugins.length, document.body.dataset instanceof DOMStringMap, document.body.getClientRects() instanceof DOMRectList, document.implementation instanceof DOMImplementation, String(navigator.clipboard)], [true, true, true, true, true, 0, true, true, true, '[object Clipboard]']);
+  let x; try { new Performance(); } catch (y) { x = y; } ok('no constructor', x instanceof TypeError, true);
+  const r = document.createRange(), a = document.createElement('p'); a.innerHTML = 'ab<b>c</b>d'; document.body.append(a); r.setStart(a.firstChild, 1); r.setEnd(a, 2);
+  ok('ranges', [r.comparePoint(a.firstChild, 0), r.comparePoint(a.firstChild, 1), r.comparePoint(a.lastChild, 1), r.intersectsNode(a.querySelector('b')), r.intersectsNode(a.lastChild), r.compareBoundaryPoints(Range.END_TO_END, r)], [-1, 0, 1, true, false, 0]); a.remove();
+});
+test('document.all', () => { const a = document.all; ok('exists and does not', [typeof a, !a, a == null, a === undefined, a === null, a[0] === document.documentElement, a.length === document.querySelectorAll('*').length, a === document.all, 'all' in document], ['undefined', true, true, false, false, true, true, true, true]); });
+test('sockets', async () => {
+  const e = []; for (const a of [['ftp://x/'], ['ws://x/#a'], ['ws://x/', 'a b'], ['ws://x/', ['a', 'a']]]) try { new WebSocket(...a); e.push(0); } catch (x) { e.push(x.name); }
+  ok('bad socket addresses', e, Array(4).fill('SyntaxError'));
+  // Nobody listens there.
+  const w = new WebSocket('ws://127.0.0.1:1/'), l = [w.readyState, w.url]; try { w.send('x'); } catch (x) { l.push(x.name); } try { w.close(5); } catch (x) { l.push(x.name); }
+  w.onerror = () => l.push('error'); await new Promise(r => w.onclose = r).then(e => l.push(e.code, e.wasClean, w.readyState)); ok('socket to nowhere', l, [0, 'ws://127.0.0.1:1/', 'InvalidStateError', 'InvalidAccessError', 'error', 1006, false, 3]);
+});
+test('scripted animations', async () => {
+  const d = document.createElement('div'); d.style.cssText = 'position:absolute;left:0;top:0;width:10px;height:10px'; document.body.append(d);
+  const w = () => Math.round(d.getBoundingClientRect().width), frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))), kf = { width: ['100px', '200px'] };
+  const a = d.animate(kf, 1000); a.pause(); a.currentTime = 500; await frame(); ok('seek', [w(), a.playState, a.currentTime, a.startTime], [150, 'paused', 500, null]);
+  await new Promise(r => setTimeout(r, 60)); ok('stays paused', w(), 150);
+  a.startTime = performance.now() - 900; await frame(); ok('start time', [w() >= 190, a.playState], [true, 'running']); await a.finished; await frame(); ok('finished', [w(), a.playState, a.currentTime, d.getAnimations().length], [10, 'finished', 1000, 0]);
+  const b = d.animate(kf, { duration: 5000, fill: 'forwards' }); let n = 0; b.onfinish = () => n++; b.finish(); await frame(); ok('finish', [w(), n, b.playState], [200, 1, 'finished']);
+  b.commitStyles(); b.cancel(); await frame(); ok('commit', [w(), d.style.width], [200, '200px']);
+  const c = d.animate(kf, { duration: 1000 }); c.pause(); c.playbackRate = -1; c.currentTime = 250; await frame(); ok('backwards', w(), 125); c.cancel(); ok('cancelled', [c.playState, c.currentTime], ['idle', null]);
+  const s = document.createElement('style'); s.textContent = '@keyframes grow{from{width:100px}to{width:200px}}'; document.head.append(s); d.style.animation = 'grow 1s linear -0.5s paused'; await frame(); await new Promise(r => setTimeout(r, 60)); d.style.color = 'red'; await frame(); ok('css paused', w(), 150);
+  d.remove(); s.remove();
+  const l = document.createElement('i'); l.className = 'x y'; ok('class list like an array', [l.classList[1], l.classList[2], [...Array.prototype.values.call(l.classList)], [...l.classList.entries()][1]], ['y', undefined, ['x', 'y'], [1, 'y']]);
+});
+test('import layer', async () => {
+  // Rules imported into a layer lose against unlayered ones, whatever their specificity.
+  const s = document.createElement('style'); s.textContent = '@import url("data:text/css,%23imp.imp{width:5px;height:6px}") layer(base); div { width: 9px }'; document.head.append(s);
+  const d = document.createElement('div'); d.id = d.className = 'imp'; document.body.append(d); for (let i = 0; i < 100 && !d.offsetHeight; i++) await new Promise(r => setTimeout(r, 20));
+  ok('layered import', [d.offsetWidth, d.offsetHeight], [9, 6]); d.remove(); s.remove();
+});
+test('events', () => {
+  const log = [], box = $('#box'), b = box.firstChild;
+  box.addEventListener('ping', e => log.push('cap' + e.eventPhase), true); box.addEventListener('ping', e => log.push('bub' + (e.target === b)), { once: true });
+  b.addEventListener('ping', function (e) { log.push('t' + (this === b) + e.detail); });
+  b.dispatchEvent(new CustomEvent('ping', { bubbles: true, detail: 7 })); b.dispatchEvent(new CustomEvent('ping', { bubbles: true, detail: 8 }));
+  ok('dispatch', log, ['cap1', 'ttrue7', 'bubtrue', 'cap1', 'ttrue8']);
+  b.click(); ok('inline handler', window.bodyClicks, 1);
+  const c = document.createElement('input'); c.type = 'checkbox'; document.body.append(c); let seen; c.onclick = e => { seen = c.checked; e.preventDefault(); }; c.click(); ok('checkbox revert', [seen, c.checked], [true, false]);
+  c.onclick = null; let ch = 0; c.onchange = () => ch++; c.click(); ok('checkbox change', [c.checked, ch], [true, 1]); c.remove();
+  const ac = new AbortController(); let n = 0; box.addEventListener('zap', () => n++, { signal: ac.signal }); box.dispatchEvent(new Event('zap')); ac.abort(); box.dispatchEvent(new Event('zap')); ok('signal', n, 1);
+});
+test('forms', () => {
+  const f = $('#f'); ok('FormData', [...new FormData(f)], [['t', 'v'], ['c', 'on'], ['r', '2'], ['s', '2'], ['ta', 'x\ny']]);
+  ok('elements', [f.elements.length, f.t.value, f.elements.s.selectedIndex, f.s.options.length], [7, 'v', 1, 2]);
+  f.s.value = '1'; ok('select', [f.s.selectedIndex, f.s.selectedOptions[0].text], [0, 'One']);
+  f.t.value = 'héllo'; f.t.setSelectionRange(1, 3); ok('selection', [f.t.selectionStart, f.t.selectionEnd, f.t.getAttribute('value')], [1, 3, 'v']);
+  let sub; f.onsubmit = e => { sub = e.submitter && e.submitter.name; e.preventDefault(); }; f.b.click(); ok('submit', sub, 'b');
+  f.reset(); ok('reset', [f.t.value, f.s.value], ['v', '2']);
+  const i = document.createElement('input'); i.required = true; ok('validity', [i.validity.valueMissing, i.checkValidity()], [true, false]);
+});
+test('observers', async () => {
+  const recs = []; const mo = new MutationObserver(l => recs.push(...l.map(r => r.type + ':' + (r.attributeName || r.addedNodes.length)))); mo.observe($('#list'), { childList: true, attributes: true, subtree: true });
+  $('#list').append(document.createElement('li')); $('#list').firstElementChild.id = 'q'; await 0; ok('mutation', recs, ['childList:1', 'attributes:id']); mo.disconnect(); $('#list').lastChild.remove();
+  const sz = await new Promise(r => { const o = new ResizeObserver(l => { o.disconnect(); r(l[0].contentRect.width); }); o.observe($('#box')); }); ok('resize', sz, 120);
+  const io = await new Promise(r => { const o = new IntersectionObserver(l => { o.disconnect(); r([l[0].isIntersecting, l[0].intersectionRatio]); }); o.observe($('#box')); }); ok('intersection', io, [true, 1]);
+});
+test('timers', async () => {
+  const l = []; setTimeout(() => l.push('t0'), 0); Promise.resolve().then(() => l.push('micro')); queueMicrotask(() => l.push('micro2')); l.push('sync');
+  await new Promise(r => setTimeout(r, 20)); ok('order', l, ['sync', 'micro', 'micro2', 't0']);
+  let n = 0; await new Promise(r => { const i = setInterval(() => { if (++n === 3) { clearInterval(i); r(); } }, 5); }); ok('interval', n, 3);
+  const ts = await new Promise(r => requestAnimationFrame(r)); ok('raf', typeof ts, 'number');
+});
+test('modules', async () => {
+  const m = await import('./mod_a.js'); ok('import', [m.a, m.who(), m.default()], ['ab', 'mod_b', 'mod_a.js']);
+  const s = await import('solo'); ok('import map', [s.b, evalOrder], ['b', ['b']]);
+  ok('import text', String(() => import('solo')), "() => import('solo')"); ok('import in eval', (await eval("import('./mod_a.js')")).a, 'ab');
+  const c = await import('./mod_c.js'); ok('import map addresses', [c.b, c.a, c.where, evalOrder], ['b', 'ab', 'mod_b.js', ['b']]);
+  let g = ''; try { await import('./gone.js'); } catch (x) { g = x.name; } ok('import map null', g, 'TypeError');
+  let e = ''; try { await import('nowhere'); } catch (x) { e = x.name; } ok('bare', e, 'TypeError');
+});
+test('scripts', async () => {
+  const s = document.createElement('script'); s.textContent = 'window.ins = 1; window.cur = document.currentScript === window.sEl'; window.sEl = s; document.head.append(s); ok('inserted inline', [window.ins, window.cur], [1, true]);
+  const x = document.createElement('script'); x.src = 'data:text/javascript,window.ext=2'; const p = new Promise(r => x.onload = r); document.head.append(x); await p; ok('inserted src', window.ext, 2);
+  const d = document.createElement('div'); d.innerHTML = '<script>window.nope=1<\/script>'; document.body.append(d); ok('innerHTML script', window.nope, undefined);
+});
+test('svg geometry', () => {
+  const d = document.createElement('div'); d.style.cssText = 'position:absolute;left:10px;top:20px'; d.innerHTML = '<svg width=200 height=100 viewBox="0 0 100 50" style="display:block"><g transform="translate(5,5)"><rect x=1 y=2 width=10 height=8 /><text x=20 y=20 font-size=10 text-anchor=middle>wide<tspan>r</tspan></text></g></svg>'; document.body.append(d);
+  const q = s => d.querySelector(s), b = r => [r.x, r.y, r.width, r.height], [t, g] = [q('text').getBBox(), q('g').getBBox()];
+  ok('bbox', [b(q('rect').getBBox()), q('text').getComputedTextLength() === t.width], [[1, 2, 10, 8], true]);
+  ok('text', [t.width > 15 && t.width < 40, Math.abs(t.x + t.width / 2 - 20) < .1, t.y < 12 && t.y > 7, t.height > 8 && t.height < 16], [true, true, true, true]);
+  ok('group', [g.x, g.y, g.right === t.right], [1, 2, true]);
+  ok('on screen', b(q('rect').getBoundingClientRect()), [22, 34, 20, 16]); d.remove();
+});
+test('HTML in a drawing', async () => {
+  const d = document.createElement('div'); d.style.cssText = 'position:absolute;left:10px;top:20px'; d.innerHTML = '<svg width=80 height=80 viewBox="0 0 40 40" style="display:block"><g transform="translate(5 0)"><foreignObject x=2 y=4 width=20 height=10><div class=in style="width:50%;height:100%;background:red">a</div></foreignObject></g></svg>'; document.body.append(d);
+  const q = s => d.querySelector(s), b = r => [r.x, r.y, r.width, r.height].map(Math.round), f = q('foreignObject');
+  ok('scaled', b(q('.in').getBoundingClientRect()), [24, 28, 20, 20]); ok('its area', b(f.getBoundingClientRect()), [24, 28, 40, 20]); ok('own units', q('.in').offsetWidth, 10);
+  scrollTo(0, 0); ok('under the pointer', document.elementFromPoint(30, 40) === q('.in'), true);
+  f.setAttribute('width', 40); ok('wider', b(q('.in').getBoundingClientRect()), [24, 28, 40, 20]);
+  f.innerHTML = '<p style="margin:0;height:5px">x</p>'; ok('new content', b(q('p').getBoundingClientRect()), [24, 28, 80, 10]);
+  q('g').innerHTML = ''; ok('gone', q('p'), null); q('svg').innerHTML = '<foreignObject width=8 height=8><i style="display:block">y</i></foreignObject>'; ok('again', b(q('i').getBoundingClientRect()).slice(0, 3), [10, 20, 16]);
+  ok('no subgrid', [CSS.supports('grid-template-columns', 'subgrid'), CSS.supports('(grid-template-columns:none)')], [false, true]); d.remove();
+});
+test('line break at the end', () => {
+  const d = document.createElement('div'); d.style.cssText = 'font:16px/20px sans-serif'; document.body.append(d); const h = t => (d.innerHTML = t, d.offsetHeight);
+  ok('lines', ['x<br>', '<b>x<br></b>', '<b><i>&#xfeff;<br></i></b>', '<b>x<br></b>y', '<b>x<br><br></b>', '<br>', '<pre style="margin:0;font:inherit"><b>x\n</b></pre>', '<b>x<br></b><img width=5 height=5>'].map(h), [20, 20, 20, 40, 40, 20, 20, 40]); d.remove();
+});
+test('innerText', () => {
+  const d = document.createElement('div'); document.body.append(d); const t = h => (d.innerHTML = h, d.innerText);
+  ok('spaces', ['<p> a  b </p> <p>c </p>', '<pre> a  b </pre>', '<div style="white-space:pre-wrap"><b>a </b></div><div style="white-space:pre-wrap">b \n</div>', '<b>a </b> ', 'a<br>b '].map(t), ['a b\nc', ' a  b ', 'a \nb ', 'a', 'a\nb']); d.remove();
+});
+test('WebAssembly', async () => {
+  // Its source: a memory, two tables, globals, functions that call the page and each other.
+  const code = Uint8Array.from(atob('AGFzbQEAAAABLwlgAn9/AX9gAX8Bf2AAAGAAAn9+YAN/f38Bf2ABfgF+YAADf358YAABf2ABbwFvAjAEA2VudgV0d2ljZQABA2VudgRib29tAAIDZW52BWxpbWl0A38AA2VudgRwYWlyAAMDDw4AAAQBAgUGAQEABwEIAgQIAnABBAhvAAIFBAEBAQQGEgJ/AUEHC34AQv////////9vCwd6EgNtZW0CAAN0YWIBAARyZWZzAQEFY291bnQDAQNiaWcDAgNhZGQAAwRwaWNrAAUEaG9zdAAGBGJvb20ABwR3aWRlAAgEYm90aAAJBGdyb3cACgRwZWVrAAsDZGl2AAwEZGVlcAANA2ZpYgAOBGtlZXAADwRub25lABAJCAEAQQALAgMECo8BDgcAIAAgAWoLBwAgACABawsLACABIAIgABEAAAsJACAAEAAjAGoLBAAQAQsHACAAQgF8Cw0AEAJEAAAAAAAA4D8LBgAgAEAACwcAIAAtAAALBwAgACABbQsHABANQQFqCxwAIABBAkkEfyAABSAAQQFrEA4gAEECaxAOagsLDABBASAAJgFBASUBCwMAAAsLDgEAQRALCGdyYXZpdG9u'), c => c.charCodeAt(0)), W = WebAssembly, name = f => { try { return f(); } catch (e) { return e.constructor === undefined ? e : e.name || e; } };
+  const env = { twice: x => x * 2, boom() { throw { kind: 'mine' }; }, limit: 5, pair: () => [3, 4n] }, { module, instance } = await W.instantiate(code, { env }), x = instance.exports;
+  ok('what it is', [W.validate(code), W.validate(code.slice(0, 40)), module instanceof W.Module, instance instanceof W.Instance, String(module), Object.isFrozen(x), W.Module.imports(module).length, W.Module.exports(module)[0].kind, W.Module.customSections(module, 'name').length], [true, false, true, true, '[object WebAssembly.Module]', true, 4, 'memory', 0]);
+  ok('calls', [x.add(2, 3), x.add('4', 5.9), x.add(2147483647, 1), x.pick(1, 9, 4), x.host(10), x.fib(15), x.add.length, x.add === x.tab.get(0)], [5, 9, -2147483648, 5, 25, 610, 2, true]);
+  ok('64 bits', [String(x.wide(41n)), String(x.wide(2n ** 63n - 1n)), String(x.big.value), name(() => x.wide(1)), x.both().map(String).join()], ['42', '-9223372036854775808', '-9007199254740993', 'TypeError', '3,4,0.5']);
+  const old = x.mem.buffer, text = new TextDecoder().decode(new Uint8Array(old, 16, 8)); new Uint8Array(old)[5] = 77;
+  ok('memory', [text, x.peek(5), x.mem.buffer === old, x.grow(1), old.byteLength, x.mem.buffer.byteLength, x.mem.grow(1), x.peek(5), name(() => x.mem.grow(9)), x.grow(9), name(() => x.peek(-1))], ['graviton', 77, true, 1, 0, 131072, 2, 77, 'RangeError', -1, 'RuntimeError']);
+  ok('errors', [name(() => x.boom()).kind, name(() => x.div(1, 0)), name(() => x.div(-2147483648, -1)), name(() => x.none()), name(() => x.deep()), name(() => x.pick(3, 1, 1)), name(() => new W.Module(new Uint8Array(4))), name(() => new W.Instance(module, { env: { ...env, limit: 'a' } })), name(() => new W.Instance(module))], ['mine', 'RuntimeError', 'RuntimeError', 'RuntimeError', 'RangeError', 'RuntimeError', 'CompileError', 'LinkError', 'TypeError']);
+  x.count.value = 9; const o = { a: 1 }, t = new W.Table({ element: 'anyfunc', initial: 1, maximum: 3 }); t.set(0, x.add); x.tab.set(2, x.fib);
+  ok('things', [x.count.value, name(() => { x.big.value = 1n; }), x.keep(o) === o, x.refs.get(1) === o, x.refs.get(0) === undefined || x.refs.get(0), x.tab.length, x.tab.grow(1), name(() => x.tab.get(8)), t.get(0)(20, 2), t.grow(2), t.get(2), name(() => t.set(0, () => 1)), new W.Global({ value: 'f32', mutable: true }, 0.1).value], [9, 'TypeError', true, true, null, 4, 4, 'RangeError', 22, 1, null, 'TypeError', 0.10000000149011612]);
+});
+test('RSA keys', async () => {
+  const c = crypto.subtle, k = await c.generateKey({ name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['encrypt', 'decrypt']), t = new TextEncoder().encode('säkert');
+  const s = new Uint8Array(await c.exportKey('spki', k.publicKey)), e = await c.encrypt({ name: 'RSA-OAEP' }, k.publicKey, t); ok('key', [s.length, [...s.slice(0, 6)].join(), k.privateKey.type, k.privateKey.usages.join(), k.publicKey instanceof CryptoKey], [294, '48,130,1,34,48,13', 'private', 'decrypt', true]);
+  ok('there and back', [e.byteLength, new TextDecoder().decode(await c.decrypt({ name: 'RSA-OAEP' }, k.privateKey, e))], [256, 'säkert']); let x = ''; try { await c.decrypt({ name: 'RSA-OAEP' }, k.privateKey, new ArrayBuffer(256)); } catch (q) { x = q.name; } ok('nonsense', x, 'OperationError');
+  try { await c.encrypt({ name: 'RSA-OAEP' }, k.privateKey, t); } catch (q) { x = q.name; } ok('wrong key', x, 'InvalidAccessError');
+});
+test('ranges', () => {
+  const d = document.createElement('div'); d.innerHTML = '<p id=r1>one <b>two</b> three</p><p id=r2>four<br>five</p>'; document.body.append(d);
+  const r = document.createRange(), t = (n, i = 0) => n.childNodes[i], [p, q] = d.children, html = f => { const x = document.createElement('div'); x.append(f); return x.innerHTML; };
+  r.setStart(t(t(p, 1)), 1); r.setEnd(t(q), 2); ok('text', r.toString(), 'wo threefo'); ok('copy', html(r.cloneContents()), '<p id="r1"><b>wo</b> three</p><p id="r2">fo</p>');
+  ok('taken out', html(r.extractContents()), '<p id="r1"><b>wo</b> three</p><p id="r2">fo</p>'); ok('left', d.innerHTML, '<p id="r1">one <b>t</b></p><p id="r2">ur<br>five</p>'); ok('between', [r.collapsed, r.startContainer === d, r.startOffset], [true, true, 1]);
+  r.setStart(t(q), 1); r.insertNode(document.createElement('i')); ok('inserted', q.innerHTML, 'u<i></i>r<br>five'); r.selectNodeContents(q); r.setStart(q, 3); r.deleteContents(); ok('deleted', q.innerHTML, 'u<i></i>r');
+  let e = ''; try { r.setStart(t(q), 9); } catch (x) { e = x.name; } ok('too far', e, 'IndexSizeError'); r.setEnd(t(q), 0); ok('in order', [r.startOffset, r.collapsed], [0, true]); d.remove();
+});
+test('selection', async () => {
+  await new Promise(f => setTimeout(f, 30));
+  const d = document.createElement('div'); d.innerHTML = '<p>  ab   cd</p><p>ef<img width=9 height=9>gh</p>'; document.body.append(d); const s = getSelection(), [p, q] = d.children, a = p.firstChild; let n = 0; const count = () => n++; document.addEventListener('selectionchange', count);
+  s.removeAllRanges(); ok('none', [s.rangeCount, s.type, s.anchorNode], [0, 'None', null]); s.setBaseAndExtent(q.lastChild, 1, a, 3); ok('backwards', [s.direction, s.type, s.focusOffset, s.getRangeAt(0).startContainer === a, s.toString()], ['backward', 'Range', 3, true, 'b cd\nefg']);
+  await new Promise(f => setTimeout(f, 50)); ok('told', n > 0, true); s.collapse(a, 2); const at = () => [s.focusNode === a ? 'a' : s.focusNode.data || s.focusNode.tagName, s.focusOffset]; const go = (...l) => { s.modify('move', ...l); return at(); };
+  ok('steps', [go('forward', 'character'), go('forward', 'character'), go('forward', 'character')], [['a', 3], ['a', 4], ['a', 7]]); ok('line', [go('forward', 'lineboundary'), go('forward', 'character')], [['a', 9], ['ef', 0]]);
+  ok('around a picture', [go('forward', 'word'), go('forward', 'character')], [['ef', 2], ['gh', 0]]); s.modify('extend', 'forward', 'character'); ok('longer', [s.toString(), s.isCollapsed], ['g', false]); s.collapse(a, 3); a.data = 'x'; ok('shorter text', at(), ['a', 1]);
+  s.collapse(a, 1); p.remove(); ok('taken away', [s.focusNode === d, s.focusOffset], [true, 0]); const r = document.caretRangeFromPoint(...(b => [b.x + 1, b.y + 5])(q.getBoundingClientRect())); ok('from a point', [r.startContainer.data, r.startOffset], ['ef', 0]); document.removeEventListener('selectionchange', count); d.remove();
+});
+test('editing', () => {
+  const d = document.createElement('div'); d.contentEditable = 'true'; document.body.append(d); d.focus(); const s = getSelection(), l = [], x = (c, v) => document.execCommand(c, false, v); let stop = false;
+  d.addEventListener('beforeinput', e => { l.push(e.inputType, e.data, e.getTargetRanges().map(r => r.endOffset - r.startOffset)); if (stop) e.preventDefault(); }); d.addEventListener('input', e => l.push(e.inputType));
+  ok('can be edited', [d.isContentEditable, document.activeElement === d, s.focusNode === d], [true, true, true]); x('insertText', 'ab'); ok('events', l, ['insertText', 'ab', [0], 'insertText']); x('insertText', ' '); ok('space at the end', d.innerHTML, 'ab&nbsp;'); x('insertText', 'c'); ok('and then not', d.innerHTML, 'ab c');
+  l.length = 0; x('delete'); ok('deleted', [d.innerHTML, l[2]], ['ab ', [1]]); stop = true; x('insertText', 'zz'); ok('prevented', d.innerHTML, 'ab '); stop = false; x('insertParagraph'); x('insertText', 'q'); ok('paragraph', d.innerHTML, 'ab <div>q</div>'); x('insertParagraph'); ok('next', d.innerHTML, 'ab <div>q</div><div><br></div>');
+  x('delete'); ok('joined', [d.innerHTML, s.focusNode.data, s.focusOffset], ['ab <div>q</div>', 'q', 1]); x('undo'); ok('undone', d.innerHTML, 'ab <div>q</div><div><br></div>'); x('redo'); ok('redone', d.innerHTML, 'ab <div>q</div>');
+  d.innerHTML = '<p>one two</p>'; const t = d.firstChild.firstChild; s.setBaseAndExtent(t, 4, t, 7); x('bold'); ok('bold', d.innerHTML, '<p>one <b>two</b></p>'); x('bold'); ok('not bold', d.innerHTML, '<p>one two</p>'); d.innerHTML = 'x'; s.selectAllChildren(d); x('insertHTML', '<i>k</i>l'); ok('html', d.innerHTML, '<i>k</i>l');
+  d.innerHTML = '<p>ab</p><p>cd</p>'; s.setBaseAndExtent(d.firstChild.firstChild, 1, d.lastChild.firstChild, 1); x('insertText', '-'); ok('over two', d.innerHTML, '<p>a-d</p>'); s.collapse(d.querySelector('p').firstChild, 1); x('insertLineBreak'); ok('line', d.innerHTML, '<p>a<br>-d</p>'); d.remove();
+  const f = document.createElement('textarea'); document.body.append(f); f.value = 'abc'; f.focus(); f.setSelectionRange(1, 2); ok('in a field', [x('insertText', 'XY'), f.value, f.selectionStart], [true, 'aXYc', 3]); f.remove();
+});
+test('float under a tall line', () => {
+  const d = document.createElement('div'); d.style.cssText = 'width:100px'; d.innerHTML = '<i style="display:inline-block;width:100px;height:60px;vertical-align:top"></i><b style="float:left;width:100px;height:10px"></b><u style="clear:both;display:block">x</u>'; document.body.append(d);
+  const y = e => e.getBoundingClientRect().y - d.getBoundingClientRect().y; ok('below', [y(d.children[1]), y(d.children[2])], [60, 70]); d.remove();
+});
+test('what holds positioned boxes, and z-index without a position', () => {
+  const d = document.createElement('div'); d.style.cssText = 'position:fixed;left:20px;top:10px;width:90px;height:90px;z-index:9999;background:#fff'; document.body.append(d);
+  const at = s => { d.innerHTML = `<div style="${s};border:5px solid"><i style="position:fixed;left:7px;top:8px;width:9px;height:9px"></i></div>`; const r = d.querySelector('i').getBoundingClientRect(); return [r.x, r.y]; };
+  ok('inside', ['will-change:transform', 'will-change:filter', 'transform:scale(1)'].map(at), [[32, 23], [32, 23], [32, 23]]); ok('not inside', ['will-change:opacity', 'opacity:.5'].map(at), [[7, 8], [7, 8]]);
+  d.innerHTML = '<b style="display:block;opacity:.9;z-index:-1;height:50px"></b>'; ok('not behind', document.elementFromPoint(40, 20).tagName, 'B');
+  const hit = (c, x, y) => { d.innerHTML = `<b style="position:absolute;inset:0;clip-path:${c}"><i style="position:absolute;inset:0"></i></b>`; return document.elementFromPoint(20 + x, 10 + y).tagName; };
+  ok('clip-path', [hit('inset(0 0 100% 0)', 40, 2), hit('circle(0)', 45, 45), hit('circle(40px)', 5, 5), hit('circle(40px)', 45, 45), hit('polygon(0 0,100% 0,0 100%)', 80, 80), hit('inset(10px round 20px)', 40, 12)], ['DIV', 'DIV', 'DIV', 'I', 'DIV', 'I']);
+  d.innerHTML = '<b style="position:absolute;inset:0"></b><p style="position:absolute;inset:0;z-index:0;margin:0"><u style="position:absolute;inset:0;z-index:-1"></u></p>'; ok('above the background', document.elementFromPoint(40, 40).tagName, 'U'); d.remove();
+});
+test('color scheme', () => {
+  const d = document.createElement('div'); d.innerHTML = '<p style="color-scheme:dark"><b>x</b><i style="color-scheme:light dark">x</i><u style="color-scheme:only light">x</u></p><b>x</b>'; document.body.append(d);
+  for (const e of d.querySelectorAll('b,i,u')) e.style.cssText += ';color:canvastext;background-color:light-dark(red,lime)';
+  ok('system colours', [...d.querySelectorAll('b,i,u')].map(e => getComputedStyle(e).color + getComputedStyle(e).backgroundColor), ['rgb(255, 255, 255)rgb(0, 255, 0)', 'rgb(0, 0, 0)rgb(255, 0, 0)', 'rgb(0, 0, 0)rgb(255, 0, 0)', 'rgb(0, 0, 0)rgb(255, 0, 0)']); d.firstChild.style.cssText = 'border:2px solid ThreeDShadow;background:Window;color:Mark';
+  ok('old and new names', ['borderTopColor', 'borderTopWidth', 'backgroundColor', 'color'].map(k => getComputedStyle(d.firstChild)[k]), ['rgb(0, 0, 0)', '2px', 'rgb(255, 255, 255)', 'rgb(255, 255, 0)']); d.remove();
+});
+test('drag', () => {
+  const t = new DataTransfer(); t.setData('text', 'hi'); t.setData('text/html', '<b>'); ok('data', [t.getData('text/plain'), t.getData('Text'), [...t.types], t.items.length], ['hi', 'hi', ['text/plain', 'text/html'], 2]);
+  t.clearData('text/html'); ok('clear', [...t.types], ['text/plain']);
+  const e = new DragEvent('drop', { dataTransfer: t, bubbles: true, clientX: 3 }); ok('event', [e.dataTransfer === t, e.clientX, e instanceof MouseEvent], [true, 3, true]);
+  const a = document.createElement('a'), s = document.createElement('span'); a.href = '#'; ok('draggable', [a.draggable, s.draggable, (s.draggable = true, s.getAttribute('draggable'))], [true, false, 'true']);
+});
+test('net', async () => {
+  const r = await fetch('data:application/json,{"a":[1,2]}'); ok('fetch', [r.ok, r.status, (await r.json()).a[1]], [true, 200, 2]);
+  const q = new Request('data:,inner'); for (const [k, v] of [['url', 'data:,outer'], ['method', 'POST'], ['body', new ReadableStream()]]) Object.defineProperty(q, k, { get: () => v });
+  ok('request state', [q.url, await (await fetch(q)).text(), new Request(q).url, new Request(new Request('/x', { method: 'post', body: 'b', headers: { a: '1' } })).method], ['data:,outer', 'inner', 'data:,inner', 'POST']);
+  const c = new Request(new Request('https://a.test/x', { method: 'post', body: 'b', headers: { a: '1' } })); ok('request copy', [c.url, c.method, c.headers.get('a'), await c.text()], ['https://a.test/x', 'POST', '1', 'b']);
+  const u = URL.createObjectURL(new Blob(['blob!'], { type: 'text/plain' })); ok('blob', await (await fetch(u)).text(), 'blob!');
+  const x = new XMLHttpRequest(); x.open('GET', 'data:text/plain,xhr'); await new Promise(r => { x.onload = r; x.send(); }); ok('xhr', [x.readyState, x.responseText], [4, 'xhr']);
+  let f = ''; try { await fetch('file:///etc/passwd-nope'); } catch (e) { f = e.name; } ok('fail', f, 'TypeError');
+  const ac = new AbortController(); ac.abort(); let a = ''; try { await fetch('data:,x', { signal: ac.signal }); } catch (e) { a = e.name; } ok('abort', a, 'AbortError');
+});
+test('platform', async () => {
+  const u = new URL('../x?a=1&b=%20#h', 'https://e.com/p/q/'); ok('URL', [u.href, u.pathname, u.searchParams.get('b'), u.origin], ['https://e.com/p/x?a=1&b=%20#h', '/p/x', ' ', 'https://e.com']); u.searchParams.append('c', 'é&'); ok('params', u.search, '?a=1&b=+&c=%C3%A9%26');
+  sessionStorage.setItem('k', 'v'); sessionStorage.z = 3; ok('storage', [sessionStorage.k, sessionStorage.length, Object.keys(sessionStorage), sessionStorage.getItem('no')], ['v', 2, ['k', 'z'], null]); sessionStorage.clear();
+  ok('b64', [btoa('hé'), atob('aMOp').length], ['aOk=', 3]); ok('text', [...new TextEncoder().encode('é')], [195, 169]);
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('abc'))); ok('sha', [h.length, h[0], h[31]], [32, 0xba, 0xad]);
+  ok('clone', structuredClone({ a: new Date(5), m: new Map([[1, { x: [1] }]]) }).m.get(1).x, [1]); ok('intl', [(1234.5).toLocaleString('en-US'), new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(3)], ['1,234.5', '$3.00']);
+  history.pushState({ p: 1 }, '', '#st'); ok('history', [location.hash, history.state.p], ['#st', 1]); history.replaceState(null, '', location.pathname);
+  class XEl extends HTMLElement { static observedAttributes = ['a']; connectedCallback() { this.log = 'c'; } attributeChangedCallback(n, o, v) { this.at = v; } } customElements.define('x-el', XEl); const e = document.createElement('x-el'); document.body.append(e); e.setAttribute('a', '5'); ok('custom element', [e.log, e.at, e instanceof XEl], ['c', '5', true]);
+  const sr = e.attachShadow({ mode: 'open' }); sr.innerHTML = '<style>i{display:block;width:33px}</style><i></i><slot></slot>'; ok('shadow', [sr.querySelector('i').offsetWidth, e.shadowRoot === sr, document.querySelector('x-el i')], [33, true, null]);
+  const c = document.createElement('canvas'); c.width = c.height = 4; const g = c.getContext('2d'); g.fillStyle = '#08f'; g.fillRect(1, 1, 2, 2); ok('canvas', [...g.getImageData(1, 1, 1, 1).data], [0, 136, 255, 255]);
+  ok('nav', [navigator.userAgent.includes('Graviton'), navigator.language], [true, 'en-US']);
+});
+test('places in the page', () => {
+  const l = [], say = e => l.push([e.type, location.hash, e.state]); addEventListener('popstate', say); const n = history.length, u = location.href; location.hash = 'p1'; ok('at once', [location.hash, history.length - n, l.splice(0)], ['#p1', document.readyState === 'complete' ? 1 : 0, [['popstate', '#p1', null]]]);
+  location.hash = '#p1'; ok('same', [l.splice(0), history.length - n], [[], document.readyState === 'complete' ? 1 : 0]); location.hash = ''; ok('emptied', location.href, u.split('#')[0] + '#'); let e = ''; try { location.href = 'http://a b/'; } catch (x) { e = x.name; } ok('no address', e, 'SyntaxError'); removeEventListener('popstate', say); history.replaceState(null, '', u);
+});
+test('one file, two scripts', async () => {
+  const u = URL.createObjectURL(new Blob(['window.times = (window.times || 0) + 1'])), add = () => new Promise(r => { const s = document.createElement('script'); s.src = u; s.onload = () => r('ran'); s.onerror = () => r('failed'); document.head.append(s); }); ok('scripts', [await Promise.all([add(), add()]), times], [['ran', 'ran'], 2]);
+});
+test('scripts that cannot run', async () => {
+  const add = (type, src, text) => new Promise(r => { const s = document.createElement('script'); s.type = type; if (src !== null) s.src = src; else s.text = text; s.onload = () => r('ran'); s.onerror = () => r('error'); document.head.append(s); });
+  ok('errors', [await add('', ''), await add('module', 'gone.js'), await add('module', null, 'import "./gone.js"')], ['error', 'error', 'error']);
+});
+test('a timer number as text', async () => {
+  let n = 0; const t = setTimeout(() => n++, 5); clearTimeout(String(t)); await new Promise(r => setTimeout(r, 30)); ok('stopped', n, 0);
+});
+test('no such pseudo-element', () => {
+  const c = getComputedStyle($('#list'), '::after'); ok('style of nothing', [c.content, c.display, c.color === getComputedStyle($('#list')).color, c.width !== undefined], ['none', 'inline', true, true]);
+});
+test('top layer', async () => {
+  const box = document.createElement('div'); box.style.cssText = 'position:relative;z-index:0;transform:translate(5px);overflow:hidden;width:9px;height:9px';
+  box.innerHTML = '<dialog style="width:200px;height:100px">x</dialog>'; const over = document.createElement('div'); over.style.cssText = 'position:fixed;inset:0;width:auto;z-index:99999';
+  document.body.append(box, over); const g = box.firstChild, mid = () => document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+  ok('covered', mid() === over, true); g.showModal(); ok('modal dialog above all', [mid() === g, g.matches(':modal'), g.getBoundingClientRect().width > 199], [true, true, true]); g.close(); ok('closed again', mid() === over, true); box.remove(); over.remove();
+  let e = ''; await document.body.requestFullscreen().catch(x => { e = x.name; }); ok('no fullscreen without a click', [document.fullscreenEnabled, e, document.fullscreenElement, document.querySelector(':fullscreen')], [true, 'TypeError', null, null]);
+});
+test('media', async () => {
+  // Plain samples need none of the system's libraries.
+  const n = 2400, d = new DataView(new ArrayBuffer(44 + 2 * n)), s = (at, t) => [...t].forEach((c, i) => d.setUint8(at + i, c.charCodeAt(0)));
+  s(0, 'RIFF'); s(8, 'WAVEfmt '); s(36, 'data'); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true); d.setUint32(24, 8000, true); d.setUint32(28, 16000, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true); d.setUint32(40, 2 * n, true);
+  const a = new Audio(), ev = []; ok('audio at first', [a.paused, a.readyState, a.networkState, a.duration !== a.duration, a.currentTime, a.canPlayType('audio/wav'), a.canPlayType('audio/nothing')], [true, 0, 0, true, 0, 'maybe', '']);
+  for (const t of ['loadstart', 'loadedmetadata', 'loadeddata', 'canplay', 'play', 'playing', 'seeking', 'seeked', 'pause', 'ended']) a.addEventListener(t, () => ev.push(t));
+  let e = ''; a.src = URL.createObjectURL(new Blob([d.buffer])); await a.play().catch(x => { e = x.name; }); ok('no sound without a click', e, 'NotAllowedError');
+  a.muted = true; await a.play(); ok('playing', [a.paused, a.readyState > 2, a.duration, a.buffered.length, a.buffered.end(0), a.videoWidth], [false, true, .3, 1, .3, undefined]);
+  a.currentTime = .1; ok('seeking', a.seeking, true); await new Promise(r => { a.onended = r; }); ok('ended', [a.paused, a.ended, a.currentTime, a.error], [true, true, .3, null]);
+  ok('media events', [...new Set(ev)].join(' '), 'loadstart play loadedmetadata loadeddata canplay playing seeking seeked pause ended');
+  const v = document.createElement('video'), m = new MediaSource(); v.src = URL.createObjectURL(m); await new Promise(r => { m.onsourceopen = r; });
+  let q = ''; try { m.addSourceBuffer('video/nothing'); } catch (x) { q = x.name; } m.duration = 7; ok('media source', [m.readyState, m.duration, q, m.sourceBuffers.length, MediaSource.isTypeSupported('video/nothing')], ['open', 7, 'NotSupportedError', 0, false]);
+  v.src = 'data:video/mp4,nonsense'; v.load(); ok('detached', m.readyState, 'closed'); await new Promise(r => { v.onerror = r; }); ok('nonsense', [v.error.code, v.networkState, v.readyState], [4, 3, 0]);
+});
+test('nodes from the inside', () => {
+  const d = document.createElement('div'); d.innerHTML = 'a<i ID="X" Class="p  q p"></i><!--c--><b></b>'; const [i, b] = d.children, g = k => Object.getOwnPropertyDescriptor(Node.prototype, k);
+  ok('neighbours', [d.firstChild.nextSibling === i, i.previousSibling.data, i.nextSibling.nodeType, b.nextSibling, i.nextElementSibling === b, b.previousElementSibling === i, d.firstElementChild === i, d.lastElementChild === b, d.childElementCount, i.parentNode === d, i.parentElement === d, d.parentNode], [true, 'a', 8, null, true, true, true, true, 2, true, true, null]);
+  ok('kinds', [document, document.doctype, d, d.firstChild, i.nextSibling, document.createDocumentFragment()].map(n => [n.nodeType, n.nodeName, n.nodeValue, n.textContent, n.ownerDocument === document]), [[9, '#document', null, null, false], [10, 'html', null, null, true], [1, 'DIV', null, 'a', true], [3, '#text', 'a', 'a', true], [8, '#comment', 'c', 'c', true], [11, '#document-fragment', null, '', true]]);
+  let e = []; for (const f of [() => g('firstChild').get.call({}), () => g('parentNode').get.call(null), () => d.contains({}), () => d.appendChild({}), () => Element.prototype.getAttribute.call({}, 'a'), () => d.matches('('), () => d.closest('>>'), () => d.querySelectorAll('!'), () => d.setAttribute('a b', 1), () => d.setAttribute('', 1)]) try { f(); e.push(''); } catch (x) { e.push(x.name); }
+  ok('errors', e, ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'SyntaxError', 'SyntaxError', 'SyntaxError', 'InvalidCharacterError', 'InvalidCharacterError']);
+  ok('getters', [typeof g('firstChild').get, g('firstChild').set, g('textContent').set !== undefined, g('firstChild').configurable, /^function get firstChild\(\) \{\s*\[native code\]\s*\}$/.test(g('firstChild').get), Element.prototype.setAttribute.length, Element.prototype.getAttribute.name, Object.keys(i)], ['function', undefined, true, true, true, 2, 'getAttribute', []]);
+  ok('attributes', [i.id, i.className, i.getAttribute('iD'), i.hasAttribute('ID'), i.getAttribute('none'), (i.setAttribute('DATA-Q', null), i.getAttribute('data-q')), (i.id = undefined, i.id), (i.className = 7, i.getAttribute('class')), b.id, d.contains(i), d.contains(null), d.contains(d), i.contains(d), i.hasChildNodes(), d.hasChildNodes()], ['X', 'p  q p', 'X', true, null, 'null', 'undefined', '7', '', true, false, true, false, false, true]);
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'linearGradient'); s.setAttribute('viewBox', '1'); ok('large letters in SVG', [s.tagName, s.localName, s.getAttribute('viewBox'), s.getAttribute('viewbox')], ['linearGradient', 'linearGradient', '1', null]);
+  i.setAttribute('t', 'a\ud800b\u00e9\u20ac\u{1f600}'); ok('odd text', i.getAttribute('t').replace(/\ufffd+/, '\ufffd'), 'a\ufffdb\u00e9\u20ac\u{1f600}'); ok('nul', (i.setAttribute('t', 'a\0b'), i.getAttribute('t').length), 3);
+  const l = d.querySelectorAll('*'); ok('list', [l.length, l[0] === i, l[2], l.item(1) === b, l.item(5), Array.isArray(l), l instanceof NodeList, Object.keys(l), JSON.stringify(l), [...l].length, [].map.call(l, x => x.tagName), String(l), Object.getOwnPropertyNames(l), 'length' in l, 1 in l, 2 in l, [...l.entries()].length], [2, true, undefined, true, null, false, true, ['0', '1'], '{"0":{},"1":{}}', 2, ['I', 'B'], '[object NodeList]', ['0', '1', 'length'], true, true, false, 2]);
+  let n = 0; l.forEach((x, k, m) => { n += k + (m === l); }); ok('list forEach', n, 3); ok('empty list', [d.querySelectorAll('u').length, [...d.querySelectorAll('u')], d.querySelector('u')], [0, [], null]);
+  ok('by id', [d.querySelector('#undefined') === i, document.getElementById('box').id, document.getElementById(''), document.getElementById('nothing')], [true, 'box', null, null]); const f = document.createDocumentFragment(); f.append(i); ok('by id in a fragment', [f.getElementById('undefined') === i, f.getElementById('z')], [true, null]);
+  const o = new DOMParser().parseFromString('<p id=q>1', 'text/html'); ok('other documents', [o.querySelector('p').ownerDocument === o, o.getElementById('q').textContent, i.ownerDocument === document, o.ownerDocument], [true, '1', true, null]);
+});
+test('words', () => {
+  const e = document.createElement('p'), c = e.classList; c.add('a', 'b', 'a'); const l = [e.className]; c.remove('b', 'x'); l.push(e.className); c.toggle('z'); l.push(e.className); l.push(c.toggle('z', true), c.toggle('z'), c.toggle('y', false), c.contains('a'), c.contains('')); l.push(e.className);
+  ok('classList', l, ['a b', 'a', 'a z', true, false, false, true, false, 'a']); c.remove('a'); ok('empty but there', e.getAttribute('class'), '');
+  const q = document.createElement('p'); q.classList.remove('a'); ok('still without', q.getAttribute('class'), null); q.className = ' k  m k '; ok('words once', [[...q.classList], q.classList.length, q.classList[1], q.classList.value], [['k', 'm'], 2, 'm', ' k  m k ']); q.classList.add('m'); ok('written anew', q.className, 'k m');
+  const x = []; for (const w of ['', 'a b', '\t']) for (const m of ['add', 'remove', 'toggle']) try { q.classList[m](w); x.push(0); } catch (e) { x.push(e.name[0]); } ok('no words', [x.join(''), (() => { try { q.classList.add('v', ''); } catch { } return q.className; })()], ['SSSIIIIII', 'k m']); ok('replace', [q.classList.replace('k', 'n'), q.classList.replace('k', 'n'), q.className], [true, false, 'n m']);
+});
+test('the way of events', () => {
+  const a = document.createElement('div'); a.innerHTML = '<p><b></b></p>'; document.body.append(a); const p = a.firstChild, b = p.firstChild, l = []; const at = (n, k, c, f) => n.addEventListener('q', e => { l.push(k + e.eventPhase + (e.target === b) + (e.currentTarget === n)); f && f(e); }, c);
+  at(window, 'w', true); at(document, 'd', true); at(a, 'a', true, () => at(p, 'late', true)); at(b, 'b', false); at(b, 'c', true); at(p, 'p', false); at(a, 'z', { once: true }); at(window, 'v', false);
+  const e = new Event('q', { bubbles: true }); let way; b.addEventListener('q', e => { way = e.composedPath(); });
+  ok('dispatch', [b.dispatchEvent(e), l.map(x => x.replace(/true/g, '+'))], [true, ['w1++', 'd1++', 'a1++', 'late1++', 'b2++', 'c2++', 'p3++', 'z3++', 'v3++']]);
+  ok('the way', [way.length, way[0] === b, way[1] === p, way.at(-1) === window, way.at(-2) === document, e.composedPath(), e.eventPhase, e.currentTarget, e.target === b], [7, true, true, true, true, [], 0, null, true]);
+  l.length = 0; b.dispatchEvent(new Event('q')); ok('without bubbles', l.map(x => x[0]).join(''), 'wdallbc'); l.length = 0;
+  p.addEventListener('q', e => { e.stopPropagation(); e.preventDefault(); l.push('s'); }, true); ok('stopped', [b.dispatchEvent(new Event('q', { bubbles: true, cancelable: true })), l.map(x => x[0]).join('')], [false, 'wdallsl']);
+  const t = new EventTarget(), m = []; const f = { handleEvent(e) { m.push(this === f, e.target === t, window.event === e, e.composedPath()[0] === t); } }; t.addEventListener('q', f); t.addEventListener('q', f); t.addEventListener('q', f, true); t.dispatchEvent(new Event('q')); ok('other targets', [m, window.event], [Array(8).fill(true), undefined]);
+  t.removeEventListener('q', f); t.removeEventListener('q', f, true); m.length = 0; t.dispatchEvent(new Event('q')); ok('nobody left', m, []); const n = new CustomEvent('nobody', { detail: 5 }); ok('nobody ever', [b.dispatchEvent(n), n.target === b, n.detail, n.eventPhase, n.currentTarget], [true, true, 5, 0, null]);
+  let k = 0; const once = () => { k++; b.dispatchEvent(new Event('o')); }; b.addEventListener('o', once, { once: true }); b.dispatchEvent(new Event('o')); ok('once', k, 1); const r = []; const y = () => r.push('y'); b.addEventListener('g', () => { r.push('x'); b.removeEventListener('g', y); }); b.addEventListener('g', y); b.dispatchEvent(new Event('g')); ok('removed meanwhile', r, ['x']);
+  const h = document.createElement('div'); a.append(h); const s = h.attachShadow({ mode: 'open' }); s.innerHTML = '<u><slot></slot></u>'; h.innerHTML = '<i></i>'; const seen = []; for (const [n, v] of [[h, 'h'], [s, 's'], [s.firstChild, 'u'], [document, 'd']]) n.addEventListener('t', e => seen.push(v + (e.target === h ? 'H' : e.target === h.firstChild ? 'I' : e.target === s.firstChild ? 'U' : '?')));
+  const w = new Event('t', { bubbles: true, composed: true }); s.firstChild.dispatchEvent(w); ok('out of a shadow', [seen, w.target === h], [['uU', 'sU', 'hH', 'dH'], true]); seen.length = 0; s.firstChild.dispatchEvent(new Event('t', { bubbles: true })); ok('stays inside', seen, ['uU', 'sU']); seen.length = 0; h.firstChild.dispatchEvent(new Event('t', { bubbles: true })); ok('through a slot', seen, ['uI', 'sI', 'hI', 'dI']);
+  const v = new MouseEvent('click', { clientX: 4, ctrlKey: true, relatedTarget: b }); ok('fields', [v.clientX, v.ctrlKey, v.button, v.relatedTarget === b, v.detail, v.view, v.isTrusted, Object.keys(v), v instanceof UIEvent, String(v), 'clientX' in v], [4, true, 0, true, 0, null, false, [], true, '[object MouseEvent]', true]); a.remove();
+});
+test('before itself', () => {
+  const p = document.createElement('p'), q = document.createElement('p'), n = document.createElement('b'), tries = [p, q].map(x => { x.append('t'); return () => { try { return x.insertBefore(n, n) === n; } catch (e) { return e.name; } }; });
+  ok('not a child', [tries[0](), n.parentNode], ['NotFoundError', null]); p.prepend(n); ok('a child', [tries[0](), p.firstChild === n, p.childNodes.length, tries[1](), n.parentNode === p], [true, true, 2, 'NotFoundError', true]);
+});
+test('where nodes can be', () => {
+  const err = f => { try { f(); } catch (e) { return e.name; } return 'none'; }, h = s => { const d = document.createElement('div'); d.innerHTML = s; return d; };
+  const d = h('<a></a><b></b>'), a = d.firstChild, host = h(''), sr = host.attachShadow({ mode: 'open' });
+  ok('wrong places', [err(() => new Text('x').appendChild(a)), err(() => d.append(document)), err(() => sr.append(host)), err(() => d.replaceChild(d, a)), d.innerHTML], ['HierarchyRequestError', 'HierarchyRequestError', 'HierarchyRequestError', 'HierarchyRequestError', '<a></a><b></b>']);
+  a.after(d.lastChild, a); const r = [d.innerHTML]; a.replaceWith('x', a); r.push(d.innerHTML); d.firstChild.before(d.firstChild); r.push(d.innerHTML); ok('neighbours as arguments', r, ['<b></b><a></a>', '<b></b>x<a></a>', '<b></b>x<a></a>']);
+  const t = new Text('abc'); ok('text offsets', [err(() => t.splitText(9)), err(() => t.insertData(4, 'x')), t.substringData(1, 99)], ['IndexSizeError', 'IndexSizeError', 'bc']);
+  a.setAttribute('k', 1); const l = a.attributes, k = l.k; a.setAttribute('m', 2); a.removeAttribute('k'); ok('live attributes', [l.length, l[0].name, k.value, k.ownerElement, a.dataset.hasOwnProperty('q')], [1, 'm', '1', null, false]);
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use'); use.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#z'); ok('xlink', [use.getAttributeNS('http://www.w3.org/1999/xlink', 'href'), use.getAttribute('xlink:href')], ['#z', '#z']);
+  const w = h('<b>1</b><i><u>2</u></i><s>3</s>'), it = document.createNodeIterator(w, NodeFilter.SHOW_ELEMENT), seen = []; for (let n; (n = it.nextNode()); ) { seen.push(n.localName); if (n.localName === 'i' || n.localName === 'b') n.remove(); } ok('iterator over what goes away', seen, ['div', 'b', 'i', 's']);
+  const x = h('<p><b></b></p><i></i>'), tw = document.createTreeWalker(x, 1, n => n.localName === 'p' ? 3 : 1); ok('walker skips', [tw.firstChild().localName, tw.nextSibling().localName, tw.previousSibling().localName], ['b', 'i', 'b']);
+  window.ranHere = 0; const g = document.createRange(); g.selectNode(document.body.firstChild); document.body.append(g.createContextualFragment('<script>ranHere++<\/script>')); ok('scripts of a fragment', ranHere, 1); document.body.lastChild.remove();
+});
+test('events of scripts', () => {
+  const d = document.createElement('div'), got = [], f = e => got.push(e.type), err = f => { try { f(); } catch (e) { return e.name; } return 'none'; }; d.innerHTML = '<input type=checkbox><p></p>'; document.body.append(d);
+  const [c, p] = d.children; c.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); ok('sent click ticks', c.checked, true);
+  c.addEventListener('click', e => e.preventDefault(), { once: true }); c.dispatchEvent(new MouseEvent('click', { cancelable: true })); ok('unless prevented', c.checked, true);
+  p.addEventListener('q', f); let e = new Event('q'); e.stopPropagation(); p.dispatchEvent(e); p.dispatchEvent(e); ok('stopped before', got, ['q']);
+  let twice = 0; p.addEventListener('z', e => { twice = err(() => p.dispatchEvent(e)); }); p.dispatchEvent(new Event('z')); ok('under way', twice, 'InvalidStateError');
+  ok('no touchscreen', ['ontouchstart' in window, err(() => document.createEvent('TouchEvent'))], [false, 'NotSupportedError']);
+  e = document.createEvent('MouseEvents'); e.initMouseEvent('click', true, true, window, 1, 2, 3, 4, 5, true, false, false, false, 1, null); ok('initMouseEvent', [e.type, e.clientX, e.ctrlKey, e.button], ['click', 4, true, 1]);
+  ok('constants', [new DOMException('', 'AbortError').code, DOMException.QUOTA_EXCEEDED_ERR, WheelEvent.DOM_DELTA_LINE, String(new MouseEvent('x'))], [20, 22, 1, '[object MouseEvent]']); d.remove();
+});
+test('elements that take part in forms', async () => {
+  const log = []; customElements.define('t-field', class extends HTMLElement { static formAssociated = true; constructor() { super(); log.push('new'); this.i = this.attachInternals(); this.i.setFormValue('v1'); } });
+  const f = document.createElement('form'); f.innerHTML = '<t-field name=q></t-field><input name=a value=1>'; ok('ready at once', [log, f.firstChild.i && f.firstChild.i.form === f], [['new'], true]);
+  ok('sent', [...new FormData(f)].sort(), [['a', '1'], ['q', 'v1']]); f.firstChild.i.setValidity({ customError: true }, 'no'); ok('checks', [f.firstChild.i.checkValidity(), f.firstChild.i.validationMessage, [...f].at(-1).name], [false, 'no', 'a']);
+  let bad = 0; await customElements.whenDefined('nodash').catch(e => { bad = e.name; }); ok('whenDefined', bad, 'SyntaxError');
+});
+test('rows and cells', () => {
+  const d = document.createElement('div'); d.innerHTML = '<table><thead><tr><th>h</thead><tbody><tr><td>1<td>2</tbody></table>'; const t = d.firstChild;
+  t.insertRow(1).append('B'); t.insertRow().append('L'); t.rows[2].deleteCell(0); ok('rows', [[...t.tBodies[0].rows].map(r => r.textContent), t.rows[2].sectionRowIndex, document.createElement('td').cellIndex], [['B', '2', 'L'], 1, -1]);
+  t.deleteRow(-1); ok('last row', t.rows.length, 3); const o = document.createElement('p'); document.body.append(o); let x = 0; for (let e = o; e; e = e.offsetParent) x += e.offsetLeft; ok('sum of offsets', [x, document.body.offsetTop, document.elementFromPoint(-1, 5)], [o.getBoundingClientRect().left, 0, null]); o.remove();
+  const b = document.createElement('button'), f = document.createElement('form'); b.setAttribute('type', 'x'); f.setAttribute('method', 'POST'); b.ariaHasPopup = 'menu'; ok('words', [b.type, f.method, b.getAttribute('aria-haspopup')], ['submit', 'post', 'menu']);
+  const doc = new DOMParser().parseFromString('<base href="http://elsewhere.test/">', 'text/html'); doc.querySelector('base').href = 'http://other.test/'; ok('base elsewhere', document.baseURI, location.href);
+  window.late = 0; const s = document.createElement('script'); document.body.append(s); s.textContent = 'late++'; s.append(';late++'); ok('text comes later', late, 1); s.remove();
+});
+test('slotchange', async () => {
+  const h = document.createElement('div'), l = []; h.innerHTML = '<b></b>'; document.body.append(h); const r = h.attachShadow({ mode: 'open' }), s = document.createElement('slot'); s.addEventListener('slotchange', e => l.push(s.assignedNodes().length, e.bubbles)); r.append(s);
+  const wait = () => new Promise(o => setTimeout(o)); await wait(); h.append('x', 'y'); h.firstChild.id = 'q'; await wait(); h.textContent = ''; await wait(); h.remove(); ok('slotchange', l, [1, true, 3, true, 0, true]);
+});
+test('names and focus', async () => {
+  const d = document.createElement('div'); d.innerHTML = '<form name=login1><input name=user value=u><p>x</p></form>'; document.body.append(d); await new Promise(o => setTimeout(o)); const f = d.firstChild, [i, p] = f.children;
+  ok('form by name', [document.login1 === f, window.login1 === f, document.login1.user.value], [true, true, 'u']); i.focus(); p.focus(); ok('focus stays', document.activeElement === i, true);
+  const h = document.createElement('div'); h.attachShadow({ mode: 'open', delegatesFocus: true }).innerHTML = '<p></p><form><input name=in value=1></form>'; d.append(h); h.focus(); const g = h.shadowRoot.querySelector('form'); ok('focus goes inside', [document.activeElement === h, h.shadowRoot.activeElement === g.in, [...new FormData(g)]], [true, true, [['in', '1']]]); d.remove();
+  const o = document.createElement('div'); o.innerHTML = '<form><input name=a></form>'; ok('form elsewhere', o.firstChild.elements.length, 1);
+});
+test('what observers get', async () => {
+  const a = document.createElement('div'), got = [], say = r => [r.type, r.target === a ? 'a' : r.target.nodeName, [...r.addedNodes].map(n => n.nodeName).join(), [...r.removedNodes].map(n => n.nodeName).join(), r.previousSibling && r.previousSibling.nodeName, r.nextSibling && r.nextSibling.nodeName, r.attributeName, r.oldValue].map(x => x === null ? '-' : x).join(' ');
+  const mo = (n, o) => { const l = []; got.push(l); const m = new MutationObserver((r, x) => l.push(...r.map(say), x === m)); m.observe(n, o); return m; };
+  const m1 = mo(a, { childList: true, subtree: true }), m2 = mo(a, { attributes: true, attributeFilter: ['class', 'style'], attributeOldValue: true }), m3 = mo(a, { subtree: true, characterDataOldValue: true }), m4 = mo(a, { attributes: true, subtree: true });
+  a.append('t', document.createElement('b')); const f = document.createDocumentFragment(); f.append(document.createElement('i'), document.createElement('u')); a.insertBefore(f, a.lastChild); a.className = 'x'; a.classList.add('y'); a.id = 'k'; a.style.color = 'red'; a.firstChild.data = 'v'; a.children[1].setAttribute('q', 1); a.children[1].removeAttribute('q'); a.children[0].remove(); a.append(a.firstChild); a.textContent = 'w';
+  m4.disconnect(); a.title = 'z'; await 0; await 0;
+  ok('children', got[0], ['childList a #text,B  - - - -', 'childList a I,U  #text B - -', 'childList a  I #text U - -', 'childList a  #text - U - -', 'childList a #text  B - - -', 'childList a  U,B,#text - - - -', 'childList a #text  - - - -', true]);
+  ok('attributes', got[1], ['attributes a   - - class -', 'attributes a   - - class x', 'attributes a   - - style -', true]); ok('texts', got[2], ['characterData #text   - - - t', true]); ok('told no more', got[3], []);
+  const m5 = mo(a, { attributes: true }); a.lang = 'x'; const q = m5.takeRecords(); ok('taken', [q.length, q[0].addedNodes.length, q[0].addedNodes instanceof NodeList, q[0].oldValue, q[0] instanceof MutationRecord, Object.keys(q[0])], [1, 0, true, null, true, ['type', 'target', 'addedNodes', 'removedNodes', 'previousSibling', 'nextSibling', 'attributeName', 'attributeNamespace', 'oldValue']]); m5.observe(a, { characterData: true }); a.lang = 'y'; ok('options replaced', m5.takeRecords().length, 0); for (const m of [m1, m2, m3, m5]) m.disconnect(); a.lang = 'w'; a.append('n'); ok('all gone', m1.takeRecords().length + m2.takeRecords().length, 0);
+  const t = document.createElement('div'); t.innerHTML = '<p><b></b></p>'; const p = t.firstChild, b = p.firstChild, m6 = new MutationObserver(() => {}), m7 = new MutationObserver(() => {}); m6.observe(p, { attributes: true, subtree: true }); m6.observe(t, { attributes: true, attributeOldValue: true, subtree: true }); m6.observe(b, { childList: true }); m7.observe(t, { childList: true, attributes: true });
+  b.id = 'i'; b.id = 'j'; b.append('x'); p.append('y'); p.title = 'z'; ok('one record for each observer', [m6.takeRecords().map(r => [r.type, r.target.localName, r.oldValue]), m7.takeRecords().length], [[['attributes', 'b', null], ['attributes', 'b', 'i'], ['childList', 'b', null], ['attributes', 'p', null]], 0]);
+  const g = document.createDocumentFragment(), m8 = new MutationObserver(() => {}); m8.observe(g, { childList: true }); g.append('1', '2'); t.append(g); ok('fragments', [m8.takeRecords().map(r => [r.addedNodes.length, r.removedNodes.length]), m7.takeRecords().map(r => [r.addedNodes.length, r.previousSibling === p])], [[[2, 0], [0, 2]], [[2, true]]]); t.prepend(b); ok('taken out and put in', [m6.takeRecords().length, m7.takeRecords().map(r => r.nextSibling === p)], [0, [true]]);
+  t.textContent = ''; ok('emptied', m7.takeRecords().map(r => r.removedNodes.length), [4]); m6.disconnect(); m7.disconnect(); m7.observe(t, { childList: true }); t.append('q'); ok('again', m7.takeRecords().length, 1); m7.disconnect();
+  b.setAttribute('k', ''); const l = b.attributes; ok('attributes as a list', [l.length, l[0].name, l[0].value, l.id.value, l[0].ownerElement === b, l.getNamedItem('k').value, l.none, [...l].map(x => x.name), (l[0].value = 'n', b.id), l[0].value, b.getAttributeNames(), Object.keys(l[0])], [2, 'id', 'j', 'j', true, '', undefined, ['id', 'k'], 'n', 'n', ['id', 'k'], []]);
+});
+test('callbacks of many elements', () => {
+  const l = []; class E extends HTMLElement { static observedAttributes = ['a']; connectedCallback() { l.push('+' + this.id); } disconnectedCallback() { l.push('-' + this.id); } attributeChangedCallback(n, o, v) { l.push(`${this.id}:${n}=${o}>${v}`); } } customElements.define('x-cb', E);
+  const d = document.createElement('div'); document.body.append(d); d.innerHTML = '<x-cb id=1 a=0><x-cb id=2></x-cb></x-cb><p><x-cb id=3></x-cb></p>'; ok('come', l.splice(0), ['1:a=null>0', '+1', '+2', '+3']); const [one, two, three] = d.querySelectorAll('x-cb');
+  one.setAttribute('A', 5); one.setAttribute('b', 5); one.a = 1; ok('told', l.splice(0), ['1:a=0>5']); one.after(three); ok('moved', l.splice(0), ['-3', '+3']); d.textContent = ''; ok('cleared', l.splice(0), ['-1', '-2', '-3']);
+  const f = document.createDocumentFragment(); f.append(one, three); ok('not in the document', l.splice(0), []); d.append(f, 'x'); ok('together', l.splice(0), ['+1', '+2', '+3']); d.replaceChildren(two); ok('replaced', l.splice(0).sort(), ['+2', '-1', '-2', '-3']); const n = document.createElement('x-cb'); ok('made', [n instanceof E, l.splice(0), n.constructor === E], [true, [], true]); d.remove(); ok('gone', l.splice(0), ['-2']);
+});
+test('collections that follow the document', () => {
+  const d = document.createElement('div'); d.innerHTML = 't<p name=k class="m n"></p><b id=j></b>'; const c = d.childNodes, e = d.children, p = d.getElementsByTagName('P'), m = d.getElementsByClassName(' n  m '), [x, y] = e; const say = () => [c.length, e.length, p.length, m.length];
+  ok('found', [say(), c === d.childNodes, c[0].data, e[0] === x, e.k === x, e.j === y, e.namedItem('k') === x, e.none, e.item(9), p[0] === x, c instanceof NodeList, e instanceof HTMLCollection, String(e), Object.keys(e), 1 in e, 2 in e, 'length' in e, 'item' in e, typeof c.forEach, [...c].length, [].slice.call(e).length, Array.isArray(e)], [[3, 2, 1, 1], true, 't', true, true, true, true, undefined, null, true, true, true, '[object HTMLCollection]', ['0', '1'], true, false, true, true, 'function', 3, 2, false]);
+  d.append(document.createElement('p')); x.className = ''; const l = [say()]; y.remove(); l.push(say()); d.textContent = ''; l.push(say(), e[0], p.k); ok('alive', l, [[4, 3, 2, 0], [3, 2, 2, 0], [0, 0, 0, 0], undefined, undefined]);
+  c.mine = 5; c.item = () => 'own'; ok('own properties', [c.mine, c.item(0), 'mine' in c, d.childNodes.mine, Object.getOwnPropertyDescriptor(c, '0'), c.length], [5, 'own', true, 5, undefined, 0]); ok('no such class', document.getElementsByClassName('').length, 0); ok('of the document', [document.getElementsByTagName('body')[0] === document.body, document.scripts.length === document.getElementsByTagName('script').length, document.getElementsByTagName('*').length === document.querySelectorAll('*').length], [true, true, true]);
+  const f = document.createElement('form'); f.innerHTML = '<input name=a><input type=radio name=r value=1><input type=radio name=r value=2 checked><select name=s><option value=v>V<option id=o>W</select>'; document.body.append(f); const s = f.elements.s; ok('controls', [f.elements.length, f.elements.a === f[0] || f.a === f.elements.a, f.elements.r.value, f.elements.r instanceof RadioNodeList, s.options.length, s.options[1].value, s.options.o === s.options[1], s.options.selectedIndex, s.options instanceof HTMLOptionsCollection], [4, true, '2', true, 2, 'W', true, 0, true]); f.remove();
+});
+test('what style sheets say', () => {
+  const w = document.createElement('div'), e = document.createElement('style'); w.className = 'w1'; w.innerHTML = '<div class="a1 b1"><i><b></b></i></div>'; document.body.append(w); document.head.append(e); const t = w.firstChild;
+  for (const [css, k, v] of [
+    ['.a1{&:is(.b1,.z1){top:1px}}', 'top', '1px'], ['.a1{&:where(.w1 *){top:1px}}', 'top', '1px'], ['.a1:has(> i > b){top:1px}', 'top', '1px'], ['.a1:has(> b){top:1px}', 'top', 'auto'], ['div:has(.w1 b){top:1px}', 'top', 'auto'],
+    ['.a1{top:1px};.a1{top:2px}.a1{left:3px}', 'top', '1px'], ['.a1{top:1px;top:2px !ie}', 'top', '1px'], ['.a1{width:9px;width:-1px;width:none;width:1px 2px}', 'width', '9px'], ['.a1{max-width:9px;max-width:auto}', 'maxWidth', '9px'],
+    ['.a1{font:0/0 a}', 'fontSize', '0px'], ['.a1{background:url(a\\)b.png);top:1px}', 'top', '1px'], ['.a1{-webkit-box-sizing:border-box}', 'boxSizing', 'border-box'], ['.a1{flex:1 1 0%}', 'flexBasis', '0%'],
+    ['@media not (bogus){.a1{top:1px}}', 'top', 'auto'], ['@media (aspect-ratio>1/9999){.a1{top:1px}}', 'top', '1px'], ['@media (min--moz-device-pixel-ratio:0){.a1{top:1px}}', 'top', 'auto'],
+    ['.a1{display:grid;width:300px;grid:auto-flow/1fr 2fr}', 'gridTemplateColumns', '100px 200px'], ['.a1{clip-path:circle(5px at 1px 2px)}', 'clipPath', 'circle(5px at 1px 2px)'], ['.a1{color:color-mix(in hsl,red,blue)}', 'color', 'rgb(255, 0, 255)'],
+  ]) { e.textContent = css; ok(css, getComputedStyle(t)[k], v); }
+  e.textContent = '.a1{font:20px monospace;width:10ch}'; ok('ch', Math.abs(parseFloat(getComputedStyle(t).width) - 100) > 5, true);
+  const top = () => getComputedStyle(t).top, n = new CSSStyleSheet(), l = []; e.textContent = '.a1{top:1px}'; l.push(top()); e.append('.a1{top:2px}'); l.push(top()); e.sheet.insertRule('.a1{top:3px}', 2); l.push(top()); e.sheet.disabled = true; l.push(top()); e.textContent = '.a1{top:4px}'; l.push(top(), e.sheet.cssRules.length);
+  n.replaceSync('.a1{top:5px}'); document.adoptedStyleSheets.push(n); l.push(top()); document.adoptedStyleSheets = []; l.push(top()); ok('sheets that change', l, ['1px', '2px', '3px', 'auto', '4px', 1, '5px', '4px']); e.remove();
+  const s = t.style; s.marginLeft = '5px'; s.margin = '1px'; s.marginLeft = '5px'; s.margin = '2px'; s.colorScheme = 'dark'; s.webkitTransform = 'scale(2)'; ok('order and names', [s.marginLeft, s.transform, t.getAttribute('style')], ['2px', 'scale(2)', 'margin: 2px; color-scheme: dark; transform: scale(2);']);
+  s.cssText = 'padding:1px;color:#fff;top:0'; const was = [s.color, s.top]; s.paddingTop = ''; s.top = undefined; ok('values and parts', [...was, t.getAttribute('style')], ['rgb(255, 255, 255)', '0px', 'padding-bottom: 1px; padding-left: 1px; padding-right: 1px; color: #fff; top: 0;']);
+  ok('supports', [CSS.supports('display:grid'), CSS.supports('(display:grid)'), CSS.supports('display:bogus'), CSS.supports('font', '-apple-system-body')], [true, true, false, false]); w.remove();
+});
+test('streams', async () => {
+  const get = async s => { const l = []; for await (const x of s) l.push(x); return l; }, log = [];
+  const s = new ReadableStream({ start(c) { c.enqueue(1); c.enqueue(2); }, pull(c) { c.enqueue(3); c.close(); } }), [a, b] = s.tee(); ok('tee', [await get(a), await get(b), s.locked], [[1, 2, 3], [1, 2, 3], true]);
+  const w = new WritableStream({ async write(x) { log.push('a' + x); await 0; log.push('z' + x); }, close() { log.push('end'); } }); await ReadableStream.from([1, 2]).pipeThrough(new TransformStream({ transform(x, c) { c.enqueue(x * 2); }, flush(c) { c.enqueue(9); } })).pipeTo(w); ok('pipe', log, ['a2', 'z2', 'a4', 'z4', 'a9', 'z9', 'end']);
+  const y = new ReadableStream({ type: 'bytes', start(c) { c.enqueue(new Uint8Array([1, 2, 3])); c.close(); } }).getReader({ mode: 'byob' }), r = await y.read(new Uint8Array(2)); ok('bytes', [[...r.value], r.done, [...(await y.read(new Uint8Array(2))).value]], [[1, 2], false, [3]]);
+  let e; const bad = new ReadableStream({ pull() { throw new RangeError('x'); } }); await bad.getReader().read().catch(x => e = x.name); ok('error', e, 'RangeError');
+  ok('text', (await get(new Blob(['a\u20ac']).stream().pipeThrough(new TextDecoderStream()))).join(''), 'a\u20ac');
+});
+test('bodies', async () => {
+  const no = f => { try { f(); return 'none'; } catch (e) { return e.name; } }, f = new FormData(); f.append('a"\n', 'x\ny'); f.append('f', new File(['\xff\r\n--'], 'n.txt', { type: 'text/css' }));
+  const g = await new Response(f).formData(), h = g.get('f'); ok('form', [[...g.keys()], g.get('a"\r\n'), h.name, h.type, await h.text()], [['a"\r\n', 'f'], 'x\r\ny', 'n.txt', 'text/css', '\xff\r\n--']);
+  const r = new Response('ab'), c = r.clone(); await r.text(); ok('once', [r.bodyUsed, c.bodyUsed, await r.text().catch(e => e.name), no(() => r.clone()), await c.text()], [true, false, 'TypeError', 'TypeError', 'ab']);
+  ok('wrong', [no(() => new Headers({ a: 'b\nc' })), no(() => new Request('/', { method: 'TRACE' })), no(() => new Response('', { status: 99 })), no(() => new Response('x', { status: 204 })), new Request('/', { method: 'patch' }).method], ['TypeError', 'TypeError', 'RangeError', 'TypeError', 'patch']);
+  const d = new FileReader(), l = []; for (const t of ['loadstart', 'progress', 'load', 'loadend']) d.addEventListener(t, e => l.push(t + e.loaded)); l.push(d.readyState); d.readAsDataURL(new Blob(['abc'])); l.push(d.readyState); await new Promise(f => d.onloadend = f); ok('reader', [l, d.result], [[0, 1, 'loadstart0', 'progress3', 'load3', 'loadend3'], 'data:application/octet-stream;base64,YWJj']);
+  const x = new XMLHttpRequest(), m = []; x.onreadystatechange = () => m.push(x.readyState); x.open('GET', 'data:text/xml,<a><b/></a>'); x.send(); await new Promise(f => x.onloadend = f); x.open('GET', 'data:,2'); x.responseType = 'arraybuffer'; x.send(); await new Promise(f => x.onloadend = f); ok('xhr again', [m[0], m.at(-1), x.response.byteLength, x.response === x.response], [1, 4, 1, true]);
+});
+test('addresses and letters', () => {
+  const u = new URL('http://u@127.1:80/a b?q'); ok('url', [u.href, new URL('http://[1:0:0::2]').host, new URL('foo:/a/../b').origin], ['http://u@127.0.0.1/a%20b?q', '[1::2]', 'null']); u.host = 'x.com:81'; u.port = 'no'; u.hash = 'a b'; ok('set', u.href, 'http://u@x.com:81/a%20b?q#a%20b'); const p = u.searchParams; u.href = 'http://h/?z=1'; ok('params follow', p.get('z'), '1');
+  const d = (l, b, o) => { try { return new TextDecoder(l, o).decode(new Uint8Array(b)); } catch (e) { return e.name; } }; ok('decode', [d('latin1', [0xe9, 0x80]), d('utf-16', [0x3d, 0xd8, 0, 0xde]), d('nope', []), d('utf-8', [0xc3], { fatal: true }), new TextDecoder('ascii').encoding], ['\xe9\u20ac', '\u{1f600}', 'RangeError', 'TypeError', 'windows-1252']);
+  const t = new TextDecoder(); ok('in pieces', [0xef, 0xbb, 0xbf, 0xe2, 0x82, 0xac].map(b => t.decode(new Uint8Array([b]), { stream: true })), ['', '', '', '', '', '\u20ac']); ok('encode', [[...new TextEncoder().encode('\ud800')], new TextEncoder().encodeInto('a\u20ac', new Uint8Array(3))], [[239, 191, 189], { read: 1, written: 1 }]);
+});
+test('times', async () => {
+  const l = [], id = setTimeout(() => l.push('no'), 1); clearTimeout(String(id)); setTimeout(() => l.push('big'), 2 ** 32); let b; requestAnimationFrame(() => cancelAnimationFrame(b)); b = requestAnimationFrame(() => l.push('no')); await new Promise(f => setTimeout(f, 80)); ok('timers', l, ['big']);
+  const seen = new Promise(f => new PerformanceObserver(l => f(l.getEntries().map(e => e.name))).observe({ entryTypes: ['measure'] })); performance.mark('s', { startTime: 5 }); performance.mark('e', { startTime: 25 }); const m = performance.measure('m', 's', 'e'); ok('measure', [m.duration, m instanceof PerformanceMeasure, performance.getEntriesByName('m')[0] === m, m.toJSON().startTime, await seen], [20, true, true, 5, ['m']]);
+  const n = (v, o) => new Intl.NumberFormat('en-US', o).format(v), usd = { style: 'currency', currency: 'USD' }, z = t => new Date(t).toLocaleTimeString('en-US', { timeZone: 'America/New_York', timeStyle: 'long' }).replace(/\s/g, ' '); ok('numbers', [n(1234.567, { minimumSignificantDigits: 8 }), n(-5, { ...usd, currencySign: 'accounting' }), n(5, { ...usd, trailingZeroDisplay: 'stripIfInteger' }), n(12345678901234567890n)], ['1,234.5670', '($5.00)', '$5', '12,345,678,901,234,567,890']); ok('zones', [z(0), z(15e9)], ['7:00:00 PM EST', '10:40:00 AM EDT']); ok('dates', [Date.parse('2026-01-02 03:04:05-05:00'), Date.parse('Fri, 02 Jan 2026 03:04:05 -0500')], [1767341045000, 1767341045000]);
+});
+test('styles', () => {
+  const d = document.createElement('div'), s = d.style; document.body.append(d); s.backgroundColor = 'red'; s.cssFloat = 'left'; s.setProperty('--x', ' 1'); s.setProperty('width', '5px', 'important'); s.WebkitTransform = 'none'; s.nonsense = 3; s.height = null; s['margin-top'] = '2px'; s.color = 'bogus(';
+  ok('set', [s.length, [...s], s[0], s.item(1), s.item(99), s.background === undefined, s.float, s.backgroundColor, s['background-color'], s.getPropertyValue('--x').trim(), s.getPropertyPriority('width'), s.getPropertyPriority('float'), s.nonsense, s.height, s.color, s.other, 'color' in s, 'colour' in s, 'cssText' in s, s.parentRule, s instanceof CSSStyleDeclaration, d.style === s, Object.keys(s).includes('nonsense')], [6, ['background-color', 'float', '--x', 'width', 'transform', 'margin-top'], 'background-color', 'float', '', false, 'left', 'red', 'red', '1', 'important', '', 3, '', '', undefined, true, false, true, null, true, true, true]);
+  ok('removed', [s.removeProperty('float'), s.cssFloat, (s.cssText = 'color: blue', d.getAttribute('style')), s.length, (s.color = '', d.getAttribute('style'))], ['left', '', 'color: blue', 1, '']);
+  d.className = 'x'; s.cssText = 'width:7px;color:rgb(1,2,3)'; const c = getComputedStyle(d); ok('computed', [c.width, c.color, c.getPropertyValue('width'), c.length > 50, c instanceof CSSStyleDeclaration, (c.width = '9px', c.width), (s.width = '8px', c.width), c.cssText.length >= 0, getComputedStyle(d, '::before').content], ['7px', 'rgb(1, 2, 3)', '7px', true, true, '7px', '8px', true, 'none']); d.remove();
+  const e = document.createElement('style'); e.textContent = 'a { color: red } @media print { b { width: 1px } }'; document.head.append(e); const [r, m] = e.sheet.cssRules; r.style.color = 'green'; m.cssRules[0].style.width = '2px'; ok('of rules', [e.sheet.cssRules[0].style.color, e.sheet.cssRules[0].style.parentRule !== null, e.sheet.cssRules[1].cssRules[0].style.width], ['green', true, '2px']); e.remove();
+});
+test('language', async () => {
+  ok('sort', [[3, 1, 2, 5, 4].sort((a, b) => a < b ? -1 : 0), [3, 1, 2, 5, 4].sort((a, b) => a > b ? -1 : 0), [3, 1, 2].sort((a, b) => a > b), ['b1', 'a1', 'b2'].sort((a, b) => a[0] < b[0] ? -1 : 1)], [[1, 2, 3, 4, 5], [5, 4, 3, 2, 1], [3, 1, 2], ['a1', 'b1', 'b2']]);
+  ok('date', [/^\w{3} Jan 0[12] 1970 \d\d:\d\d:\d\d GMT[+-]\d{4} \([^()]+\)$/.test(new Date(43200000)), +new Date(String(new Date(43200000)))], [true, 43200000]);
+  async function* g() { yield 1; } const x = g(), y = g(); ok('generator', await Promise.race([Promise.all([x.next(), x.next(), x.next(), y.return(2), y.next()]), new Promise(f => setTimeout(f, 500))]), [{ value: 1, done: false }, { done: true }, { done: true }, { value: 2, done: true }, { done: true }]);
+  const i = document.createElement('input'), fits = (p, v) => (i.pattern = p, i.value = v, i.validity.valid); ok('pattern', [/a-b/v.test('a-b'), fits('[0-9]{3}-[0-9]{4}', '123-4567'), fits('[0-9]{3}-[0-9]{4}', '1234567'), fits('[(]', 'x')], [true, true, false, true]);
+  ok('many arguments', [[].concat(...Array(3)).push(...Array(1e5).fill(1)), String.fromCharCode.apply(null, Array(1e5).fill(65)).length], [100003, 1e5]);
+  const caught = f => { try { return f(); } catch (e) { return e.name; } }; ok('too big', [caught(() => new Uint8Array(2 ** 31 - 1).length), caught(() => { let s = 'x'.repeat(2 ** 20); for (;;) s += s; })], ['RangeError', 'RangeError']);
+  ok('spread', [{ ...'ab', c: 1 }], [{ 0: 'a', 1: 'b', c: 1 }]);
+  ok('sealed', [2].map(() => { const a = Object.preventExtensions([1, 2]); caught(() => Object.defineProperty(a, 5, { value: 1 })); return a.length; }), [2]);
+  ok('large numbers', [12345678901234567890n, -123456789012345680000, 1e21].map(n => n.toLocaleString('en-US')), ['12,345,678,901,234,567,890', '-123,456,789,012,345,680,000', '1,000,000,000,000,000,000,000']);
+  const lines = e => String(e.stack).split('\n').map((l, i) => i ? l.startsWith('    at ') : l).slice(0, 2), named = new TypeError('m'); named.name = 'N'; ok('stack', [lines(new Error('a http://b:80')), lines(named), (() => { const e = new Error('m'); e.stack = undefined; return e.stack; })()], [['Error: a http://b:80', true], ['N: m', true], undefined]);
+  let freed = 0; const reg = new FinalizationRegistry(() => freed++); (() => { for (let i = 0; i < 5; i++) { const o = {}; reg.register(o, i, o); if (i > 3) reg.unregister(o); } })(); await new Promise(f => setTimeout(f, 20)); ok('finalizers', freed, 4);
+  const ch = new MessageChannel(), got = new Promise(r => ch.port1.onmessage = e => r(e.data)); ch.port2.postMessage([new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))]); ok('sent module', (await got)[0] instanceof WebAssembly.Module, true); ch.port1.close();
+});
+test('markup', () => {
+  const d = document.createElement('div'), h = t => { d.innerHTML = t; return d.innerHTML; };
+  ok('trees', [h('<dialog><p>x</dialog>y'), h('<table>a<tr><td>b</table>'), h('<math><mtext><p>a</p></mtext></math>b'), h('<a title="<x>">')], ['<dialog><p>x</p></dialog>y', 'a<table><tbody><tr><td>b</td></tr></tbody></table>', '<math><mtext><p>a</p></mtext></math>b', '<a title="&lt;x&gt;"></a>']);
+  ok('form in a table', [...$('#ft').elements].map(e => e.name), ['q']);
+  const x = new DOMParser().parseFromString('<Feed xmlns:a="u:a"><link>l</link><a:b/></Feed>', 'text/xml'); ok('XML', [x.documentElement.tagName, x.querySelector('link').textContent, x.getElementsByTagName('a:b').length, new XMLSerializer().serializeToString(x)], ['Feed', 'l', 1, '<Feed xmlns:a="u:a"><link>l</link><a:b/></Feed>']);
+  ok('old letters', new TextDecoder('windows-1251').decode(new Uint8Array([0xcf, 0xf0])), 'Пр');
+});
+test('sizes and sights', async () => {
+  const d = document.createElement('div'); d.style.cssText = 'position:fixed;left:10px;top:20px;width:30px;height:40px;padding:1px 2px 3px 4px;border:5px solid;overflow:hidden'; d.innerHTML = '<p style="margin:0;height:90px;width:70px"></p>'; document.body.append(d);
+  ok('metrics', [d.offsetLeft, d.offsetTop, d.offsetWidth, d.offsetHeight, d.clientLeft, d.clientTop, d.clientWidth, d.clientHeight, d.scrollWidth > 36, d.scrollHeight > 44, d.offsetParent, d.firstChild.offsetParent === d, d.firstChild.offsetLeft, d.firstChild.offsetTop], [10, 20, 46, 54, 5, 5, 36, 44, true, true, null, true, 4, 1]); d.scrollTop = 9; d.scrollBy(3, 2); ok('scrolled', [d.scrollLeft, d.scrollTop, document.createElement('p').offsetWidth], [3, 11, 0]);
+  const gone = document.createElement('i'), wait = ms => new Promise(f => setTimeout(f, ms)), sizes = [], sights = []; const ro = new ResizeObserver((l, o) => sizes.push([l.length, l[0].target === d, l[0].contentRect.width, l[0].contentRect.height, l[0].contentRect.left, l[0].borderBoxSize[0].inlineSize, o === ro])); ro.observe(d); ro.observe(gone);
+  const io = new IntersectionObserver((l, o) => sights.push(...l.map(e => [e.target === d ? 'd' : 'g', e.isIntersecting, e.intersectionRatio, e.boundingClientRect.width, e.intersectionRect.width]), o === io), { threshold: ['1', 0, .5] }); ok('thresholds', [io.thresholds, new IntersectionObserver(() => {}).thresholds, new IntersectionObserver(() => {}, { threshold: [] }).thresholds], [[0, .5, 1], [0], [0]]); io.observe(d); io.observe(gone); await wait(120);
+  ok('first', [sizes, sights], [[[1, true, 30, 40, 4, 46, true]], [['d', true, 1, 46, 46], ['g', false, 0, 0, 0], true]]); sizes.length = sights.length = 0; d.style.width = '50px'; d.style.left = '-33px'; await wait(120); ok('half', [sizes.map(x => x[2]), sights], [[50], [['d', true, .5, 66, 33], true]]);
+  sizes.length = sights.length = 0; d.style.left = '-500px'; await wait(120); ok('away', [sizes, sights], [[], [['d', false, 0, 66, 0], true]]); io.unobserve(d); ro.unobserve(d); sights.length = 0; d.style.left = '0'; d.style.width = '9px'; await wait(120); ok('no longer', [sizes, sights], [[], []]); io.disconnect(); ro.disconnect(); d.remove();
+});
+test('controls and what they can hold', () => {
+  const f = document.createElement('form'); f.innerHTML = '<input type=number name=n min=0 max=10 step=.5 value=3><input type=range name=g step=any><input type=color name=c value=red><input type=date name=d value=2024-02-30><input type=email name=e multiple><input type=url name=u><input type=checkbox name=x><select name=s><option>a<option>b</select><input type=month name=m><input type=time name=t>'; document.body.append(f); const { n, g, c, d, e, u, x, s, m, t } = f.elements;
+  ok('cleaned', [g.value, c.value, d.value, (n.value = 'abc', n.value), (n.value = '1e2', n.value), (d.value = '2024-02-29', d.value), (e.value = ' a@b.c , d@e ', e.value)], ['50', '#ff0000', '', '', '1e2', '2024-02-29', 'a@b.c,d@e']);
+  ok('limits', [n.validity.rangeOverflow, n.matches(':out-of-range'), (n.value = '1.2', n.validity.stepMismatch), (n.value = 1, n.validity.valid), n.matches(':in-range')], [true, true, true, true, true]);
+  ok('steps', [(n.stepUp(3), n.value), (n.stepDown(9), n.value), (t.value = '10:00', t.stepUp(5), t.value), (m.value = '2024-11', m.stepUp(2), m.value), d.valueAsNumber, d.valueAsDate.toISOString().slice(0, 10)], ['2.5', '0', '10:05', '2025-01', Date.UTC(2024, 1, 29), '2024-02-29']);
+  ok('addresses', [e.validity.valid, (e.value = 'a@b,c', e.validity.typeMismatch), (u.value = 'x.org', u.validity.typeMismatch), (u.value = 'http://x.org', u.validity.valid), u.matches(':valid')], [true, true, true, true, true]);
+  ok('in between', [x.indeterminate, x.matches(':indeterminate'), (x.indeterminate = true, x.matches(':indeterminate')), x.checked, (x.click(), x.indeterminate), x.checked], [false, false, true, false, false, true]);
+  ok('none chosen', [(s.value = 'zz', s.selectedIndex), s.value, (s.selectedIndex = 1, s.value), (s.selectedIndex = -1, s.value)], [-1, '', 'b', '']); f.remove();
+});
+test('forms that are sent', () => {
+  const f = document.createElement('form'); f.innerHTML = '<fieldset disabled><legend><input name=in value=1></legend><input name=out value=2 required></fieldset><input name=r required><input name=q required><select name=s><optgroup disabled><option selected>z</optgroup></select><input type=image name=i alt=x><button name=b value=5 formmethod=post formnovalidate>'; document.body.append(f);
+  const b = f.elements.b, bad = [], e = k => { try { k(); } catch (x) { return x.name; } }; f.addEventListener('invalid', x => { bad.push(x.target.name); x.preventDefault(); }, true); ok('data', [...new FormData(f, b)], [['in', '1'], ['r', ''], ['q', ''], ['b', '5']]);
+  ok('all that are wrong', [f.matches(':invalid'), f.elements.r.matches(':user-invalid'), f.reportValidity(), bad, f.elements.r.matches(':user-invalid'), (f.requestSubmit(), f.elements.r.matches(':user-invalid'))], [true, false, false, ['r', 'q', 'r', 'q'], false, true]); ok('button', [b.formMethod, b.formNoValidate, e(() => f.requestSubmit(document.createElement('button'))), e(() => f.requestSubmit(f))], ['post', true, 'NotFoundError', 'TypeError']); f.remove();
+});
+test('what opens and closes', async () => {
+  const d = document.createElement('div'); d.innerHTML = '<div popover id=p1><button id=pb popovertarget=p2></button></div><div popover id=p2>x</div><div popover=manual id=p3>x</div><details name=g open></details><details name=g></details><button id=f1></button><dialog><button></button><input autofocus></dialog>'; document.body.append(d);
+  const [a, b, c, g, h, k, l] = d.children, seen = [], say = e => seen.push(e.type[0] + ' ' + (e.target.id || e.target.localName) + ' ' + e.newState), on = () => [a, b, c].map(p => p.matches(':popover-open')), wait = () => new Promise(r => setTimeout(r, 30)); for (const t of ['beforetoggle', 'toggle']) d.addEventListener(t, say, true); await wait(); seen.length = 0;
+  ok('hidden', [on(), a.offsetHeight], [[false, false, false], 0]); a.showPopover(); c.showPopover(); d.querySelector('#pb').click(); ok('one from the other', [on(), b.offsetHeight > 0, getComputedStyle(b).position], [[true, true, true], true, 'fixed']);
+  a.hidePopover(); await wait(); ok('and back', [on(), seen], [[false, false, true], ['b p1 open', 'b p3 open', 'b p2 open', 'b p2 closed', 'b p1 closed', 't p3 open', 't p2 closed', 't p1 closed']]); c.remove();
+  h.open = true; ok('one of a group', [g.open, h.open], [false, true]); k.focus(); l.showModal(); const at = document.activeElement; l.close(); ok('focus of a dialog', [at === l.lastChild, document.activeElement === k], [true, true]); let n; try { document.createElement('dialog').showModal(); } catch (e) { n = e.name; } ok('nowhere', n, 'InvalidStateError'); d.remove();
+});
+test('fonts of scripts', async () => {
+  const f = new FontFace('no font', 'url(data:font/woff2,AAAA)'); ok('new', [f.status, document.fonts.has(f), document.fonts.check('12px serif')], ['unloaded', false, true]); let e; try { await f.load(); } catch (x) { e = x.name; } ok('broken', [e, f.status], ['NetworkError', 'error']);
+});
+test('a canvas like others', () => {
+  const c = document.createElement('canvas'); document.body.append(c); const size = () => { const r = c.getBoundingClientRect(); return [r.width, r.height]; }, g = c.getContext('2d'), no = f => { try { f(); return 'fine'; } catch (e) { return e.name; } };
+  ok('size without styles', [size(), (c.width = 40, c.height = 20, size())], [[300, 150], [40, 20]]);
+  g.fillStyle = 'red'; g.fillStyle = 'nonsense'; g.lineWidth = -1; g.globalAlpha = 7; g.font = 'bold 12px Arial, sans-serif'; g.font = '3'; ok('what is no value is ignored', [g.fillStyle, g.lineWidth, g.globalAlpha, g.font], ['#ff0000', 1, 1, 'bold 12px Arial, sans-serif']);
+  ok('errors', [no(() => g.arc(0, 0, -1, 0, 1)), no(() => g.getImageData(0, 0, 0, 1)), no(() => g.createRadialGradient(0, 0, -1, 0, 0, 1)), no(() => g.createLinearGradient(0, 0, 1, 1).addColorStop(2, 'red')), no(() => g.drawImage({}, 0, 0)), no(() => g.fillRect(0, 0))], ['IndexSizeError', 'IndexSizeError', 'IndexSizeError', 'IndexSizeError', 'TypeError', 'TypeError']);
+  g.fillRect(0, 0, 40, 20); c.setAttribute('width', 30); ok('a new size clears', [...g.getImageData(1, 1, 1, 1).data], [0, 0, 0, 0]);
+  const p = new Path2D('M0 0h10v10h-10z M2 2h6v6h-6z'); g.lineWidth = 4; ok('hits', [g.isPointInPath(p, 5, 5), g.isPointInPath(p, 5, 5, 'evenodd'), g.isPointInStroke(p, 11, 5), g.isPointInStroke(p, 14, 5)], [true, false, true, false]); c.remove();
+});
+test('old and small things in the flow', () => {
+  const d = document.createElement('div'); d.style.cssText = 'position:absolute;left:0;top:0;width:200px;font:16px/20px sans-serif'; document.body.append(d); const o = d.getBoundingClientRect(), at = h => (d.innerHTML = h, [...d.querySelectorAll('.t')].map(e => { const r = e.getBoundingClientRect(); return [r.x - o.x, r.y - o.y, r.width, r.height].map(Math.round).join(); }));
+  ok('legend', at('<fieldset class=t style="margin:0;padding:0;border-width:4px"><legend class=t style="padding:0;width:30px">x</legend><p class=t style="margin:0">y</p></fieldset>'), ['0,0,200,44', '4,0,30,20', '4,20,192,20']);
+  ok('details', at('<details class=t><summary>a</summary>b</details><details class=t open><summary>a</summary>b</details>'), ['0,0,200,20', '0,20,200,40']); d.firstChild.open = true; ok('opened', d.firstChild.offsetHeight, 40);
+  ok('stretch', at('<div class=t style="width:-webkit-fill-available;margin:0 10px;padding:5px">x</div>'), ['10,0,180,30']); ok('clear', at('<i style="float:left;width:9px;height:50px"></i>a<br clear=all><b class=t style="display:inline-block;width:5px;height:5px"></b>')[0].split(',')[1] > 49, true);
+  at('<p style="width:20px">aaa bbb</p>'); const g = document.createRange(), x = d.firstChild.firstChild; g.setStart(x, 4); g.setEnd(x, 5); ok('start of a line', [g.getClientRects().length, g.getBoundingClientRect().height < 21], [1, true]);
+  d.remove();
+});
+test('sheets and movement', async () => {
+  const d = document.createElement('div'), e = document.createElement('style'), c = getComputedStyle(d), l = [], say = () => l.push(+c.color.match(/\d+/)[0]); d.className = 'shy'; document.body.append(d); document.head.append(e);
+  e.append('.shy{color:rgb(1,1,1)}'); say(); e.sheet.insertRule('.shy{color:rgb(2,2,2)}', 1); say(); e.textContent = '.shy{color:rgb(3,3,3)}'; say(); e.firstChild.data = '.shy{color:rgb(4,4,4)}'; say(); e.sheet.disabled = true; l.push(e.disabled); say(); e.disabled = false; say();
+  const s = new CSSStyleSheet(); s.replaceSync('.shy{color:rgb(5,5,5)}'); document.adoptedStyleSheets.push(s); say(); s.disabled = true; say(); s.disabled = false; say(); document.adoptedStyleSheets.pop(); say(); ok('rules in use', l, [1, 2, 3, 4, true, 0, 4, 5, 4, 5, 4]);
+  const f = document.createElement('style'); l.length = 0; e.textContent = '@layer sha{.shy{color:rgb(6,6,6)}}@layer shb{.shy{color:rgb(7,7,7)}}'; say(); f.textContent = '@layer shb,sha;'; document.head.prepend(f); say(); f.remove(); say(); ok('layers by place', l, [7, 6, 7]); e.remove();
+  const h = document.createElement('section'); h.attachShadow({ mode: 'open' }).innerHTML = '<style>.shy p{top:1px}:host p{left:2px}</style><p></p>'; d.append(h); const q = getComputedStyle(h.shadowRoot.lastChild); ok('shadow and around', [q.top, q.left], ['auto', '2px']);
+  d.style.cssText = 'opacity:1;transition:opacity 9s linear'; c.opacity; await new Promise(f => setTimeout(f, 700)); d.style.opacity = 0; ok('starts now', +c.opacity > .99, true); d.style.transition = 'none'; ok('stops', c.opacity, '0');
+  let n = 0; const a = document.createElement('i').animate({ opacity: [0, 1] }, 30); a.onfinish = () => n++; await a.finished; await 0; await 0; await 0; ok('ends unseen', [n, a.playState], [1, 'finished']); d.remove();
+});
+test('floats and clicks', () => {
+  const d = document.createElement('div'); d.style.cssText = 'position:fixed;left:0;top:0;width:300px;background:#fff;z-index:99'; d.innerHTML = '<p style="margin:0;height:30px">text <a style="float:right;width:40px;height:20px"></a></p><div style="width:300px;height:30px"><a style="float:left;width:40px;height:20px"></a><div style="width:300px;height:30px;background:#eee"></div></div>'; document.body.append(d);
+  const [a, b] = d.querySelectorAll('a'); ok('hit', [document.elementFromPoint(280, 10) === a, document.elementFromPoint(100, 25) === d.firstChild, document.elementFromPoint(10, 40) === b, document.elementFromPoint(100, 40) === d.lastChild.lastChild], [true, true, true, true]); d.remove();
+});
+test('xpath', () => {
+  const d = document.createElement('div'); d.innerHTML = '<p>one</p><p id=xp2>two <b hx-on:click="1">x</b></p><ul><li>1<li>2<li class=k>3</ul>'; document.body.append(d);
+  const run = (e, n = d) => { const r = document.evaluate(e, n, null, XPathResult.ANY_TYPE, null); if (r.resultType < 4) return r[['numberValue', 'stringValue', 'booleanValue'][r.resultType - 1]]; const l = []; for (let x; x = r.iterateNext();) l.push(x.nodeType === 2 ? '@' + x.name : x.nodeType === 1 ? x.textContent : x.data); return l; };
+  const say = e => { try { return run(e); } catch (x) { return x.name; } };
+  ok('paths', ['.//p[1]', 'p[last()]/b', './/li[position()>1]', './/li[@class="k"]/preceding-sibling::*[1]', './/b/ancestor::p/@id', 'p[contains(., "w")] | ul/li[1]', 'ul/li[.>1][1]/text()', './/*[local-name()="b"]/..'].map(say), [['one'], ['x'], ['2', '3'], ['2'], ['@id'], ['two x', '1'], ['2'], ['two x']]);
+  ok('values', ['count(.//li) * 2 + 1', '-(2) - -1', '7 mod 3', 'sum(ul/li) div 4', 'string(p)', 'normalize-space("  a  b ")', 'substring("12345", 1.5, 2.6)', 'translate("bar","abc","AB")', 'concat("a", 1, true())', 'not(//zz) and p != "one"', 'ul/li = 3', 'p[', 'foo(1)', 'a:b'].map(say), [7, -1, 1, 1.5, 'one', 'a b', '234', 'BAr', 'a1true', true, true, 'SyntaxError', 'SyntaxError', 'NamespaceError']);
+  const s = document.evaluate('ul/li', d, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); ok('others', [s.snapshotLength, s.snapshotItem(2).className, s.snapshotItem(3), document.evaluate('ul/li', d, null, 9, null).singleNodeValue.textContent, new XPathEvaluator().createExpression('.//*[@*[ starts-with(name(), "hx-on:") or starts-with(name(), "data-hx-on:") ]]').evaluate(d).iterateNext().localName], [3, 'k', null, '1', 'b']); d.remove();
+});
+test('packed streams', async () => {
+  const text = 'hello '.repeat(99), through = (d, s) => new Response(new Blob([d]).stream().pipeThrough(s)), l = [];
+  for (const f of ['gzip', 'deflate', 'deflate-raw']) { const z = await through(text, new CompressionStream(f)).arrayBuffer(); l.push(z.byteLength < 99, await through(z, new DecompressionStream(f)).text() === text); }
+  ok('there and back', l, [true, true, true, true, true, true]); ok('from elsewhere', await through(Uint8Array.from(atob('H4sIAAAAAAACA8tIzcnJVyjPL8pJAQCFEUoNCwAAAA=='), c => c.charCodeAt(0)), new DecompressionStream('gzip')).text(), 'hello world'); ok('garbage', await through('garbage garbage garbage', new DecompressionStream('gzip')).text().catch(e => e.name), 'TypeError');
+});
+test('what classes call themselves', () => {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'a'), v = document.createElement('track'); s.setAttribute('href', '/x'); s.setAttribute('class', 'c');
+  ok('tags', [new IntersectionObserver(() => { }), new MutationObserver(() => { }), new AbortController(), new MouseEvent('x'), new DOMRect(), document.createElement('canvas'), document.createElement('p').attributes].map(x => Object.prototype.toString.call(x).slice(8, -1)), ['IntersectionObserver', 'MutationObserver', 'AbortController', 'MouseEvent', 'DOMRect', 'HTMLCanvasElement', 'NamedNodeMap']);
+  ok('svg', [s.href instanceof SVGAnimatedString, s.href.animVal, s.className instanceof SVGAnimatedString, s.className.baseVal, (s.href.baseVal = '/y', s.getAttribute('href'))], [true, '/x', true, 'c', '/y']); v.label = 'L'; ok('track', [v.track === v.track, v.track instanceof TextTrack, v.track.label, v.track.kind, v.track.cues], [true, true, 'L', 'subtitles', null]);
+  const w = document.createElement('video'), l = w.textTracks; w.addTextTrack('captions'); w.append(v); ok('of videos', [w.textTracks === l, l.length, l[0] === v.track, l[1].kind, (v.remove(), w.textTracks.length)], [true, 2, true, 'captions', 1]);
+});
+test('both kinds of link', async () => {
+  const l = document.createElement('link'), d = document.createElement('i'); l.rel = 'preload stylesheet'; l.as = 'style'; l.href = 'data:text/css,.bothkinds{width:7px;position:absolute}'; d.className = 'bothkinds'; const p = new Promise(f => { l.onload = l.onerror = f; }); document.head.append(l); document.body.append(d); await p; ok('applied', getComputedStyle(d).width, '7px'); l.remove(); d.remove();
+});
+window.addEventListener('load', async e => {
+  test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
+  document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');
+});
+</script></body></html>

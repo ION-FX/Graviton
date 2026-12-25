@@ -1,0 +1,318 @@
+//! Cookie jar shared by every tab.
+use super::url::{site_of, Url};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub host_only: bool,
+    pub path: String,
+    /// Unix seconds; `None` is a session cookie.
+    pub expires: Option<i64>,
+    pub secure: bool,
+    pub http_only: bool,
+    pub same_site: Reach,
+    /// The site around the frame it belongs to, or nothing.
+    pub part: String,
+}
+
+/// Where a request comes from. As `SameSite` of a cookie: the farthest place it is sent from.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Default)]
+pub enum Reach {
+    /// `Strict`: pages of the same site, or the address bar.
+    Same,
+    /// `Lax`: also links from elsewhere.
+    Link,
+    /// `None`, or not given: also files, frames and forms in pages of other sites.
+    #[default]
+    Any,
+}
+
+/// How long a cookie may be, and how many a site may have, as in other browsers.
+const LARGEST: usize = 4096;
+const MOST: usize = 180;
+
+#[derive(Default)]
+pub struct Jar {
+    pub list: Vec<Cookie>,
+}
+
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Reads a date in any of the ways that servers and scripts write it, as RFC 6265 says: whatever looks like a
+/// time, a day, a month or a year is one, the first of each counts, and the rest does not matter.
+pub fn parse_date(s: &str) -> Option<i64> {
+    let (mut time, mut day, mut mon, mut year) = (None, None, None, None);
+    for t in s.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != ':').filter(|t| !t.is_empty()) {
+        let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+        let n = || t[..digits].parse::<i64>().ok();
+        if t.contains(':') {
+            let mut p = t.split(':').map(|x| x.parse::<i64>().ok());
+            if let (None, Some(Some(h)), Some(Some(m)), Some(Some(s))) = (time, p.next(), p.next(), p.next()) {
+                time = Some((h, m, s));
+            }
+        } else if day.is_none() && matches!(digits, 1 | 2) {
+            day = n();
+        } else if let Some(i) = t.get(..3).filter(|_| mon.is_none()).and_then(|t| ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| m.eq_ignore_ascii_case(t))) {
+            mon = Some(i as i64 + 1);
+        } else if year.is_none() && (2..5).contains(&digits) {
+            year = n().map(|n| if n < 70 { n + 2000 } else if n < 100 { n + 1900 } else { n });
+        }
+    }
+    let ((h, min, sec), d, m, y) = (time?, day?, mon?, year?);
+    if !(1..=31).contains(&d) || h > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    // days from civil (Howard Hinnant)
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146097 + doe - 719468) * 86400 + h * 3600 + min * 60 + sec)
+}
+
+/// Whether nobody on the way can read along. What stays on this computer counts as such.
+fn safe(u: &Url) -> bool {
+    matches!(u.scheme.as_str(), "https" | "wss") || matches!(u.host.as_str(), "localhost" | "127.0.0.1" | "[::1]") || u.host.ends_with(".localhost")
+}
+
+/// Whether a cookie for `of` goes along to `path`.
+fn on_path(path: &str, of: &str) -> bool {
+    path == of || path.starts_with(of) && (of.ends_with('/') || path.as_bytes().get(of.len()) == Some(&b'/'))
+}
+
+impl Jar {
+    /// `from` is where the request came from that this answers.
+    pub fn set(&mut self, url: &Url, header: &str, from_js: bool, from: Reach, part: &str) {
+        // They would get lost on the way through the profile, or do harm there.
+        if header.chars().any(|c| c.is_control()) {
+            return;
+        }
+        let mut parts = header.split(';');
+        let first = parts.next().unwrap_or("");
+        let (name, value) = first.split_once('=').unwrap_or(("", first));
+        let mut c = Cookie {
+            name: name.trim().into(),
+            value: value.trim().into(),
+            domain: url.host.clone(),
+            host_only: true,
+            path: match url.path.rfind('/') {
+                Some(i) if i > 0 => url.path[..i].into(),
+                _ => "/".into(),
+            },
+            expires: None,
+            secure: false,
+            http_only: false,
+            same_site: Reach::Any,
+            part: part.into(),
+        };
+        // Servers turn away requests with too much in them, so nobody keeps larger ones.
+        if c.name.is_empty() && c.value.is_empty() || c.name.len() + c.value.len() > LARGEST {
+            return;
+        }
+        let mut max_age = None;
+        for p in parts {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            let v = v.trim();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "domain" if !v.is_empty() => {
+                    let d = v.trim_start_matches('.').to_ascii_lowercase();
+                    // Reject foreign domains and bare public suffixes.
+                    if d != url.host && (!url.host.ends_with(&format!(".{d}")) || !d.contains('.') || site_of(&url.host).len() > d.len()) {
+                        return;
+                    }
+                    c.domain = d;
+                    c.host_only = false;
+                }
+                "path" if v.starts_with('/') => c.path = v.into(),
+                "expires" => c.expires = parse_date(v),
+                "max-age" => max_age = v.parse::<i64>().ok(),
+                "secure" => c.secure = true,
+                "httponly" => c.http_only = true,
+                "samesite" => {
+                    c.same_site = match v.to_ascii_lowercase().as_str() {
+                        "strict" => Reach::Same,
+                        "lax" => Reach::Link,
+                        _ => Reach::Any,
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(m) = max_age {
+            c.expires = Some(now().saturating_add(m));
+        }
+        let safe = safe(url);
+        if c.secure && !safe || from_js && c.http_only {
+            return;
+        }
+        // Whoever can change what comes unencrypted must not get at the logins of the encrypted site.
+        let within = |a: &str, b: &str| a == b || a.strip_suffix(b).is_some_and(|a| a.ends_with('.'));
+        if !safe && self.list.iter().any(|o| o.secure && o.name == c.name && o.part == c.part && (within(&o.domain, &c.domain) || within(&c.domain, &o.domain)) && on_path(&c.path, &o.path)) {
+            return;
+        }
+        if from == Reach::Any && c.same_site != Reach::Any {
+            return;
+        }
+        if c.name.starts_with("__Secure-") && !c.secure || c.name.starts_with("__Host-") && (!c.secure || !c.host_only || c.path != "/") {
+            return;
+        }
+        crate::apart::outside::cookies_changed();
+        if let Some(i) = self.list.iter().position(|o| o.name == c.name && o.domain == c.domain && o.path == c.path && o.part == c.part) {
+            if from_js && self.list[i].http_only {
+                return;
+            }
+            self.list.remove(i);
+        }
+        if c.expires.map_or(true, |e| e > now()) {
+            let site = site_of(&c.domain);
+            let mut same = self.list.iter().enumerate().filter(|(_, o)| o.part == c.part && site_of(&o.domain) == site);
+            if same.clone().count() >= MOST {
+                // Scripts that make many should not sign anybody out.
+                let i = same.clone().find(|o| !o.1.http_only).or(same.next()).map_or(0, |o| o.0);
+                self.list.remove(i);
+            }
+            self.list.push(c);
+        }
+    }
+
+    pub fn get(&mut self, url: &Url, from_js: bool, from: Reach, part: &str) -> String {
+        let t = now();
+        self.list.retain(|c| c.expires.map_or(true, |e| e > t));
+        let mut m: Vec<&Cookie> = self
+            .list
+            .iter()
+            .filter(|c| {
+                (url.host == c.domain || !c.host_only && url.host.ends_with(&format!(".{}", c.domain)))
+                    && on_path(&url.path, &c.path)
+                    && (!c.secure || safe(url))
+                    && !(from_js && c.http_only)
+                    && from <= c.same_site
+                    && c.part == part
+            })
+            .collect();
+        m.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
+        m.iter()
+            .map(|c| if c.name.is_empty() { c.value.clone() } else { format!("{}={}", c.name, c.value) })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// Persistent cookies as tab-separated lines.
+    pub fn serialize(&self) -> String {
+        let mut s = String::new();
+        for c in self.list.iter().filter(|c| c.expires.is_some()) {
+            // A space cannot be part of a domain.
+            let part = if c.part.is_empty() { String::new() } else { format!(" {}", c.part) };
+            s += &format!("{}{part}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", c.domain, c.host_only as u8, c.path, c.expires.unwrap(), c.secure as u8, c.http_only as u8 + 2 * (Reach::Any as u8 - c.same_site as u8), c.name, c.value);
+        }
+        s
+    }
+
+    pub fn deserialize(s: &str) -> Jar {
+        let list = s
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.splitn(8, '\t').collect();
+                (f.len() == 8).then(|| Cookie {
+                    domain: f[0].split(' ').next().unwrap_or("").into(),
+                    part: f[0].split_once(' ').map_or(String::new(), |p| p.1.into()),
+                    host_only: f[1] == "1",
+                    path: f[2].into(),
+                    expires: f[3].parse().ok(),
+                    secure: f[4] == "1",
+                    http_only: matches!(f[5], "1" | "3" | "5"),
+                    same_site: match f[5] {
+                        "4" | "5" => Reach::Same,
+                        "2" | "3" => Reach::Link,
+                        _ => Reach::Any,
+                    },
+                    name: f[6].into(),
+                    value: f[7].into(),
+                })
+            })
+            .collect();
+        Jar { list }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn jar() {
+        let u = Url::parse("https://www.g2g.com/a/b").unwrap();
+        let mut j = Jar::default();
+        j.set(&u, "a=1; Domain=.g2g.com; Path=/; Secure", false, Reach::Same, "");
+        j.set(&u, "h=2; HttpOnly; Path=/", false, Reach::Same, "");
+        j.set(&u, "evil=1; Domain=com", false, Reach::Same, "");
+        j.set(&u, "other=1; Domain=x.com", false, Reach::Same, "");
+        assert_eq!(j.get(&u, false, Reach::Same, ""), "a=1; h=2");
+        assert_eq!(j.get(&u, true, Reach::Same, ""), "a=1");
+        assert_eq!(j.get(&Url::parse("https://assets.g2g.com/").unwrap(), false, Reach::Same, ""), "a=1");
+        assert_eq!(j.get(&Url::parse("http://www.g2g.com/").unwrap(), false, Reach::Same, ""), "h=2");
+        j.set(&u, "a=; Domain=.g2g.com; Path=/; Max-Age=0; Secure", true, Reach::Same, "");
+        assert_eq!(j.get(&u, true, Reach::Same, ""), "");
+    }
+    #[test]
+    fn same_site() {
+        let u = Url::parse("https://a.example/").unwrap();
+        let mut j = Jar::default();
+        for c in ["s=1; SameSite=Strict; HttpOnly; Max-Age=99", "l=2; SameSite=lax; Max-Age=99", "n=3; SameSite=None; Secure; Max-Age=99", "o=4; Max-Age=99; HttpOnly"] {
+            j.set(&u, c, false, Reach::Same, "");
+        }
+        j.set(&u, "x=5; SameSite=Lax", false, Reach::Any, "");
+        j.set(&u, "n=9; Max-Age=99", false, Reach::Any, "b.example");
+        for mut j in [Jar::deserialize(&j.serialize()), j] {
+            // A frame in another site has cookies of its own.
+            assert_eq!(j.get(&u, true, Reach::Any, "b.example"), "n=9");
+            assert_eq!(j.get(&u, false, Reach::Same, ""), "s=1; l=2; n=3; o=4");
+            assert_eq!(j.get(&u, false, Reach::Link, ""), "l=2; n=3; o=4");
+            assert_eq!(j.get(&u, false, Reach::Any, ""), "n=3; o=4");
+            assert_eq!(j.get(&u, true, Reach::Same, ""), "l=2; n=3");
+        }
+    }
+    #[test]
+    fn dates() {
+        assert_eq!(parse_date("Thu, 01 Jan 1970 00:00:10 GMT"), Some(10));
+        assert_eq!(parse_date("Sun, 06-Nov-1994 08:49:37 GMT"), Some(784111777));
+        // What scripts and PHP write instead.
+        for s in ["Sun Nov 06 1994 08:49:37 GMT-0500 (Eastern Standard Time)", "Sun, 06 Nov 1994 08:49:37 +0200", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "06\tNov/1994_x;8:49:37"] {
+            assert_eq!(parse_date(s), Some(784111777), "{s}");
+        }
+        for s in ["0", "-1", "", "Session", "Sun, 06 Nov 1994", "Sun, 32 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 25:49:37 GMT"] {
+            assert_eq!(parse_date(s), None, "{s}");
+        }
+    }
+    #[test]
+    fn what_may_be_set() {
+        let (s, p) = (Url::parse("https://a.example/x").unwrap(), Url::parse("http://a.example/x").unwrap());
+        let mut j = Jar::default();
+        j.set(&s, "id=1; Secure; Path=/", false, Reach::Same, "");
+        // Whoever sits on the line must not be able to replace what was sent encrypted.
+        j.set(&p, "id=2; Path=/", false, Reach::Same, "");
+        j.set(&p, "id=3; Path=/x", true, Reach::Same, "");
+        j.set(&p, "id=4; Path=/; Domain=a.example", true, Reach::Same, "");
+        assert_eq!((j.get(&s, false, Reach::Same, ""), j.get(&p, false, Reach::Same, "")), ("id=1".into(), String::new()));
+        j.set(&p, "b=1", false, Reach::Same, "");
+        j.set(&Url::parse("wss://a.example/x").unwrap(), "w=1; Secure", false, Reach::Same, "");
+        j.set(&s, "id=5; Secure; Path=/", false, Reach::Same, "");
+        assert_eq!(j.get(&s, false, Reach::Same, ""), "b=1; w=1; id=5");
+        // Servers turn away requests with too much.
+        j.set(&s, &format!("big={}", "x".repeat(5000)), true, Reach::Same, "");
+        assert_eq!(j.get(&s, false, Reach::Same, ""), "b=1; w=1; id=5");
+        j.set(&s, "login=1; HttpOnly; Secure", false, Reach::Same, "");
+        (0..400).for_each(|i| j.set(&s, &format!("n{i}=1"), true, Reach::Same, ""));
+        let all = j.get(&s, false, Reach::Same, "");
+        assert!(all.matches('=').count() <= 180 && all.ends_with("n399=1") && all.contains("login=1"));
+        // What stays on this computer is safe.
+        let l = Url::parse("http://localhost:8000/").unwrap();
+        j.set(&l, "dev=1; Secure", false, Reach::Same, "");
+        assert_eq!(j.get(&l, false, Reach::Same, ""), "dev=1");
+    }
+}

@@ -1,0 +1,1008 @@
+//! Box generation and layout.
+//!
+//! Boxes stay between passes: `patch` makes those again whose elements changed, and
+//! the results kept in each box tell which of the others have to be laid out again.
+//! Coordinates are relative to each box's coordinate parent (`cp`): its containing
+//! block for out-of-flow boxes, its layout parent otherwise.
+use crate::css::cascade::Stylist;
+use crate::css::select::Pseudo;
+use crate::css::style::*;
+use crate::css::values::*;
+use crate::dom::*;
+use crate::gfx::font::{Fonts, Glyph};
+use crate::gfx::Rect;
+use crate::util::{HashMap, HashSet};
+use std::cell::Cell;
+use std::rc::Rc;
+
+mod block;
+mod flex;
+mod grid;
+mod inline;
+mod patch;
+mod pos;
+mod query;
+mod table;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+pub use patch::layout;
+pub use block::legend;
+pub use pos::{ops_matrix, own_matrix};
+pub use table::captions;
+
+pub type BoxId = u32;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rep {
+    Img,
+    Svg,
+    Canvas,
+    Video,
+    Frame,
+    /// Checkbox, radio, range, color, progress, meter: drawn natively.
+    Control,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Block,
+    Inline,
+    Text(Rc<str>),
+    Br,
+    Rep(Rep),
+    Flex,
+    Grid,
+    Table,
+    RowGroup,
+    Row,
+    Cell { cols: u32, rows: u32 },
+    Caption,
+    Col { span: u32 },
+}
+
+/// A set of adjoining margins.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct Mg {
+    pos: f32,
+    neg: f32,
+}
+impl Mg {
+    fn of(v: f32) -> Mg {
+        Mg { pos: v.max(0.), neg: v.min(0.) }
+    }
+    fn add(&mut self, o: Mg) {
+        self.pos = self.pos.max(o.pos);
+        self.neg = self.neg.min(o.neg);
+    }
+    fn sum(&self) -> f32 {
+        self.pos + self.neg
+    }
+}
+
+/// What the layout of a box depends on besides its contents.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Key {
+    /// Border-box width and definite height.
+    w: f32,
+    h: Option<f32>,
+    /// Percentage base for the box's own height.
+    cb_h: Option<f32>,
+    /// Stands for the used padding and border.
+    edge: f32,
+    /// Whether it was an independent formatting context.
+    indep: bool,
+}
+/// What the layout of a box tells its parent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Size {
+    h: f32,
+    base: Option<f32>,
+    last_base: Option<f32>,
+    trail: Mg,
+}
+impl Size {
+    fn same(&self, h: f32, base: Option<f32>, last_base: Option<f32>) -> bool {
+        (self.h, self.base, self.last_base) == (h, base, last_base)
+    }
+}
+/// How many sizes a box remembers.
+const MAX_SIZES: usize = 8;
+
+pub struct LBox {
+    pub node: NodeId,
+    pub pseudo: Option<Pseudo>,
+    pub style: Rc<Style>,
+    pub kind: Kind,
+    pub parent: BoxId,
+    pub cp: BoxId,
+    pub kids: Vec<BoxId>,
+    /// Border box.
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Position from the flow, before `top` and the like; the static position of boxes outside it.
+    fx: f32,
+    fy: f32,
+    /// Used border, padding and margin: top, right, bottom, left.
+    pub bw: [f32; 4],
+    pub pad: [f32; 4],
+    pub m: [f32; 4],
+    pub inl: Option<Box<Inl>>,
+    /// Scrollable overflow size measured from the padding edge.
+    pub sw: f32,
+    pub sh: f32,
+    /// First and last baseline from the border-box top.
+    pub base: Option<f32>,
+    pub last_base: Option<f32>,
+    /// Ink bounds of the subtree, relative to the border box.
+    pub ink: Rect,
+    /// What the subtree adds to the scrollable area of the box around it.
+    over: Rect,
+    pub marker: Option<Rc<str>>,
+    /// Shrink-to-fit even as a block (form controls, tables).
+    shrink: bool,
+    /// Content is centred vertically (buttons and inputs).
+    vcenter: bool,
+    /// `<fieldset>`, whose `<legend>` sits on the border, and that one.
+    fieldset: bool,
+    is_legend: bool,
+    trail: Mg,
+    /// Min- and max-content widths without padding and border, and the height inside that
+    /// they are for (see `Lx::ph`), or -1.
+    intr: Option<(f32, f32, f32)>,
+    /// Arguments and result of the pass that placed the current contents.
+    cache: Option<(Key, Size)>,
+    /// Results for callers that only need the size, the pass that last asked for them, and the one that made them.
+    sizes: Vec<(Key, Size, u32, u32)>,
+    /// The last pass in which the parent asked for a size.
+    asked: u32,
+    /// How far a table moved the contents of this cell down after laying it out.
+    shift: f32,
+    /// The last pass that put the box somewhere in the tree; 0 marks a free slot.
+    seen: u32,
+    /// Something inside depends on whether the height is definite.
+    pct: bool,
+    /// Its content widths were asked for with a given height.
+    tall: bool,
+    /// Positioned boxes, stacking contexts or size containers are inside, or it is one.
+    special: bool,
+    /// Out of the flow: `position` is `absolute` or `fixed`.
+    abs: bool,
+    /// `cache` is the same below floats: nothing inside asked for them above the top of the box.
+    calm: bool,
+    /// Listed in `Lx::grown`.
+    grown: bool,
+    /// Made in the pass `seen`.
+    fresh: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Item {
+    Text { b: BoxId, s: u32, e: u32 },
+    Open(BoxId),
+    Close(BoxId),
+    Atom(BoxId),
+    Float(BoxId),
+    Abs(BoxId),
+    Br(BoxId),
+}
+
+/// Inline formatting context.
+#[derive(Default)]
+pub struct Inl {
+    pub text: String,
+    pub items: Vec<Item>,
+    toks: Option<Vec<inline::Tok>>,
+    pub lines: Vec<Line>,
+    /// Bounds of the lines and of what is drawn for them, once asked for.
+    rects: Cell<Option<(Rect, Rect)>>,
+}
+
+#[derive(Debug)]
+pub struct Line {
+    pub y: f32,
+    pub h: f32,
+    pub x: f32,
+    pub w: f32,
+    pub base: f32,
+    /// The `<br>` that ended it, or 0.
+    pub br: BoxId,
+    pub frags: Vec<Frag>,
+}
+
+/// Positioned relative to the border box of the inline container.
+#[derive(Debug)]
+pub struct Frag {
+    pub b: BoxId,
+    /// Outermost inline ancestor that paints as its own layer, or 0.
+    pub layer: BoxId,
+    pub k: FragKind,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+#[derive(Debug)]
+pub enum FragKind {
+    /// Glyph clusters index the container's text; `base` is the baseline.
+    Text { s: u32, e: u32, g: Vec<Glyph>, base: f32 },
+    Box { first: bool, last: bool },
+    Atom,
+}
+
+/// What layout needs to know about external content.
+pub trait Res {
+    /// Natural size of an `<img>`, `<video>` or `<canvas>`; `None` while unknown.
+    fn natural(&self, node: NodeId) -> Option<(f32, f32)>;
+    fn image(&self, url: &str) -> Option<(f32, f32)>;
+    /// The image failed to load, so its alternative text is shown.
+    fn broken(&self, _node: NodeId) -> bool {
+        false
+    }
+    /// The ad blocker kept away what this shows, so it leaves no hole.
+    fn gone(&self, _node: NodeId) -> bool {
+        false
+    }
+    /// The picture has a shape but no size, and takes the room there is.
+    fn fills(&self, _node: NodeId) -> bool {
+        false
+    }
+}
+
+#[derive(Default)]
+pub struct Layout {
+    pub b: Vec<LBox>,
+    /// Principal box per node (0 = none).
+    pub of: Vec<BoxId>,
+    pub root: BoxId,
+    pub vw: f32,
+    pub vh: f32,
+    /// Stacking contexts: (z, box) for layers they own, in paint order.
+    pub stacks: HashMap<BoxId, Vec<(i32, BoxId)>>,
+    /// Those with positioned boxes inside that belong to a box further out, and may be anywhere.
+    pub wide: HashSet<BoxId>,
+    pub fixed: Vec<BoxId>,
+    pub has_sticky: bool,
+    /// Overflow of the viewport, taken from the root or body element.
+    pub view_overflow: (Overflow, Overflow),
+    /// Size containers.
+    pub conts: Vec<BoxId>,
+    /// Generated content shows an image, whose size matters.
+    pub gen_images: bool,
+    /// Widths of the columns and heights of the rows of grids, for scripts that ask.
+    pub grids: HashMap<BoxId, (Vec<f32>, Vec<f32>)>,
+    /// Generated content shows counters, which run through the whole document.
+    counts: bool,
+    /// Positioned boxes in tree order.
+    pos: Vec<BoxId>,
+    free: Vec<BoxId>,
+    pass: u32,
+    /// The root and body elements that the boxes were made for.
+    ends: (NodeId, NodeId),
+    /// While all boxes at a point are looked for: those found so far.
+    every: std::cell::RefCell<Option<Vec<BoxId>>>,
+}
+
+pub struct Lx<'a> {
+    pub d: &'a Dom,
+    pub st: &'a Stylist,
+    pub fonts: &'a mut Fonts,
+    pub res: &'a dyn Res,
+    pub b: Vec<LBox>,
+    of: Vec<BoxId>,
+    free: Vec<BoxId>,
+    /// The numbers of each counter, inner ones last, with the element whose children see them.
+    counters: HashMap<Atom, Vec<(NodeId, i32)>>,
+    counts: bool,
+    gen_images: bool,
+    grids: HashMap<BoxId, (Vec<f32>, Vec<f32>)>,
+    vw: f32,
+    vh: f32,
+    view_overflow: (Overflow, Overflow),
+    pass: u32,
+    root: BoxId,
+    /// Nodes whose boxes were made in this pass, and those that need it although unmarked.
+    built: Vec<NodeId>,
+    force: HashSet<NodeId>,
+    /// Boxes dropped in this pass. Their slots are used again from the next one on.
+    gone: Vec<BoxId>,
+    /// Boxes to lay out again because something in them came to depend on their height.
+    flips: Vec<BoxId>,
+    /// Boxes whose bounds may have changed.
+    grown: Vec<BoxId>,
+    /// While content widths are measured: the definite height inside of the current box. Pictures
+    /// with a height in percent get their width from it.
+    ph: Option<f32>,
+}
+
+impl<'a> Lx<'a> {
+    fn mk(&mut self, node: NodeId, style: Rc<Style>, kind: Kind, parent: BoxId) -> BoxId {
+        let real = !matches!(kind, Kind::Text(_) | Kind::Br);
+        let abs = real && matches!(style.position, Position::Absolute | Position::Fixed);
+        let special = real && (style.position != Position::Static || style.z.is_some() || style.stacking() || style.container);
+        let b = LBox {
+            node,
+            pseudo: None,
+            style,
+            kind,
+            parent,
+            cp: parent,
+            kids: vec![],
+            x: 0.,
+            y: 0.,
+            w: 0.,
+            h: 0.,
+            fx: 0.,
+            fy: 0.,
+            bw: [0.; 4],
+            pad: [0.; 4],
+            m: [0.; 4],
+            inl: None,
+            sw: 0.,
+            sh: 0.,
+            base: None,
+            last_base: None,
+            ink: Rect::default(),
+            over: Rect::default(),
+            marker: None,
+            shrink: false,
+            vcenter: false,
+            fieldset: false,
+            is_legend: false,
+            trail: Mg::default(),
+            intr: None,
+            cache: None,
+            sizes: vec![],
+            asked: 0,
+            shift: 0.,
+            seen: self.pass,
+            pct: false,
+            tall: false,
+            special,
+            abs,
+            calm: false,
+            grown: false,
+            fresh: true,
+        };
+        let id = match self.free.pop() {
+            Some(i) => {
+                self.b[i as usize] = b;
+                i
+            }
+            None => {
+                crate::util::room(&mut self.b);
+                self.b.push(b);
+                (self.b.len() - 1) as BoxId
+            }
+        };
+        self.note(id);
+        id
+    }
+    /// Moves `b` to another parent.
+    fn attach(&mut self, b: BoxId, parent: BoxId) {
+        let x = &mut self.b[b as usize];
+        x.parent = parent;
+        if !x.abs {
+            x.cp = parent;
+        }
+        self.note(b);
+    }
+    /// Lets the ancestors of `b` know what is inside them.
+    fn note(&mut self, b: BoxId) {
+        if self.b[b as usize].special {
+            let mut p = self.b[b as usize].parent;
+            while p != 0 && !std::mem::replace(&mut self.b[p as usize].special, true) {
+                p = self.b[p as usize].parent;
+            }
+        }
+        let x = &self.b[b as usize];
+        let s = &x.style;
+        let tall = |l: &Len| l.has_pct();
+        if x.pct || tall(&s.height) || tall(&s.min_h) || tall(&s.max_h) || tall(&s.basis) || tall(&s.row_gap) || s.position != Position::Static && (tall(&s.inset[0]) || tall(&s.inset[2])) {
+            let (mut p, mut first) = (b, true);
+            while p != 0 {
+                let x = &mut self.b[p as usize];
+                if std::mem::replace(&mut x.pct, true) && !first {
+                    break;
+                }
+                if x.cache.take().is_some() {
+                    // Its size was asked for as if a definite height made no difference.
+                    self.flips.push(x.parent);
+                }
+                (p, first) = (x.parent, false);
+            }
+        }
+    }
+    fn style(&self, n: NodeId) -> Option<&Rc<Style>> {
+        self.st.styles.get(n as usize)?.as_ref()
+    }
+    fn anon(&mut self, parent: BoxId, kind: Kind) -> BoxId {
+        let s = Style::anon(&self.b[parent as usize].style);
+        self.mk(0, Rc::new(s), kind, parent)
+    }
+
+    fn is_abs(&self, b: BoxId) -> bool {
+        self.b[b as usize].abs
+    }
+    fn is_float(&self, b: BoxId) -> bool {
+        self.b[b as usize].style.float != Float::None && !matches!(self.b[b as usize].kind, Kind::Text(_) | Kind::Br)
+    }
+    fn is_inline(&self, b: BoxId) -> bool {
+        let x = &self.b[b as usize];
+        match x.kind {
+            Kind::Inline | Kind::Text(_) | Kind::Br => true,
+            _ => matches!(x.style.display, Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable | Display::Ruby),
+        }
+    }
+
+    /// Counts for a child of `p`.
+    fn counter_step(&mut self, st: &Style, p: NodeId) {
+        for (n, v) in st.counter_reset.iter() {
+            let c = self.counters.entry(*n).or_default();
+            if c.last().is_some_and(|c| c.0 == p) {
+                c.pop();
+            }
+            c.push((p, *v));
+        }
+        for (n, v) in st.counter_inc.iter() {
+            let c = self.counters.entry(*n).or_default();
+            match c.last_mut() {
+                Some(c) => c.1 += v,
+                None => c.push((p, *v)),
+            }
+        }
+    }
+
+    fn build(&mut self, n: NodeId, parent: BoxId, out: &mut Vec<BoxId>) {
+        if self.claim(n, parent) {
+            return out.push(self.of[n as usize]);
+        }
+        self.built.push(n);
+        match &self.d.n(n).data {
+            Data::Text(t) => {
+                if !t.is_empty() {
+                    let st = self.b[parent as usize].style.clone();
+                    let t = transform(t, &st);
+                    let b = self.mk(n, st, Kind::Text(t), parent);
+                    self.of[n as usize] = b;
+                    out.push(b);
+                }
+                return;
+            }
+            Data::Element(_) => {}
+            _ => return,
+        }
+        let Some(st) = self.style(n).cloned() else { return };
+        if st.display == Display::None {
+            return;
+        }
+        // The viewport takes over the overflow of the root element, or else of the body.
+        let is_root = parent == 0 && n == self.d.html();
+        let st = if is_root || (n == self.d.body() && self.view_overflow == (Overflow::Visible, Overflow::Visible)) {
+            self.view_overflow = (st.overflow_x, st.overflow_y);
+            if st.clips() { Rc::new(Style { overflow_x: Overflow::Visible, overflow_y: Overflow::Visible, ..(*st).clone() }) } else { st }
+        } else {
+            st
+        };
+        self.counter_step(&st, self.d.flat_parent(n));
+        let tag = self.d.tag(n);
+        let html = self.d.el(n).unwrap().ns == Ns::Html;
+        if matches!(tag, "img" | "iframe") && self.res.gone(n) {
+            return;
+        }
+        if st.display == Display::Contents {
+            // The box vanishes but its inherited style must reach text children.
+            let ghost = self.mk(n, st.clone(), Kind::Inline, parent);
+            let at = out.len();
+            self.kids_into(n, ghost, &st, out);
+            for &k in &out[at..] {
+                self.attach(k, parent);
+            }
+            self.drop_box(ghost);
+            return;
+        }
+        if html && tag == "br" {
+            let b = self.mk(n, st, Kind::Br, parent);
+            self.of[n as usize] = b;
+            return out.push(b);
+        }
+        let rep = match tag {
+            "svg" if !html => Some(Rep::Svg),
+            "img" => Some(Rep::Img),
+            "canvas" => Some(Rep::Canvas),
+            "video" => Some(Rep::Video),
+            "audio" if html => Some(Rep::Video),
+            "iframe" | "embed" | "object" => Some(Rep::Frame),
+            "progress" | "meter" => Some(Rep::Control),
+            "input" => matches!(self.d.attr(n, "type").unwrap_or("").to_ascii_lowercase().as_str(), "checkbox" | "radio" | "range" | "color").then_some(Rep::Control),
+            _ => None,
+        };
+        // Broken images with alt text render as inline text, like other browsers.
+        let no = |a: &str| self.d.attr(n, a).is_none_or(|a| a.is_empty());
+        let rep = rep.filter(|r| *r != Rep::Img || self.res.natural(n).is_some() || no("alt") || !(self.res.broken(n) || no("src") && no("srcset")));
+        let kind = if let Some(r) = rep {
+            Kind::Rep(r)
+        } else {
+            let span = |a: &str| self.d.attr(n, a).and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).clamp(1, 1000);
+            match st.display {
+                Display::Inline | Display::Ruby => Kind::Inline,
+                Display::Flex | Display::InlineFlex => Kind::Flex,
+                Display::WebkitBox if st.line_clamp == 0 => Kind::Flex,
+                Display::Grid | Display::InlineGrid => Kind::Grid,
+                Display::Table | Display::InlineTable => Kind::Table,
+                Display::RowGroup => Kind::RowGroup,
+                Display::Row => Kind::Row,
+                Display::Cell => Kind::Cell { cols: span("colspan"), rows: span("rowspan") },
+                Display::Caption => Kind::Caption,
+                Display::Col => Kind::Col { span: span("span") },
+                _ => Kind::Block,
+            }
+        };
+        let b = self.mk(n, st.clone(), kind.clone(), parent);
+        self.of[n as usize] = b;
+        out.push(b);
+        if let Some(r) = rep {
+            if r == Rep::Svg {
+                self.b[b as usize].kids = self.foreign(n, b);
+            }
+            return;
+        }
+        if html && tag == "wbr" {
+            let t = self.mk(0, st, Kind::Text("\u{200b}".into()), b);
+            return self.adopt(b, vec![t]);
+        }
+        let control = html && matches!(tag, "input" | "textarea" | "select" | "button");
+        if control {
+            self.b[b as usize].shrink = true;
+            self.b[b as usize].vcenter = tag != "textarea";
+        }
+        self.b[b as usize].fieldset = html && tag == "fieldset";
+        self.b[b as usize].is_legend = html && tag == "legend";
+        if matches!(tag, "input" | "textarea" | "select") && html {
+            return self.control(n, b, tag, &st);
+        }
+        if st.display == Display::ListItem && !st.list_inside {
+            let m = self.marker_text(n, &st);
+            self.b[b as usize].marker = m;
+        }
+        let mut kids = vec![];
+        self.kids_into(n, b, &st, &mut kids);
+        self.adopt(b, kids);
+    }
+
+    /// HTML inside of a drawing: each `<foreignObject>` is a positioned box in the box of the `<svg>`.
+    fn foreign(&mut self, svg: NodeId, b: BoxId) -> Vec<BoxId> {
+        let (mut out, mut todo) = (vec![], vec![svg]);
+        while let Some(n) = todo.pop() {
+            if self.d.tag(n) != "foreignObject" {
+                let at = todo.len();
+                todo.extend(self.d.children(n).filter(|&k| self.d.el(k).is_some_and(|e| e.ns == Ns::Svg && !matches!(e.tag.as_str(), "defs" | "symbol" | "mask" | "clipPath" | "pattern" | "marker" | "filter"))));
+                todo[at..].reverse();
+                continue;
+            }
+            let hidden = |n: NodeId| self.style(n).is_some_and(|s| s.display == Display::None);
+            if std::iter::successors(Some(n), |&n| Some(self.d.n(n).parent)).take_while(|&n| n != svg && n != 0).any(hidden) {
+                continue;
+            }
+            if !self.claim(n, b) {
+                self.built.push(n);
+                let Some(st) = self.style(n).map(|s| Self::foreign_style(s)) else { continue };
+                let k = self.mk(n, st.clone(), Kind::Block, b);
+                self.of[n as usize] = k;
+                let mut kids = vec![];
+                self.kids_into(n, k, &st, &mut kids);
+                self.adopt(k, kids);
+            }
+            out.push(self.of[n as usize]);
+        }
+        out
+    }
+    fn foreign_style(s: &Style) -> Rc<Style> {
+        let mut s = Style { position: Position::Absolute, display: Display::Block, float: Float::None, z: Some(0), ..s.clone() };
+        s.clip_path = ClipPath::None;
+        Rc::new(s)
+    }
+
+    fn marker_text(&self, n: NodeId, st: &Style) -> Option<Rc<str>> {
+        let index = |me: &Self| {
+            let p = me.d.n(n).parent;
+            let item = |c: NodeId| c == n || me.d.tag(c) == "li";
+            let down = me.d.is_html(p, "ol") && me.d.attr(p, "reversed").is_some();
+            let first = if down { me.d.children(p).filter(|&c| item(c)).count() as i32 } else { 1 };
+            let mut i = me.d.attr(p, "start").and_then(|v| v.parse().ok()).unwrap_or(first);
+            for c in me.d.children(p).filter(|&c| item(c)) {
+                i = me.d.attr(c, "value").and_then(|v| v.parse().ok()).unwrap_or(i);
+                if c == n {
+                    break;
+                }
+                i += if down { -1 } else { 1 };
+            }
+            i
+        };
+        Some(match st.list_style {
+            ListStyle::None => return None,
+            s @ (ListStyle::Disc | ListStyle::Circle | ListStyle::Square | ListStyle::Shut | ListStyle::Open) => numeral(s, 0).into(),
+            s => (numeral(s, index(self)) + ".").into(),
+        })
+    }
+
+    fn kids_into(&mut self, n: NodeId, b: BoxId, st: &Rc<Style>, kids: &mut Vec<BoxId>) {
+        if st.display == Display::ListItem && st.list_inside {
+            if let Some(t) = self.marker_text(n, st) {
+                let k = self.mk(0, st.clone(), Kind::Text(format!("{t} ").into()), b);
+                kids.push(k);
+            }
+        }
+        self.pseudo(n, b, Pseudo::Before, kids);
+        // The style sheet hides the elements in a closed one, this the text between them.
+        let shut = self.d.is_html(n, "details") && self.d.attr(n, "open").is_none();
+        if let Some(t) = self.d.attr(n, "alt").filter(|_| self.d.tag(n) == "img" && st.display != Display::Contents) {
+            kids.push(self.mk(0, st.clone(), Kind::Text(t.into()), b));
+        }
+        for c in self.d.flat_children(n) {
+            if !shut || !matches!(self.d.n(c).data, Data::Text(_)) {
+                self.build(c, b, kids);
+            }
+        }
+        self.pseudo(n, b, Pseudo::After, kids);
+        for c in self.counters.values_mut() {
+            while c.last().is_some_and(|c| c.0 == n) {
+                c.pop();
+            }
+        }
+    }
+
+    fn pseudo(&mut self, n: NodeId, parent: BoxId, p: Pseudo, out: &mut Vec<BoxId>) {
+        let Some(st) = self.st.pseudos.get(&(n, p)).cloned() else { return };
+        if st.display == Display::None {
+            return;
+        }
+        self.counter_step(&st, n);
+        let kind = match st.display {
+            Display::Inline => Kind::Inline,
+            Display::Flex | Display::InlineFlex => Kind::Flex,
+            Display::Grid | Display::InlineGrid => Kind::Grid,
+            _ => Kind::Block,
+        };
+        let b = self.mk(n, st.clone(), kind, parent);
+        self.b[b as usize].pseudo = Some(p);
+        // `display: table` is known from clearfixes: margins do not go through it.
+        self.b[b as usize].shrink = matches!(st.display, Display::Table | Display::InlineTable);
+        let mut kids = vec![];
+        for c in st.content.iter().flat_map(|c| c.iter()) {
+            let t: Rc<str> = match c {
+                Content::Str(s) => s.clone(),
+                Content::Attr(a) => self.d.attr(n, a.as_str()).unwrap_or("").into(),
+                Content::Counter(a, sep, style) => {
+                    self.counts = true;
+                    let all: Vec<String> = self.counters.get(a).filter(|c| !c.is_empty()).map_or(vec![0], |c| c.iter().map(|c| c.1).collect()).into_iter().map(|v| numeral(*style, v)).collect();
+                    match sep {
+                        Some(s) => all.join(s).into(),
+                        None => all.last().unwrap().as_str().into(),
+                    }
+                }
+                Content::Img(Image::Url(u)) => {
+                    self.gen_images = true;
+                    let mut s = Style::anon(&st);
+                    s.bg_image = vec![Some(Image::Url(u.clone()))].into();
+                    s.display = Display::InlineBlock;
+                    if let Some((w, h)) = self.res.image(u) {
+                        (s.width, s.height) = (Len::Px(w), Len::Px(h));
+                    }
+                    let k = self.mk(0, Rc::new(s), Kind::Block, b);
+                    kids.push(k);
+                    continue;
+                }
+                Content::Img(_) => continue,
+            };
+            if !t.is_empty() {
+                let k = self.mk(0, st.clone(), Kind::Text(t), b);
+                kids.push(k);
+            }
+        }
+        self.adopt(b, kids);
+        out.push(b);
+    }
+
+    /// Text-like form controls hold one generated text child.
+    fn control(&mut self, n: NodeId, b: BoxId, tag: &str, st: &Rc<Style>) {
+        let val = crate::css::select::control_value(self.d, n);
+        let ty = self.d.attr(n, "type").unwrap_or("").to_ascii_lowercase();
+        let mut s = Style::anon(st);
+        s.ws_pre = true;
+        s.ws_lines = tag == "textarea";
+        s.ws_wrap = tag == "textarea" && st.ws_wrap;
+        s.overflow_wrap = OverflowWrap::BreakWord;
+        let text = match tag {
+            "select" => {
+                let one = |o: NodeId| self.d.text_content(o).split_whitespace().collect::<Vec<_>>().join(" ");
+                if self.d.attr(n, "multiple").is_some() {
+                    let l = crate::page::forms::options(self.d, n);
+                    l.into_iter().filter(|&o| crate::page::forms::option_on(self.d, o)).map(one).collect::<Vec<_>>().join(", ")
+                } else {
+                    one(crate::page::forms::selected_option(self.d, n))
+                }
+            }
+            "input" => match ty.as_str() {
+                "password" => "•".repeat(val.chars().count()),
+                "submit" if self.d.attr(n, "value").is_none() => "Submit".into(),
+                "reset" if self.d.attr(n, "value").is_none() => "Reset".into(),
+                "file" => "Choose File  No file chosen".into(),
+                _ => val.replace(['\n', '\r'], ""),
+            },
+            _ => val,
+        };
+        let mut text: Rc<str> = text.into();
+        let button = matches!(ty.as_str(), "button" | "submit" | "reset" | "file") && tag == "input";
+        if !button && tag != "select" {
+            s.user_select = true;
+            if text.is_empty() {
+                if let Some(p) = self.d.attr(n, "placeholder") {
+                    text = p.into();
+                    if let Some(ps) = self.st.pseudos.get(&(n, Pseudo::Placeholder)) {
+                        let (ws_pre, ws_lines, ws_wrap) = (s.ws_pre, s.ws_lines, s.ws_wrap);
+                        s = Style { display: Display::Block, position: Position::Static, float: Float::None, ws_pre, ws_lines, ws_wrap, margin: s.margin.clone(), padding: s.padding.clone(), ..(**ps).clone() };
+                    }
+                }
+            }
+        }
+        if text.ends_with('\n') || text.is_empty() {
+            // Keeps a line box alive for the caret.
+            text = format!("{text}\u{200b}").into();
+        }
+        let s = Rc::new(s);
+        let inner = self.mk(0, s.clone(), Kind::Block, b);
+        let t = self.mk(0, s, Kind::Text(text), inner);
+        self.adopt(inner, vec![t]);
+        self.b[b as usize].kids = vec![inner];
+        // Default sizes in average character widths, as `size`/`cols` specify.
+        if !button {
+            let set = self.fonts.set(&st.font_family, st.font_weight, st.italic);
+            let em = self.fonts.shape(&set, st.font_size, "0").first().map_or(8., |g| g.adv);
+            let num = |a: &str, d: f32| self.d.attr(n, a).and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.).unwrap_or(d);
+            let w = match tag {
+                "textarea" => num("cols", 20.) * em,
+                "input" => num("size", 20.) * em,
+                _ => {
+                    let mut o = self.d.next_in(n, n);
+                    let mut mx: f32 = 0.;
+                    while o != 0 {
+                        if self.d.tag(o) == "option" {
+                            let t = self.d.text_content(o).split_whitespace().collect::<Vec<_>>().join(" ");
+                            mx = mx.max(self.fonts.shape(&set, st.font_size, &t).iter().map(|g| g.adv).sum());
+                        }
+                        o = self.d.next_in(o, n);
+                    }
+                    mx + 4.
+                }
+            };
+            self.b[inner as usize].intr = Some((w, w, -1.));
+        }
+    }
+
+    /// Installs children, creating the anonymous boxes the parent's formatting context needs.
+    fn adopt(&mut self, b: BoxId, kids: Vec<BoxId>) {
+        let kids = self.fix_tables(b, kids);
+        let kind = self.b[b as usize].kind.clone();
+        match kind {
+            Kind::Inline => {
+                let block = kids.iter().any(|&k| !self.is_inline(k) && !self.is_float(k) && !self.is_abs(k));
+                self.b[b as usize].kids = kids.clone();
+                if block {
+                    // An inline around a block behaves like a block here instead of being split.
+                    let mut s = (*self.b[b as usize].style).clone();
+                    s.display = Display::Block;
+                    self.b[b as usize].style = Rc::new(s);
+                    self.b[b as usize].kind = Kind::Block;
+                    self.adopt(b, kids);
+                }
+            }
+            Kind::Flex | Kind::Grid => {
+                let mut out = vec![];
+                let mut run = vec![];
+                // The old `-webkit-box` leaves inline children inline: a run of them is one item.
+                let old = self.b[b as usize].style.display == Display::WebkitBox;
+                for k in kids {
+                    if (matches!(self.b[k as usize].kind, Kind::Text(_) | Kind::Br | Kind::Inline) || old && self.is_inline(k)) && !self.is_abs(k) {
+                        run.push(k);
+                    } else {
+                        self.flush(b, &mut run, &mut out);
+                        out.push(k);
+                    }
+                }
+                self.flush(b, &mut run, &mut out);
+                self.b[b as usize].kids = out;
+            }
+            Kind::Table | Kind::RowGroup | Kind::Row => self.b[b as usize].kids = kids,
+            _ => {
+                let mixed = kids.iter().any(|&k| !self.is_inline(k) && !self.is_float(k) && !self.is_abs(k));
+                if !mixed {
+                    if kids.iter().any(|&k| self.is_inline(k) && !self.is_abs(k)) {
+                        self.b[b as usize].kids = kids;
+                        return self.inline_ctx(b);
+                    }
+                    self.b[b as usize].kids = kids;
+                    return;
+                }
+                let mut out = vec![];
+                let mut run = vec![];
+                for k in kids {
+                    if self.is_inline(k) || self.is_float(k) || self.is_abs(k) {
+                        run.push(k);
+                    } else {
+                        self.flush(b, &mut run, &mut out);
+                        out.push(k);
+                    }
+                }
+                self.flush(b, &mut run, &mut out);
+                self.b[b as usize].kids = out;
+            }
+        }
+    }
+
+    /// Wraps a run of inline boxes in an anonymous block; pure whitespace is dropped.
+    /// Flex and grid containers drop it even where `white-space` preserves it.
+    fn flush(&mut self, b: BoxId, run: &mut Vec<BoxId>, out: &mut Vec<BoxId>) {
+        let run = std::mem::take(run);
+        let flex = matches!(self.b[b as usize].kind, Kind::Flex | Kind::Grid);
+        let solid = run.iter().any(|&k| {
+            if self.is_float(k) || self.is_abs(k) {
+                return false;
+            }
+            match &self.b[k as usize].kind {
+                Kind::Text(t) => !flex && self.b[k as usize].style.ws_pre || t.contains(|c: char| !c.is_ascii_whitespace()),
+                _ => true,
+            }
+        });
+        if !solid {
+            for k in run {
+                if self.is_float(k) || self.is_abs(k) {
+                    out.push(k);
+                } else {
+                    self.drop_box(k);
+                }
+            }
+            return;
+        }
+        let a = self.anon(b, Kind::Block);
+        for &k in &run {
+            self.attach(k, a);
+        }
+        self.b[a as usize].kids = run;
+        self.inline_ctx(a);
+        out.push(a);
+    }
+
+    /// Adds the anonymous table parts that stray cells and rows need.
+    fn fix_tables(&mut self, b: BoxId, kids: Vec<BoxId>) -> Vec<BoxId> {
+        #[derive(PartialEq, Clone, Copy)]
+        enum L {
+            Group,
+            Row,
+            Cell,
+            Cap,
+            No,
+        }
+        let lvl = |k: &Kind| match k {
+            Kind::RowGroup => L::Group,
+            Kind::Row => L::Row,
+            Kind::Cell { .. } => L::Cell,
+            Kind::Caption | Kind::Col { .. } => L::Cap,
+            _ => L::No,
+        };
+        let me = self.b[b as usize].kind.clone();
+        let ws = |s: &Self, k: BoxId| matches!(&s.b[k as usize].kind, Kind::Text(t) if t.trim().is_empty());
+        // What a child must be to stay as it is, and the wrapper for everything else.
+        let (ok, wrap): (fn(L) -> bool, Kind) = match me {
+            Kind::Table => (|l| matches!(l, L::Group | L::Row | L::Cap), Kind::Row),
+            Kind::RowGroup => (|l| l == L::Row, Kind::Row),
+            Kind::Row => (|l| l == L::Cell, Kind::Cell { cols: 1, rows: 1 }),
+            Kind::Col { .. } => (|_| true, Kind::Table),
+            _ => (|l| matches!(l, L::No), Kind::Table),
+        };
+        if kids.iter().all(|&k| ok(lvl(&self.b[k as usize].kind))) {
+            return kids;
+        }
+        let mut out = vec![];
+        let mut run: Vec<BoxId> = vec![];
+        let close = |s: &mut Self, run: &mut Vec<BoxId>, out: &mut Vec<BoxId>| {
+            while run.last().is_some_and(|&k| ws(s, k)) {
+                s.drop_box(run.pop().unwrap());
+            }
+            if run.is_empty() {
+                return;
+            }
+            let a = s.anon(b, wrap.clone());
+            let mut st = (*s.b[a as usize].style).clone();
+            st.display = match wrap {
+                Kind::Table => Display::Table,
+                Kind::Row => Display::Row,
+                _ => Display::Cell,
+            };
+            s.b[a as usize].style = Rc::new(st);
+            for &k in run.iter() {
+                s.attach(k, a);
+            }
+            let k = std::mem::take(run);
+            s.adopt(a, k);
+            out.push(a);
+        };
+        for k in kids {
+            if ok(lvl(&self.b[k as usize].kind)) && !(ws(self, k) && !run.is_empty()) {
+                close(self, &mut run, &mut out);
+                out.push(k);
+            } else if !(run.is_empty() && ws(self, k)) {
+                run.push(k);
+            } else {
+                self.drop_box(k);
+            }
+        }
+        close(self, &mut run, &mut out);
+        out
+    }
+}
+
+pub fn transform(t: &Rc<str>, st: &Style) -> Rc<str> {
+    match st.text_transform {
+        TextTransform::None => t.clone(),
+        TextTransform::Upper => t.to_uppercase().into(),
+        TextTransform::Lower => t.to_lowercase().into(),
+        TextTransform::Cap => {
+            let mut out = String::with_capacity(t.len());
+            let mut start = true;
+            for c in t.chars() {
+                if start && c.is_alphanumeric() {
+                    out.extend(c.to_uppercase());
+                    start = false;
+                } else {
+                    out.push(c);
+                    if c.is_whitespace() || c == '-' {
+                        start = true;
+                    }
+                }
+            }
+            out.into()
+        }
+    }
+}
+
+/// A number as list markers and counters show it.
+fn numeral(s: ListStyle, n: i32) -> String {
+    let alpha = |base: u8| {
+        let (mut v, mut s) = (n, vec![]);
+        while v > 0 {
+            s.push(base + ((v - 1) % 26) as u8);
+            v = (v - 1) / 26;
+        }
+        s.reverse();
+        String::from_utf8(s).unwrap_or_default()
+    };
+    match s {
+        ListStyle::None => String::new(),
+        ListStyle::Disc => "•".into(),
+        ListStyle::Circle => "◦".into(),
+        ListStyle::Square => "▪".into(),
+        ListStyle::Shut => "▸".into(),
+        ListStyle::Open => "▾".into(),
+        ListStyle::Zero => format!("{n:02}"),
+        ListStyle::LowerAlpha if n > 0 => alpha(b'a'),
+        ListStyle::UpperAlpha if n > 0 => alpha(b'A'),
+        ListStyle::LowerRoman if n > 0 => roman(n).to_lowercase(),
+        ListStyle::UpperRoman if n > 0 => roman(n),
+        _ => n.to_string(),
+    }
+}
+
+fn roman(mut n: i32) -> String {
+    let mut s = String::new();
+    for (v, r) in [(1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")] {
+        while n >= v {
+            s += r;
+            n -= v;
+        }
+    }
+    s
+}

@@ -1,0 +1,29 @@
+[package]
+name = "rquickjs-sys"
+version = "0.15.0"
+edition = "2021"
+authors = ["Mees Delzenne <mees.delzenne@gmail.com>"]
+description = "QuickJS bindings for rquickjs, with the changes listed in ../README.md"
+license = "MIT"
+repository = "https://github.com/DelSkayn/rquickjs.git"
+publish = false
+
+# rquickjs-core passes these on.
+[features]
+bindgen = []
+disable-assertions = []
+dump-atoms = []
+dump-bytecode = []
+dump-free = []
+dump-gc = []
+dump-gc-free = []
+dump-leaks = []
+dump-mem = []
+dump-module-resolve = []
+dump-objects = []
+dump-promise = []
+dump-read-object = []
+dump-shapes = []
+
+[build-dependencies]
+cc = "1"

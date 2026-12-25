@@ -1,0 +1,523 @@
+//! Decoding with the FFmpeg libraries of the system (versions 4 to 9), which are loaded when they
+//! are first needed. Only the parts of their structures that all of these versions agree on are
+//! touched; everything else goes through functions and named options.
+use super::*;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ptr::null_mut;
+use std::sync::OnceLock;
+
+extern "C" {
+    fn dlopen(name: *const c_char, how: c_int) -> *mut c_void;
+    fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn dlerror() -> *const c_char;
+}
+/// A library that stays loaded.
+pub struct Dl(*mut c_void);
+impl Dl {
+    pub fn open(name: &str) -> Option<Dl> {
+        const NOW: c_int = 2;
+        let n = CString::new(name).ok()?;
+        // SAFETY: loading runs the initialisers of a library that the system's owner installed.
+        let p = unsafe { dlopen(n.as_ptr(), NOW) };
+        (!p.is_null()).then_some(Dl(p))
+    }
+    pub fn get(&self, name: &CStr) -> *mut c_void {
+        // SAFETY: the handle is valid for good.
+        unsafe { dlsym(self.0, name.as_ptr()) }
+    }
+}
+
+/// Functions of a library as a structure; `load` fails if one is missing.
+macro_rules! functions {
+    ($name:ident { $($f:ident: fn($($a:ty),*) $(-> $r:ty)?;)* }) => {
+        #[allow(non_snake_case)]
+        pub struct $name { $(pub $f: unsafe extern "C" fn($($a),*) $(-> $r)?),* }
+        impl $name {
+            pub fn load(from: &[crate::media::av::Dl]) -> Option<$name> {
+                Some($name { $($f: {
+                    let name = std::ffi::CStr::from_bytes_with_nul(concat!(stringify!($f), "\0").as_bytes()).ok()?;
+                    let p = from.iter().map(|l| l.get(name)).find(|p| !p.is_null())?;
+                    // SAFETY: the signatures are those of the library's public interface.
+                    unsafe { std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn($($a),*) $(-> $r)?>(p) }
+                }),* })
+            }
+        }
+    };
+}
+pub(super) use functions;
+
+type P = *mut c_void;
+functions!(Api {
+    avcodec_descriptor_get_by_name: fn(*const c_char) -> *const c_int;
+    avcodec_find_decoder: fn(c_int) -> P;
+    avcodec_find_decoder_by_name: fn(*const c_char) -> P;
+    avcodec_alloc_context3: fn(P) -> P;
+    avcodec_free_context: fn(*mut P);
+    avcodec_parameters_alloc: fn() -> *mut Parameters;
+    avcodec_parameters_free: fn(*mut *mut Parameters);
+    avcodec_parameters_to_context: fn(P, *const Parameters) -> c_int;
+    avcodec_open2: fn(P, P, *mut P) -> c_int;
+    avcodec_send_packet: fn(P, *const PacketHead) -> c_int;
+    avcodec_receive_frame: fn(P, *mut FrameHead) -> c_int;
+    avcodec_flush_buffers: fn(P);
+    av_packet_alloc: fn() -> *mut PacketHead;
+    av_packet_free: fn(*mut *mut PacketHead);
+    av_packet_unref: fn(*mut PacketHead);
+    av_new_packet: fn(*mut PacketHead, c_int) -> c_int;
+    av_frame_alloc: fn() -> *mut FrameHead;
+    av_frame_free: fn(*mut *mut FrameHead);
+    av_mallocz: fn(usize) -> P;
+    av_opt_set_int: fn(P, *const c_char, i64, c_int) -> c_int;
+    av_opt_set: fn(P, *const c_char, *const c_char, c_int) -> c_int;
+    av_opt_get_int: fn(P, *const c_char, c_int, *mut i64) -> c_int;
+    av_get_pix_fmt: fn(*const c_char) -> c_int;
+    av_log_set_level: fn(c_int);
+});
+
+/// Start of `AVCodecParameters`.
+#[repr(C)]
+pub struct Parameters {
+    kind: c_int,
+    codec: c_int,
+    tag: u32,
+    extra: *mut u8,
+    extra_len: c_int,
+}
+/// Start of `AVPacket`.
+#[repr(C)]
+pub struct PacketHead {
+    buf: P,
+    pts: i64,
+    dts: i64,
+    data: *mut u8,
+    size: c_int,
+    stream: c_int,
+    flags: c_int,
+}
+/// Start of `AVFrame`. Up to version 7 there is one more field before the picture type, but
+/// alignment puts the time in the same place without it.
+#[repr(C)]
+pub struct FrameHead {
+    data: [*mut u8; 8],
+    line: [c_int; 8],
+    more: *mut *mut u8,
+    w: c_int,
+    h: c_int,
+    samples: c_int,
+    format: c_int,
+    _kind: [c_int; 4],
+    pts: i64,
+}
+
+pub struct Lib {
+    f: Api,
+    /// Pixel formats and how to read them; their numbers differ between versions.
+    formats: Vec<(c_int, Layout)>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    /// How much smaller the colour planes are, as shifts.
+    pub sub: (u32, u32),
+    /// Two bytes per sample, of which this many bits count.
+    pub bits: u8,
+    /// Both colours in one plane.
+    pub mixed: bool,
+    pub full: bool,
+}
+
+const NAMES: [(&str, &str, &str); 6] = [("libavcodec.so.63", "libavutil.so.61", "9"), ("libavcodec.so.62", "libavutil.so.60", "8"), ("libavcodec.so.61", "libavutil.so.59", "7"), ("libavcodec.so.60", "libavutil.so.58", "6"), ("libavcodec.so.59", "libavutil.so.57", "5"), ("libavcodec.so.58", "libavutil.so.56", "4")];
+
+/// The number in the name of a library that is newer than all those known here.
+fn newer(files: impl Iterator<Item = String>) -> Option<u32> {
+    let known = NAMES[0].0.rsplit('.').next()?.parse().ok()?;
+    files.filter_map(|f| f.strip_prefix("libavcodec.so.")?.split('.').next()?.parse().ok()).filter(|n| *n > known).max()
+}
+fn too_new() -> Option<u32> {
+    let dirs = ["/usr/lib", "/usr/lib64", "/usr/local/lib", &format!("/usr/lib/{}-linux-gnu", std::env::consts::ARCH)];
+    newer(dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()))
+}
+
+/// The same with the command for this system, as far as it is known.
+pub fn missing() -> String {
+    if let Some(n) = too_new() {
+        return format!("Videos cannot be played: the FFmpeg on this computer (libavcodec {n}) is newer than this version of Graviton knows. A newer Graviton is needed.");
+    }
+    let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let how = install(&os);
+    if how.is_empty() { MISSING.into() } else { format!("To play videos, Graviton needs FFmpeg. Install it with: {how} \u{2013} then start Graviton again.") }
+}
+fn install(os: &str) -> &'static str {
+    let ids: Vec<&str> = os.lines().filter_map(|l| l.strip_prefix("ID=").or(l.strip_prefix("ID_LIKE="))).flat_map(|l| l.trim_matches('"').split(' ')).collect();
+    let is = |n: &str| ids.iter().any(|i| i.starts_with(n));
+    if is("debian") || is("ubuntu") {
+        "sudo apt install ffmpeg"
+    } else if is("arch") {
+        "sudo pacman -S ffmpeg"
+    } else if is("fedora") {
+        "sudo dnf install ffmpeg-free"
+    } else if is("opensuse") || is("suse") {
+        "sudo zypper install ffmpeg"
+    } else {
+        ""
+    }
+}
+
+/// Which FFmpeg is used, or why there is none.
+pub fn state() -> String {
+    if lib().is_some() {
+        // The first one that opens is the one in use.
+        return NAMES.iter().find(|n| Dl::open(n.0).is_some()).map_or("FFmpeg".into(), |n| format!("FFmpeg {} ({})", n.2, n.0));
+    }
+    let mut why = vec![];
+    for (c, u, version) in NAMES {
+        for n in [c, u] {
+            if Dl::open(n).is_none() {
+                // SAFETY: the text stays valid until the next call of these functions.
+                let e = unsafe { let e = dlerror(); if e.is_null() { continue } else { CStr::from_ptr(e).to_string_lossy().into_owned() } };
+                // The library itself being absent is the normal case.
+                if !(e.starts_with(n) && e.contains("No such file")) {
+                    why.push(e);
+                }
+            } else {
+                why.push(format!("{n} of FFmpeg {version} is there"));
+            }
+        }
+    }
+    if let Some(n) = too_new() {
+        why.push(format!("libavcodec.so.{n} is newer than this version of Graviton knows"));
+    }
+    if why.is_empty() { "no FFmpeg libraries (libavcodec.so.58 to 63) are installed".into() } else { format!("FFmpeg cannot be used: {}", why.join("; ")) }
+}
+
+pub fn lib() -> Option<&'static Lib> {
+    static LIB: OnceLock<Option<Lib>> = OnceLock::new();
+    LIB.get_or_init(|| {
+        crate::util::timed("loading FFmpeg", || {
+            NAMES.iter().find_map(|(c, u, version)| {
+                let f = Api::load(&[Dl::open(c)?, Dl::open(u)?])?;
+                let mut formats = vec![];
+                for (name, sub, bits, mixed, full) in [
+                    (c"yuv420p", (1, 1), 8, false, false),
+                    (c"yuvj420p", (1, 1), 8, false, true),
+                    (c"yuv422p", (1, 0), 8, false, false),
+                    (c"yuvj422p", (1, 0), 8, false, true),
+                    (c"yuv444p", (0, 0), 8, false, false),
+                    (c"yuvj444p", (0, 0), 8, false, true),
+                    (c"nv12", (1, 1), 8, true, false),
+                    (c"yuv420p10le", (1, 1), 10, false, false),
+                    (c"yuv422p10le", (1, 0), 10, false, false),
+                    (c"yuv444p10le", (0, 0), 10, false, false),
+                ] {
+                    // SAFETY: only reads the name.
+                    let n = unsafe { (f.av_get_pix_fmt)(name.as_ptr()) };
+                    if n >= 0 {
+                        formats.push((n, Layout { sub, bits, mixed, full }));
+                    }
+                }
+                // Damaged streams are common and nobody reads the messages.
+                unsafe { (f.av_log_set_level)(-8) };
+                if crate::util::logs("media") {
+                    eprintln!("media: using {c} of FFmpeg {version}");
+                }
+                Some(Lib { f, formats })
+            })
+        })
+    })
+    .as_ref()
+}
+
+impl Lib {
+    fn decoder(&self, c: Codec) -> Option<(P, c_int)> {
+        let name = match c {
+            Codec::H264 => c"h264",
+            Codec::Vp8 => c"vp8",
+            Codec::Vp9 => c"vp9",
+            Codec::Av1 => c"av1",
+            Codec::Aac => c"aac",
+            Codec::Opus => c"opus",
+            Codec::Mp3 => c"mp3",
+            Codec::Vorbis => c"vorbis",
+            Codec::Flac => c"flac",
+            Codec::Pcm(_) | Codec::Float => return None,
+        };
+        // SAFETY: a descriptor starts with the number of its codec.
+        unsafe {
+            let d = (self.f.avcodec_descriptor_get_by_name)(name.as_ptr());
+            let id = d.as_ref().copied()?;
+            // The library's own decoder for AV1 needs special hardware, and libaom is too slow.
+            let p = if c == Codec::Av1 { (self.f.avcodec_find_decoder_by_name)(c"libdav1d".as_ptr()) } else { (self.f.avcodec_find_decoder)(id) };
+            (!p.is_null()).then_some((p, id))
+        }
+    }
+    pub fn plays(&self, c: Codec) -> bool {
+        matches!(c, Codec::Pcm(_) | Codec::Float) || self.decoder(c).is_some()
+    }
+}
+
+/// Whether this can be decoded here.
+pub fn plays(c: Codec) -> bool {
+    matches!(c, Codec::Pcm(_) | Codec::Float) || lib().is_some_and(|l| l.plays(c))
+}
+
+/// Tells people what is missing.
+pub const MISSING: &str = "Playing videos needs the FFmpeg libraries, which are not installed. Install the package \u{201c}ffmpeg\u{201d} (or \u{201c}libavcodec\u{201d}) and start Graviton again.";
+
+pub struct Decoder {
+    lib: &'static Lib,
+    cx: P,
+    pkt: *mut PacketHead,
+    pub track: Arc<Track>,
+    /// What the options say about colours, once the first frame is there.
+    colours: Option<(bool, bool)>,
+}
+// SAFETY: a context may be used by one thread at a time, which `&mut` sees to.
+unsafe impl Send for Decoder {}
+
+/// A decoded frame, which belongs to the library.
+pub struct Raw {
+    lib: &'static Lib,
+    p: *mut FrameHead,
+}
+// SAFETY: frames are counted references to buffers that nobody writes to any more.
+unsafe impl Send for Raw {}
+// SAFETY: a shared one can only be read.
+unsafe impl Sync for Raw {}
+impl Drop for Raw {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `av_frame_alloc` and freed once.
+        unsafe { (self.lib.f.av_frame_free)(&mut self.p) }
+    }
+}
+impl Raw {
+    fn new(lib: &'static Lib) -> Option<Raw> {
+        // SAFETY: no conditions.
+        let p = unsafe { (lib.f.av_frame_alloc)() };
+        (!p.is_null()).then_some(Raw { lib, p })
+    }
+    fn head(&self) -> &FrameHead {
+        // SAFETY: not null, and the structure starts like this in every supported version.
+        unsafe { &*self.p }
+    }
+    pub fn pts(&self) -> Us {
+        self.head().pts
+    }
+    pub fn size(&self) -> (u32, u32) {
+        (self.head().w.max(0) as u32, self.head().h.max(0) as u32)
+    }
+}
+
+/// A picture and how to read its colours.
+pub struct Picture {
+    pub raw: Raw,
+    pub layout: Layout,
+    /// The matrix of high definition instead of the older one.
+    pub hd: bool,
+    /// Quarters to turn it clockwise, and its size after that.
+    pub turn: u8,
+    pub shown: (u32, u32),
+}
+impl Picture {
+    /// Row `y` of plane `i`.
+    pub fn row(&self, i: usize, y: u32) -> &[u8] {
+        let (h, l) = (self.raw.head(), &self.layout);
+        let (w, k) = ((h.w as u32), if i == 0 { (0, 0) } else { l.sub });
+        let y = y.min((h.h as u32 - 1) >> k.1) as isize;
+        let n = ((w + (1 << k.0) - 1) >> k.0) as usize * if l.bits > 8 { 2 } else { 1 } * if l.mixed && i > 0 { 2 } else { 1 };
+        // SAFETY: the library's planes have this many rows of `line` bytes each, which `picture` checked.
+        unsafe { std::slice::from_raw_parts(h.data[i].offset(y * h.line[i] as isize), n) }
+    }
+}
+
+pub enum Step {
+    /// Nothing until more packets arrive.
+    More,
+    End,
+    Frame(Raw),
+    Failed,
+}
+
+impl Decoder {
+    pub fn new(track: &Arc<Track>, threads: i64) -> Result<Decoder, String> {
+        let lib = lib().ok_or(MISSING)?;
+        let (dec, id) = lib.decoder(track.codec).ok_or("The FFmpeg libraries of this system cannot decode this format.")?;
+        // SAFETY: the calls follow the library's documentation; what is allocated goes to `d`,
+        // which frees it, or is freed right here.
+        unsafe {
+            let f = &lib.f;
+            let d = Decoder { lib, cx: (f.avcodec_alloc_context3)(dec), pkt: (f.av_packet_alloc)(), track: track.clone(), colours: None };
+            let mut p = (f.avcodec_parameters_alloc)();
+            if d.cx.is_null() || d.pkt.is_null() || p.is_null() {
+                (f.avcodec_parameters_free)(&mut p);
+                return Err("Out of memory.".into());
+            }
+            ((*p).kind, (*p).codec) = (!track.codec.video() as c_int, id);
+            let n = track.extra.len();
+            if n > 0 && n < 1 << 20 {
+                // The library wants room behind it.
+                let e = (f.av_mallocz)(n + 64).cast::<u8>();
+                if !e.is_null() {
+                    e.copy_from_nonoverlapping(track.extra.as_ptr(), n);
+                    ((*p).extra, (*p).extra_len) = (e, n as c_int);
+                }
+            }
+            let ok = (f.avcodec_parameters_to_context)(d.cx, p);
+            (f.avcodec_parameters_free)(&mut p);
+            let set = |k: &CStr, v: i64| {
+                (f.av_opt_set_int)(d.cx, k.as_ptr(), v, 0);
+            };
+            set(c"threads", threads);
+            if !track.codec.video() {
+                set(c"ar", track.rate as i64);
+                // One of these exists, depending on the version.
+                set(c"ac", track.channels as i64);
+                (f.av_opt_set)(d.cx, c"ch_layout".as_ptr(), if track.channels == 1 { c"mono" } else { c"stereo" }.as_ptr(), 0);
+            }
+            if ok < 0 || (f.avcodec_open2)(d.cx, dec, null_mut()) < 0 {
+                return Err("The decoder could not be started.".into());
+            }
+            Ok(d)
+        }
+    }
+
+    /// Hands over a packet, or with `None` says that no more will come. False if it has to be
+    /// tried again after taking frames out.
+    pub fn send(&mut self, p: Option<&Packet>) -> bool {
+        const AGAIN: c_int = -11;
+        let f = &self.lib.f;
+        // SAFETY: the packet's buffer has the size that was asked for; the library copies or
+        // counts what it keeps.
+        unsafe {
+            let Some(p) = p else {
+                (f.avcodec_send_packet)(self.cx, null_mut());
+                return true;
+            };
+            if p.data.is_empty() || p.data.len() > 1 << 28 || (f.av_new_packet)(self.pkt, p.data.len() as c_int) < 0 {
+                return true;
+            }
+            let k = &mut *self.pkt;
+            k.data.copy_from_nonoverlapping(p.data.as_ptr(), p.data.len());
+            (k.pts, k.dts, k.flags) = (p.pts, p.dts, p.key as c_int);
+            let r = (f.avcodec_send_packet)(self.cx, self.pkt);
+            (f.av_packet_unref)(self.pkt);
+            r != AGAIN
+        }
+    }
+
+    pub fn take(&mut self) -> Step {
+        const AGAIN: c_int = -11;
+        const EOF: c_int = -0x2046_4f45;
+        let Some(raw) = Raw::new(self.lib) else { return Step::Failed };
+        // SAFETY: both are valid.
+        match unsafe { (self.lib.f.avcodec_receive_frame)(self.cx, raw.p) } {
+            0 => Step::Frame(raw),
+            AGAIN => Step::More,
+            EOF => Step::End,
+            _ => Step::Failed,
+        }
+    }
+
+    /// Forgets everything, to go on somewhere else.
+    pub fn flush(&mut self) {
+        // SAFETY: the context is open.
+        unsafe { (self.lib.f.avcodec_flush_buffers)(self.cx) }
+    }
+    /// Leaves out frames that no other depends on.
+    pub fn hurry(&mut self, on: bool) {
+        // SAFETY: only sets a field.
+        unsafe { (self.lib.f.av_opt_set)(self.cx, c"skip_frame".as_ptr(), if on { c"noref" } else { c"default" }.as_ptr(), 0) };
+    }
+    fn option(&self, k: &CStr) -> Option<i64> {
+        let mut v = 0;
+        // SAFETY: writes one number.
+        (unsafe { (self.lib.f.av_opt_get_int)(self.cx, k.as_ptr(), 0, &mut v) } >= 0).then_some(v)
+    }
+
+    pub fn picture(&mut self, raw: Raw) -> Option<Picture> {
+        let h = raw.head();
+        let mut layout = self.lib.formats.iter().find(|f| f.0 == h.format)?.1;
+        let planes = if layout.mixed { 2 } else { 3 };
+        let wide = |i: usize| ((h.w >> if i == 0 { 0 } else { layout.sub.0 }) * if layout.bits > 8 { 2 } else { 1 } * if layout.mixed && i > 0 { 2 } else { 1 }) as i64;
+        if h.w < 1 || h.h < 1 || h.w > 16384 || h.h > 16384 || (0..planes).any(|i| h.data[i].is_null() || (h.line[i] as i64) < wide(i)) {
+            return None;
+        }
+        let (hd, full) = self.colours.unwrap_or_else(|| {
+            let hd = match self.option(c"colorspace") {
+                Some(1 | 9) => true,
+                Some(4..=6) => false,
+                _ => h.h >= 720,
+            };
+            (hd, self.option(c"color_range") == Some(2))
+        });
+        self.colours = Some((hd, full));
+        layout.full |= full;
+        let shown = self.track.shown(raw.size());
+        Some(Picture { raw, layout, hd, turn: self.track.turn, shown })
+    }
+
+    /// The samples of a frame as pairs, and their rate.
+    pub fn samples(&mut self, raw: &Raw, out: &mut Vec<[f32; 2]>) -> Option<u32> {
+        let h = raw.head();
+        let n = usize::try_from(h.samples).ok().filter(|n| *n <= 1 << 20)?;
+        let rate = self.option(c"ar").filter(|r| (1000..=384_000).contains(r)).map_or(self.track.rate, |r| r as u32);
+        // Formats: 0–4 have the channels side by side, 5–9 one plane for each.
+        let split = (5..10).contains(&h.format);
+        let width = [1, 2, 4, 4, 8][usize::try_from(h.format).ok()? % 5];
+        let ch = if split { h.data.iter().take_while(|p| !p.is_null()).count() } else { self.track.channels.clamp(1, 8) as usize };
+        if ch == 0 || h.format > 9 || h.data[0].is_null() || (h.line[0] as usize) < n * width * if split { 1 } else { ch } {
+            return None;
+        }
+        let read = |c: usize, i: usize| -> f32 {
+            let (p, i) = if split { (h.data[c], i) } else { (h.data[0], i * ch + c) };
+            // SAFETY: the size of the planes was checked above; all of them have the same.
+            unsafe {
+                match width {
+                    1 => (*p.add(i) as f32 - 128.) / 128.,
+                    2 => p.cast::<i16>().add(i).read_unaligned() as f32 / 32768.,
+                    4 if h.format % 5 == 2 => p.cast::<i32>().add(i).read_unaligned() as f32 / 2147483648.,
+                    4 => p.cast::<f32>().add(i).read_unaligned(),
+                    _ => p.cast::<f64>().add(i).read_unaligned() as f32,
+                }
+            }
+        };
+        let clean = |v: f32| if v.is_finite() { v } else { 0. };
+        out.reserve(n);
+        out.extend((0..n).map(|i| match ch {
+            1 => [clean(read(0, i)); 2],
+            2 => [clean(read(0, i)), clean(read(1, i))],
+            _ => {
+                // Front, centre and surround on two loudspeakers.
+                let c = read(2, i) * 0.707;
+                let back = |s: usize| if ch >= 6 { read(4 + s, i) * 0.5 } else if ch >= 5 { read(3 + s, i) * 0.5 } else { 0. };
+                [clean((read(0, i) + c + back(0)) * 0.6), clean((read(1, i) + c + back(1)) * 0.6)]
+            }
+        }));
+        Some(rate)
+    }
+}
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // SAFETY: both were allocated by the library, or are null, which it accepts.
+        unsafe {
+            (self.lib.f.avcodec_free_context)(&mut self.cx);
+            (self.lib.f.av_packet_free)(&mut self.pkt);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn names_the_command() {
+        use super::install as i;
+        assert_eq!(i("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n"), "sudo apt install ffmpeg");
+        assert_eq!(i("ID=cachyos\nID_LIKE=arch\n"), "sudo pacman -S ffmpeg");
+        assert_eq!(i("ID=nobara\nID_LIKE=\"rhel centos fedora\"\n"), "sudo dnf install ffmpeg-free");
+        assert_eq!(i("ID=nixos\n"), "");
+    }
+    #[test]
+    fn sees_newer_versions() {
+        let l = |f: &[&str]| super::newer(f.iter().map(|f| f.to_string()));
+        assert_eq!(l(&["libavcodec.so.62", "libavcodec.so.63", "libavcodec.so.63.24.100", "libavcodec.so", "libavutil.so.99"]), None);
+        assert_eq!(l(&["libavcodec.so.9", "libavcodec.so.64.1.100", "libavcodec.so.65"]), Some(65));
+    }
+}

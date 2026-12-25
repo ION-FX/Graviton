@@ -1,0 +1,30 @@
+! Rules for shield.html
+127.0.0.1##+js(set, conf.ads.enabled, false)
+127.0.0.1##+js(set-constant, late.flag, true)
+127.0.0.1##+js(set, Object.prototype.adFlag, false)
+127.0.0.1##+js(set, odd, wrong)
+127.0.0.1##+js(json-prune, all.* some.{-}.ad, id)
+127.0.0.1##+js(json-prune, ads list.[-].isAd deep.*.ad, id)
+127.0.0.1##+js(json-prune-fetch-response, adPlacements, , propsToMatch, /shield\.json/)
+127.0.0.1##+js(json-prune-xhr-response, adPlacements, , propsToMatch, shield.json)
+127.0.0.1##+js(aopr, evil.run)
+127.0.0.1##+js(acs, wanted, badword)
+127.0.0.1##+js(nostif, popunder)
+127.0.0.1##+js(nostif, late, 10-30)
+127.0.0.1##+js(aeld, ping, , elements, .styled)
+127.0.0.1##+js(aeld, click, popunder)
+127.0.0.1##+js(no-fetch-if, tracker.js)
+127.0.0.1##+js(nowoif, popname)
+127.0.0.1##+js(ra, data-ad, i)
+127.0.0.1##+js(ra, title, i, stay)
+127.0.0.1##+js(skip-player-ads, #player, .ad-showing, .skip\, .skip2)
+127.0.0.1##+js(no-such-scriptlet, a)
+127.0.0.1##.here:has(> b)
+127.0.0.1##.styled:style(width: 7px !important)
+127.0.0.1#@#.kept
+##.generic-ad
+##.kept
+##.outer.inner-ad > u
+/shield-blocked.js$script
+/shield-stub.js$script,redirect=noopjs
+/shield-ad.

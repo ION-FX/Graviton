@@ -1,0 +1,46 @@
+[package]
+name = "graviton"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "A small, memory-conscious web browser with its own engine, written in Rust"
+
+[dependencies]
+brotli-decompressor = "6.4.2"
+image-webp = "0.2.5"
+miniz_oxide = "0.9.1"
+ring = "0.17.14"
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "loader"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+ttf-parser = "0.25.1"
+webpki-roots = "1.0.12"
+x11rb = { version = "0.14.0", features = ["cursor", "randr", "shm"] }
+zune-jpeg = "0.5.17"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+# Takes a minute longer than thin LTO, for a program that is 0.8 MB smaller, and 0.6 MB in memory.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+# Optimised but quick to rebuild, for working on the engine.
+[profile.fast]
+strip = "none"
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
+
+# Our copy of the QuickJS engine, see third_party/README.md.
+[patch.crates-io]
+rquickjs-sys = { path = "third_party/rquickjs-sys" }

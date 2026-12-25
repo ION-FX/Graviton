@@ -1,0 +1,183 @@
+//! Loops over rows of premultiplied ARGB pixels. Written so that the compiler can work on
+//! several pixels at a time, and compiled a second time for processors with wider registers.
+
+#[inline(always)]
+pub fn scale_px(c: u32, a: u32) -> u32 {
+    // a in 0..=256
+    let rb = ((c & 0xff00ff) * a >> 8) & 0xff00ff;
+    let ag = ((c >> 8 & 0xff00ff) * a) & 0xff00ff00;
+    rb | ag
+}
+#[inline(always)]
+pub fn over(d: u32, s: u32) -> u32 {
+    // Rounds so that opaque pixels stay opaque.
+    s.wrapping_add(scale_px(d, 256 - (s >> 24)))
+}
+/// Coverage as a factor for `scale_px`.
+#[inline(always)]
+pub fn cov(a: u8) -> u32 {
+    a as u32 + (a as u32 >> 7)
+}
+/// `floor` that does not need a library call on old processors.
+#[inline(always)]
+pub fn floor(v: f32) -> i32 {
+    let i = v as i32;
+    i - (v < i as f32) as i32
+}
+#[inline(always)]
+pub fn ceil(v: f32) -> i32 {
+    let i = v as i32;
+    i + (v > i as f32) as i32
+}
+
+#[inline(always)]
+fn bytes(p: &[u32]) -> &[u8] {
+    // SAFETY: the same memory, and bytes have no alignment.
+    unsafe { std::slice::from_raw_parts(p.as_ptr().cast(), p.len() * 4) }
+}
+#[inline(always)]
+fn bytes_mut(p: &mut [u32]) -> &mut [u8] {
+    // SAFETY: as above, and any bytes are good pixels.
+    unsafe { std::slice::from_raw_parts_mut(p.as_mut_ptr().cast(), p.len() * 4) }
+}
+
+macro_rules! rows {
+    ($($(#[$d:meta])* fn $n:ident($($a:ident: $t:ty),*) $b:block)*) => {$(
+        $(#[$d])*
+        pub fn $n($($a: $t),*) {
+            #[inline(always)]
+            fn body($($a: $t),*) $b
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                unsafe fn wide($($a: $t),*) {
+                    body($($a),*)
+                }
+                if std::is_x86_feature_detected!("avx2") {
+                    // SAFETY: the processor was just asked for the feature.
+                    return unsafe { wide($($a),*) };
+                }
+            }
+            body($($a),*)
+        }
+    )*};
+}
+
+rows! {
+    /// Reads `src` in steps of `step` 65536ths from `at` on, mixing neighbours.
+    fn stretch(out: &mut [u32], src: &[u32], at: i64, step: i64) {
+        let mut p = at;
+        for o in out.chunks_mut(8) {
+            let (mut a, mut b, mut t) = ([0; 8], [0; 8], [0; 8]);
+            for i in 0..o.len() {
+                let s = &src[(p >> 16) as usize..][..2];
+                (a[i], b[i], t[i]) = (s[0], s[1], (p >> 8 & 255) as u32);
+                p += step;
+            }
+            let mut r = [0; 8];
+            for i in 0..8 {
+                r[i] = scale_px(a[i], 256 - t[i]).wrapping_add(scale_px(b[i], t[i]));
+            }
+            o.copy_from_slice(&r[..o.len()]);
+        }
+    }
+    /// Puts pixels over others.
+    fn blend(dst: &mut [u32], src: &[u32]) {
+        for (d, s) in dst.iter_mut().zip(src) {
+            *d = over(*d, *s);
+        }
+    }
+    fn blend_color(dst: &mut [u32], c: u32) {
+        let k = 256 - (c >> 24);
+        for d in dst {
+            *d = c.wrapping_add(scale_px(*d, k));
+        }
+    }
+    /// Puts pixels over others where `k` covers them.
+    fn blend_cover(dst: &mut [u32], src: &[u32], k: &[u8]) {
+        for ((d, s), k) in dst.iter_mut().zip(src).zip(k) {
+            *d = over(*d, scale_px(*s, cov(*k)));
+        }
+    }
+    fn blend_color_cover(dst: &mut [u32], c: u32, k: &[u8]) {
+        for (d, k) in dst.iter_mut().zip(k) {
+            *d = over(*d, scale_px(c, cov(*k)));
+        }
+    }
+    /// Multiplies pixels by a factor of up to 256.
+    fn scale(dst: &mut [u32], a: u32) {
+        for d in dst {
+            *d = scale_px(*d, a);
+        }
+    }
+    /// Multiplies two rows of coverage.
+    fn cover_cover(dst: &mut [u8], k: &[u8]) {
+        for (d, k) in dst.iter_mut().zip(k) {
+            *d = (*d as u16 * (*k as u16 + (*k as u16 >> 7)) >> 8) as u8;
+        }
+    }
+    /// Positions `t`, `t + dt`, … as steps of a table that ends at `n`.
+    fn ramp(out: &mut [u32], t: f32, dt: f32, n: f32) {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = ((t + i as f32 * dt).clamp(0., 1.) * n + 0.5) as i32 as u32;
+        }
+    }
+    /// The same for the distance from the origin along the line from `p` in steps of `s`.
+    fn ramp_radial(out: &mut [u32], p: (f32, f32), s: (f32, f32), r0: f32, n: f32) {
+        let k = 1. / (1. - r0);
+        for (i, o) in out.iter_mut().enumerate() {
+            let (x, y) = (p.0 + i as f32 * s.0, p.1 + i as f32 * s.1);
+            *o = ((((x * x + y * y).sqrt() - r0) * k).clamp(0., 1.) * n + 0.5) as i32 as u32;
+        }
+    }
+    /// Adds the channels of pixels to sums, four per pixel.
+    fn add(sums: &mut [u16], px: &[u32]) {
+        for (s, p) in sums.iter_mut().zip(bytes(px)) {
+            *s += *p as u16;
+        }
+    }
+    /// A step of a box blur along the columns: takes in the pixels `new`, puts the sums divided
+    /// by the size of the box (`k` is 65536 / size) into `out` and gives away `old`.
+    fn slide(out: &mut [u32], sums: &mut [u16], new: &[u32], old: &[u32], k: u16) {
+        for (((o, s), new), old) in bytes_mut(out).iter_mut().zip(sums).zip(bytes(new)).zip(bytes(old)) {
+            let v = *s + *new as u16;
+            *o = (v as u32 * k as u32 >> 16) as u8;
+            *s = v - *old as u16;
+        }
+    }
+    /// Adds pixels to sums that hold two channels each.
+    fn add_split(rb: &mut [u32], ag: &mut [u32], px: &[u32]) {
+        for ((rb, ag), p) in rb.iter_mut().zip(ag).zip(px) {
+            *rb += p & 0xff00ff;
+            *ag += p >> 8 & 0xff00ff;
+        }
+    }
+    /// Mixes two rows; `t` of 256 parts come from the second one.
+    fn mix(out: &mut [u32], a: &[u32], b: &[u32], t: u32) {
+        for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
+            *o = scale_px(*a, 256 - t).wrapping_add(scale_px(*b, t));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn floor_and_ceil() {
+        for i in -400..400 {
+            let v = i as f32 / 16.;
+            assert_eq!((floor(v), ceil(v)), (v.floor() as i32, v.ceil() as i32));
+        }
+    }
+    #[test]
+    fn blending_keeps_and_replaces() {
+        let mut d = vec![0xff10_2030; 40];
+        blend(&mut d, &[0; 40]);
+        assert!(d.iter().all(|p| *p == 0xff10_2030));
+        blend_cover(&mut d, &[0xff01_0203; 40], &[255; 40]);
+        assert!(d.iter().all(|p| *p == 0xff01_0203));
+        blend_color(&mut d, 0x8080_8080);
+        assert!(d.iter().all(|p| p >> 24 == 255));
+    }
+}

@@ -1,0 +1,216 @@
+# Graviton
+
+A small web browser for Linux with its own engine, written in Rust. It is not
+based on Chromium, WebKit or Gecko: HTML, CSS, layout, painting, networking and
+the DOM are implemented here. The interface comes from
+[Neutrino](https://github.com/ION-FX/Neutrino) and is itself a web page that
+the engine renders.
+
+**Status: early.** Many sites work, many do not yet. Read
+[Security](#security) before using it for anything that matters.
+
+## Memory and speed
+
+Graviton (as `tools/release.sh` makes it) and Chrome 159 with the same live pages on one machine: Linux,
+4 cores, no graphics card, 1400×880 window, December 2026. The middle one of five runs, each with a new
+profile. Memory is the proportional set size of all processes together, 8 seconds after the page was opened.
+"Content" is when the first text or picture could be seen, "processor" the time that all cores together have
+worked.
+
+|                          | Memory   |          | Content  |         | Processor |         |
+|--------------------------|---------:|---------:|---------:|--------:|----------:|--------:|
+|                          | Graviton | Chrome   | Graviton | Chrome  | Graviton  | Chrome  |
+| Started, one empty tab   |    25 MB |   462 MB |   0.16 s |  0.75 s |     0.3 s |   3.2 s |
+| A Wikipedia article      |    55 MB |   568 MB |   0.36 s |  0.74 s |     1.5 s |   4.1 s |
+| A DuckDuckGo search      |    66 MB |   606 MB |   1.15 s |  1.62 s |     4.1 s |   6.9 s |
+| A GitHub repository      |    75 MB |   615 MB |   0.54 s |  0.90 s |     2.1 s |   5.9 s |
+| theguardian.com          |   105 MB |   628 MB |   0.19 s |  0.84 s |     2.8 s |   6.8 s |
+| g2g.com                  |   124 MB |   791 MB |   0.94 s |  1.71 s |     7.1 s |  15.5 s |
+| All five in tabs         |   280 MB |  1123 MB |          |         |           |         |
+
+What to know about these numbers: with a graphics card Chrome has less to do, and its memory without the
+drawing in software is about 65 MB lower. Graviton blocks ads and Chrome does not, which only matters for
+g2g.com here (161 MB and 10.2 s without the blocker). Chrome compiles scripts to machine code and Graviton
+does not, so scripts that calculate a lot are slower here: 13 times for pure arithmetic, 2 to 3 times for
+sorting and JSON. Building and laying out a large page is 1.6 to 2.6 times faster.
+
+Heavy web apps remain the expensive case, as most of their memory belongs to the scripts of the site:
+`https://www.g2g.com/login` takes about 215 MB, a YouTube page 175 to 190 MB before its video plays.
+
+## Build and run
+
+You need a recent stable Rust (1.100 was used) and a C compiler for QuickJS and
+ring. There are no system libraries to install.
+
+```bash
+cargo build --release
+./target/release/graviton https://www.g2g.com/
+```
+
+It opens an X11 window; on Wayland it runs through XWayland. Settings, tabs,
+cookies, history and the cache are kept in `~/.local/share/graviton`.
+
+`cargo build --profile fast` is quicker to rebuild while working on the code.
+
+`tools/release.sh` makes the program for the download page. It lets a first build count what runs
+while it works through the small site in `tests/train`, and builds again with these counts. The result
+needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup component add llvm-tools`.
+
+## What is there
+
+- Tabs in a sidebar on either side or in a strip along the top, sorted into
+  folders by dragging; suspension of idle tabs, session restore, command
+  palette, history, find in page, downloads, zoom, two themes
+- Dark websites: those with a dark design show it, and on request all others are
+  recoloured, except for sites you leave out
+- Fills in logins and one-time codes from Proton Pass, through Proton's own command line program
+  `pass-cli` (needs a paid Proton plan). Settings → Proton Pass fetches it and signs in. The vault
+  stays there: Graviton keeps names, user names and addresses in memory, and asks for a password when
+  its login is picked. Logins are only offered on the site they were saved for
+- Ad blocker with a built-in list. It fetches EasyList, EasyPrivacy and the uBlock filters from
+  their authors, updates them every four days, and keeps their 125,000 rules in a 3 MB file that is
+  mapped instead of loaded. Removes the ads from YouTube videos and blocks pop-ups
+- HTML parser; CSS with flexbox, grid, tables, multi-column, custom properties,
+  layers, nesting, container queries, `:has()`, transitions, animations,
+  filters and blend modes
+- JavaScript with modules through a copy of QuickJS-ng that needs less memory
+  per object and makes functions only when they are first called, shadow DOM,
+  custom elements, observers, `fetch` with answers that can be read while they arrive, WebSocket, canvas 2D, Web Animations
+- Frames: every `<iframe>` runs in its own thread with its own engine, from about 2 MB on, and
+  talks to the page only through `postMessage()`. Captchas and embedded players work this way.
+  `sandbox`, `X-Frame-Options` and `frame-ancestors` are respected, and cookies and storage of
+  foreign frames are kept apart for each site they are part of
+- WebAssembly (version 2 without vectors), checked and then turned into machine code on x86-64;
+  other computers interpret it
+- HTTP/2 and HTTP/1.1 with TLS 1.2/1.3, gzip, deflate, brotli and cookies; a
+  cache on disk (at most 250 MB) for files and compiled scripts, separate for
+  each site so that none can see what others have loaded
+- Video and sound in MP4 and WebM, from files and in pieces (Media Source
+  Extensions). They are decoded by the FFmpeg libraries of the system (package
+  `ffmpeg`, versions 4 to 9) and played through ALSA (`libasound`). Both are loaded when a page
+  first has a video or asks what can be played; everything else works without
+  them.
+- Sites that stream are asked for VP9 or H.264, as they compress AV1 the most. Settings → Videos
+  allows AV1 too, which saves data.
+- Sound has a thread of its own that does nothing else, and it always fades in and out within 8 ms:
+  pauses, jumps, missing data and changes of quality do not click.
+- Videos are drawn by their player and do not wait for the scripts of the page.
+  They can fill the screen, as can any page with F11; Esc leaves.
+- Tabs that have not been used for a while go to sleep and give their memory
+  back. They keep their history, their place on the page and their place in a
+  video, also when the browser is closed. Tabs that can be heard and pages with
+  something typed in stay awake. The times are in the settings.
+- Tabs in the background are held back before that: after ten seconds without sound or a WebSocket
+  their timers get about 1 % of a core. A page that asks its server for news again and again may
+  show them later
+- A memory limit. Close to it, the tabs that were not used for the longest time go to sleep. They
+  can also sleep only then, and not after a time. The tab you look at always stays awake, so a
+  single huge page can go over the limit
+- "Copy a problem report" in the page's menu puts failed requests, script errors
+  and the state of video support on the clipboard, without cookies, page texts
+  or the values in addresses
+- PNG, JPEG, WebP, GIF (first frame), ICO, BMP, SVG; TrueType, OpenType, WOFF
+  and WOFF2 fonts
+
+Only what changed is painted, on all cores, and scrolling moves the pixels that
+are already there. A tab with nothing to do uses next to no CPU.
+
+## What is missing
+
+- **Frames that a page fills by itself.** An `<iframe>` without an address stays empty, and pages
+  cannot reach into the documents of their frames. Some cookie dialogs and editors need that.
+- **Getting past bot checks.** Captchas (hCaptcha, reCAPTCHA, Turnstile) load and can be answered,
+  but Graviton says honestly that it is Graviton. It does not pretend to be Chrome, and a site can
+  turn it away for that.
+- **Whole YouTube videos.** YouTube's pages work, but without signing in its bot
+  check stops the video after about 40 to 60 seconds, or asks for a sign-in
+  before it starts. Whether signing in helps has not been tested.
+- Subtitles and picture-in-picture for videos, HEVC, decoding on the graphics
+  card
+- WebGL, WebAssembly vectors and threads, shared and service workers, IndexedDB, WebRTC (voice and
+  video calls), protected video (DRM)
+- Popup windows that talk to the page that opened them, which many "sign in with
+  …" buttons need. `window.open()` opens a tab and returns `null`.
+- HTTP/3
+- File uploads, input methods for Chinese, Japanese, Korean
+- Right-to-left and complex scripts (Arabic, Indic), AVIF, animated GIF
+- `confirm()` and `prompt()` (they return as if cancelled); `Intl` is mostly
+  English
+- GPU rendering, extensions, developer tools, an updater
+- Windows and macOS
+
+## Security
+
+Graviton locks itself in before it loads anything. With Landlock and a filter for system calls,
+which Linux offers to every program, the browser can only use its own folder, the libraries and
+fonts of the system, and sound. Even a bug that lets a page run native code does not let it read
+your files or start programs, on Linux 5.13 or newer; with version 9 of Landlock it is also kept from the desktop's
+other services. The settings say at the bottom whether the lock is on, and `GRAVITON_LOG=lock` why not.
+
+A second, very small process stays outside. It creates downloads (always new files, never over one
+that is there), opens folders, runs Proton's program, and opens the pages from your disk that you
+started Graviton with: `graviton page.html`, also while it is running, or `--allow DIR` for a folder.
+
+Every tab is a process of its own, locked in much further: it can read the libraries and fonts of the
+system and nothing else, and has no network. All it has is a line to the browser, which fetches what
+the page needs. Such a process belongs to one website and gets only the cookies, logins and stored data
+of that one, whatever it asks for; when you go to another site, a new process takes over. So a page
+that finds a bug in the engine gets what it could have had anyway. If a tab crashes, the others stay.
+
+What this does not cover: frames from other sites run in the process of the page around them (their
+cookies are separate from those of the site itself, though), and `--unlocked` puts everything into one
+process again. Nobody else has checked any of this yet, so better not use Graviton for banking.
+
+## Dependencies
+
+Kept few, and all under permissive licenses: `rustls`, `ring` and
+`webpki-roots` (TLS), `rquickjs` (JavaScript; its C code is in `third_party`,
+with changes), `ttf-parser` (font outlines),
+`miniz_oxide`, `brotli-decompressor`, `zune-jpeg` and `image-webp`
+(decompression), `x11rb` (window).
+
+## Code
+
+| Path         |                                                          |
+|--------------|----------------------------------------------------------|
+| `src/net`    | URLs, HTTP/1.1 and HTTP/2, cookies, cache                |
+| `src/html.rs`, `src/dom.rs` | HTML parser and document tree             |
+| `src/css`    | parser, selectors, cascade, invalidation                 |
+| `src/layout` | block, inline, flex, grid, table, positioned layout      |
+| `src/gfx`, `src/paint.rs`, `src/svg.rs` | rasteriser, fonts, images, painting; `gfx/tone.rs` darkens pages |
+| `src/media`  | MP4 and WebM files, buffers, player, FFmpeg and ALSA bindings |
+| `src/wasm`   | WebAssembly: checker, interpreter, machine code for x86-64 |
+| `src/page`   | a tab: scripts, DOM bindings, input, event loop          |
+| `src/shell`  | the window, tabs, settings, ad blocker; `helper.rs` is the process outside of the lock |
+| `src/lock.rs` | the lock: Landlock and the filter for system calls      |
+| `src/apart`  | tabs in processes of their own, and the line between them and the browser |
+| `ui`         | the interface, plain HTML, CSS and JavaScript            |
+| `third_party` | the JavaScript engine with our changes, see its README  |
+| `tests/pages`, `tests/train` | pages that check the engine, and one that makes it work |
+
+Tests:
+
+```bash
+cargo test --profile fast
+python3 -m http.server 8000 --bind 127.0.0.1 --directory tests/pages &
+./target/fast/graviton --headless http://127.0.0.1:8000/dom.html   # title: PASS
+```
+
+`tests/pages/login.html` has login fields of many kinds, and `tests/bin/pass-cli` stands in for Proton's
+program if `tests/bin` comes first in `PATH`.
+
+`tests/pages/shield.html` checks what the ad blocker does inside pages. It needs a web server at
+127.0.0.1 and `shield.txt` from there as the only filter list in the settings.
+
+`--headless URL --screenshot FILE.png` renders a page without a window, and
+`--ui` drives the whole browser in memory; see `src/shell/test.rs`. Its `mem:`
+action prints what the current page spends memory on. `verify:` computes styles and
+layout of the page from scratch and lists where the step-by-step result was
+different; `check:` does the same for the pixels. `GRAVITON_LOG=net` lists
+every request, `GRAVITON_LOG=time` every step of 2 ms or more.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). [NOTICE](NOTICE) covers the parts taken from
+Neutrino (MIT), [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) the
+libraries.

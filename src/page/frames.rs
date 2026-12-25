@@ -1,0 +1,682 @@
+//! Frames: pages within a page. Each is a tab of its own, with its own thread and engine, whose
+//! picture and messages go to the page around it instead of the window. The two never touch each
+//! other's documents; what they have to say to each other goes through `postMessage()`.
+use super::doc::{Blobs, Doc};
+use super::host::{Host, Nav, Sessions};
+use super::input::{self, Mouse, MouseKind};
+use super::js::{call, fire};
+use super::tab::{self, Config, Handle};
+use super::{worker, Cmd, Look, Msg, Out};
+use crate::css::style::Cursor;
+use crate::dom::{NodeId, BUILD};
+use crate::gfx::{Bitmap, Rect};
+use crate::net::url::Url;
+use crate::net::{net, Kind, Response, Verdict};
+use rquickjs::{Ctx, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+/// Frames that one page may have, and how deep they may be within each other.
+const MAX: usize = 60;
+const DEEP: usize = 8;
+
+/// What `sandbox` leaves a frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Allow {
+    pub scripts: bool,
+    pub origin: bool,
+    pub popups: bool,
+    pub forms: bool,
+    /// May send the whole tab elsewhere: at any time, or after a click.
+    pub top: bool,
+    pub top_click: bool,
+}
+impl Allow {
+    fn read(t: &str) -> Allow {
+        let has = |w: &str| t.split_ascii_whitespace().any(|x| x.eq_ignore_ascii_case(w));
+        Allow { scripts: has("allow-scripts"), origin: has("allow-same-origin"), popups: has("allow-popups"), forms: has("allow-forms"), top: has("allow-top-navigation"), top_click: has("allow-top-navigation-by-user-activation") }
+    }
+    /// What two of them leave together: what is not allowed around a frame is not allowed in it.
+    fn and(self, b: Option<Allow>) -> Allow {
+        let (a, b) = (self, b.unwrap_or(self));
+        Allow { scripts: a.scripts && b.scripts, origin: a.origin && b.origin, popups: a.popups && b.popups, forms: a.forms && b.forms, top: a.top && b.top, top_click: a.top_click && b.top_click }
+    }
+    /// The same for a page whose server puts it into a sandbox, as those do that keep files of strangers.
+    pub fn of(r: &Response, outer: Option<Allow>) -> Option<Allow> {
+        let own = r.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("content-security-policy")).flat_map(|h| h.1.split([',', ';']));
+        let own = own.filter_map(|d| d.trim().split_once([' ', '\t']).or(Some((d.trim(), ""))).filter(|d| d.0.eq_ignore_ascii_case("sandbox")));
+        own.fold(outer, |a, d| Some(Allow::read(d.1).and(a)))
+    }
+}
+
+/// The place of a frame, seen from within.
+#[derive(Debug)]
+pub struct Within {
+    /// The number of its window.
+    pub win: u32,
+    /// The windows around it with the addresses of their pages, the closest first.
+    pub above: Vec<(u32, Url)>,
+    pub name: String,
+    pub allow: Option<Allow>,
+    pub sessions: Sessions,
+    pub blobs: Blobs,
+    /// `scrolling="no"`
+    pub no_scroll: bool,
+    /// The page around it is dark.
+    pub dark: bool,
+}
+impl Within {
+    /// The site that a page of `site` in this frame is part of: the top one, or one in between
+    /// that is foreign to it.
+    pub fn top_for(&self, site: &str) -> Arc<str> {
+        let l: Vec<String> = self.above.iter().rev().map(|a| a.1.site()).collect();
+        l.iter().find(|s| *s != site).or(l.first()).map_or("", |s| s).into()
+    }
+    /// Tells an address in this frame where it is.
+    pub fn around(&self, u: &mut Url) {
+        u.around.top = Some(self.top_for(&u.site()));
+        if self.allow.is_some_and(|a| !a.origin) {
+            u.around.origin = Some("null".into());
+        }
+    }
+}
+
+/// Where a frame should go.
+#[derive(Clone, Debug)]
+pub struct Open {
+    pub nav: Nav,
+    /// The page that wants it.
+    pub from: Url,
+    /// The text of the page, for `srcdoc`, and what its links are relative to.
+    pub text: Option<(String, Url)>,
+}
+
+pub struct Kid {
+    handle: Handle,
+    win: u32,
+    size: (f32, f32, f32),
+    seen: bool,
+    loading: bool,
+    cursor: Cursor,
+    status: String,
+    pub media: u8,
+    /// The ticket of the last field for a login.
+    ticket: u64,
+    full: bool,
+}
+
+impl Drop for Kid {
+    fn drop(&mut self) {
+        end_window(self.win);
+    }
+}
+
+/// The frames of a page.
+#[derive(Default)]
+pub struct Frames {
+    pub kids: HashMap<NodeId, Kid>,
+    pub look: Look,
+    /// The page is a frame that is out of sight itself.
+    pub hidden: bool,
+    /// The frame that a button was pressed in, and the one below the pointer.
+    held: NodeId,
+    inside: NodeId,
+}
+
+// ---------------------------------------------------------------- windows
+
+/// Every page and frame has a window with a number, by which others can write to it.
+static WINDOWS: Mutex<Option<HashMap<u32, Sender<Msg>>>> = Mutex::new(None);
+static NEXT: AtomicU32 = AtomicU32::new(1);
+
+fn windows<R>(f: impl FnOnce(&mut HashMap<u32, Sender<Msg>>) -> R) -> R {
+    f(WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+}
+pub fn new_window(tx: &Sender<Msg>) -> u32 {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    windows(|w| w.insert(id, tx.clone()));
+    id
+}
+pub fn end_window(id: u32) {
+    windows(|w| w.remove(&id));
+}
+/// One whose element has left the page is closed at once.
+pub fn alive(h: &Host, id: u32) -> bool {
+    let out = h.frames.borrow().kids.iter().any(|(n, k)| k.win == id && !h.doc.borrow().d.connected(*n));
+    !out && windows(|w| w.contains_key(&id))
+}
+
+/// `postMessage()` to another window. `to` is the origin its page must have.
+pub fn mail(h: &Host, id: u32, to: String, v: &Value) -> rquickjs::Result<()> {
+    let data = worker::pack(v)?;
+    let m = Msg::Mail { from: h.win, origin: h.origin(), to, data };
+    windows(|w| w.get(&id).map(|t| t.send(m)));
+    Ok(())
+}
+pub fn mail_came(cx: &Ctx, h: &Host, from: u32, origin: String, to: &str, data: &[u8]) {
+    if to != "*" && to != h.origin() {
+        return h.log("warn", format!("A message for {to} was not delivered: the page's origin is {}", h.origin()));
+    }
+    h.arm();
+    if let Ok(v) = worker::unpack(cx, data) {
+        call::<_, ()>(cx, h, "mail", (from, origin, v));
+    }
+}
+
+/// Sends a window to another address. Script may do that with its own frames and what is around it.
+pub fn go(h: &Host, id: u32, url: String) {
+    let nav = Nav { url, ..Default::default() };
+    if let Some(k) = h.frames.borrow().kids.values().find(|k| k.win == id) {
+        return k.handle.send(Cmd::Open(Box::new(Open { nav, from: h.site(), text: None })));
+    }
+    if let Some(i) = h.within.as_ref().and_then(|w| w.above.iter().position(|a| a.0 == id)) {
+        let top = h.within.as_ref().is_some_and(|w| i + 1 == w.above.len());
+        leave_to(h, nav, top);
+    }
+}
+/// A frame wants the page around it, or the whole tab, to go somewhere.
+pub fn leave_to(h: &Host, nav: Nav, top: bool) {
+    let Some(w) = &h.within else { return };
+    let used = h.ui.borrow().last_input.is_some();
+    let own = w.above.last().is_some_and(|a| a.1.origin() == h.origin()) && h.origin() != "null";
+    let may = match h.allow.get() {
+        Some(a) => a.top || a.top_click && used,
+        None => own || used,
+    };
+    let local = Url::parse(&nav.url).is_some_and(|u| u.scheme == "file") && h.site().scheme != "file";
+    if !may || local {
+        return h.log("error", format!("A frame may not send the whole page to {:.200} by itself", nav.url));
+    }
+    h.send(Out::Leave { nav: Box::new(nav), top });
+}
+
+// ---------------------------------------------------------------- coming and going
+
+enum Source {
+    Text(String),
+    At(Url),
+}
+fn source(d: &Doc, n: NodeId) -> Option<Source> {
+    if d.d.tag(n) != "iframe" {
+        return None;
+    }
+    if let Some(t) = d.d.attr(n, "srcdoc") {
+        return Some(Source::Text(t.into()));
+    }
+    let u = d.d.attr(n, "src").filter(|s| !s.trim().is_empty()).and_then(|s| d.resolve(s))?;
+    has_page(d, &u).then_some(Source::At(u))
+}
+fn has_page(d: &Doc, u: &Url) -> bool {
+    matches!(u.scheme.as_str(), "http" | "https" | "data" | "blob") || u.scheme == "file" && d.url.scheme == "file"
+}
+
+/// Makes the frame of an element, unless there is one or it stays empty. Returns its window.
+pub fn window(h: &Host, n: NodeId) -> u32 {
+    if let Some(k) = h.frames.borrow().kids.get(&n) {
+        return k.win;
+    }
+    let src = source(&h.doc.borrow(), n);
+    let Some(src) = src else {
+        shut(&mut h.doc.borrow_mut(), n, false);
+        return 0;
+    };
+    make(h, n, src, None)
+}
+/// Whether the blocker keeps a frame away. Then it takes no room.
+fn shut(d: &mut Doc, n: NodeId, on: bool) {
+    if on != d.imgs.shut.contains(&n) {
+        d.imgs.shut.retain(|s| *s != n);
+        d.imgs.shut.extend(on.then_some(n));
+        d.d.lay(n, BUILD);
+    }
+}
+/// `post`: the content type and body of a form that goes there.
+fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Vec<u8>)>) -> u32 {
+    let mut d = h.doc.borrow_mut();
+    if !d.d.connected(n) || h.privileged || h.worker.is_some() {
+        return 0;
+    }
+    d.frame_news.retain(|f| f.0 != n);
+    let from = d.site();
+    let v = match &src {
+        Source::At(u) if u.is_http() => net().verdict(u, Kind::Frame, Some(&from)),
+        _ => Verdict::Pass,
+    };
+    shut(&mut d, n, matches!(v, Verdict::Block));
+    let above: Vec<(u32, Url)> = std::iter::once((h.win, from.clone())).chain(h.within.iter().flat_map(|w| w.above.iter().cloned())).collect();
+    let mut fr = h.frames.borrow_mut();
+    let bad = !matches!(v, Verdict::Pass) || matches!(&src, Source::At(u) if above.iter().filter(|a| a.1.without_fragment() == u.without_fragment()).count() > 1);
+    if bad || fr.kids.len() >= MAX || above.len() > DEEP {
+        d.img_events.push((n, true));
+        return 0;
+    }
+    let attr = |k: &str| d.d.attr(n, k).map(str::to_string);
+    let mut allow = attr("sandbox").map(|t| Allow::read(&t));
+    if let Some(p) = h.allow.get() {
+        allow = Some(p.and(allow));
+    }
+    let name = attr("name").unwrap_or_default();
+    let no_scroll = attr("scrolling").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "no" | "off" | "noscroll"));
+    let doc = &mut *d;
+    let html = doc.d.html();
+    let dark = doc.force_dark || html != 0 && doc.st.style_of(&doc.d, html).dark;
+    d.flush();
+    let (r, z) = place(&d, n).unwrap_or((Rect::default(), 1.));
+    let (win, gen, tx) = (NEXT.fetch_add(1, Ordering::Relaxed), d.gen, d.tx.clone());
+    let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark };
+    let cfg = Config { w: r.w / z, h: r.h / z, scale: d.scale, look: fr.look.clone(), visible: d.visible, screen: h.screen, privileged: false, headless: h.headless, within: Some(Arc::new(w)), around: (0, 0), sessions: Default::default() };
+    let handle = tab::spawn(cfg, Arc::new(move |ev| drop(tx.send(Msg::Kid { gen, node: n, win, ev }))));
+    windows(|w| w.insert(win, handle.tx.clone()));
+    let mut o = open(src, from, &d);
+    o.nav.post = post;
+    handle.send(Cmd::Open(Box::new(o)));
+    d.imgs.frames.insert(n, Arc::new(Bitmap::new(0, 0)));
+    fr.kids.insert(n, Kid { handle, win, size: (r.w / z, r.h / z, d.scale), seen: true, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, full: false });
+    win
+}
+fn open(s: Source, from: Url, d: &Doc) -> Open {
+    let (url, text) = match s {
+        Source::At(u) => (u.to_string(), None),
+        Source::Text(t) => ("about:srcdoc".into(), Some((t, d.base.clone()))),
+    };
+    Open { nav: Nav { url, replace: true, ..Default::default() }, from, text }
+}
+fn drop_kid(h: &Host, n: NodeId) {
+    let k = h.frames.borrow_mut().kids.remove(&n);
+    let mut d = h.doc.borrow_mut();
+    d.imgs.drawn.get_mut().remove(&n);
+    if d.imgs.frames.remove(&n).is_some() {
+        d.need_paint = true;
+    }
+    // The page may have waited for it.
+    let _ = d.tx.send(Msg::More { gen: d.gen });
+    drop(d);
+    drop(k);
+    let f = &mut *h.frames.borrow_mut();
+    for x in [&mut f.held, &mut f.inside] {
+        if *x == n {
+            *x = 0;
+        }
+    }
+}
+
+/// Whether the page still has to wait for one before it is complete itself.
+pub fn busy(h: &Host) -> bool {
+    let d = h.doc.borrow();
+    let waits = |n| d.d.connected(n) && !d.d.attr(n, "loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
+    h.frames.borrow().kids.iter().any(|(n, k)| k.loading && waits(*n)) || !h.privileged && d.frame_news.iter().any(|f| waits(f.0) && source(&d, f.0).is_some())
+}
+
+/// Starts and ends frames, and tells them about their size and whether they can be seen.
+pub fn look(h: &Host) {
+    if h.frames.borrow().kids.is_empty() && h.doc.borrow().frame_news.is_empty() {
+        return;
+    }
+    let news = std::mem::take(&mut h.doc.borrow_mut().frame_news);
+    for (n, new) in news {
+        let has = h.frames.borrow().kids.contains_key(&n);
+        if !h.doc.borrow().d.connected(n) {
+            continue;
+        }
+        if has && new {
+            drop_kid(h, n);
+        } else if has {
+            let d = h.doc.borrow();
+            match source(&d, n) {
+                Some(s) => h.frames.borrow().kids[&n].handle.send(Cmd::Open(Box::new(open(s, d.site(), &d)))),
+                None => {
+                    drop(d);
+                    drop_kid(h, n);
+                    // The empty page is there at once.
+                    h.doc.borrow_mut().img_events.push((n, true));
+                }
+            }
+            continue;
+        }
+        let far = {
+            let mut d = h.doc.borrow_mut();
+            d.d.attr(n, "loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy")) && !d.imgs.shut.contains(&n) && {
+                d.flush();
+                let r = d.l.bounding(&d.d, n);
+                d.l.box_of(n) == 0 || r.y > d.vh * 2. + 400. || r.y + r.h < -d.vh - 400.
+            }
+        };
+        if far {
+            h.doc.borrow_mut().frame_news.push((n, new));
+        } else if window(h, n) == 0 && new {
+            // Empty frames are ready at once.
+            let mut d = h.doc.borrow_mut();
+            if !d.img_events.contains(&(n, true)) {
+                d.img_events.push((n, true));
+            }
+        }
+    }
+    let gone: Vec<NodeId> = {
+        let d = h.doc.borrow();
+        h.frames.borrow().kids.keys().copied().filter(|n| d.d.el(*n).is_none() || !d.d.connected(*n)).collect()
+    };
+    gone.into_iter().for_each(|n| drop_kid(h, n));
+    let d = h.doc.borrow();
+    if d.need_layout || d.wants_frame() && d.visible {
+        // The next frame knows better.
+        return;
+    }
+    let fr = &mut *h.frames.borrow_mut();
+    for (n, k) in fr.kids.iter_mut() {
+        let p = place(&d, *n);
+        let (r, z) = p.unwrap_or_default();
+        let size = if p.is_some() { (r.w / z, r.h / z, d.scale) } else { (0., 0., d.scale) };
+        if size != k.size {
+            k.size = size;
+            k.handle.send(Cmd::Resize { w: size.0, h: size.1, scale: size.2 });
+        }
+        let b = d.l.box_of(*n);
+        let seen = !fr.hidden && p.is_some() && d.l.b[b as usize].style.visible && r.x < d.vw && r.right() > 0. && r.y < d.vh && r.bottom() > 0.;
+        if seen != k.seen {
+            k.seen = seen;
+            k.handle.send(Cmd::Seen(seen));
+        }
+    }
+}
+
+/// Where the page of a frame is in the viewport, and how much it is scaled there.
+pub fn place(d: &Doc, n: NodeId) -> Option<(Rect, f32)> {
+    let b = d.l.box_of(n);
+    let e = d.l.b.get(b as usize).filter(|e| b != 0 && e.w > 0. && e.h > 0.)?;
+    let r = d.l.bounding(&d.d, n);
+    let k = r.w / e.w;
+    let i: [f32; 4] = std::array::from_fn(|j| (e.bw[j] + e.pad[j]) * k);
+    let r = r.inset(i);
+    (k > 0.).then_some((Rect::new(r.x, r.y, r.w.max(0.), r.h.max(0.)), k))
+}
+
+/// Whether the pages around allow an answer to be shown inside of them.
+pub fn may_show(r: &Response, w: &Within) -> bool {
+    let own = r.url.origin();
+    let list = |name: &str| r.headers.iter().filter(|h| h.0.eq_ignore_ascii_case(name)).flat_map(|h| h.1.split(',')).map(str::to_string).collect::<Vec<_>>();
+    let mut said = false;
+    for p in list("content-security-policy") {
+        let Some(l) = p.split(';').map(str::trim).find(|d| d.split_ascii_whitespace().next().is_some_and(|n| n.eq_ignore_ascii_case("frame-ancestors"))) else { continue };
+        said = true;
+        let ok = |u: &Url| l.split_ascii_whitespace().skip(1).any(|s| fits(s, u, &own));
+        if !w.above.iter().all(|a| ok(&a.1)) {
+            return false;
+        }
+    }
+    // The older way counts only if the newer one is not there.
+    said || list("x-frame-options").iter().all(|v| match v.trim().to_ascii_uppercase().as_str() {
+        "DENY" => false,
+        "SAMEORIGIN" => w.above.iter().all(|a| a.1.origin() == own),
+        _ => true,
+    })
+}
+/// Whether an address is among those that a source in a policy stands for.
+fn fits(src: &str, u: &Url, own: &str) -> bool {
+    let s = src.to_ascii_lowercase();
+    match s.as_str() {
+        "'none'" => return false,
+        "'self'" => return u.origin() == own,
+        "*" => return u.is_http(),
+        _ => {}
+    }
+    if let Some(sch) = s.strip_suffix(':') {
+        return u.scheme == sch || sch == "http" && u.scheme == "https";
+    }
+    let (sch, rest) = s.split_once("://").map_or((None, s.as_str()), |x| (Some(x.0), x.1));
+    let host = rest.split('/').next().unwrap_or("");
+    let (host, port) = host.rsplit_once(':').map_or((host, None), |x| (x.0, Some(x.1)));
+    let real = u.port.or(crate::net::url::default_port(&u.scheme)).unwrap_or(0);
+    let port_ok = match port {
+        Some("*") => true,
+        Some(p) => p.parse() == Ok(real),
+        None => u.port.is_none(),
+    };
+    let host_ok = match host.strip_prefix("*.") {
+        Some(d) => u.host.strip_suffix(d).is_some_and(|r| r.ends_with('.')),
+        None => host == "*" || u.host == host,
+    };
+    let sch_ok = match sch {
+        Some(s) => u.scheme == s || s == "http" && u.scheme == "https",
+        None => u.is_http() && (u.scheme == "https" || own.starts_with("http:")),
+    };
+    sch_ok && host_ok && port_ok
+}
+
+// ---------------------------------------------------------------- news from frames
+
+/// What a frame reports, as far as it is not for the tab.
+pub fn news(cx: &Ctx, h: &Host, n: NodeId, win: u32, ev: Out) {
+    if h.frames.borrow().kids.get(&n).is_none_or(|k| k.win != win) {
+        return;
+    }
+    let kid = |f: &mut dyn FnMut(&mut Kid)| {
+        if let Some(k) = h.frames.borrow_mut().kids.get_mut(&n) {
+            f(k);
+        }
+    };
+    let again = |h: &Host| {
+        if h.ui.borrow().over() == n && h.frames.borrow().inside == n {
+            input::hover(cx, h, n);
+        }
+    };
+    match ev {
+        Out::Frame(f) => {
+            let seen = h.frames.borrow().kids[&n].seen;
+            let mut d = h.doc.borrow_mut();
+            if let Some(b) = d.imgs.frames.get_mut(&n) {
+                f.apply(b);
+                d.need_paint |= seen;
+            }
+        }
+        Out::Loading(false) => {
+            kid(&mut |k| k.loading = false);
+            h.arm();
+            fire(cx, h, n as i64, "Event", "load", false, false, None);
+        }
+        Out::Cursor(c) => {
+            kid(&mut |k| k.cursor = c);
+            again(h);
+        }
+        Out::Status(s) => {
+            kid(&mut |k| k.status = s.clone());
+            again(h);
+        }
+        Out::Media(m) => kid(&mut |k| k.media = m),
+        Out::Console(l, t) if l == "eval" => h.send(Out::Console(l, t)),
+        Out::Console(l, t) => h.log(&l, format!("[frame] {t}")),
+        Out::Fullscreen(on) => {
+            let d = h.doc.borrow();
+            let may = d.d.attr(n, "allowfullscreen").is_some() || d.d.attr(n, "allow").is_some_and(|a| a.contains("fullscreen"));
+            drop(d);
+            if on && !may {
+                return kid(&mut |k| k.handle.send(Cmd::Fullscreen(false)));
+            }
+            kid(&mut |k| k.full = on);
+            h.arm();
+            call::<_, ()>(cx, h, "frameFull", (n, on));
+        }
+        Out::Menu { x, y, link, img, text, editable } => {
+            let p = place(&h.doc.borrow(), n);
+            if let Some((r, k)) = p {
+                h.send(Out::Menu { x: r.x + x * k, y: r.y + y * k, link, img, text, editable });
+            }
+        }
+        Out::Field { ticket, .. } | Out::Pick { ticket, .. } => {
+            kid(&mut |k| k.ticket = ticket);
+            h.send(ev);
+        }
+        Out::Rolled { dx, dy, smooth } => {
+            let mut d = h.doc.borrow_mut();
+            d.flush();
+            let b = d.l.box_of(n);
+            input::roll(h, &mut d, b, dx, dy, smooth);
+        }
+        Out::Tabbed(back) => {
+            if h.doc.borrow().d.focus == n {
+                input::tab(cx, h, back);
+            }
+        }
+        Out::Crashed(e) => {
+            h.log("error", format!("A frame stopped working: {e}"));
+            drop_kid(h, n);
+        }
+        Out::OpenTab { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
+        _ => {}
+    }
+}
+/// What the pointer looks like over a frame, and the link below it.
+pub fn shown(h: &Host, n: NodeId) -> Option<(Cursor, String)> {
+    h.frames.borrow().kids.get(&n).map(|k| (k.cursor, k.status.clone()))
+}
+/// Whether something plays in frames.
+pub fn media(h: &Host) -> u8 {
+    h.frames.borrow().kids.values().fold(0, |b, k| b | k.media)
+}
+pub fn by_name(h: &Host, name: &str) -> Option<NodeId> {
+    let d = &h.doc.borrow().d;
+    let mut n = if name.is_empty() || h.privileged { 0 } else { d.root };
+    while n != 0 && !(d.tag(n) == "iframe" && d.attr(n, "name") == Some(name)) {
+        n = d.next_in(n, d.root);
+    }
+    (n != 0).then_some(n)
+}
+/// Sends the frame of an element somewhere, also if it was empty so far.
+pub fn send(h: &Host, n: NodeId, nav: Nav) {
+    let nav = Nav { target: String::new(), ..nav };
+    if let Some(k) = h.frames.borrow().kids.get(&n) {
+        return k.handle.send(Cmd::Open(Box::new(Open { nav, from: h.site(), text: None })));
+    }
+    let u = Url::parse(&nav.url).filter(|u| has_page(&h.doc.borrow(), u));
+    if let Some(u) = u {
+        make(h, n, Source::At(u), nav.post);
+    }
+}
+/// Whether this frame has that name itself.
+pub fn is_name(h: &Host, name: &str) -> bool {
+    !name.is_empty() && h.within.as_ref().is_some_and(|w| w.name == name)
+}
+/// Whether the page around this one has the same origin, so that its other frames may be sent somewhere too.
+pub fn kin(h: &Host) -> bool {
+    h.within.as_ref().is_some_and(|w| w.above[0].1.origin() == h.origin()) && h.origin() != "null"
+}
+/// Sends the frame with this name somewhere. False if there is none.
+pub fn go_named(h: &Host, nav: &Nav) -> bool {
+    by_name(h, &nav.target).map(|n| send(h, n, nav.clone())).is_some()
+}
+
+// ---------------------------------------------------------------- input
+
+/// Passes something on to all frames.
+pub fn tell(h: &Host, c: Cmd) {
+    h.frames.borrow().kids.values().for_each(|k| k.handle.send(c.clone()));
+}
+/// Passes something on to the frame that has the focus. False if there is none.
+pub fn focused(h: &Host, c: Cmd) -> bool {
+    let n = h.doc.borrow().d.focus;
+    let f = h.frames.borrow();
+    f.kids.get(&n).map(|k| k.handle.send(c)).is_some()
+}
+/// Passes something on to the frame that asked for logins with this ticket.
+pub fn asked(h: &Host, ticket: u64, c: Cmd) -> bool {
+    let f = h.frames.borrow();
+    f.kids.values().find(|k| k.ticket == ticket).map(|k| k.handle.send(c)).is_some()
+}
+pub fn fullscreen(h: &Host, on: bool) {
+    h.frames.borrow_mut().kids.values_mut().filter(|k| k.full).for_each(|k| {
+        k.full = on;
+        k.handle.send(Cmd::Fullscreen(on));
+    });
+}
+/// The focus went from one element to another.
+pub fn focus_moved(cx: &Ctx, h: &Host, from: NodeId, to: NodeId) {
+    let tell = |n: NodeId, on: bool| h.frames.borrow().kids.get(&n).map(|k| k.handle.send(Cmd::Focus(on))).is_some();
+    let (a, b) = (tell(from, false), tell(to, true));
+    if a != b && h.doc.borrow().focused {
+        fire(cx, h, -1, "FocusEvent", if b { "blur" } else { "focus" }, false, false, None);
+    }
+}
+
+/// Lets a frame have what the pointer does in it. Returns whether one did.
+pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) -> bool {
+    if h.frames.borrow().kids.is_empty() {
+        return false;
+    }
+    let held = h.frames.borrow().held;
+    let t = if m.kind == MouseKind::Leave || held == 0 && (h.ui.borrow().busy() || h.s.borrow().capture != 0) {
+        held
+    } else if held != 0 {
+        held
+    } else {
+        let t = input::target_at(h, m.x, m.y);
+        if h.frames.borrow().kids.contains_key(&t) { t } else { 0 }
+    };
+    let was = std::mem::replace(&mut h.frames.borrow_mut().inside, t);
+    let to = |n: NodeId, m: Mouse| {
+        if let Some(k) = h.frames.borrow().kids.get(&n) {
+            k.handle.send(Cmd::Mouse(m));
+        }
+    };
+    if was != 0 && was != t {
+        to(was, Mouse { kind: MouseKind::Leave, ..m });
+    }
+    if t == 0 || m.kind == MouseKind::Leave {
+        return false;
+    }
+    if was != t || m.kind != MouseKind::Move {
+        input::hover(cx, h, t);
+    }
+    let Some((r, k)) = place(&h.doc.borrow(), t) else { return true };
+    if m.kind == MouseKind::Down {
+        input::focus(cx, h, t, false, false);
+        h.frames.borrow_mut().held = t;
+    }
+    to(t, Mouse { x: (m.x - r.x) / k, y: (m.y - r.y) / k, ..m });
+    if m.kind == MouseKind::Up && h.ui.borrow().buttons() == 0 {
+        h.frames.borrow_mut().held = 0;
+    }
+    true
+}
+pub fn wheel(h: &Host, n: NodeId, c: Cmd) -> bool {
+    let f = h.frames.borrow();
+    let (Some(kid), Some((r, k)), Cmd::Wheel { x, y, dx, dy, mods, smooth }) = (f.kids.get(&n), place(&h.doc.borrow(), n), c) else { return false };
+    kid.handle.send(Cmd::Wheel { x: (x - r.x) / k, y: (y - r.y) / k, dx, dy, mods, smooth });
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn who_may_embed() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let ok = |head: (&str, &str), above: &[&str]| {
+            let w = Within { win: 1, above: above.iter().map(|a| (0, u(a))).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: false };
+            let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![(head.0.into(), head.1.into())], body: Default::default(), redirected: false };
+            may_show(&r, &w)
+        };
+        let xfo = "x-frame-options";
+        assert!(!ok((xfo, "DENY"), &["https://a.example/"]) && !ok((xfo, "SameOrigin"), &["https://b.example/"]) && !ok((xfo, "sameorigin"), &["https://a.example/", "https://b.example/"]));
+        assert!(ok((xfo, "sameorigin"), &["https://a.example/y"]) && ok((xfo, "ALLOW-FROM https://z.example"), &["https://b.example/"]) && ok(("x", ""), &["https://b.example/"]));
+        let csp = |l: &str, a: &str| ok(("Content-Security-Policy", &format!("default-src 'self'; frame-ancestors {l}")), &[a]);
+        assert!(!csp("'none'", "https://a.example/") && csp("'self'", "https://a.example/") && !csp("'self'", "https://b.example/") && csp("*", "https://b.example/"));
+        assert!(csp("https://*.example", "https://b.example/") && !csp("https://*.b.example", "https://b.example/") && csp("b.example:*", "https://b.example:8443/") && !csp("b.example", "https://b.example:8443/"));
+        assert!(csp("https:", "https://b.example/") && !csp("https:", "http://b.example/") && !csp("", "https://a.example/"));
+        assert!(ok(("content-security-policy", "default-src 'none'"), &["https://b.example/"]));
+        let sand = |v: &str, outer: Option<&str>| {
+            let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![("Content-Security-Policy".into(), v.into())], body: Default::default(), redirected: false };
+            Allow::of(&r, outer.map(Allow::read))
+        };
+        assert!(sand("default-src 'none'; img-src x", None).is_none() && sand("default-src 'none'; Sandbox", None) == Some(Allow::read("")));
+        assert!(sand("sandbox allow-scripts allow-forms", Some("allow-scripts")) == Some(Allow::read("allow-scripts")) && sand("x", Some("allow-forms")) == Some(Allow::read("allow-forms")));
+    }
+    #[test]
+    fn site_around() {
+        let w = |l: &[&str]| Within { win: 1, above: l.iter().map(|a| (0, Url::parse(a).unwrap())).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: false };
+        assert_eq!(&*w(&["https://b.org/", "https://a.org/"]).top_for("b.org"), "a.org");
+        assert_eq!(&*w(&["https://x.a.org/", "https://a.org/"]).top_for("a.org"), "a.org");
+        // The page around knows more than the one in the middle of the same site.
+        assert_eq!(&*w(&["https://b.org/", "https://a.org/"]).top_for("a.org"), "b.org");
+    }
+}

@@ -1,0 +1,3 @@
+<!doctype html><title>frame</title><p id=here></p>
+<script>var frameVar = 1; function frameOnly(e) { parent.postMessage([e.data, location.pathname.split('/').pop(), e.source === parent, window !== parent && !!document.getElementById('here'), document.getElementById('system') === null], '*'); }</script>
+<script type="text/JavaScript">window.addEventListener('message', frameOnly);</script>

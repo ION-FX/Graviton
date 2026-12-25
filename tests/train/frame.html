@@ -1,0 +1,3 @@
+<!doctype html><meta charset=utf-8><title>frame</title><style>body{margin:0;font:13px sans-serif;background:linear-gradient(90deg,#eef,#fee)}.x{padding:4px;border-radius:6px;box-shadow:0 1px 4px #0003}</style>
+<div class=x id=x>Frame</div><script src="https://train.test/work.js"></script><script>
+const s = Work.run(2); Work.later(4).then(n => { x.textContent = 'done ' + (s + n); parent.postMessage({ s, n }, '*'); });</script>

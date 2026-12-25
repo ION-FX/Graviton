@@ -1,0 +1,14 @@
+<!doctype html><meta charset="utf-8"><title>Login fields</title>
+<style>body{font:16px sans-serif;margin:0}div,form{position:absolute;left:20px}input{width:220px;height:24px}.d{width:24px}</style>
+<!-- Every form is at a fixed place, for tests/bin/pass-cli and `graviton --ui`. -->
+<form id="a" style="top:20px"><input name="q" placeholder="Search"><input name="login" type="text" autocomplete="username"> <input name="password" type="password"></form>
+<form id="b" style="top:240px"><input name="email" type="email" autocomplete="email"> <input name="new" type="password" autocomplete="new-password"></form>
+<form id="c" style="top:460px"><input name="code" autocomplete="one-time-code"></form>
+<form id="d" style="top:640px"><input class="d" name="otp" maxlength="1"><input class="d" name="otp" maxlength="1"><input class="d" name="otp" maxlength="1"><input class="d" name="otp" maxlength="1"><input class="d" name="otp" maxlength="1"><input class="d" name="otp" maxlength="1"></form>
+<form id="e" style="top:640px;left:400px"><x-in type="text" name="user"></x-in> <x-in type="password" name="pw"></x-in></form>
+<script>
+customElements.define('x-in', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = `<input type="${this.getAttribute('type')}" name="${this.getAttribute('name')}">`; } get value() { return this.shadowRoot.firstChild.value; } });
+const log = [];
+for (const t of ['beforeinput', 'input', 'change', 'click', 'submit']) addEventListener(t, e => { log.push(t[0] + ':' + (e.target.name || e.target.id || e.target.nodeName)); if (t === 'submit') e.preventDefault(); }, true);
+const values = f => [...document.forms[f].elements].map(e => e.value).join('|');
+</script>

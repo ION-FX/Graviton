@@ -1,0 +1,285 @@
+// Ranges, the selection, and what typing does in elements with `contenteditable`.
+const isText = n => n.nodeType === 3 || n.nodeType === 4 || n.nodeType === 8;
+const lenOf = n => isText(n) ? n.length : N.kidCount(n[I]);
+const indexOf = n => N.index(n[I]);
+const placeErr = () => new DOMException('The offset is larger than the length of the node.', 'IndexSizeError');
+// Which of two places in the document comes first.
+function order(a, i, b, j) {
+  if (a === b) return Math.sign(i - j);
+  if (a.contains(b)) { let c = b; while (c.parentNode !== a) c = c.parentNode; return indexOf(c) < i ? 1 : -1; }
+  if (b.contains(a)) return -order(b, j, a, i);
+  return a.compareDocumentPosition(b) & 4 ? -1 : 1;
+}
+class AbstractRange {
+  constructor(a, i, b, j) { hide(this, '_p', [a, i, b, j]); }
+  get startContainer() { return this._p[0]; } get startOffset() { return this._p[1]; } get endContainer() { return this._p[2]; } get endOffset() { return this._p[3]; }
+  get collapsed() { const p = this._p; return p[0] === p[2] && p[1] === p[3]; }
+}
+class StaticRange extends AbstractRange { constructor(r) { super(r.startContainer, r.startOffset, r.endContainer, r.endOffset); } }
+class Range extends AbstractRange {
+  constructor() { super(document, 0, document, 0); }
+  _set(k, n, o) {
+    o = o >>> 0; if (o > lenOf(n)) throw placeErr();
+    const p = this._p; p[k] = n; p[k + 1] = o;
+    // The two ends are in one tree, and in order.
+    if (p[0] !== p[2] && p[0].getRootNode() !== p[2].getRootNode() || order(p[0], p[1], p[2], p[3]) > 0) { p[2 - k] = n; p[3 - k] = o; }
+    if (this._sel) N.selSet(p[0][I], p[1], p[2][I], p[3]);
+  }
+  setStart(n, o) { this._set(0, n, o); } setEnd(n, o) { this._set(2, n, o); }
+  setStartBefore(n) { this.setStart(n.parentNode, indexOf(n)); } setStartAfter(n) { this.setStart(n.parentNode, indexOf(n) + 1); }
+  setEndBefore(n) { this.setEnd(n.parentNode, indexOf(n)); } setEndAfter(n) { this.setEnd(n.parentNode, indexOf(n) + 1); }
+  selectNode(n) { this.setStartBefore(n); this.setEndAfter(n); } selectNodeContents(n) { this.setStart(n, 0); this.setEnd(n, lenOf(n)); }
+  collapse(s) { const p = this._p; s ? this.setEnd(p[0], p[1]) : this.setStart(p[2], p[3]); }
+  get commonAncestorContainer() { let n = this._p[0]; while (n && !n.contains(this._p[2])) n = n.parentNode; return n; }
+  cloneRange() { const r = new Range(); r._p.splice(0, 4, ...this._p); return r; }
+  createContextualFragment(h) { const f = this._parse(h); N.unstart(f[I]); return f; }
+  _parse(h) { const c = this._p[0].nodeType === 1 ? this._p[0] : this._p[0].parentNode || document.body; return wrap(N.parse((c.nodeType === 1 && c !== document.documentElement ? c : document.body)[I], String(h))); }
+  // Copies what is inside, takes it out, or both.
+  _take(copy, del) {
+    const f = copy ? document.createDocumentFragment() : null, [a, i, b, j] = this._p;
+    if (this.collapsed) return f;
+    const chars = (n, s, e) => { if (copy) { const c = n.cloneNode(false); c.data = n.data.slice(s, e); f.append(c); } if (del) n.replaceData(s, e - s, ''); };
+    if (a === b && isText(a)) { chars(a, i, j); if (del) this._set(2, a, i); return f; }
+    const top = this.commonAncestorContainer, under = n => { while (n.parentNode !== top) n = n.parentNode; return n; };
+    const first = a === top ? null : under(a), last = b === top ? null : under(b);
+    const kids = []; for (let k = first ? first.nextSibling : a.childNodes[i], z = last || b.childNodes[j] || null; k && k !== z; k = k.nextSibling) kids.push(k);
+    const at = first ? [top, indexOf(first) + 1] : [a, i];
+    const part = (n, ...p) => {
+      const r = new Range(); r._p.splice(0, 4, ...p);
+      const s = r._take(copy, del); if (copy) { const c = n.cloneNode(false); c.append(s); f.append(c); }
+    };
+    if (first) isText(first) ? chars(first, i, first.length) : part(first, a, i, first, lenOf(first));
+    for (const k of kids) { if (!del) f.append(k.cloneNode(true)); else if (copy) f.append(k); else k.remove(); }
+    if (last) isText(last) ? chars(last, 0, j) : part(last, last, 0, b, j);
+    if (del) { this._p.splice(0, 4, ...at, ...at); this._set(0, ...at); }
+    return f;
+  }
+  deleteContents() { this._take(false, true); } extractContents() { return this._take(true, true); } cloneContents() { return this._take(true, false); }
+  insertNode(n) {
+    const [c, o] = this._p, one = this.collapsed, last = n.nodeType === 11 ? n.lastChild : n; if (!last) return;
+    if (isText(c)) c.parentNode.insertBefore(n, o === 0 ? c : o === c.length ? c.nextSibling : c.splitText(o)); else c.insertBefore(n, c.childNodes[o] || null);
+    if (one) this.setEndAfter(last);
+  }
+  surroundContents(n) { const f = this.extractContents(); n.replaceChildren(); this.insertNode(n); n.append(f); this.selectNode(n); }
+  // Texts and whole elements between the ends.
+  _parts() {
+    const [a, i, b, j] = this._p, out = [];
+    const walk = n => {
+      if (isText(n)) { const s = n === a ? i : 0, e = n === b ? j : n.length; if (n.nodeType === 3) out.push([n, s, e]); return; }
+      const whole = this.comparePoint(n.parentNode, indexOf(n)) === 0 && this.comparePoint(n.parentNode, indexOf(n) + 1) === 0;
+      if (whole) out.push([n]);
+      for (const k of n.childNodes) if (this.intersectsNode(k) && (!whole || k.nodeType === 3)) walk(k);
+    };
+    if (a === b && isText(a)) return [[a, i, j]];
+    for (const k of this.commonAncestorContainer.childNodes) if (this.intersectsNode(k)) walk(k);
+    return out;
+  }
+  _rects() { return this._parts().flatMap(([n, s, e]) => (s === undefined ? N.rects(n[I]) : N.textRects(n[I], s, e)).map(mkRect)); }
+  getClientRects() { return listOf(DOMRectList, this._rects()); }
+  getBoundingClientRect() { const r = this._rects(); if (!r.length) return new DOMRect(); const x = Math.min(...r.map(q => q.left)), y = Math.min(...r.map(q => q.top)); return new DOMRect(x, y, Math.max(...r.map(q => q.right)) - x, Math.max(...r.map(q => q.bottom)) - y); }
+  toString() {
+    const [a, i, b, j] = this._p; if (a === b && isText(a)) return a.data.slice(i, j);
+    const w = new TreeWalker(this.commonAncestorContainer, 4); let s = '', n;
+    while ((n = w.nextNode())) if (this.intersectsNode(n)) s += n.data.slice(n === a ? i : 0, n === b ? j : undefined);
+    return s;
+  }
+  compareBoundaryPoints(h, r) { const [a, b] = [[0, 0], [2, 0], [2, 2], [0, 2]][h] || []; if (a === undefined) throw new DOMException('Unknown comparison.', 'NotSupportedError'); return order(this._p[a], this._p[a + 1], r._p[b], r._p[b + 1]); }
+  comparePoint(n, o) { const p = this._p; return order(n, o, p[0], p[1]) < 0 ? -1 : order(n, o, p[2], p[3]) > 0 ? 1 : 0; }
+  isPointInRange(n, o) { return n.getRootNode() === this._p[0].getRootNode() && this.comparePoint(n, o) === 0; }
+  intersectsNode(n) { const q = n.parentNode; if (!q) return true; const i = indexOf(n), p = this._p; return order(q, i, p[2], p[3]) < 0 && order(q, i + 1, p[0], p[1]) > 0; }
+  detach() { }
+}
+['START_TO_START', 'START_TO_END', 'END_TO_END', 'END_TO_START'].forEach((k, i) => { Range[k] = i; hide(Range.prototype, k, i); });
+
+const needSel = s => { if (!s.rangeCount) throw new DOMException('There is no selection.', 'InvalidStateError'); };
+class Selection {
+  // The document keeps it: where it starts, and where it is moved.
+  get _s() { return N.chosen(); }
+  get rangeCount() { return this._s.length ? 1 : 0; } get type() { return !this.rangeCount ? 'None' : this.isCollapsed ? 'Caret' : 'Range'; }
+  get isCollapsed() { const s = this._s; return s[0] === s[2] && s[1] === s[3]; }
+  get anchorNode() { const s = this._s; return s.length ? wrap(s[0]) : null; } get anchorOffset() { return this._s[1] || 0; }
+  get focusNode() { const s = this._s; return s.length ? wrap(s[2]) : null; } get focusOffset() { return this._s[3] || 0; }
+  get baseNode() { return this.anchorNode; } get baseOffset() { return this.anchorOffset; } get extentNode() { return this.focusNode; } get extentOffset() { return this.focusOffset; }
+  get _back() { const s = this._s; return s.length ? order(wrap(s[0]), s[1], wrap(s[2]), s[3]) > 0 : false; }
+  get direction() { return this.isCollapsed ? 'none' : this._back ? 'backward' : 'forward'; }
+  getRangeAt(i = 0) {
+    const s = this._s; if (i || !s.length) throw new DOMException('There is no such range.', 'IndexSizeError');
+    const r = new Range(), a = [wrap(s[0]), s[1]], z = [wrap(s[2]), s[3]];
+    r._p.splice(0, 4, ...this._back ? [...z, ...a] : [...a, ...z]); hide(r, '_sel', true); return r;
+  }
+  addRange(r) { if (!this.rangeCount) { const p = r._p; N.selSet(p[0][I], p[1], p[2][I], p[3]); } }
+  removeRange(r) { if (this.rangeCount && this.getRangeAt()._p.every((v, i) => v === r._p[i])) this.removeAllRanges(); }
+  removeAllRanges() { N.selSet(0, 0, 0, 0); } empty() { this.removeAllRanges(); }
+  collapse(n, o = 0) { if (!n) return this.removeAllRanges(); if (o > lenOf(n)) throw placeErr(); N.selSet(n[I], o, n[I], o); } setPosition(n, o) { this.collapse(n, o); }
+  collapseToStart() { needSel(this); const r = this.getRangeAt(); this.collapse(r.startContainer, r.startOffset); }
+  collapseToEnd() { needSel(this); const r = this.getRangeAt(); this.collapse(r.endContainer, r.endOffset); }
+  extend(n, o = 0) { needSel(this); if (o > lenOf(n)) throw placeErr(); const s = this._s; N.selSet(s[0], s[1], n[I], o); }
+  setBaseAndExtent(a, i, b, j) { if (i > lenOf(a) || j > lenOf(b)) throw placeErr(); N.selSet(a[I], i, b[I], j); }
+  selectAllChildren(n) { N.selSet(n[I], 0, n[I], lenOf(n)); }
+  containsNode(n, part = false) { if (!this.rangeCount) return false; const r = this.getRangeAt(); return part ? r.intersectsNode(n) : !!n.parentNode && r.comparePoint(n.parentNode, indexOf(n)) === 0 && r.comparePoint(n.parentNode, indexOf(n) + 1) === 0; }
+  modify(alter, dir, by) {
+    const s = this._s; if (!s.length) return; const back = dir === 'backward' || dir === 'left';
+    const how = { character: back ? 'left' : 'right', word: back ? 'wordLeft' : 'wordRight', line: back ? 'up' : 'down', lineboundary: back ? 'lineStart' : 'lineEnd', documentboundary: back ? 'start' : 'end' }[by];
+    if (how) { const [n, o] = N.step(s[2], s[3], how); alter === 'extend' ? N.selSet(s[0], s[1], n, o) : N.selSet(n, o, n, o); }
+  }
+  deleteFromDocument() { if (this.rangeCount) this.getRangeAt().deleteContents(); }
+  toString() { return N.selText(); }
+}
+const selection = new Selection();
+
+// ---------------------------------------------------------------- editing
+const hostOf = n => wrap(N.hostOf(n[I]));
+const blocky = n => n.nodeType === 1 && !/^(inline|contents|none)/.test(getComputedStyle(n).display);
+// The paragraph around a place, or the edited element itself.
+const blockAt = (host, n) => { while (n !== host && !blocky(n)) n = n.parentNode; return n; };
+const place = (n, o) => N.selSet(n[I], o, n[I], o);
+const before = n => place(n.parentNode, indexOf(n));
+const plain = h => /^plaintext-only$/i.test(h.getAttribute('contenteditable') || '');
+const shows = n => n.nodeType === 3 ? n.data !== '' : n.nodeType === 11 ? [...n.childNodes].some(shows) : n.nodeType === 1 && (/^(BR|IMG|INPUT|HR|VIDEO|CANVAS|SVG|BUTTON)$/i.test(n.tagName) || [...n.childNodes].some(shows));
+// An empty paragraph has the height of a line only if there is something in it.
+const fill = b => { if (![...b.childNodes].some(shows)) { b.replaceChildren(document.createElement('br')); return true; } return false; };
+
+function erase(host, r) {
+  const a = blockAt(host, r.startContainer), b = blockAt(host, r.endContainer), at = [r.startContainer, r.startOffset];
+  r.deleteContents(); const back = () => { if (host.contains(at[0]) && at[1] <= lenOf(at[0])) { r.setStart(...at); r.collapse(true); } }; back();
+  if (a !== b && a.isConnected && b.isConnected && !b.contains(a)) {
+    // Two paragraphs become one.
+    if (a.lastChild && a.lastChild.nodeName === 'BR') a.lastChild.remove();
+    if (b.childNodes.length === 1 && b.firstChild.nodeName === 'BR') b.firstChild.remove();
+    const end = lenOf(a); a.append(...a.contains(b) ? [...b.childNodes] : b.childNodes);
+    let p = b; while (p !== host && !shows(p)) { const q = p.parentNode; p.remove(); p = q; }
+    r.setStart(a, Math.min(end, lenOf(a))); r.collapse(true); if (a.contains(at[0])) back();
+  }
+  const c = blockAt(host, r.startContainer);
+  if (c !== host && fill(c)) { r.setStart(c, 0); r.collapse(true); }
+  else {
+    // An empty last line needs a line break of its own to be there.
+    const e = new Range(); e.setStart(r.startContainer, r.startOffset); e.setEnd(c, lenOf(c)); let [n, o] = [r.startContainer, r.startOffset];
+    while (n !== c && !o) { o = indexOf(n); n = n.parentNode; }
+    let p = n.nodeType === 1 ? n.childNodes[o - 1] : null; while (p && p.nodeType === 3 && !p.data) p = p.previousSibling;
+    if (p && p.nodeName === 'BR' && !shows(e.cloneContents())) { p.after(document.createElement('br')); r.setStart(p.parentNode, indexOf(p) + 1); r.collapse(true); }
+  }
+  place(r.startContainer, r.startOffset);
+}
+function put(host, text) {
+  let [n, o] = [selection.focusNode, selection.focusOffset];
+  if (n.nodeType !== 3) {
+    const p = n.childNodes[o - 1], k = n.childNodes[o];
+    if (p && p.nodeType === 3) [n, o] = [p, p.length]; else if (k && k.nodeType === 3) [n, o] = [k, 0];
+    else { const t = document.createTextNode(''); n.insertBefore(t, k || null); [n, o] = [t, 0]; if (k && k.nodeName === 'BR' && !k.nextSibling && (!p || p.nodeName === 'BR')) k.remove(); }
+  }
+  // Spaces that would not show are written as fixed ones, and turned back once something follows.
+  if (!/pre|break-spaces/.test(getComputedStyle(n.parentNode).whiteSpace)) {
+    const d = n.data, edge = c => c === undefined || /[ \n\t]/.test(c);
+    if (text[0] === ' ' && edge(d[o - 1])) text = '\xa0' + text.slice(1);
+    if (text.at(-1) === ' ' && edge(d[o])) text = text.slice(0, -1) + '\xa0';
+    if (!/[\s\xa0]/.test(text[0]) && d[o - 1] === '\xa0' && o > 1 && !/[\s\xa0]/.test(d[o - 2])) n.replaceData(o - 1, 1, ' ');
+  }
+  n.insertData(o, text);
+  // The line break that kept an empty last line open has done its work.
+  if (n.data.slice(o + text.length) === '\n' && n.data[o - 1] === '\n' && !n.nextSibling && plain(host) && /pre|break-spaces/.test(getComputedStyle(n.parentNode).whiteSpace) && text !== '\n' && text !== '\n\n') n.data = n.data.slice(0, -1);
+  place(n, o + text.length);
+}
+function breakLine(host) {
+  let [n, o] = [selection.focusNode, selection.focusOffset];
+  const pre = /pre|break-spaces/.test(getComputedStyle(n.nodeType === 1 ? n : n.parentNode).whiteSpace);
+  const r = new Range(), b = blockAt(host, n); r.setStart(n, o); r.setEnd(b, lenOf(b));
+  const last = !shows(r.cloneContents());
+  if (plain(host) && pre) { put(host, last ? '\n\n' : '\n'); if (last) place(selection.focusNode, selection.focusOffset - 1); return; }
+  const br = document.createElement('br'); r.collapse(true); r.insertNode(br); if (last) br.after(document.createElement('br'));
+  place(br.parentNode, indexOf(br) + 1);
+}
+function breakParagraph(host) {
+  if (plain(host)) return breakLine(host);
+  let b = blockAt(host, selection.focusNode); const r = new Range(); r.setStart(selection.focusNode, selection.focusOffset);
+  if (b.tagName === 'PRE') return put(host, '\n');
+  let next;
+  if (b === host || /^(TD|TH)$/.test(b.tagName)) {
+    // Lines without a paragraph around them: the rest of this one moves into a new one.
+    let top = selection.focusNode, k; if (top === b) k = b.childNodes[selection.focusOffset]; else { while (top.parentNode !== b) top = top.parentNode; k = top; }
+    while (k && !blocky(k)) k = k.nextSibling;
+    k ? r.setEndBefore(k) : r.setEnd(b, lenOf(b));
+    next = document.createElement('div'); next.append(r.extractContents()); b.insertBefore(next, k || null);
+    if (!next.previousSibling) { const d = document.createElement('div'); next.before(d); fill(d); }
+  } else {
+    if (b.tagName === 'LI' && b.parentNode !== host && (!shows(b) || b.childNodes.length === 1 && b.firstChild.nodeName === 'BR')) {
+      // Enter in an empty item leaves the list, and what comes after it is a list of its own.
+      const list = b.parentNode, d = document.createElement(/^(UL|OL)$/.test(list.parentNode.tagName) ? 'li' : 'div'), rest = list.cloneNode(false); rest.removeAttribute('id');
+      while (b.nextSibling) rest.append(b.nextSibling); b.remove(); list.after(d); if (rest.firstElementChild) d.after(rest); if (!list.firstElementChild) list.remove(); fill(d); return place(d, 0);
+    }
+    r.setEnd(b, lenOf(b)); const f = r.extractContents(), end = !shows(f);
+    next = end && /^H[1-6]$/.test(b.tagName) ? document.createElement('div') : b.cloneNode(false); next.removeAttribute('id'); next.append(f); b.after(next); fill(b);
+  }
+  fill(next); let n = next; while (n.firstChild && n.firstChild.nodeName !== 'BR') n = n.firstChild; place(n, 0);
+}
+function format(r, tag) {
+  const like = { b: 'b,strong', i: 'i,em', u: 'u', s: 's,strike,del' }[tag], l = r._parts().filter(p => p[1] !== undefined && p[2] > p[1]).map(([t, s, e]) => { if (e < t.length) t.splitText(e); return s ? t.splitText(s) : t; });
+  if (!l.length) return; const off = l.every(t => t.parentNode.closest(like));
+  for (const t of l) {
+    if (!off) { if (!t.parentNode.closest(like)) { const w = document.createElement(tag); t.before(w); w.append(t); } continue; }
+    // Out of the element: what is before and after stays in one of its own.
+    const w = t.parentNode.closest(like), q = new Range(); q.setStartAfter(t); q.setEndAfter(w); const rest = q.extractContents(); if (shows(rest)) w.after(rest);
+    let keep = t; for (let p = t.parentNode; p !== w; p = p.parentNode) { const c = p.cloneNode(false); c.append(keep); keep = c; } w.after(keep); if (!shows(w)) w.remove();
+  }
+  N.selSet(l[0][I], 0, l.at(-1)[I], l.at(-1).length);
+}
+// Earlier states, for editors that do not keep their own.
+const undo = new WeakMap(), path = (h, n) => { const l = []; while (n && n !== h) { l.unshift(indexOf(n)); n = n.parentNode; } return l; };
+const shot = h => ({ html: h.innerHTML, a: [path(h, selection.anchorNode), selection.anchorOffset], z: [path(h, selection.focusNode), selection.focusOffset] });
+function recall(h, from, to) {
+  const s = from.pop(); if (!s) return false; to.push(shot(h)); h.innerHTML = s.html;
+  const at = ([l, o]) => { let n = h; for (const i of l) n = n && n.childNodes[i]; return n && o <= lenOf(n) ? [n, o] : [h, 0]; };
+  const a = at(s.a), z = at(s.z); N.selSet(a[0][I], a[1], z[0][I], z[1]); return true;
+}
+const steps = { deleteContentBackward: 'left', deleteContentForward: 'right', deleteWordBackward: 'wordLeft', deleteWordForward: 'wordRight', deleteSoftLineBackward: 'lineStart', deleteSoftLineForward: 'lineEnd' };
+const formats = { formatBold: 'b', formatItalic: 'i', formatUnderline: 'u', formatStrikeThrough: 's' };
+// In two steps: with a key, the page's promises get their turn between them.
+function* writing(host, type, text, html) {
+  if (!host || !selection.rangeCount || !host.contains(selection.focusNode)) return false;
+  if (type === 'insertParagraph' && plain(host)) type = 'insertLineBreak';
+  const span = () => {
+    const r = selection.getRangeAt().cloneRange(); if (!r.collapsed || !steps[type]) return r;
+    const [n, o] = N.step(r.startContainer[I], r.startOffset, steps[type]), w = wrap(n);
+    order(w, o, r.startContainer, r.startOffset) < 0 ? r.setStart(w, o) : r.setEnd(w, o); return r;
+  };
+  const paste = type === 'insertFromPaste' || type === 'insertFromDrop'; let dt = null;
+  if (paste) { dt = new DataTransfer(); dt.setData('text/plain', text); if (html) dt.setData('text/html', html); }
+  const ev = (t, c) => { const e = new InputEvent(t, { bubbles: true, cancelable: c, composed: true, inputType: type, data: paste && !plain(host) || !text ? null : text, dataTransfer: dt, view: G }); hide(e, '_r', c ? [new StaticRange(span())] : []); return deliver(host, e); };
+  if (!ev('beforeinput', true)) return false;
+  yield;
+  if (!host.isConnected || !selection.rangeCount || !host.contains(selection.focusNode)) return false;
+  if (!undo.has(host)) undo.set(host, { u: [], r: [], t: 0, k: '' });
+  const u = undo.get(host), now = performance.now();
+  if (type === 'historyUndo' || type === 'historyRedo') { if (!(type === 'historyUndo' ? recall(host, u.u, u.r) : recall(host, u.r, u.u))) return false; u.k = ''; ev('input', false); return true; }
+  const r = span(), fmt = formats[type]; if (r.collapsed && (type.startsWith('delete') || fmt)) return false;
+  // Typing runs undo together.
+  if (type !== 'insertText' || u.k !== type || now - u.t > 1000) { u.u.push(shot(host)); if (u.u.length > 60) u.u.shift(); }
+  u.r = []; u.t = now; u.k = type;
+  if (fmt) format(r, fmt);
+  else {
+    if (!r.collapsed) erase(host, r);
+    if (type === 'insertParagraph') breakParagraph(host);
+    else if (type === 'insertLineBreak') breakLine(host);
+    else if (html) { const q = selection.getRangeAt().cloneRange(), f = q._parse(html), last = f.lastChild; q.insertNode(f); if (last) place(last.parentNode, indexOf(last) + 1); }
+    else if (text) text.replace(/\r\n?/g, '\n').split('\n').forEach((s, i) => { if (i) breakParagraph(host); if (s) put(host, s); });
+  }
+  ev('input', false); return true;
+}
+const write = (...a) => { const w = writing(...a); let r; do r = w.next(); while (!r.done); return r.value; };
+let begun = null;
+const commands = { inserttext: 'insertText', inserthtml: 'insertFromPaste', insertparagraph: 'insertParagraph', insertlinebreak: 'insertLineBreak', delete: 'deleteContentBackward', forwarddelete: 'deleteContentForward', undo: 'historyUndo', redo: 'historyRedo', bold: 'formatBold', italic: 'formatItalic', underline: 'formatUnderline', strikethrough: 'formatStrikeThrough' };
+function command(c, v) {
+  c = String(c).toLowerCase(); v = v == null ? '' : String(v); const f = document.activeElement;
+  if (c === 'copy' || c === 'cut') { const t = N.selText(); if (!t || !N.copy(t)) return false; if (c === 'cut') command('delete'); return true; }
+  const field = f && f.selectionStart !== undefined && f.selectionStart !== null && !f.disabled && !f.readOnly;
+  if (c === 'selectall') { if (field) f.select(); else selection.selectAllChildren(f && f.isContentEditable ? hostOf(f) : document.body); return true; }
+  const type = commands[c]; if (!type) return false;
+  if (field) {
+    let s = f.selectionStart, e = f.selectionEnd; if (!/^(insert|delete)/.test(type) || c === 'inserthtml') return false;
+    if (s === e && c === 'delete') s = Math.max(0, s - 1); else if (s === e && c === 'forwarddelete') e++;
+    const t = { inserttext: v, insertlinebreak: '\n', insertparagraph: '\n' }[c] || '';
+    if (!deliver(f, new InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: type, data: t || null }))) return true;
+    f.setRangeText(t, s, e, 'end'); deliver(f, new InputEvent('input', { bubbles: true, composed: true, inputType: type, data: t || null })); return true;
+  }
+  const n = selection.focusNode, h = n && hostOf(n); return !!h && write(h, type, c === 'inserthtml' ? '' : v, c === 'inserthtml' ? v : '');
+}
