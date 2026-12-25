@@ -37,6 +37,17 @@ sorting and JSON. Building and laying out a large page is 1.6 to 2.6 times faste
 Heavy web apps remain the expensive case, as most of their memory belongs to the scripts of the site:
 `https://www.g2g.com/login` takes about 215 MB, a YouTube page 175 to 190 MB before its video plays.
 
+## Get it
+
+Take `graviton-…-linux-x86_64.tar.gz` from the [releases](https://github.com/ION-FX/Graviton/releases/latest),
+unpack it into a folder of your own and start `graviton`. It needs 64-bit Linux with X11 or XWayland, and FFmpeg
+from your system for most videos.
+
+From then on it updates itself: twice a day it asks GitHub for the newest release, puts that in the place of the old
+program, and tells you to start it again when you like. GitHub sees your address and nothing else. The switch is in
+Settings → Updates. A Graviton that you have built yourself does not do that, and one in a folder that you may not
+write to only tells you.
+
 ## Build and run
 
 You need a recent stable Rust (1.100 was used) and a C compiler for QuickJS and
@@ -55,6 +66,7 @@ cookies, history and the cache are kept in `~/.local/share/graviton`.
 `tools/release.sh` makes the program for the download page. It lets a first build count what runs
 while it works through the small site in `tests/train`, and builds again with these counts. The result
 needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup component add llvm-tools`.
+`tools/publish.sh NOTES.md` signs that program and puts it on GitHub as a release.
 
 ## What is there
 
@@ -136,7 +148,7 @@ are already there. A tab with nothing to do uses next to no CPU.
 - Right-to-left and complex scripts (Arabic, Indic), AVIF, animated GIF
 - `confirm()` and `prompt()` (they return as if cancelled); `Intl` is mostly
   English
-- GPU rendering, extensions, developer tools, an updater
+- GPU rendering, extensions, developer tools
 - Windows and macOS
 
 ## Security
@@ -156,6 +168,10 @@ system and nothing else, and has no network. All it has is a line to the browser
 the page needs. Such a process belongs to one website and gets only the cookies, logins and stored data
 of that one, whatever it asks for; when you go to another site, a new process takes over. So a page
 that finds a bug in the engine gets what it could have had anyway. If a tab crashes, the others stay.
+
+New versions of Graviton are signed with a key that is not on GitHub, and only a program with a good signature and
+a higher version is taken. The browser itself has no part in it: a process of its own fetches, checks and installs
+them, from an address that is written into the program.
 
 What this does not cover: frames from other sites run in the process of the page around them (their
 cookies are separate from those of the site itself, though), and `--unlocked` puts everything into one

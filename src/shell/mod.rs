@@ -10,6 +10,7 @@ mod regex;
 mod screen;
 pub mod settings;
 pub mod test;
+pub mod update;
 pub mod x11;
 
 use crate::apart::outside::{self, Peer};
@@ -93,6 +94,8 @@ pub enum Ev {
     Lists(Vec<(String, Result<(), String>)>, Option<u32>),
     Toast(&'static str, String),
     Pass(pass::Note),
+    /// What has become of looking for a new version.
+    Update(Result<String, String>),
 }
 
 /// What runs the page of a tab: a process of its own, or a thread if Graviton is not locked in.
@@ -356,6 +359,7 @@ pub struct Browser {
     quit: bool,
     apart: bool,
     pub headless: bool,
+    update: update::Update,
     /// Pictures of videos that go to the screen next, for `GRAVITON_LOG=film`.
     films: Option<Vec<(i64, Instant)>>,
     /// When somebody last did something.
@@ -471,6 +475,7 @@ impl Browser {
             quit: false,
             apart: o.apart,
             headless: o.headless,
+            update: Default::default(),
             pass: Default::default(),
             lists_at: Instant::now(),
             lists_busy: false,
@@ -743,6 +748,8 @@ impl Browser {
             }
             "page:focus" => self.give_back(),
             "app:version" => out = env!("CARGO_PKG_VERSION").into(),
+            "update:state" => out = self.update_state(),
+            _ if chan.starts_with("update:") => self.update_do(&chan[7..]),
             "app:openDataDir" => drop(helper::ask(&["show", "data"])),
             "app:openDownloads" => drop(helper::ask(&["show", "downloads"])),
             "app:lock" => out = crate::lock::state().into(),
@@ -910,6 +917,7 @@ impl Browser {
         if let Some(b) = self.before.take() {
             self.saved_mb += (b - used_mb()).max(0.);
         }
+        self.update_look();
         self.sleep_all();
         self.make_room();
         let n = std::mem::take(&mut self.slept);
@@ -1633,6 +1641,7 @@ impl Browser {
             }
             Ev::Toast(k, m) => self.toast(k, &m),
             Ev::Pass(n) => self.pass_note(n),
+            Ev::Update(r) => self.updated(r),
         }
     }
 
@@ -2325,5 +2334,8 @@ pub fn run(s: Start) -> Result<(), String> {
     let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart: s.locked });
     b.run(None);
     b.shut_down();
+    if !s.locked {
+        helper::again();
+    }
     Ok(())
 }

@@ -366,6 +366,12 @@
     });
     body.appendChild(start);
 
+    // ---- Updates ----
+    const up = section('Updates', 'updates');
+    up.appendChild(document.createElement('div'));
+    body.appendChild(up);
+    NT.invoke('update:state').then(renderUpdate);
+
     // ---- Data ----
     const data = section('Data & privacy', 'data');
     const exitSec = document.createElement('div');
@@ -388,9 +394,38 @@
     dataRow.querySelector('[data-d]').addEventListener('click', () => NT.invoke('app:openDataDir'));
     data.appendChild(dataRow);
     data.insertAdjacentHTML('beforeend',
-      `<div class="stat-block">Graviton 0.1 · own engine, written in Rust<br>All data lives in <b>~/.local/share/graviton</b><br><span data-lock></span></div>`);
+      `<div class="stat-block">Graviton <span data-v></span> · own engine, written in Rust<br>All data lives in <b>~/.local/share/graviton</b><br><span data-lock></span></div>`);
+    NT.invoke('app:version').then(v => { data.querySelector('[data-v]').textContent = v; });
     NT.invoke('app:lock').then(t => { data.querySelector('[data-lock]').textContent = t; });
     body.appendChild(data);
+  }
+
+  /** New versions of Graviton: what is there, and what is being done about it. */
+  function renderUpdate(u) {
+    const box = $('#sec-updates')?.lastElementChild;
+    if (!box) return;
+    const have = `This is Graviton ${u.version}`, t = NT.escapeHtml(u.text);
+    const says = !u.own ? [have, 'You have built it from the source, so it is not updated by itself.'] : {
+      look: [have, 'Looking for a new version…'],
+      get: [have, 'Getting the new version if there is one…'],
+      none: [have, 'It is the newest version.'],
+      there: [`Graviton ${t} is out`, have],
+      elsewhere: [`Graviton ${t} is out`, `${have}, in a folder that you may not write to. Update it the way you have installed it.`],
+      ready: [`Graviton ${t} is ready`, 'It is used from the next start on.' + (NT.S.settings.restoreSession !== false ? ' Your tabs come back.' : '')],
+      failed: [have, `That did not work: ${t}`],
+    }[u.state] || [have, ''];
+    box.innerHTML = `<div class="set-row"><div class="grow">${says[0]}<span class="sub">${says[1]}</span></div></div>`;
+    if (!u.own) return;
+    box.appendChild(switchRow('Update by itself', NT.S.settings.autoUpdate !== false, v => NT.saveSettings({ autoUpdate: v }),
+      'Looks at Graviton\'s page on GitHub twice a day. Only versions signed by its makers are taken'));
+    const btn = (what, label, cls = '') => `<button class="btn ${cls}" data-u="${what}">${label}</button>`;
+    const row = document.createElement('div');
+    row.className = 'set-row';
+    row.innerHTML = { look: '', get: '', ready: btn('restart', 'Restart now', 'primary'), there: btn('get', 'Update now', 'primary') }[u.state] ?? btn('look', 'Look for a new version');
+    row.insertAdjacentHTML('beforeend', '<button class="btn" data-news>What is new</button>');
+    row.querySelector('[data-u]')?.addEventListener('click', (e) => NT.invoke('update:' + e.target.dataset.u));
+    row.querySelector('[data-news]').addEventListener('click', () => { closeDrawer(); NT.invoke('tabs:create', { url: 'https://github.com/ION-FX/Graviton/releases' }); });
+    box.appendChild(row);
   }
 
   /** Logins come from Proton's own program, `pass-cli`; this is about getting and connecting it. */
@@ -465,5 +500,5 @@
     setInterval(() => { if (openState) { const el = $('#mem-stats'); if (el) updateMemStats(el); } }, 2000);
   });
 
-  window.NTSETTINGS = { open: openDrawer, close: closeDrawer, isOpen: () => openState, render, pass: renderPass };
+  window.NTSETTINGS = { open: openDrawer, close: closeDrawer, isOpen: () => openState, render, pass: renderPass, update: renderUpdate };
 })();

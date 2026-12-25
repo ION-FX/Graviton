@@ -1,12 +1,13 @@
 //! A small second process that stays outside of the lock (`lock.rs`) and does the few things that the
 //! browser itself may not: it creates new files in the downloads folder, opens the files that the user
-//! named when starting Graviton, opens folders, and runs Proton's program for passwords. The processes
+//! named when starting Graviton, opens folders, runs Proton's program for passwords, and starts the one that fetches a new
+//! version of Graviton (`update.rs`). The processes
 //! of tabs are copies of it (`apart/`), which lock themselves in before they see anything of a page.
 //!
 //! It does not trust the browser. Each request is one of those below, and none of them names a program,
 //! or a place to write to. A request is a packet of words with zeros in between, and comes with one end
 //! of a line of its own, on which the answer goes back: `y` or `n`, then a text, and perhaps an open file.
-use super::pass;
+use super::{pass, update};
 use crate::apart::{inside, line};
 use crate::net::url::percent_decode;
 use crate::net::url::Url;
@@ -17,6 +18,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -145,6 +147,17 @@ struct Helper {
     /// It is a process, and has no threads: only then can it make copies of itself.
     apart: bool,
     kids: Mutex<Vec<Kid>>,
+    /// This program. After an update, there is another one in its place.
+    exe: PathBuf,
+}
+/// Whether to start again after the end.
+static AGAIN: AtomicBool = AtomicBool::new(false);
+/// Starts the program again if that was asked for, once everything is saved. Not in a browser that is
+/// locked in: there the helper does it.
+pub fn again() {
+    if AGAIN.load(Ordering::Relaxed) {
+        update::start_again(&std::env::current_exe().unwrap_or_default());
+    }
 }
 /// Another process that this one has started.
 struct Kid {
@@ -172,7 +185,7 @@ pub fn start(s: Setup, apart: bool) -> Result<()> {
         let _ = std::fs::rename(s.dir.join("pass/pass-cli"), p.join("pass-cli"));
     }
     let (mine, yours) = pair()?;
-    let h = Helper { files: Mutex::new([s.folders, s.urls.iter().filter_map(|u| room(u)).collect()].concat()), dir: s.dir, line: yours, apart, kids: Default::default() };
+    let h = Helper { files: Mutex::new([s.folders, s.urls.iter().filter_map(|u| room(u)).collect()].concat()), dir: s.dir, line: yours, apart, kids: Default::default(), exe: std::env::current_exe().unwrap_or_default() };
     if apart {
         // SAFETY: there is only this thread, so the copy is complete.
         match unsafe { fork() } {
@@ -319,6 +332,9 @@ impl Helper {
         }
         // For those who stop a program.
         std::thread::sleep(Duration::from_millis(100));
+        if h.apart && AGAIN.load(Ordering::Relaxed) {
+            update::start_again(&h.exe);
+        }
     }
 
     /// Notes who has ended, and stops who should have. Returns when to look again.
@@ -352,6 +368,7 @@ impl Helper {
                 l.iter_mut().filter(|k| k.tab && pid.parse() == Ok(k.pid)).for_each(|k| k.due = Some(Instant::now() + Duration::from_secs(2)));
             }
             ["read" | "save", ..] => self.answer(&words, fd.into()),
+            ["update", "restart"] => AGAIN.store(true, Ordering::Relaxed),
             _ if self.apart => {
                 if let Some(true) = self.copy(false) {
                     self.answer(&words, fd.into());
@@ -420,6 +437,12 @@ impl Helper {
             }
             ["show", l] if l.starts_with(pass::SIGN_IN) => show(l),
             ["pass", how @ ..] => pass::serve(&self.dir, how, s),
+            ["update", what] => {
+                let _ = match update::serve(&self.exe, what) {
+                    Ok(t) => send(&s, format!("y{t}").as_bytes(), None),
+                    Err(e) => send(&s, format!("n{e}").as_bytes(), None),
+                };
+            }
             _ => reply(s, Err(ErrorKind::Unsupported.into())),
         }
     }
@@ -458,7 +481,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(d.join("other/c"), d.join("site/link")).unwrap();
         let (_mine, line) = pair().unwrap();
-        let h = Helper { dir: d.join("profile"), files: Mutex::new(vec![room(&format!("file://{}/site/a%20page.html", d.display())).unwrap()]), line, apart: false, kids: Default::default() };
+        let h = Helper { dir: d.join("profile"), files: Mutex::new(vec![room(&format!("file://{}/site/a%20page.html", d.display())).unwrap()]), line, apart: false, kids: Default::default(), exe: PathBuf::new() };
         let text = |p: &str| h.read(d.join(p).to_str().unwrap()).and_then(|mut f| { let mut t = String::new(); f.read_to_string(&mut t).map(|_| t) });
         assert_eq!(text("site/a page.html").unwrap(), "site/a page.html");
         assert_eq!(text("site/pictures/b").unwrap(), "site/pictures/b");

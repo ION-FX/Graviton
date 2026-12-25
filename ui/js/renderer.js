@@ -431,7 +431,7 @@
       { sep: true },
       { ic: 'keyboard', label: 'Keyboard & mouse (F1)', fn: () => openShortcuts() },
       { ic: 'gear', label: 'Settings', fn: () => openSettings() },
-      { ic: 'shield', label: `About Graviton`, fn: () => openSettings('memory') },
+      { ic: 'shield', label: `About Graviton`, fn: () => openSettings('updates') },
     ]);
   }
 
@@ -583,10 +583,17 @@
   }
 
   /** Advice stays until it is closed, everything else goes away by itself. */
-  function toast(ic, msg, stay) {
+  function toast(ic, msg, stay, act) {
     const el = document.createElement('div');
     el.className = 'toast';
     el.innerHTML = `${icon(ic)}<span>${escapeHtml(msg)}</span><button class="x">${icon('close')}</button>`;
+    if (act) {
+      const b = document.createElement('button');
+      b.className = 'btn sm';
+      b.textContent = act[0];
+      b.addEventListener('click', () => { el.remove(); act[1](); });
+      el.querySelector('.x').before(b);
+    }
     el.querySelector('.x').addEventListener('click', () => el.remove());
     $('#toasts').appendChild(el);
     if (stay) return;
@@ -695,6 +702,11 @@
     else toast('sparkle', n.msg || '', n.kind === 'advice');
   });
   sub('ui:pass', (p) => window.NTSETTINGS?.pass(p));
+  sub('ui:update', (u) => {
+    window.NTSETTINGS?.update(u);
+    if (u.state === 'ready') toast('sparkle', `Graviton ${u.text} is ready`, true, ['Restart', () => invoke('update:restart')]);
+    if (u.state === 'elsewhere') toast('sparkle', `Graviton ${u.text} is out`, true, ['Show', () => openSettings('updates')]);
+  });
   sub('ui:omniboxFocus', (opts) => {
     if (opts?.palette) window.NTPALETTE.open();
     else if (opts?.find) enterFindMode();

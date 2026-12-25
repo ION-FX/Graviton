@@ -45,6 +45,8 @@ fn main() {
     let mut s = shell::Start { dir, urls: vec![], allow, locked: !has("--unlocked") };
     if let Some(to) = all("--fetch-pass-cli").first() {
         shell::pass::install_and_exit(to)
+    } else if a.len() == 3 && a[0] == "--update" {
+        shell::update::update_and_exit(&a[1], &a[2])
     } else if has("--help") || has("-h") {
         print!("{HELP}{}\n", headless::HELP);
     } else if has("--version") {

@@ -27,6 +27,9 @@ for f in $D/*.css; do put "$f" "$S/${f##*/}" text/css gzip; done
 for f in $D/*.{jpg,webp,png}; do put "$f" "$S/${f##*/}" "image/${f##*.}"; done
 put $D/data.json.br $S/data.json application/json br
 
+# Those who build it themselves get new versions from the source, so only this one looks for releases.
+export GRAVITON_UPDATES=${GRAVITON_UPDATES-https://github.com/ION-FX/Graviton/releases}
+
 build() { # FLAGS_FOR_RUST…
   (IFS=$'\x1f'; CARGO_ENCODED_RUSTFLAGS="$*" CARGO_TARGET_DIR="$OUT/build" cargo build --release --target "$HOST")
 }

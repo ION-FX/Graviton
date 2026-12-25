@@ -63,6 +63,9 @@ fn defaults() -> Json {
             // Whether `lists` has had the chance to contain `LISTS`.
             "withLists": true,
         },
+        // Whether Graviton gets new versions of itself, and when it has looked last, in hours.
+        "autoUpdate": true,
+        "updateLooked": 0.,
         // Whether there is a sign-in to Proton Pass, and whether the desktop keeps the key to it.
         "pass": obj! {"on": false, "dbus": false},
         "categories": vec![cat("main", "Main", "#7aa2ff"), cat("work", "Work", "#4fd1a5"), cat("research", "Research", "#e8b45a"), waste],
