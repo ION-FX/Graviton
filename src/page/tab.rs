@@ -1271,7 +1271,12 @@ impl Tab {
                         d.stage.clear();
                     }
                     let root = p.host.doc.borrow().d.root;
-                    p.js.cx.with(|cx| fire(&cx, &p.host, root as i64, "Event", "visibilitychange", true, false, None));
+                    p.js.cx.with(|cx| {
+                        if !on {
+                            input::unlock_pointer(&cx, &p.host);
+                        }
+                        fire(&cx, &p.host, root as i64, "Event", "visibilitychange", true, false, None);
+                    });
                 }
                 return;
             }
@@ -1315,10 +1320,16 @@ impl Tab {
         }
         p.js.cx.with(|cx| match c {
             Cmd::Fullscreen(on) => {
+                if !on {
+                    input::unlock_pointer(&cx, h);
+                }
                 frames::fullscreen(h, on);
                 call::<_, ()>(&cx, h, "fullDone", (on,));
             }
             Cmd::Focus(on) => {
+                if !on {
+                    input::unlock_pointer(&cx, h);
+                }
                 frames::focused(h, Cmd::Focus(on));
                 {
                     let mut d = h.doc.borrow_mut();
@@ -1452,6 +1463,9 @@ impl Tab {
             }
             _ => String::new(),
         };
+        if let Some(p) = &self.page {
+            p.js.cx.with(|cx| input::unlock_pointer(&cx, &p.host));
+        }
         self.start(u, how, n.post, referrer, if from_page { cur } else { None }, Kept::Fresh);
     }
 

@@ -45,6 +45,7 @@ class WasmInstance {
       if (x.kind === 'memory') { if (!(v instanceof WasmMemory)) throw bad('memory import must be a WebAssembly.Memory object'); return numOf(v, WasmMemory); }
       if (x.kind === 'table') { if (!(v instanceof WasmTable)) throw bad('table import requires a WebAssembly.Table'); return numOf(v, WasmTable); }
       if (v instanceof WasmGlobal) return numOf(v, WasmGlobal);
+      if (x.ty === 0x7b) throw bad('global import of type v128 must be a WebAssembly.Global');
       if (x.mutable) throw bad('imported mutable global must be a WebAssembly.Global object');
       if (x.ty === 0x7e ? typeof v !== 'bigint' : x.ty > 0x7a && typeof v !== 'number' || x.ty === 0x70 && v !== null && !wasmFnIds.has(v)) throw bad(x.ty === 0x7e ? 'global import must be a BigInt' : 'global import must be a number, valid Wasm reference, or WebAssembly.Global object');
       return N.wasmGlobal(x.ty, false, v);

@@ -70,6 +70,8 @@ pub struct Native {
     pause: usize,
     /// A function that does nothing.
     nothing: usize,
+    /// Whether the CPU has SSE4.1.
+    sse41: bool,
 }
 
 /// What running code and the functions it calls share. The first fields have fixed places.
@@ -129,14 +131,14 @@ impl Ctx {
 }
 // SAFETY of these: they are only called by the code below, with the `Ctx` of the running call, an
 // operation of the running function and its frame.
-unsafe extern "sysv64" fn step(cx: *mut Ctx, op: *const Op, fp: *mut u64) -> u32 {
+unsafe extern "sysv64" fn step(cx: *mut Ctx, op: *const Op, fp: *mut u64, code: *const Code) -> u32 {
     (*cx).guard(TRAP, |cx| {
-        (*cx.store).step(&mut *cx.env, &*cx.inst, &*op, fp)?;
+        (*cx.store).step(&mut *cx.env, &*cx.inst, &*code, &*op, fp)?;
         cx.look();
         Ok(0)
     })
 }
-unsafe extern "sysv64" fn import(cx: *mut Ctx, op: *const Op, fp: *mut u64) -> u32 {
+unsafe extern "sysv64" fn import(cx: *mut Ctx, op: *const Op, fp: *mut u64, _code: *const Code) -> u32 {
     (*cx).guard(TRAP, |cx| {
         let f = (&(*cx.inst).funcs)[(*op).x as usize];
         (*cx.store).call_out(&mut *cx.env, f, fp.add((*op).a as usize), fp.add(cx.frame as usize))?;
@@ -145,7 +147,7 @@ unsafe extern "sysv64" fn import(cx: *mut Ctx, op: *const Op, fp: *mut u64) -> u
     })
 }
 /// Returns what to call, which is `nothing` if it is done already, or 0.
-unsafe extern "sysv64" fn indirect(cx: *mut Ctx, op: *const Op, fp: *mut u64) -> usize {
+unsafe extern "sysv64" fn indirect(cx: *mut Ctx, op: *const Op, fp: *mut u64, _code: *const Code) -> usize {
     (*cx).guard(0, |cx| {
         let (s, i, o) = (&*cx.store, &*cx.inst, &*op);
         let f = s.pick(i, o, *fp.add(o.b as usize) as u32)?;
@@ -225,7 +227,7 @@ impl Native {
         a.0.push(0xc3);
         let mut c = Chunk::new(64 << 10)?;
         let at = c.add(&a.0)?;
-        Some(Native { chunks: RefCell::new(vec![c]), starts: vec![Cell::new(at + lazy); functions].into(), lazy: at + lazy, enter: at, leave: at + leave, pause: at + wait, nothing: at + nothing })
+        Some(Native { chunks: RefCell::new(vec![c]), starts: vec![Cell::new(at + lazy); functions].into(), lazy: at + lazy, enter: at, leave: at + leave, pause: at + wait, nothing: at + nothing, sse41: std::arch::is_x86_feature_detected!("sse4.1") })
     }
 
     fn place(&self, code: &[u8]) -> Option<usize> {
@@ -663,6 +665,7 @@ impl<'a> Jit<'a> {
         self.forget();
         self.a.imm(6, o as *const Op as u64);
         self.a.mov(true, RDX, FP);
+        self.a.imm(1, self.code as *const Code as u64);
         self.a.helper(f);
     }
     fn memory_again(&mut self) {
@@ -1049,9 +1052,123 @@ impl<'a> Jit<'a> {
                 self.trap(UNREACHABLE_);
                 self.forget();
             }
+            _ if self.simd_inline(o) => {}
             _ => self.step(o),
         }
         1
+    }
+
+    /// Loads a 128-bit vector from two frame words into `xmm_x` with `movups`.
+    fn xmm_v(&mut self, x: u8, s: u16) {
+        if let Some(i) = self.find(s) {
+            self.spill(i);
+        }
+        if let Some(i) = self.find(s.wrapping_add(1)) {
+            self.spill(i);
+        }
+        self.a.rm(0, false, &[0x0f, 0x10], x, FP, Self::slot(s));
+    }
+    /// Stores `xmm_x` to two frame words and forgets any 64-bit copies cached in `POOL`.
+    fn store_v(&mut self, s: u16, x: u8) {
+        self.drop_slot(s);
+        self.drop_slot(s.wrapping_add(1));
+        if self.checked.is_some_and(|c| c.0 == s || c.0.wrapping_add(1) == s) {
+            self.checked = None;
+        }
+        self.a.rm(0, false, &[0x0f, 0x11], x, FP, Self::slot(s));
+    }
+    /// Emits inline SSE2/SSE4.1 code for simple SIMD operations; returns false to use `step`.
+    fn simd_inline(&mut self, o: &Op) -> bool {
+        // All ops below are pure SSE2 and preserve xmm0/xmm1 semantics lane-for-lane.
+        let pp = match o.k {
+            K::V128And => Some(0xdbu8),
+            K::V128Or => Some(0xeb),
+            K::V128Xor => Some(0xef),
+            K::I8X16Add => Some(0xfc),
+            K::I16X8Add => Some(0xfd),
+            K::I32X4Add => Some(0xfe),
+            K::I64X2Add => Some(0xd4),
+            K::I8X16Sub => Some(0xf8),
+            K::I16X8Sub => Some(0xf9),
+            K::I32X4Sub => Some(0xfa),
+            K::I64X2Sub => Some(0xfb),
+            _ => None,
+        };
+        if let Some(op) = pp {
+            self.xmm_v(0, o.b);
+            self.xmm_v(1, o.c);
+            self.a.rr(0x66, false, &[0x0f, op], 0, 1);
+            self.store_v(o.a, 0);
+            return true;
+        }
+        let fp = match o.k {
+            K::F32X4Add => Some((0u8, 0x58u8)),
+            K::F32X4Sub => Some((0, 0x5c)),
+            K::F32X4Mul => Some((0, 0x59)),
+            K::F32X4Div => Some((0, 0x5e)),
+            K::F64X2Add => Some((0x66, 0x58)),
+            K::F64X2Sub => Some((0x66, 0x5c)),
+            K::F64X2Mul => Some((0x66, 0x59)),
+            K::F64X2Div => Some((0x66, 0x5e)),
+            _ => None,
+        };
+        if let Some((pre, op)) = fp {
+            self.xmm_v(0, o.b);
+            self.xmm_v(1, o.c);
+            self.a.rr(pre, false, &[0x0f, op], 0, 1);
+            self.store_v(o.a, 0);
+            return true;
+        }
+        match o.k {
+            K::V128Load if o.x < 1 << 30 => {
+                let at = self.place(o.b, o.x, 16);
+                self.a.mem(0, false, &[0x0f, 0x10], 0, at);
+                self.drop_slot(o.a);
+                self.drop_slot(o.a.wrapping_add(1));
+                if self.checked.is_some_and(|c| c.0 == o.a) {
+                    self.checked = None;
+                }
+                self.a.rm(0, false, &[0x0f, 0x11], 0, FP, Self::slot(o.a));
+                true
+            }
+            K::V128Store if o.x < 1 << 30 => {
+                let at = self.place(o.b, o.x, 16);
+                self.xmm_v(0, o.c);
+                self.a.mem(0, false, &[0x0f, 0x11], 0, at);
+                true
+            }
+            K::V128Andnot => {
+                // pandn dst, src computes !dst & src: put b in dst and a in src for a & !b.
+                self.xmm_v(0, o.c);
+                self.xmm_v(1, o.b);
+                self.a.rr(0x66, false, &[0x0f, 0xdf], 0, 1);
+                self.store_v(o.a, 0);
+                true
+            }
+            K::V128Not => {
+                self.xmm_v(0, o.b);
+                self.a.rr(0x66, false, &[0x0f, 0x76], 1, 1);
+                self.a.rr(0x66, false, &[0x0f, 0xef], 0, 1);
+                self.store_v(o.a, 0);
+                true
+            }
+            K::I32X4Splat => {
+                let r = self.get(o.b);
+                self.a.rr(0x66, false, &[0x0f, 0x6e], 0, r);
+                self.a.rr(0x66, false, &[0x0f, 0x70], 0, 0);
+                self.a.0.push(0);
+                self.store_v(o.a, 0);
+                true
+            }
+            K::I32X4Mul if self.n.sse41 => {
+                self.xmm_v(0, o.b);
+                self.xmm_v(1, o.c);
+                self.a.rr(0x66, false, &[0x0f, 0x38, 0x40], 0, 1);
+                self.store_v(o.a, 0);
+                true
+            }
+            _ => false,
+        }
     }
     fn note_frame(&mut self) {
         self.a.rm(0, false, &[0xc7], 0, CTX, FRAME);

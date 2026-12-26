@@ -46,6 +46,25 @@ struct Shared {
     anew: AtomicBool,
     /// The window that files are dragged from.
     guest: AtomicU32,
+    /// Whether the pointer is locked for a page: hidden, grabbed and recentered.
+    locked: AtomicBool,
+    lock_geo: Mutex<LockGeo>,
+}
+
+/// Geometry for recentering a locked pointer without counting our own warps as motion.
+#[derive(Clone, Copy, Default)]
+struct LockGeo {
+    /// Root position of the pointer when lock began (anchor before the first warp).
+    px_root: i32,
+    py_root: i32,
+    /// Center of the window in root and window coordinates.
+    cx_root: i32,
+    cy_root: i32,
+    cx_loc: f32,
+    cy_loc: f32,
+    /// Window-local anchor for the continuous virtual position sent to the browser.
+    ax_loc: f32,
+    ay_loc: f32,
 }
 
 pub struct X11 {
@@ -125,7 +144,7 @@ pub fn open(Display(conn, n, db): Display, tx: Sender<Ev>) -> Result<(X11, (i32,
     let (win, gc) = run().map_err(|x| e(&x))?;
     let cursors = db.and_then(|d| Cursors::new(&conn, n, &d).ok()?.reply().ok());
     let shm = conn.shm_query_version().ok().and_then(|c| c.reply().ok()).is_some_and(|v| (v.major_version, v.minor_version) >= (1, 2));
-    let s = Arc::new(Shared { root: screen.root, conn, win, a, time: AtomicU32::new(CURRENT_TIME), at: Mutex::new((0, 0)), clip: Mutex::default(), piece: Mutex::default(), anew: AtomicBool::new(false), guest: AtomicU32::new(0) });
+    let s = Arc::new(Shared { root: screen.root, conn, win, a, time: AtomicU32::new(CURRENT_TIME), at: Mutex::new((0, 0)), clip: Mutex::default(), piece: Mutex::default(), anew: AtomicBool::new(false), guest: AtomicU32::new(0), locked: AtomicBool::new(false), lock_geo: Mutex::new(LockGeo::default()) });
     let t = s.clone();
     std::thread::Builder::new().name("x11".into()).stack_size(512 << 10).spawn(move || Reader::new(t, tx).run()).map_err(|x| e(&x))?;
     Ok((X11 { s, gc, depth, shm, buf: Buffer::None, cursors, loaded: HashMap::new(), shown: None }, (w, h), scale, main))
@@ -242,6 +261,7 @@ const CORE: &[(&str, u16)] = &[
 
 impl Drop for X11 {
     fn drop(&mut self) {
+        self.s.set_locked(false);
         self.free();
         let _ = self.s.conn.destroy_window(self.s.win);
         let _ = self.s.conn.flush();
@@ -309,6 +329,7 @@ impl Window for X11 {
         let _ = s.conn.flush();
     }
     fn cursor(&mut self, c: Cursor, edge: Option<Edge>) {
+        let (c, edge) = if self.s.locked.load(Ordering::Relaxed) { (Cursor::None, None) } else { (c, edge) };
         if self.shown == Some((c, edge)) {
             return;
         }
@@ -354,6 +375,15 @@ impl Window for X11 {
         let a = &self.s.a;
         self.message(self.s.root, a._NET_WM_STATE, [on as u32, a._NET_WM_STATE_FULLSCREEN, 0, 1, 0]);
     }
+    fn mouse_lock(&mut self, on: bool) {
+        self.s.set_locked(on);
+        self.shown = None;
+        if on {
+            self.cursor(Cursor::None, None);
+        } else {
+            self.cursor(Cursor::Default, None);
+        }
+    }
     fn raise(&mut self) {
         let _ = self.s.conn.map_window(self.s.win);
         self.message(self.s.root, self.s.a._NET_ACTIVE_WINDOW, [1, self.s.time.load(Ordering::Relaxed), 0, 0, 0]);
@@ -394,6 +424,44 @@ impl Window for X11 {
 // ---------------------------------------------------------------- events
 
 impl Shared {
+    /// Grabs and confines the pointer and hides the cursor, or undoes that and puts the pointer back.
+    fn set_locked(&self, on: bool) {
+        let c = &self.conn;
+        if on {
+            if self.locked.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let org = c.translate_coordinates(self.win, self.root, 0, 0).ok().and_then(|k| k.reply().ok()).map(|t| (t.dst_x as i32, t.dst_y as i32)).unwrap_or((0, 0));
+            let size = c.get_geometry(self.win).ok().and_then(|k| k.reply().ok()).map(|g| (g.width as i32, g.height as i32)).unwrap_or((800, 600));
+            let (cx_loc, cy_loc) = (size.0 as f32 / 2., size.1 as f32 / 2.);
+            let (cx_root, cy_root) = (org.0 + size.0 / 2, org.1 + size.1 / 2);
+            let pre = *self.at.lock().unwrap();
+            let (px_root, py_root, ax_loc, ay_loc) = if pre.0 != 0 || pre.1 != 0 {
+                (pre.0 as i32, pre.1 as i32, (pre.0 as i32 - org.0) as f32, (pre.1 as i32 - org.1) as f32)
+            } else {
+                (cx_root, cy_root, cx_loc, cy_loc)
+            };
+            *self.lock_geo.lock().unwrap() = LockGeo { px_root, py_root, cx_root, cy_root, cx_loc, cy_loc, ax_loc, ay_loc };
+            if let Ok(k) = c.grab_pointer(false, self.win, EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION, GrabMode::ASYNC, GrabMode::ASYNC, self.win, 0u32, CURRENT_TIME) {
+                let _ = k.reply();
+            }
+            let _ = c.warp_pointer(0u32, self.win, 0, 0, 0, 0, cx_loc as i16, cy_loc as i16);
+            let _ = c.flush();
+        } else {
+            let was = self.locked.swap(false, Ordering::SeqCst);
+            if !was {
+                return;
+            }
+            let _ = c.ungrab_pointer(CURRENT_TIME);
+            let g = *self.lock_geo.lock().unwrap();
+            if g.ax_loc >= 0. {
+                let _ = c.warp_pointer(0u32, self.win, 0, 0, 0, 0, g.ax_loc.round() as i16, g.ay_loc.round() as i16);
+            }
+            // Drop the invisible cursor override; the page picks its own cursor again.
+            let _ = c.change_window_attributes(self.win, &ChangeWindowAttributesAux::new().cursor(0));
+            let _ = c.flush();
+        }
+    }
     fn tell_guest(&self, ty: u32, data: [u32; 5]) {
         let to = self.guest.load(Ordering::Relaxed);
         if to != 0 {
@@ -439,11 +507,15 @@ struct Reader {
     incoming: Option<Vec<u8>>,
     clip: Clip,
     drag: Option<Dragging>,
+    /// Relative motion tracking while the pointer is locked.
+    plock_init: bool,
+    plock_root: (i32, i32),
+    plock_virt: (f32, f32),
 }
 
 impl Reader {
     fn new(s: Arc<Shared>, tx: Sender<Ev>) -> Reader {
-        let mut r = Reader { s, tx, syms: vec![], per: 1, first: 8, dead: None, held: None, incoming: None, clip: Clip::default(), drag: None };
+        let mut r = Reader { s, tx, syms: vec![], per: 1, first: 8, dead: None, held: None, incoming: None, clip: Clip::default(), drag: None, plock_init: false, plock_root: (0, 0), plock_virt: (0., 0.) };
         r.layout();
         r
     }
@@ -500,16 +572,51 @@ impl Reader {
             Event::Expose(e) if e.count == 0 => self.send(WinEv::Expose),
             Event::ConfigureNotify(e) => self.send(WinEv::Size(e.width as i32, e.height as i32)),
             Event::MapNotify(_) => self.send(WinEv::Hidden(false)),
-            Event::UnmapNotify(_) => self.send(WinEv::Hidden(true)),
+            Event::UnmapNotify(_) => {
+                if self.s.locked.load(Ordering::Relaxed) {
+                    self.s.set_locked(false);
+                }
+                self.send(WinEv::Hidden(true))
+            }
             Event::VisibilityNotify(e) => self.send(WinEv::Hidden(e.state == Visibility::FULLY_OBSCURED)),
             Event::FocusIn(e) if e.mode != NotifyMode::GRAB && e.detail != NotifyDetail::POINTER => self.send(WinEv::Focus(true)),
             Event::FocusOut(e) if e.mode != NotifyMode::GRAB && e.detail != NotifyDetail::POINTER => {
                 // Whatever is released from now on, somebody else hears about it.
                 self.held = None;
+                if self.s.locked.load(Ordering::Relaxed) {
+                    self.s.set_locked(false);
+                }
                 self.send(WinEv::Focus(false))
             }
             Event::MotionNotify(e) => {
                 self.seen(e.time, e.root_x, e.root_y);
+                if self.s.locked.load(Ordering::Relaxed) {
+                    let g = *self.s.lock_geo.lock().unwrap();
+                    if !self.plock_init {
+                        self.plock_init = true;
+                        self.plock_root = (g.px_root, g.py_root);
+                        self.plock_virt = (g.ax_loc, g.ay_loc);
+                    }
+                    let (rx, ry) = (e.root_x as i32, e.root_y as i32);
+                    // A motion at the exact warp target is our own recentering warp (or has zero
+                    // remaining displacement once the pointer is there): never report it.
+                    if (rx, ry) == (g.cx_root, g.cy_root) {
+                        self.plock_root = (rx, ry);
+                        return;
+                    }
+                    let (dx, dy) = (rx - self.plock_root.0, ry - self.plock_root.1);
+                    self.plock_root = (rx, ry);
+                    if dx != 0 || dy != 0 {
+                        self.plock_virt.0 += dx as f32;
+                        self.plock_virt.1 += dy as f32;
+                        self.send(WinEv::Mouse { kind: MouseKind::Move, x: self.plock_virt.0, y: self.plock_virt.1, button: 0, mods: mods(e.state) });
+                    }
+                    // Keep the pointer in the middle so it can never reach an edge of the screen.
+                    let _ = self.s.conn.warp_pointer(0u32, self.s.win, 0, 0, 0, 0, g.cx_loc as i16, g.cy_loc as i16);
+                    let _ = self.s.conn.flush();
+                    return;
+                }
+                self.plock_init = false;
                 self.send(WinEv::Mouse { kind: MouseKind::Move, x: e.event_x as f32, y: e.event_y as f32, button: 0, mods: mods(e.state) });
             }
             Event::LeaveNotify(e) if e.mode == NotifyMode::NORMAL => self.send(WinEv::Mouse { kind: MouseKind::Leave, x: -1., y: -1., button: 0, mods: mods(e.state) }),

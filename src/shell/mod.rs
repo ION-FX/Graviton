@@ -13,7 +13,9 @@ pub mod pass;
 mod portal;
 mod regex;
 mod screen;
+pub mod secinfo;
 pub mod settings;
+mod suggest;
 pub mod test;
 pub mod update;
 pub mod x11;
@@ -92,6 +94,8 @@ pub trait Window {
     fn toggle_max(&mut self);
     /// Asks for the whole screen; `WinEv::Fullscreen` tells when it is there.
     fn fullscreen(&mut self, on: bool);
+    /// Hides and confines the cursor and reports relative motion, for Pointer Lock.
+    fn mouse_lock(&mut self, _on: bool) {}
     fn raise(&mut self);
     /// Lets the window manager move or resize the window with the pressed button.
     fn grab(&mut self, e: Edge);
@@ -361,6 +365,8 @@ pub struct Browser {
     /// The tab whose page gets the keyboard back when its menu is closed.
     lent: Option<u32>,
     focused: bool,
+    /// The tab holding pointer lock in this window, if any.
+    locked_tab: Option<u32>,
     maximized: bool,
     full: Full,
     /// Side that got the button press; it receives everything until the release.
@@ -494,6 +500,7 @@ impl Browser {
             focus: Side::Page,
             lent: None,
             focused: true,
+            locked_tab: None,
             maximized: false,
             full: Full::default(),
             grab: None,
@@ -800,6 +807,16 @@ impl Browser {
                 let mut v: Vec<Json> = self.tabs.iter().filter(|t| format!("{} {}", t.title, t.url).to_lowercase().contains(&q)).take(8).map(|t| row(if t.parked { "parked" } else { "tab" }, t.id.to_string().into(), &t.title, &t.url)).collect();
                 v.extend(self.hist.search(&q, 10).into_iter().map(|(u, t)| row("history", Json::Null, t, u)));
                 out = v.into();
+            }
+            "security:info" => out = secinfo::info(p.s("url")),
+            "security:revokeCert" => out = secinfo::revoke(p.s("url")),
+            "search:suggest" => {
+                let q = p.s("q").to_string();
+                let allow = suggest::online_enabled(&self.set.v);
+                let hist: Vec<(String, String)> = self.hist.search(&q, 12).into_iter().map(|(u, t)| (t.to_string(), u.to_string())).collect();
+                let local = suggest::local_from(self.tabs.iter().map(|t| (t.title.as_str(), t.url.as_str())), hist, &q);
+                suggest::reply(self.ui.tx.clone(), id, &q, &self.set, allow, local);
+                return;
             }
             "mem:stats" => out = self.mem_stats(),
             "clipboard:write" => self.win.copy(p.s("text")),
@@ -1495,6 +1512,10 @@ impl Browser {
         }
         let old = self.active;
         if old != id {
+            if self.locked_tab.is_some() {
+                self.locked_tab = None;
+                self.win.mouse_lock(false);
+            }
             let found = !std::mem::take(&mut self.find).is_empty();
             if let Some(t) = self.get_mut(old) {
                 t.seen = Instant::now();
@@ -1877,6 +1898,10 @@ impl Browser {
             _ => {}
         }
         let active = id == self.active;
+        if matches!(&o, Out::Committed) && self.locked_tab == Some(id) {
+            self.locked_tab = None;
+            self.win.mouse_lock(false);
+        }
         let cat = self.get(id).unwrap().category.clone();
         let (menu, quiet) = (self.set.v.b("contextMenu"), self.headless);
         let t = self.get_mut(id).unwrap();
@@ -2008,6 +2033,15 @@ impl Browser {
             Out::Cursor(c) if active => {
                 self.cursors[1] = c;
                 self.show_cursor();
+            }
+            Out::Status(s) if s == crate::page::input::PLOCK_ON || s == crate::page::input::PLOCK_OFF => {
+                if s == crate::page::input::PLOCK_ON && active && self.visible {
+                    self.locked_tab = Some(id);
+                    self.win.mouse_lock(true);
+                } else if self.locked_tab == Some(id) || active {
+                    self.locked_tab = None;
+                    self.win.mouse_lock(false);
+                }
             }
             Out::OpenTab { url, background, from } => {
                 if self.may_open(&url) {
@@ -2225,6 +2259,10 @@ impl Browser {
                 }
             }
             WinEv::Hidden(on) => {
+                if on && self.locked_tab.is_some() {
+                    self.locked_tab = None;
+                    self.win.mouse_lock(false);
+                }
                 if on == self.visible {
                     self.visible = !on;
                     self.ui.send(Cmd::Show(!on));
@@ -2233,6 +2271,10 @@ impl Browser {
                 }
             }
             WinEv::Focus(on) => {
+                if !on && self.locked_tab.is_some() {
+                    self.locked_tab = None;
+                    self.win.mouse_lock(false);
+                }
                 self.focused = on;
                 self.focus_side(self.focus);
             }
@@ -2249,6 +2291,13 @@ impl Browser {
             }
             WinEv::Mouse { kind, x, y, button, mods } => self.mouse(kind, x, y, button, mods),
             WinEv::Key(k) => {
+                // Escape always breaks pointer lock first, before the page sees it.
+                if k.down && k.key == "Escape" && self.locked_tab.is_some() {
+                    self.locked_tab = None;
+                    self.win.mouse_lock(false);
+                    self.to(Side::Page, Cmd::Key(k));
+                    return;
+                }
                 if k.down && self.shortcut(&k) {
                     return;
                 }
@@ -2263,6 +2312,14 @@ impl Browser {
 
     fn mouse(&mut self, kind: MouseKind, x: f32, y: f32, button: u8, mods: Mods) {
         self.pointer = (x, y);
+        if self.locked_tab.is_some() {
+            if kind == MouseKind::Leave {
+                return;
+            }
+            let (lx, ly) = self.local(Side::Page, x, y);
+            self.to(Side::Page, Cmd::Mouse(Mouse { kind, x: lx, y: ly, button, mods }));
+            return;
+        }
         if kind == MouseKind::Leave {
             self.edge = None;
             for s in [Side::Ui, Side::Page] {

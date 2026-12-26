@@ -3,7 +3,7 @@
 //! A module's functions are checked when it is read, and translated when they are called for the
 //! first time (`compile.rs`), into operations for an interpreter (`run.rs`) and from those into
 //! machine code where there is some for the computer (`jit.rs`). Everything a page makes lives in its `Store` until the page is gone.
-//! Supported is the standard as of version 2 without vectors.
+//! Supported is the standard as of version 2 together with WebAssembly SIMD.
 
 mod compile;
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -24,6 +24,9 @@ mod jit {
 mod module;
 mod ops;
 mod run;
+mod simd;
+#[cfg(test)]
+mod simd_tests;
 pub use module::{Export, FuncType, GlobalType, Kind, Limits, Module, TableType};
 pub use run::{Env, Trap};
 
@@ -34,6 +37,7 @@ pub const I32: u8 = 0x7f;
 pub const I64: u8 = 0x7e;
 pub const F32: u8 = 0x7d;
 pub const F64: u8 = 0x7c;
+pub const V128: u8 = 0x7b;
 pub const FUNCREF: u8 = 0x70;
 pub const EXTERNREF: u8 = 0x6f;
 
@@ -119,6 +123,8 @@ pub struct Global {
     pub id: u32,
     pub ty: GlobalType,
     pub v: Cell<u64>,
+    /// Upper half of a `v128` global.
+    pub v2: Cell<u64>,
 }
 
 /// A function of an instance, or one that belongs to scripts.
@@ -139,6 +145,8 @@ pub struct Instance {
     elems: RefCell<Vec<Vec<u64>>>,
     dropped: RefCell<Vec<bool>>,
     native: OnceCell<Option<jit::Native>>,
+    /// Tests can force interpretation for this instance.
+    pub force_interp: Cell<bool>,
 }
 
 #[derive(Clone)]
@@ -204,7 +212,7 @@ impl Store {
     }
     pub fn global(&self, ty: GlobalType, v: u64) -> Rc<Global> {
         let mut l = self.globals.borrow_mut();
-        let g = Rc::new(Global { id: l.len() as u32, ty, v: Cell::new(v) });
+        let g = Rc::new(Global { id: l.len() as u32, ty, v: Cell::new(v), v2: Cell::new(0) });
         l.push(g.clone());
         g
     }
@@ -256,17 +264,19 @@ impl Store {
         }
         for (i, g) in m.globals.iter().enumerate().skip(globals.len()) {
             let v = m.constant(m.inits[i - (m.globals.len() - m.inits.len())], &globals, &funcs);
-            globals.push(self.global(*g, v));
+            let gl = self.global(*g, v as u64);
+            gl.v2.set((v >> 64) as u64);
+            globals.push(gl);
         }
         for (t, d) in tables.iter().rev().zip(m.tables.iter().rev()) {
             if let Some(at) = d.1 {
-                let v = m.constant(at, &globals, &funcs);
+                let v = m.constant(at, &globals, &funcs) as u64;
                 t.items.borrow_mut().fill(v);
             }
         }
-        let elems = m.elems.iter().map(|e| e.items.iter().map(|x| m.constant(*x, &globals, &funcs)).collect()).collect();
+        let elems = m.elems.iter().map(|e| e.items.iter().map(|x| m.constant(*x, &globals, &funcs) as u64).collect()).collect();
         let types = m.types.iter().map(|t| self.type_id(t)).collect();
-        let inst = Rc::new(Instance { module: m.clone(), funcs, types, mems, tables, globals, elems: RefCell::new(elems), dropped: RefCell::new(vec![false; m.datas.len()]), native: OnceCell::new() });
+        let inst = Rc::new(Instance { module: m.clone(), funcs, types, mems, tables, globals, elems: RefCell::new(elems), dropped: RefCell::new(vec![false; m.datas.len()]), native: OnceCell::new(), force_interp: Cell::new(false) });
         self.insts.borrow_mut().push(inst.clone());
         // What is written before a segment does not fit stays written.
         for (i, e) in m.elems.iter().enumerate() {
@@ -304,6 +314,7 @@ impl Store {
 impl Instance {
     /// Its machine code, unless the computer or `GRAVITON_LOG=interpret` says otherwise.
     fn native(&self) -> Option<&jit::Native> {
+        if self.force_interp.get() { return None; }
         self.native.get_or_init(|| if crate::util::logs("interpret") { None } else { jit::Native::new(self.module.bodies.len()) }).as_ref()
     }
     fn table_init(&self, t: usize, e: usize, to: u32, from: u32, n: u32) -> Result<(), Trap> {

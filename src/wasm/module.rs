@@ -154,8 +154,7 @@ impl<'a> Reader<'a> {
     }
     pub fn value_type(&mut self) -> Res<u8> {
         match self.byte()? {
-            t @ (I32 | I64 | F32 | F64 | FUNCREF | EXTERNREF) => Ok(t),
-            0x7b => err("vectors are not supported"),
+            t @ (I32 | I64 | F32 | F64 | V128 | FUNCREF | EXTERNREF) => Ok(t),
             _ => err("malformed value type"),
         }
     }
@@ -475,6 +474,13 @@ impl Module {
                     self.name(f);
                     FUNCREF
                 }
+                0xfd => {
+                    if r.u32()? != 12 {
+                        return err("constant expression required");
+                    }
+                    r.fixed::<16>()?;
+                    V128
+                }
                 op @ (0x6a..=0x6c | 0x7c..=0x7e) => {
                     let ty = if op < 0x70 { I32 } else { I64 };
                     if st.pop() != Some(ty) || st.pop() != Some(ty) {
@@ -482,7 +488,7 @@ impl Module {
                     }
                     ty
                 }
-                0x00..=0xc4 | 0xd1 | 0xfc | 0xfd => return err("constant expression required"),
+                0x00..=0xc4 | 0xd1 | 0xfc => return err("constant expression required"),
                 _ => return err("illegal opcode"),
             };
             st.push(ty);
@@ -491,30 +497,39 @@ impl Module {
     }
 
     /// The value of a constant expression that has been checked.
-    pub fn constant(&self, at: Expr, globals: &[Rc<Global>], funcs: &[u32]) -> u64 {
+    pub fn constant(&self, at: Expr, globals: &[Rc<Global>], funcs: &[u32]) -> u128 {
         let mut r = Reader { b: &self.bytes, at: at & !PLAIN, end: self.bytes.len() };
-        let mut go = || -> Res<u64> {
+        let mut go = || -> Res<u128> {
             if at & PLAIN != 0 {
-                return Ok(funcs[r.u32()? as usize] as u64 + 1);
+                return Ok(funcs[r.u32()? as usize] as u128 + 1);
             }
-            let mut st: Vec<u64> = vec![];
+            let mut st: Vec<u128> = vec![];
             loop {
                 let v = match r.byte()? {
-                    0x41 => r.i32()? as u32 as u64,
-                    0x42 => r.i64()? as u64,
-                    0x43 => u32::from_le_bytes(r.fixed()?) as u64,
-                    0x44 => u64::from_le_bytes(r.fixed()?),
-                    0x23 => globals[r.u32()? as usize].v.get(),
+                    0x41 => r.i32()? as u32 as u128,
+                    0x42 => r.i64()? as u64 as u128,
+                    0x43 => u32::from_le_bytes(r.fixed()?) as u128,
+                    0x44 => u64::from_le_bytes(r.fixed()?) as u128,
+                    0x23 => {
+                        let g = &globals[r.u32()? as usize];
+                        if g.ty.ty == V128 { (g.v.get() as u128) | ((g.v2.get() as u128) << 64) } else { g.v.get() as u128 }
+                    }
                     0xd0 => r.byte().map(|_| 0)?,
-                    0xd2 => funcs[r.u32()? as usize] as u64 + 1,
+                    0xd2 => funcs[r.u32()? as usize] as u128 + 1,
+                    0xfd => {
+                        if r.u32()? != 12 {
+                            return Ok(st.pop().unwrap_or(0));
+                        }
+                        u128::from_le_bytes(r.fixed()?)
+                    }
                     op @ (0x6a..=0x6c | 0x7c..=0x7e) => {
-                        let (b, a) = (st.pop().unwrap_or(0), st.pop().unwrap_or(0));
+                        let (b, a) = (st.pop().unwrap_or(0) as u64, st.pop().unwrap_or(0) as u64);
                         let v = match op {
                             0x6a | 0x7c => a.wrapping_add(b),
                             0x6b | 0x7d => a.wrapping_sub(b),
                             _ => a.wrapping_mul(b),
                         };
-                        if op < 0x70 { v as u32 as u64 } else { v }
+                        if op < 0x70 { v as u32 as u128 } else { v as u128 }
                     }
                     _ => return Ok(st.pop().unwrap_or(0)),
                 };

@@ -1,0 +1,159 @@
+/* Address-bar extras: SSL/certificate popover and search suggestions dropdown. */
+
+#omni-leading {
+  cursor: pointer;
+  border-radius: 4px;
+  position: relative;
+  transition: color var(--anim), background-color var(--anim);
+}
+#omni-leading:hover { color: var(--text); background: var(--hover); }
+/* Larger invisible hit target without moving neighbouring layout. */
+#omni-leading::after {
+  content: "";
+  position: absolute;
+  left: -7px; right: -7px; top: -9px; bottom: -9px;
+}
+#omni-leading.omni-ssl-warn { color: #e8b45a; }
+
+.ssl-pop, .omni-suggest {
+  position: fixed;
+  z-index: 330;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-1) 97%, white);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow);
+  animation: omniPopIn 130ms ease-out;
+  overflow: hidden;
+}
+@keyframes omniPopIn { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: translateY(0); } }
+
+.ssl-pop {
+  width: 408px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  user-select: text;
+}
+.ssl-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px 12px;
+}
+.ssl-badge {
+  width: 34px; height: 34px;
+  flex: none;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: var(--hover);
+}
+.ssl-badge .ic, .ssl-badge .ic svg { width: 19px; height: 19px; }
+.ssl-badge.is-secure { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+.ssl-badge.is-warn { color: #e8b45a; background: rgba(232, 180, 90, 0.14); }
+.ssl-badge.is-danger { color: var(--danger); background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.ssl-badge.is-neutral { color: var(--text-dim); }
+.ssl-head-text { flex: 1; min-width: 0; }
+.ssl-title { font-size: 13.5px; font-weight: 650; color: var(--text); line-height: 1.3; }
+.ssl-sub { margin-top: 3px; font-size: 11.5px; color: var(--text-dim); overflow-wrap: anywhere; }
+.ssl-note { padding: 0 16px 12px; font-size: 12px; line-height: 1.45; color: var(--text-dim); }
+
+.ssl-actions { display: flex; gap: 8px; padding: 0 16px 13px; flex-wrap: wrap; }
+.ssl-btn {
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--hover);
+  color: var(--text);
+  font-size: 12px;
+}
+.ssl-btn:hover { background: var(--active-card); border-color: var(--accent); }
+.ssl-btn.primary { border-color: color-mix(in srgb, #e8b45a 55%, transparent); background: rgba(232, 180, 90, 0.14); color: #f0c675; }
+.ssl-btn.primary:hover { background: rgba(232, 180, 90, 0.22); }
+.ssl-btn:disabled { opacity: 0.55; cursor: default; }
+
+.ssl-sec {
+  border-top: 1px solid var(--border);
+  padding: 10px 16px 13px;
+}
+.ssl-sec-head {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  margin: 0 0 8px;
+}
+.ssl-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 5px 0;
+}
+.ssl-k { width: 118px; flex: none; font-size: 11.5px; color: var(--text-dim); line-height: 1.4; }
+.ssl-v { flex: 1; min-width: 0; font-size: 12px; color: var(--text); line-height: 1.45; overflow-wrap: anywhere; }
+.ssl-muted { margin-top: 2px; font-size: 11.2px; color: var(--text-faint); overflow-wrap: anywhere; }
+.ssl-fp { font-family: var(--mono); font-size: 10.8px; line-height: 1.45; color: var(--text-dim); overflow-wrap: anywhere; }
+.ssl-san-toggle {
+  margin-top: 5px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--hover);
+  color: var(--text-dim);
+  font-size: 11px;
+  border: 1px solid var(--border);
+}
+.ssl-san-toggle:hover { color: var(--text); border-color: var(--border-strong); }
+.ssl-san-list { margin-top: 5px; padding: 6px 9px; border-radius: 7px; background: var(--glass-input); border: 1px solid var(--border); max-height: 132px; overflow-y: auto; }
+.ssl-san { font-size: 11px; color: var(--text); font-family: var(--mono); line-height: 1.5; overflow-wrap: anywhere; }
+.ssl-foot { border-top: 1px solid var(--border); padding: 8px 16px; font-size: 11px; color: var(--text-faint); display: flex; justify-content: space-between; align-items: center; }
+.ssl-foot button { color: var(--accent); font-size: 11px; }
+
+/* ---- Search suggestions dropdown ---- */
+.omni-suggest {
+  width: 420px;
+  max-width: calc(100vw - 16px);
+  padding: 5px;
+  max-height: 366px;
+  overflow-y: auto;
+}
+.omni-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  color: var(--text);
+}
+.omni-item.active { background: var(--accent-soft); }
+.omni-ic { width: 15px; height: 15px; flex: none; color: var(--text-faint); display: grid; place-items: center; }
+.omni-ic .ic, .omni-ic svg { width: 14px; height: 14px; }
+.omni-item.active .omni-ic { color: var(--accent); }
+.omni-main { flex: 1; min-width: 0; }
+.omni-title {
+  font-size: 12.5px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  line-height: 1.35;
+}
+.omni-title b { font-weight: 700; color: var(--text); }
+.omni-sub {
+  margin-top: 1px;
+  font-size: 10.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.omni-tag {
+  flex: none;
+  font-size: 9px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  border: 1px solid var(--border);
+  padding: 2px 6px;
+  border-radius: 99px;
+}

@@ -649,6 +649,8 @@ pub struct Net {
     cert_tokens: Mutex<HashMap<String, PendingCert>>,
     /// Certificates the user approved for this session, by host and port, with the leaf's SHA-256.
     cert_ok: Mutex<HashMap<(String, u16), (Vec<u8>, Instant)>>,
+    /// Negotiated TLS details and presented certificate summary of completed handshakes, by (host, port).
+    tls_info: Mutex<HashMap<(String, u16), Arc<crate::shell::secinfo::TlsRecord>>>,
     pub filter: RwLock<Option<Filter>>,
     pub strict_third_party: AtomicBool,
     pub bytes_in: AtomicU64,
@@ -682,6 +684,7 @@ impl Net {
             tls: OnceLock::new(),
             cert_tokens: Default::default(),
             cert_ok: Default::default(),
+            tls_info: Default::default(),
             filter: RwLock::new(None),
             strict_third_party: AtomicBool::new(true),
             bytes_in: AtomicU64::new(0),
@@ -762,6 +765,37 @@ impl Net {
         }
         self.cert_ok.lock().unwrap().insert((p.host, p.port), (p.sha256, now));
         Ok(t)
+    }
+
+    pub fn is_cert_bypassed(&self, host: &str, port: u16) -> bool {
+        let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        self.cert_ok.lock().unwrap().contains_key(&(h, port))
+    }
+
+    /// Withdraws session approval for a certificate and drops idle connections made under it.
+    pub fn revoke_cert(&self, host: &str, port: u16) -> bool {
+        let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        let removed = self.cert_ok.lock().unwrap().remove(&(h.clone(), port)).is_some();
+        let authority = if h.contains(':') { format!("[{h}]:{port}") } else { format!("{h}:{port}") };
+        if let Some(u) = Url::parse(&format!("https://{authority}/")) {
+            self.idle.lock().unwrap().remove(&u.origin());
+        }
+        removed
+    }
+
+    pub fn tls_info(&self, host: &str, port: u16) -> Option<Arc<crate::shell::secinfo::TlsRecord>> {
+        let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+        self.tls_info.lock().unwrap().get(&(h, port)).cloned()
+    }
+
+    fn note_tls(&self, host: &str, port: u16, u: &Url, c: &rustls::ClientConnection) {
+        if let Some(rec) = crate::shell::secinfo::TlsRecord::from_conn(&u.origin(), c) {
+            let mut m = self.tls_info.lock().unwrap();
+            if m.len() >= 256 {
+                m.clear();
+            }
+            m.insert((host.to_ascii_lowercase(), port), Arc::new(rec));
+        }
     }
 
     /// The TLS settings for a connection, using the pinned certificate only when this host and port were approved.
@@ -1189,6 +1223,7 @@ impl Net {
                             return Err(self.cert_failed(u, &addrs, &host_key, port, e));
                         }
                     }
+                    self.note_tls(&host_key, port, u, &c);
                     return Ok((s, Some(c)));
                 }
                 Err(e) => last = e.to_string(),

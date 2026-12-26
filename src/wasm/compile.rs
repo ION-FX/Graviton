@@ -33,10 +33,11 @@ macro_rules! names { (
     load { $($l:ident $_e1:literal $_e2:ident $_e3:ident $_e4:ident;)* }
     store { $($s:ident $_f1:literal $_f2:ident $_f3:ident;)* }
     other { $($o:ident)* }
+    simd { $($_sd:ident)* }
 ) => {
     #[derive(Clone, Copy, PartialEq, Debug)]
     #[repr(u16)]
-    pub enum K { $($i, $ic,)* $($c, $cc, $cb, $cbc,)* $($d, $dc,)* $($f,)* $($g,)* $($u,)* $($v,)* $($t,)* $($l,)* $($s,)* $($o,)* }
+    pub enum K { $($i, $ic,)* $($c, $cc, $cb, $cbc,)* $($d, $dc,)* $($f,)* $($g,)* $($u,)* $($v,)* $($t,)* $($l,)* $($s,)* $($o,)* $($_sd,)* }
 } }
 ops!(names);
 
@@ -63,6 +64,7 @@ macro_rules! tables { (
     load { $($l:ident $ln:literal $lo:ident $lm:ident $_e4:ident;)* }
     store { $($s:ident $wn:literal $wt:ident $wm:ident;)* }
     other { $($_o:ident)* }
+    simd { $($_sd:ident)* }
 ) => {
     fn plain(op: u32) -> Option<Plain> {
         Some(match op {
@@ -101,12 +103,14 @@ ops!(tables);
 
 pub struct Code {
     pub ops: Box<[Op]>,
-    /// Slots the frame needs, and how many of them are parameters and locals.
+    /// Slots (64-bit words) the frame needs, and how many words are parameters and all locals.
     pub frame: u32,
     pub params: u32,
     pub locals: u32,
     /// Targets of `br_table`.
     pub targets: Box<[u32]>,
+    /// 16-byte masks of `i8x16.shuffle`, referred to by `Op::x`.
+    pub shuffles: Box<[[u8; 16]]>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -151,7 +155,14 @@ struct Gen<'a> {
     m: &'a Module,
     r: Reader<'a>,
     locals: Vec<u8>,
+    /// Physical 64-bit word slot of each local's first word.
+    local_base: Vec<u16>,
+    local_words: usize,
     st: Vec<(At, u8)>,
+    /// Physical word slot of stack height `i` (`slot_at[0] == local_words`).
+    slot_at: Vec<usize>,
+    most_words: usize,
+    shuffles: Vec<[u8; 16]>,
     ctl: Vec<Ctl>,
     ops: Vec<Op>,
     targets: Vec<u32>,
@@ -160,11 +171,18 @@ struct Gen<'a> {
     last: Option<usize>,
 }
 
+/// Number of 64-bit words a value of type `ty` occupies on the frame.
+#[inline]
+fn words(ty: u8) -> usize {
+    if ty == V128 { 2 } else { 1 }
+}
+
 pub fn compile(m: &Module, i: usize) -> Res<Code> {
     let t = m.types[m.funcs[m.imported as usize + i] as usize].clone();
     let b = m.bodies[i].clone();
     let mut r = Reader { b: &m.bytes, at: b.start, end: b.end };
     let mut locals = t.params.to_vec();
+    let param_words = t.params.iter().map(|t| words(*t)).sum::<usize>();
     for _ in 0..r.u32()? {
         let n = r.u32()? as usize;
         let ty = r.value_type()?;
@@ -173,7 +191,17 @@ pub fn compile(m: &Module, i: usize) -> Res<Code> {
         }
         locals.extend(std::iter::repeat_n(ty, n));
     }
-    let mut g = Gen { m, r, locals, st: vec![], ctl: vec![], ops: vec![], targets: vec![], most: 0, last: None };
+    if locals.iter().map(|t| words(*t)).sum::<usize>() > 60_000 {
+        return err("too many locals");
+    }
+    let mut local_base = Vec::with_capacity(locals.len());
+    let mut w = 0usize;
+    for ty in &locals {
+        local_base.push(w as u16);
+        w += words(*ty);
+    }
+    let local_words = w;
+    let mut g = Gen { m, r, locals, local_base, local_words, st: vec![], slot_at: vec![local_words], most_words: local_words, shuffles: vec![], ctl: vec![], ops: vec![], targets: vec![], most: 0, last: None };
     g.ctl.push(Ctl { what: What::Func, params: vec![], results: t.results.to_vec(), height: 0, start: 0, ends: vec![], end_targets: vec![], other: None, dead: false, any: false });
     while !g.ctl.is_empty() {
         g.instruction()?;
@@ -181,16 +209,16 @@ pub fn compile(m: &Module, i: usize) -> Res<Code> {
     if g.r.at != g.r.end {
         return err("operators remaining after end of function");
     }
-    let frame = g.locals.len() + g.most + 1;
+    let frame = g.most_words.max(local_words + g.most + 1) + 4;
     if frame > u16::MAX as usize {
         return err("function too large");
     }
-    Ok(Code { ops: g.ops.into(), frame: frame as u32, params: t.params.len() as u32, locals: g.locals.len() as u32, targets: g.targets.into() })
+    Ok(Code { ops: g.ops.into(), frame: frame as u32, params: param_words as u32, locals: local_words as u32, targets: g.targets.into(), shuffles: g.shuffles.into() })
 }
 
 impl Gen<'_> {
     fn slot(&self, at: usize) -> u16 {
-        (self.locals.len() + at) as u16
+        self.slot_at.get(at).copied().unwrap_or(self.local_words + at) as u16
     }
     fn emit(&mut self, k: K, a: u16, b: u16, c: u16, x: u64) -> usize {
         self.last = None;
@@ -204,7 +232,15 @@ impl Gen<'_> {
         self.push(At::Own, ty);
     }
     fn push(&mut self, at: At, ty: u8) {
+        let prev = self.slot_at[self.st.len()];
         self.st.push((at, ty));
+        let next = prev + words(ty);
+        if self.slot_at.len() <= self.st.len() {
+            self.slot_at.push(next);
+        } else {
+            self.slot_at[self.st.len()] = next;
+        }
+        self.most_words = self.most_words.max(next);
         self.most = self.most.max(self.st.len());
     }
     fn dead(&self) -> bool {
@@ -234,23 +270,36 @@ impl Gen<'_> {
             }
         }
     }
-    fn put(&mut self, v: At, at: usize, to: u16) {
+    fn put(&mut self, v: At, at: usize, to: u16, ty: u8) {
+        let wide = ty == V128;
         match v {
             At::Own if self.slot(at) == to => {}
-            At::Own => _ = self.emit(K::Copy, to, self.slot(at), 0, 0),
-            At::Local(l) => _ = self.emit(K::Copy, to, l, 0, 0),
-            At::Const(x) => _ = self.emit(K::Const, to, 0, 0, x),
+            At::Own => {
+                let s = self.slot(at);
+                _ = self.emit(K::Copy, to, s, 0, 0);
+                if wide { _ = self.emit(K::Copy, to.wrapping_add(1), s.wrapping_add(1), 0, 0); }
+            }
+            At::Local(l) => {
+                _ = self.emit(K::Copy, to, l, 0, 0);
+                if wide { _ = self.emit(K::Copy, to.wrapping_add(1), l.wrapping_add(1), 0, 0); }
+            }
+            At::Const(x) => {
+                _ = self.emit(K::Const, to, 0, 0, x);
+                if wide { _ = self.emit(K::Const, to.wrapping_add(1), 0, 0, 0); }
+            }
         }
+        self.most_words = self.most_words.max(to as usize + if wide { 2 } else { 1 });
     }
     /// Puts the values from a height on into their slots.
     fn settle(&mut self, from: usize) {
         for i in from..self.st.len() {
             if self.st[i].0 != At::Own {
-                self.put(self.st[i].0, i, self.slot(i));
+                self.put(self.st[i].0, i, self.slot(i), self.st[i].1);
                 self.st[i].0 = At::Own;
             }
         }
         self.most = self.most.max(self.st.len());
+        self.most_words = self.most_words.max(self.slot_at[self.st.len()]);
     }
     /// The rest of the block is never reached.
     fn stop(&mut self) {
@@ -273,11 +322,10 @@ impl Gen<'_> {
                 self.r = peek;
                 Ok((vec![], vec![]))
             }
-            I32 | I64 | F32 | F64 | FUNCREF | EXTERNREF => {
+            I32 | I64 | F32 | F64 | V128 | FUNCREF | EXTERNREF => {
                 self.r = peek;
                 Ok((vec![], vec![self.m.bytes_at(peek.at - 1)]))
             }
-            0x7b => err("vectors are not supported"),
             _ => {
                 let i = self.r.i33()?;
                 let t = usize::try_from(i).ok().and_then(|i| self.m.types.get(i)).ok_or("unknown type")?;
@@ -346,19 +394,25 @@ impl Gen<'_> {
     fn go(&mut self, l: usize, n: usize) {
         let from = self.st.len() - n;
         if l == 0 {
-            if n == 1 {
+            if n == 1 && self.st[from].1 != V128 {
                 let b = self.read(self.st[from].0, from);
                 self.emit(K::Return, 0, b, 1, 0);
             } else {
+                // Move values to their stack slots without changing `st`, which `br_table`
+                // consults again between building stubs.
                 for i in from..self.st.len() {
-                    self.put(self.st[i].0, i, self.slot(i));
+                    let ty = self.st[i].1;
+                    self.put(self.st[i].0, i, self.slot(i), ty);
                 }
-                self.emit(K::Return, 0, self.slot(from), n as u16, 0);
+                let b = self.slot(from);
+                let count = self.slot(self.st.len()) - b;
+                self.emit(K::Return, 0, b, count, 0);
             }
             return;
         }
         for i in 0..n {
-            self.put(self.st[from + i].0, from + i, self.slot(self.ctl[l].height + i));
+            let ty = self.st[from + i].1;
+            self.put(self.st[from + i].0, from + i, self.slot(self.ctl[l].height + i), ty);
         }
         let i = self.emit(K::Br, self.slot(self.ctl[l].height + n), 0, 0, 0);
         self.lead(i, l);
@@ -379,6 +433,11 @@ impl Gen<'_> {
         }
         // Constants go to the slots of the values themselves, which nobody else uses.
         self.most = self.most.max(self.st.len() + N);
+        while self.slot_at.len() <= self.st.len() + N {
+            let l = *self.slot_at.last().unwrap();
+            self.slot_at.push(l + 2);
+        }
+        self.most_words = self.most_words.max(self.slot_at[self.st.len() + N]);
         Ok(v.map(|(a, at)| self.read(a, at)))
     }
 
@@ -570,7 +629,8 @@ impl Gen<'_> {
                     return err("type mismatch: select without a type cannot take references");
                 }
                 let (a, b, c) = (self.read(a.0 .0, a.1), self.read(b.0 .0, b.1), self.read(c.0, c.1));
-                self.give(K::Select, a, b, c as u64, ty);
+                let k = if ty == V128 { K::SelectV } else { K::Select };
+                self.give(k, a, b, c as u64, ty);
             }
             0x20 => {
                 let (i, t) = self.local()?;
@@ -584,7 +644,7 @@ impl Gen<'_> {
                 // Who still means the old value gets a copy of it.
                 for j in 0..at {
                     if self.st[j].0 == At::Local(i) {
-                        self.put(At::Local(i), j, self.slot(j));
+                        self.put(At::Local(i), j, self.slot(j), t);
                         self.st[j].0 = At::Own;
                     }
                 }
@@ -594,7 +654,7 @@ impl Gen<'_> {
                         self.last = None;
                     }
                     _ if v == At::Local(i) => {}
-                    _ => self.put(v, at, i),
+                    _ => self.put(v, at, i, t),
                 }
                 if op == 0x22 {
                     self.push(At::Local(i), t);
@@ -604,9 +664,16 @@ impl Gen<'_> {
                 let i = self.r.u32()?;
                 let g = *self.m.globals.get(i as usize).ok_or("unknown global")?;
                 if op == 0x23 {
-                    self.give(K::GlobalGet, 0, 0, i as u64, g.ty);
+                    if g.ty == V128 {
+                        self.give(K::GlobalGetV, 0, 0, i as u64, V128);
+                    } else {
+                        self.give(K::GlobalGet, 0, 0, i as u64, g.ty);
+                    }
                 } else if !g.mutable {
                     return err("global is immutable");
+                } else if g.ty == V128 {
+                    let [v] = self.take([g.ty])?;
+                    self.emit(K::GlobalSetV, 0, v, 0, i as u64);
                 } else {
                     let [v] = self.take([g.ty])?;
                     self.emit(K::GlobalSet, 0, v, 0, i as u64);
@@ -735,7 +802,10 @@ impl Gen<'_> {
                 let [a, v, n] = self.take([I32, ty, I32])?;
                 self.emit(K::TableFill, a, v, n, t as u64);
             }
-            0xfd => return err("vectors are not supported"),
+            0xfd => {
+                let sub = self.r.u32()?;
+                self.simd_instr(sub)?;
+            }
             _ => return Err(format!("illegal opcode {op:#x}")),
         }
         Ok(())
@@ -752,6 +822,11 @@ impl Gen<'_> {
             let c = self.ctl.last().unwrap().height;
             let more = h + l.len() - n;
             self.st.splice(c..c, std::iter::repeat_n((At::Own, ANY), more));
+            self.slot_at.truncate(1);
+            for (_, t) in &self.st {
+                let next = self.slot_at.last().copied().unwrap_or(self.local_words) + words(*t);
+                self.slot_at.push(next);
+            }
         }
         Ok(())
     }
@@ -774,7 +849,7 @@ impl Gen<'_> {
     }
     fn local(&mut self) -> Res<(u16, u8)> {
         let i = self.r.u32()?;
-        self.locals.get(i as usize).map(|t| (i as u16, *t)).ok_or("unknown local".into())
+        self.locals.get(i as usize).map(|t| (self.local_base[i as usize], *t)).ok_or("unknown local".into())
     }
     fn segment(&self, d: u32) -> Res<()> {
         match self.m.data_count {
@@ -903,6 +978,107 @@ impl Gen<'_> {
         }
         Ok(())
     }
+
+    fn simd_memarg(&mut self, nat: u32) -> Res<u64> {
+        let align = self.r.u32()?;
+        let off = self.r.u32()? as u64;
+        self.memory()?;
+        if align > nat.trailing_zeros() {
+            return err("alignment must not be larger than natural");
+        }
+        Ok(off)
+    }
+
+    fn simd_instr(&mut self, sub: u32) -> Res<()> {
+        let Some((k, sh)) = simd_shape(sub) else { return Err(format!("unsupported SIMD opcode {sub:#x}")) };
+        match sh {
+            SShape::Load(nat) => {
+                let x = self.simd_memarg(nat)?;
+                let [b] = self.take([I32])?;
+                self.give(k, b, 0, x, V128);
+            }
+            SShape::Store(nat) => {
+                let x = self.simd_memarg(nat)?;
+                let [b, c] = self.take([I32, V128])?;
+                self.emit(k, 0, b, c, x);
+            }
+            SShape::LoadLane(nat, n) => {
+                let x = self.simd_memarg(nat)?;
+                let lane = self.r.byte()?;
+                if lane >= n { return err("invalid lane index"); }
+                let [b, c] = self.take([I32, V128])?;
+                self.give(k, b, c, x | (lane as u64) << 32, V128);
+            }
+            SShape::StoreLane(nat, n) => {
+                let x = self.simd_memarg(nat)?;
+                let lane = self.r.byte()?;
+                if lane >= n { return err("invalid lane index"); }
+                let [b, c] = self.take([I32, V128])?;
+                self.emit(k, 0, b, c, x | (lane as u64) << 32);
+            }
+            SShape::Extract(ty, n) => {
+                let lane = self.r.byte()?;
+                if lane >= n { return err("invalid lane index"); }
+                let [b] = self.take([V128])?;
+                self.give(k, b, 0, lane as u64, ty);
+            }
+            SShape::Replace(ty, n) => {
+                let lane = self.r.byte()?;
+                if lane >= n { return err("invalid lane index"); }
+                let [b, c] = self.take([V128, ty])?;
+                self.give(k, b, c, lane as u64, V128);
+            }
+            SShape::Shuffle => {
+                let b = self.r.fixed::<16>()?;
+                if b.iter().any(|&v| v >= 32) { return err("invalid lane index"); }
+                let idx = match self.shuffles.iter().position(|s| *s == b) {
+                    Some(i) => i,
+                    None => {
+                        self.shuffles.push(b);
+                        self.shuffles.len() - 1
+                    }
+                };
+                let [a, c] = self.take([V128, V128])?;
+                self.give(k, a, c, idx as u64, V128);
+            }
+            SShape::Const => {
+                let b = self.r.fixed::<16>()?;
+                let lo = u64::from_le_bytes(b[..8].try_into().unwrap());
+                let hi = u64::from_le_bytes(b[8..].try_into().unwrap());
+                let s = self.slot(self.st.len());
+                self.emit(K::Const, s, 0, 0, lo);
+                self.emit(K::Const, s.wrapping_add(1), 0, 0, hi);
+                self.last = None;
+                self.push(At::Own, V128);
+            }
+            SShape::Splat(ty) => {
+                let [b] = self.take([ty])?;
+                self.give(k, b, 0, 0, V128);
+            }
+            SShape::Shift => {
+                let [b, c] = self.take([V128, I32])?;
+                self.give(k, b, c, 0, V128);
+            }
+            SShape::TestBits => {
+                let [b] = self.take([V128])?;
+                self.give(k, b, 0, 0, I32);
+            }
+            SShape::Bitselect => {
+                let [a, b, m] = self.take([V128, V128, V128])?;
+                self.give(k, a, b, m as u64, V128);
+            }
+            SShape::Un => {
+                let [b] = self.take([V128])?;
+                self.give(k, b, 0, 0, V128);
+            }
+            SShape::Bin => {
+                let [a, b] = self.take([V128, V128])?;
+                self.give(k, a, b, 0, V128);
+            }
+        }
+        Ok(())
+    }
+
     fn offset(&mut self, size: u32) -> Res<u64> {
         let align = self.r.u32()?;
         let x = self.r.u32()? as u64;
@@ -913,6 +1089,267 @@ impl Gen<'_> {
         if 1 << align > size { err("alignment must not be larger than natural") } else { Ok(x) }
     }
 }
+
+#[derive(Clone, Copy)]
+enum SShape {
+    Load(u32),
+    Store(u32),
+    LoadLane(u32, u8),
+    StoreLane(u32, u8),
+    Extract(u8, u8),
+    Replace(u8, u8),
+    Shuffle,
+    Const,
+    Splat(u8),
+    Shift,
+    TestBits,
+    Bitselect,
+    Un,
+    Bin,
+}
+
+fn simd_shape(sub: u32) -> Option<(K, SShape)> {
+    Some(match sub {
+        0 => (K::V128Load, SShape::Load(16)),
+        1 => (K::V128Load8x8S, SShape::Load(8)),
+        2 => (K::V128Load8x8U, SShape::Load(8)),
+        3 => (K::V128Load16x4S, SShape::Load(8)),
+        4 => (K::V128Load16x4U, SShape::Load(8)),
+        5 => (K::V128Load32x2S, SShape::Load(8)),
+        6 => (K::V128Load32x2U, SShape::Load(8)),
+        7 => (K::V128Load8Splat, SShape::Load(1)),
+        8 => (K::V128Load16Splat, SShape::Load(2)),
+        9 => (K::V128Load32Splat, SShape::Load(4)),
+        10 => (K::V128Load64Splat, SShape::Load(8)),
+        11 => (K::V128Store, SShape::Store(16)),
+        12 => (K::Const, SShape::Const),
+        13 => (K::I8X16Shuffle, SShape::Shuffle),
+        14 => (K::I8X16Swizzle, SShape::Bin),
+        15 => (K::I8X16Splat, SShape::Splat(I32)),
+        16 => (K::I16X8Splat, SShape::Splat(I32)),
+        17 => (K::I32X4Splat, SShape::Splat(I32)),
+        18 => (K::I64X2Splat, SShape::Splat(I64)),
+        19 => (K::F32X4Splat, SShape::Splat(F32)),
+        20 => (K::F64X2Splat, SShape::Splat(F64)),
+        21 => (K::I8X16ExtractLaneS, SShape::Extract(I32, 16)),
+        22 => (K::I8X16ExtractLaneU, SShape::Extract(I32, 16)),
+        23 => (K::I8X16ReplaceLane, SShape::Replace(I32, 16)),
+        24 => (K::I16X8ExtractLaneS, SShape::Extract(I32, 8)),
+        25 => (K::I16X8ExtractLaneU, SShape::Extract(I32, 8)),
+        26 => (K::I16X8ReplaceLane, SShape::Replace(I32, 8)),
+        27 => (K::I32X4ExtractLane, SShape::Extract(I32, 4)),
+        28 => (K::I32X4ReplaceLane, SShape::Replace(I32, 4)),
+        29 => (K::I64X2ExtractLane, SShape::Extract(I64, 2)),
+        30 => (K::I64X2ReplaceLane, SShape::Replace(I64, 2)),
+        31 => (K::F32X4ExtractLane, SShape::Extract(F32, 4)),
+        32 => (K::F32X4ReplaceLane, SShape::Replace(F32, 4)),
+        33 => (K::F64X2ExtractLane, SShape::Extract(F64, 2)),
+        34 => (K::F64X2ReplaceLane, SShape::Replace(F64, 2)),
+        35 => (K::I8X16Eq, SShape::Bin),
+        36 => (K::I8X16Ne, SShape::Bin),
+        37 => (K::I8X16LtS, SShape::Bin),
+        38 => (K::I8X16LtU, SShape::Bin),
+        39 => (K::I8X16GtS, SShape::Bin),
+        40 => (K::I8X16GtU, SShape::Bin),
+        41 => (K::I8X16LeS, SShape::Bin),
+        42 => (K::I8X16LeU, SShape::Bin),
+        43 => (K::I8X16GeS, SShape::Bin),
+        44 => (K::I8X16GeU, SShape::Bin),
+        45 => (K::I16X8Eq, SShape::Bin),
+        46 => (K::I16X8Ne, SShape::Bin),
+        47 => (K::I16X8LtS, SShape::Bin),
+        48 => (K::I16X8LtU, SShape::Bin),
+        49 => (K::I16X8GtS, SShape::Bin),
+        50 => (K::I16X8GtU, SShape::Bin),
+        51 => (K::I16X8LeS, SShape::Bin),
+        52 => (K::I16X8LeU, SShape::Bin),
+        53 => (K::I16X8GeS, SShape::Bin),
+        54 => (K::I16X8GeU, SShape::Bin),
+        55 => (K::I32X4Eq, SShape::Bin),
+        56 => (K::I32X4Ne, SShape::Bin),
+        57 => (K::I32X4LtS, SShape::Bin),
+        58 => (K::I32X4LtU, SShape::Bin),
+        59 => (K::I32X4GtS, SShape::Bin),
+        60 => (K::I32X4GtU, SShape::Bin),
+        61 => (K::I32X4LeS, SShape::Bin),
+        62 => (K::I32X4LeU, SShape::Bin),
+        63 => (K::I32X4GeS, SShape::Bin),
+        64 => (K::I32X4GeU, SShape::Bin),
+        65 => (K::F32X4Eq, SShape::Bin),
+        66 => (K::F32X4Ne, SShape::Bin),
+        67 => (K::F32X4Lt, SShape::Bin),
+        68 => (K::F32X4Gt, SShape::Bin),
+        69 => (K::F32X4Le, SShape::Bin),
+        70 => (K::F32X4Ge, SShape::Bin),
+        71 => (K::F64X2Eq, SShape::Bin),
+        72 => (K::F64X2Ne, SShape::Bin),
+        73 => (K::F64X2Lt, SShape::Bin),
+        74 => (K::F64X2Gt, SShape::Bin),
+        75 => (K::F64X2Le, SShape::Bin),
+        76 => (K::F64X2Ge, SShape::Bin),
+        77 => (K::V128Not, SShape::Un),
+        78 => (K::V128And, SShape::Bin),
+        79 => (K::V128Andnot, SShape::Bin),
+        80 => (K::V128Or, SShape::Bin),
+        81 => (K::V128Xor, SShape::Bin),
+        82 => (K::V128Bitselect, SShape::Bitselect),
+        83 => (K::V128AnyTrue, SShape::TestBits),
+        84 => (K::V128Load8Lane, SShape::LoadLane(1, 16)),
+        85 => (K::V128Load16Lane, SShape::LoadLane(2, 8)),
+        86 => (K::V128Load32Lane, SShape::LoadLane(4, 4)),
+        87 => (K::V128Load64Lane, SShape::LoadLane(8, 2)),
+        88 => (K::V128Store8Lane, SShape::StoreLane(1, 16)),
+        89 => (K::V128Store16Lane, SShape::StoreLane(2, 8)),
+        90 => (K::V128Store32Lane, SShape::StoreLane(4, 4)),
+        91 => (K::V128Store64Lane, SShape::StoreLane(8, 2)),
+        92 => (K::V128Load32Zero, SShape::Load(4)),
+        93 => (K::V128Load64Zero, SShape::Load(8)),
+        94 => (K::F32X4DemoteF64x2Zero, SShape::Un),
+        95 => (K::F64X2PromoteLowF32x4, SShape::Un),
+        96 => (K::I8X16Abs, SShape::Un),
+        97 => (K::I8X16Neg, SShape::Un),
+        98 => (K::I8X16Popcnt, SShape::Un),
+        99 => (K::I8X16AllTrue, SShape::TestBits),
+        100 => (K::I8X16Bitmask, SShape::TestBits),
+        101 => (K::I8X16NarrowI16x8S, SShape::Bin),
+        102 => (K::I8X16NarrowI16x8U, SShape::Bin),
+        103 => (K::F32X4Ceil, SShape::Un),
+        104 => (K::F32X4Floor, SShape::Un),
+        105 => (K::F32X4Trunc, SShape::Un),
+        106 => (K::F32X4Nearest, SShape::Un),
+        107 => (K::I8X16Shl, SShape::Shift),
+        108 => (K::I8X16ShrS, SShape::Shift),
+        109 => (K::I8X16ShrU, SShape::Shift),
+        110 => (K::I8X16Add, SShape::Bin),
+        111 => (K::I8X16AddSatS, SShape::Bin),
+        112 => (K::I8X16AddSatU, SShape::Bin),
+        113 => (K::I8X16Sub, SShape::Bin),
+        114 => (K::I8X16SubSatS, SShape::Bin),
+        115 => (K::I8X16SubSatU, SShape::Bin),
+        116 => (K::F64X2Ceil, SShape::Un),
+        117 => (K::F64X2Floor, SShape::Un),
+        118 => (K::I8X16MinS, SShape::Bin),
+        119 => (K::I8X16MinU, SShape::Bin),
+        120 => (K::I8X16MaxS, SShape::Bin),
+        121 => (K::I8X16MaxU, SShape::Bin),
+        122 => (K::F64X2Trunc, SShape::Un),
+        123 => (K::I8X16AvgrU, SShape::Bin),
+        124 => (K::I16X8ExtaddPairwiseI8x16S, SShape::Un),
+        125 => (K::I16X8ExtaddPairwiseI8x16U, SShape::Un),
+        126 => (K::I32X4ExtaddPairwiseI16x8S, SShape::Un),
+        127 => (K::I32X4ExtaddPairwiseI16x8U, SShape::Un),
+        128 => (K::I16X8Abs, SShape::Un),
+        129 => (K::I16X8Neg, SShape::Un),
+        130 => (K::I16X8Q15mulrSatS, SShape::Bin),
+        131 => (K::I16X8AllTrue, SShape::TestBits),
+        132 => (K::I16X8Bitmask, SShape::TestBits),
+        133 => (K::I16X8NarrowI32x4S, SShape::Bin),
+        134 => (K::I16X8NarrowI32x4U, SShape::Bin),
+        135 => (K::I16X8ExtendLowI8x16S, SShape::Un),
+        136 => (K::I16X8ExtendHighI8x16S, SShape::Un),
+        137 => (K::I16X8ExtendLowI8x16U, SShape::Un),
+        138 => (K::I16X8ExtendHighI8x16U, SShape::Un),
+        139 => (K::I16X8Shl, SShape::Shift),
+        140 => (K::I16X8ShrS, SShape::Shift),
+        141 => (K::I16X8ShrU, SShape::Shift),
+        142 => (K::I16X8Add, SShape::Bin),
+        143 => (K::I16X8AddSatS, SShape::Bin),
+        144 => (K::I16X8AddSatU, SShape::Bin),
+        145 => (K::I16X8Sub, SShape::Bin),
+        146 => (K::I16X8SubSatS, SShape::Bin),
+        147 => (K::I16X8SubSatU, SShape::Bin),
+        148 => (K::F64X2Nearest, SShape::Un),
+        149 => (K::I16X8Mul, SShape::Bin),
+        150 => (K::I16X8MinS, SShape::Bin),
+        151 => (K::I16X8MinU, SShape::Bin),
+        152 => (K::I16X8MaxS, SShape::Bin),
+        153 => (K::I16X8MaxU, SShape::Bin),
+        155 => (K::I16X8AvgrU, SShape::Bin),
+        156 => (K::I16X8ExtmulLowI8x16S, SShape::Bin),
+        157 => (K::I16X8ExtmulHighI8x16S, SShape::Bin),
+        158 => (K::I16X8ExtmulLowI8x16U, SShape::Bin),
+        159 => (K::I16X8ExtmulHighI8x16U, SShape::Bin),
+        160 => (K::I32X4Abs, SShape::Un),
+        161 => (K::I32X4Neg, SShape::Un),
+        163 => (K::I32X4AllTrue, SShape::TestBits),
+        164 => (K::I32X4Bitmask, SShape::TestBits),
+        167 => (K::I32X4ExtendLowI16x8S, SShape::Un),
+        168 => (K::I32X4ExtendHighI16x8S, SShape::Un),
+        169 => (K::I32X4ExtendLowI16x8U, SShape::Un),
+        170 => (K::I32X4ExtendHighI16x8U, SShape::Un),
+        171 => (K::I32X4Shl, SShape::Shift),
+        172 => (K::I32X4ShrS, SShape::Shift),
+        173 => (K::I32X4ShrU, SShape::Shift),
+        174 => (K::I32X4Add, SShape::Bin),
+        177 => (K::I32X4Sub, SShape::Bin),
+        181 => (K::I32X4Mul, SShape::Bin),
+        182 => (K::I32X4MinS, SShape::Bin),
+        183 => (K::I32X4MinU, SShape::Bin),
+        184 => (K::I32X4MaxS, SShape::Bin),
+        185 => (K::I32X4MaxU, SShape::Bin),
+        186 => (K::I32X4DotI16x8S, SShape::Bin),
+        188 => (K::I32X4ExtmulLowI16x8S, SShape::Bin),
+        189 => (K::I32X4ExtmulHighI16x8S, SShape::Bin),
+        190 => (K::I32X4ExtmulLowI16x8U, SShape::Bin),
+        191 => (K::I32X4ExtmulHighI16x8U, SShape::Bin),
+        192 => (K::I64X2Abs, SShape::Un),
+        193 => (K::I64X2Neg, SShape::Un),
+        195 => (K::I64X2AllTrue, SShape::TestBits),
+        196 => (K::I64X2Bitmask, SShape::TestBits),
+        199 => (K::I64X2ExtendLowI32x4S, SShape::Un),
+        200 => (K::I64X2ExtendHighI32x4S, SShape::Un),
+        201 => (K::I64X2ExtendLowI32x4U, SShape::Un),
+        202 => (K::I64X2ExtendHighI32x4U, SShape::Un),
+        203 => (K::I64X2Shl, SShape::Shift),
+        204 => (K::I64X2ShrS, SShape::Shift),
+        205 => (K::I64X2ShrU, SShape::Shift),
+        206 => (K::I64X2Add, SShape::Bin),
+        209 => (K::I64X2Sub, SShape::Bin),
+        213 => (K::I64X2Mul, SShape::Bin),
+        214 => (K::I64X2Eq, SShape::Bin),
+        215 => (K::I64X2Ne, SShape::Bin),
+        216 => (K::I64X2LtS, SShape::Bin),
+        217 => (K::I64X2GtS, SShape::Bin),
+        218 => (K::I64X2LeS, SShape::Bin),
+        219 => (K::I64X2GeS, SShape::Bin),
+        220 => (K::I64X2ExtmulLowI32x4S, SShape::Bin),
+        221 => (K::I64X2ExtmulHighI32x4S, SShape::Bin),
+        222 => (K::I64X2ExtmulLowI32x4U, SShape::Bin),
+        223 => (K::I64X2ExtmulHighI32x4U, SShape::Bin),
+        224 => (K::F32X4Abs, SShape::Un),
+        225 => (K::F32X4Neg, SShape::Un),
+        227 => (K::F32X4Sqrt, SShape::Un),
+        228 => (K::F32X4Add, SShape::Bin),
+        229 => (K::F32X4Sub, SShape::Bin),
+        230 => (K::F32X4Mul, SShape::Bin),
+        231 => (K::F32X4Div, SShape::Bin),
+        232 => (K::F32X4Min, SShape::Bin),
+        233 => (K::F32X4Max, SShape::Bin),
+        234 => (K::F32X4Pmin, SShape::Bin),
+        235 => (K::F32X4Pmax, SShape::Bin),
+        236 => (K::F64X2Abs, SShape::Un),
+        237 => (K::F64X2Neg, SShape::Un),
+        239 => (K::F64X2Sqrt, SShape::Un),
+        240 => (K::F64X2Add, SShape::Bin),
+        241 => (K::F64X2Sub, SShape::Bin),
+        242 => (K::F64X2Mul, SShape::Bin),
+        243 => (K::F64X2Div, SShape::Bin),
+        244 => (K::F64X2Min, SShape::Bin),
+        245 => (K::F64X2Max, SShape::Bin),
+        246 => (K::F64X2Pmin, SShape::Bin),
+        247 => (K::F64X2Pmax, SShape::Bin),
+        248 => (K::I32X4TruncSatF32x4S, SShape::Un),
+        249 => (K::I32X4TruncSatF32x4U, SShape::Un),
+        250 => (K::F32X4ConvertI32x4S, SShape::Un),
+        251 => (K::F32X4ConvertI32x4U, SShape::Un),
+        252 => (K::I32X4TruncSatF64x2SZero, SShape::Un),
+        253 => (K::I32X4TruncSatF64x2UZero, SShape::Un),
+        254 => (K::F64X2ConvertLowI32x4S, SShape::Un),
+        255 => (K::F64X2ConvertLowI32x4U, SShape::Un),
+        _ => return None,
+    })
+}
+
 impl Module {
     fn bytes_at(&self, i: usize) -> u8 {
         self.bytes[i]

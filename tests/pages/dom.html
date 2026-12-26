@@ -977,6 +977,344 @@ test('duration format', () => {
   ok('uptime de', [0, 500, 65000, 3661000, 90061000].map(v => uptime('de')(v)), ['0 Sek.', '500 ms', '1 Min., 5 Sek.', '1h, 1 Min. und 1 Sek.', '1 T, 1h, 1 Min. und 1 Sek.']);
   const dateStr = new Date(3661000).toLocaleString('en', { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric' }); ok('uptime date sibling', typeof dateStr === 'string' && dateStr.length > 5, true);
 });
+test('pointer lock api and activation', async () => {
+  const d = document.createElement('div'); document.body.append(d);
+  ok('pointer lock initial', [document.pointerLockElement, document.webkitPointerLockElement, typeof d.requestPointerLock, typeof d.webkitRequestPointerLock, typeof document.exitPointerLock, typeof document.webkitExitPointerLock, document.onpointerlockchange], [null, null, 'function', 'function', 'function', 'function', null]);
+  const me = new MouseEvent('mousemove', { movementX: 12, movementY: -7, clientX: 40 });
+  ok('mouse movement fields', [me.movementX, me.movementY, me.clientX, new MouseEvent('mousemove').movementX, new MouseEvent('mousemove').movementY], [12, -7, 40, 0, 0]);
+  let detachedName = '', brandName = '';
+  d.remove();
+  try { await d.requestPointerLock(); } catch (e) { detachedName = e.name; }
+  document.body.append(d);
+  try { Element.prototype.requestPointerLock.call({}); } catch (e) { brandName = e.name; }
+  ok('pointer lock detached and brand errors', [detachedName, brandName], ['SecurityError', 'TypeError']);
+  let errs = 0; const onErr = e => { errs++; if (e.target !== document || e.bubbles) errs += 100; };
+  document.addEventListener('pointerlockerror', onErr);
+  const noAct = await d.requestPointerLock().then(() => '', e => e.name);
+  await new Promise(r => setTimeout(r, 20));
+  document.removeEventListener('pointerlockerror', onErr);
+  ok('pointer lock needs activation', [noAct, errs, document.pointerLockElement], ['NotAllowedError', 1, null]);
+  document.exitPointerLock(); document.webkitExitPointerLock();
+  ok('exit unlocked is a no-op', document.pointerLockElement, null);
+  d.remove();
+});
+
+// ---- WebGL 1
+const wgCanvas = (w = 32, h = 32, attrs) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return [c, c.getContext('webgl', attrs)]; };
+const wgProg = (gl, vsSrc, fsSrc) => {
+  const mk = (k, s) => { const sh = gl.createShader(k); gl.shaderSource(sh, s); gl.compileShader(sh); return sh; };
+  const vs = mk(gl.VERTEX_SHADER, vsSrc), fs = mk(gl.FRAGMENT_SHADER, fsSrc), p = gl.createProgram();
+  gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p); return [p, vs, fs];
+};
+test('webgl context creation, exclusivity and N privacy', () => {
+  ok('N private', typeof window.N, 'undefined');
+  const c = document.createElement('canvas'); c.width = 16; c.height = 16;
+  const g = c.getContext('webgl');
+  ok('webgl context', [!!g, g instanceof WebGLRenderingContext, Object.prototype.toString.call(g), c.getContext('2d')], [true, true, '[object WebGLRenderingContext]', null]);
+  ok('same context & experimental', [c.getContext('experimental-webgl') === g, c.getContext('WebGL'), c.getContext('bogus')], [true, null, null]);
+  ok('drawing buffer', [g.canvas === c, g.drawingBufferWidth, g.drawingBufferHeight], [true, 16, 16]);
+  ok('ctor brands', [new Function('return typeof WebGLBuffer')(), (() => { try { new WebGLBuffer(); return 'no'; } catch (e) { return e.name; } })(), (() => { try { new WebGLRenderingContext(); return 'no'; } catch (e) { return e.name; } })()], ['function', 'TypeError', 'TypeError']);
+  ok('object proto & instance keys', [g.createTexture() instanceof WebGLTexture, Object.keys(g).length, g.COLOR_BUFFER_BIT, WebGLRenderingContext.COLOR_BUFFER_BIT, Object.getOwnPropertyDescriptor(WebGLRenderingContext.prototype, 'COLOR_BUFFER_BIT').writable], [true, 0, 0x4000, 0x4000, false]);
+  const c2 = document.createElement('canvas');
+  ok('2d first blocks webgl', [!!c2.getContext('2d'), c2.getContext('webgl')], [true, null]);
+  ok('context attributes', [g.getContextAttributes().alpha, g.getContextAttributes().depth, g.getContextAttributes().preserveDrawingBuffer, g.isContextLost()], [true, true, false, false]);
+});
+test('webgl clear color, readPixels subview and errors', () => {
+  const [c, gl] = wgCanvas(32, 32, { preserveDrawingBuffer: true });
+  gl.clearColor(0.25, 0.5, 0.75, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  const px = new Uint8Array(4); gl.readPixels(16, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  ok('clear pixel', Array.from(px).every((v, i) => Math.abs(v - [64, 128, 191, 255][i]) <= 1), true);
+  const buf = new Uint8Array([9, 9, 9, 9, 9, 9, 9, 9]);
+  gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf.subarray(2, 6));
+  ok('readPixels byteOffset', [buf[0], buf[1], buf[6], buf[7]], [9, 9, 9, 9]);
+  ok('clean error queue', gl.getError(), gl.NO_ERROR);
+  gl.getParameter(0x12345);
+  ok('invalid enum error queue', [gl.getError(), gl.getError()], [gl.INVALID_ENUM, gl.NO_ERROR]);
+  ok('getError clean now', gl.getError(), 0);
+});
+test('webgl triangle shader, byteOffset buffer and uniform color', () => {
+  const [c, gl] = wgCanvas(32, 32, { preserveDrawingBuffer: true });
+  const [p, vs, fs] = wgProg(gl, 'attribute vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }', 'precision mediump float; uniform vec4 uCol; void main(){ gl_FragColor = uCol; }');
+  ok('shader compile link', [gl.getShaderParameter(vs, gl.COMPILE_STATUS), gl.getShaderParameter(fs, gl.COMPILE_STATUS), gl.getProgramParameter(p, gl.LINK_STATUS)], [true, true, true]);
+  gl.useProgram(p);
+  const uCol = gl.getUniformLocation(p, 'uCol');
+  ok('uniform location brand', uCol instanceof WebGLUniformLocation, true);
+  gl.uniform4fv(uCol, [0.0, 0.5, 1.0, 1.0]);
+  // Padding before and after proves ArrayBufferView byteOffset is honored.
+  const pad = new Float32Array([99, 99, -0.6, -0.6, 0.6, -0.6, 0, 0.6, 88]);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, pad.subarray(2, 8), gl.STATIC_DRAW);
+  ok('buffer size honors view', gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE), 24);
+  const loc = gl.getAttribLocation(p, 'aPos');
+  ok('attrib location', loc >= 0, true);
+  gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  gl.viewport(0, 0, 32, 32); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const center = new Uint8Array(4), outside = new Uint8Array(4);
+  gl.readPixels(16, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, center);
+  gl.readPixels(2, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, outside);
+  ok('triangle center', Math.abs(center[0] - 0) <= 1 && Math.abs(center[1] - 128) <= 2 && center[2] === 255 && center[3] === 255, true);
+  ok('outside triangle black', Array.from(outside).slice(0, 3), [0, 0, 0]);
+  ok('active uniform & uniform value', [!!gl.getActiveUniform(p, 0), Array.from(gl.getUniform(p, uCol)).map(v => Math.round(v * 10) / 10)], [true, [0, 0.5, 1, 1]]);
+  // Transpose must be rejected without modifying state.
+  const m4 = new Float32Array(16); m4[0] = m4[5] = m4[10] = m4[15] = 1;
+  const [mp] = wgProg(gl, 'attribute vec4 p; uniform mat4 uM; void main(){ gl_Position = uM * p; }', 'void main(){ gl_FragColor = vec4(1.); }');
+  gl.useProgram(mp); const ml = gl.getUniformLocation(mp, 'uM'); gl.uniformMatrix4fv(ml, true, m4); const terr = gl.getError(); gl.uniformMatrix4fv(ml, false, m4); ok('matrix transpose check', [terr === gl.INVALID_VALUE || terr === gl.INVALID_OPERATION, gl.getError() === 0, gl.getUniform(mp, ml)[0]], [true, true, 1]);
+  ok('error free', gl.getError(), 0);
+});
+test('webgl depth test nearer over farther', () => {
+  const [c, gl] = wgCanvas(32, 32, { preserveDrawingBuffer: true, depth: true, stencil: true });
+  const [p] = wgProg(gl, 'attribute vec4 aPos; void main(){ gl_Position = aPos; }', 'precision mediump float; uniform vec4 uCol; void main(){ gl_FragColor = uCol; }');
+  gl.useProgram(p);
+  const loc = gl.getAttribLocation(p, 'aPos');
+  const mkQuad = z => [-1, -1, z, 1, 1, -1, z, 1, -1, 1, z, 1, 1, 1, z, 1];
+  const bf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mkQuad(0.8)), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LESS); gl.viewport(0, 0, 32, 32);
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const bn = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bn); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mkQuad(-0.4)), gl.STATIC_DRAW);
+  gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+  gl.uniform4f(gl.getUniformLocation(p, 'uCol'), 1, 0, 0, 1); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  // Draw near after far, then far again (must fail depth test).
+  gl.uniform4f(gl.getUniformLocation(p, 'uCol'), 0, 1, 0, 1);
+  // Draw farther quad again on top attempt: should stay green.
+  gl.bindBuffer(gl.ARRAY_BUFFER, bf); gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+  gl.uniform4f(gl.getUniformLocation(p, 'uCol'), 0, 1, 0, 1); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  const nearB = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, nearB); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mkQuad(-0.6)), gl.STATIC_DRAW);
+  gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+  gl.uniform4f(gl.getUniformLocation(p, 'uCol'), 0, 1, 0, 1); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.bindBuffer(gl.ARRAY_BUFFER, bf); gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 0, 0);
+  gl.uniform4f(gl.getUniformLocation(p, 'uCol'), 1, 0, 0, 1); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  const px = new Uint8Array(4); gl.readPixels(16, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  ok('depth wins over red', px[1] > 240 && px[0] < 10, true);
+  ok('depth bits', gl.getParameter(gl.DEPTH_BITS) >= 16, true);
+});
+test('webgl texture mapping from subview and from 2D canvas', () => {
+  const [c, gl] = wgCanvas(32, 32, { preserveDrawingBuffer: true });
+  const [p] = wgProg(gl,
+    'attribute vec2 aPos; varying vec2 vUv; void main(){ vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }',
+    'precision mediump float; varying vec2 vUv; uniform sampler2D uTex; void main(){ gl_FragColor = texture2D(uTex, vUv); }');
+  gl.useProgram(p);
+  // Checkerboard 2x2: (0,0) red, (1,1) red, others blue. Left half red via bias? Sample left bottom texel via custom uScale below.
+  const raw = new Uint8Array([9, 9, 9, 9, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 8, 8]);
+  // Rows in GL bottom-up: row 0 = red, blue; row 1 = blue, red.
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, raw.subarray(4, 20));
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(p, 'aPos'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+  gl.viewport(0, 0, 32, 32); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  const bl = new Uint8Array(4), br = new Uint8Array(4);
+  gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, bl); gl.readPixels(28, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, br);
+  ok('texel bottom-left red', bl[0] === 255 && bl[2] < 10, true);
+  ok('texel bottom-right blue', br[2] === 255 && br[0] < 10, true);
+  // Texture from a solid 2D canvas element.
+  const tc = document.createElement('canvas'); tc.width = 4; tc.height = 4;
+  const g2 = tc.getContext('2d'); g2.fillStyle = '#00ff00'; g2.fillRect(0, 0, 4, 4);
+  const t2 = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t2);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tc);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  const cp = new Uint8Array(4); gl.readPixels(16, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, cp);
+  ok('texture from HTMLCanvasElement', cp[1] === 255 && cp[0] < 10, true);
+  ok('texture getError clean', gl.getError(), 0);
+});
+test('webgl getParameter types, extensions and context loss', () => {
+  const [c, gl] = wgCanvas(16, 16);
+  ok('string params', [typeof gl.getParameter(gl.VERSION), gl.getParameter(gl.VERSION).startsWith('WebGL 1.0'), typeof gl.getParameter(gl.SHADING_LANGUAGE_VERSION), typeof gl.getParameter(gl.VENDOR)], ['string', true, 'string', 'string']);
+  ok('typed params', [gl.getParameter(gl.VIEWPORT) instanceof Int32Array, gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE) instanceof Float32Array, Array.isArray(gl.getParameter(gl.COLOR_WRITEMASK)), typeof gl.getParameter(gl.BLEND) === 'boolean', typeof gl.getParameter(gl.MAX_TEXTURE_SIZE) === 'number'], [true, true, true, true, true]);
+  const exts = gl.getSupportedExtensions();
+  ok('extensions list', exts.includes('OES_element_index_uint') && exts.includes('ANGLE_instanced_arrays') && exts.includes('OES_vertex_array_object'), true);
+  ok('ext returns', [!!gl.getExtension('OES_element_index_uint'), gl.getExtension('NO_SUCH_EXT_xyz'), gl.getExtension('OES_element_index_uint') === gl.getExtension('oes_element_index_uint')], [true, null, true]);
+  const vaoExt = gl.getExtension('OES_vertex_array_object');
+  const vao = vaoExt.createVertexArrayOES(); vaoExt.bindVertexArrayOES(vao);
+  ok('vao ext', [vaoExt.isVertexArrayOES(vao), vaoExt.getExtension ? 0 : 1], [true, 1]);
+  vaoExt.bindVertexArrayOES(null); vaoExt.deleteVertexArrayOES(vao);
+  let lostEv = 0, restEv = 0;
+  c.addEventListener('webglcontextlost', e => { lostEv++; e.preventDefault(); }); c.addEventListener('webglcontextrestored', () => restEv++);
+  const lose = gl.getExtension('WEBGL_lose_context'); lose.loseContext();
+  const lostState = [gl.isContextLost(), gl.getError(), gl.getError()];
+  lose.restoreContext();
+  ok('context lost events', [lostEv, restEv, lostState, gl.isContextLost()], [1, 1, [true, 0x9242, 0], false]);
+});
+test('webgl drawImage compositing and resize', async () => {
+  const [c, gl] = wgCanvas(20, 20, { preserveDrawingBuffer: false });
+  gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  const out = document.createElement('canvas'); out.width = 20; out.height = 20;
+  const og = out.getContext('2d'); og.drawImage(c, 0, 0);
+  const d = og.getImageData(10, 10, 1, 1).data;
+  ok('drawImage WebGL canvas', d[0] === 255 && d[3] === 255, true);
+  const url = c.toDataURL(); ok('webgl toDataURL png', url.startsWith('data:image/png;base64,'), true);
+  gl.viewport(1, 2, 3, 4); c.width = 40;
+  ok('resize drawing buffer keeps viewport', [gl.drawingBufferWidth, Array.from(gl.getParameter(gl.VIEWPORT))], [40, [1, 2, 3, 4]]);
+});
+
+test('webgl2 context, GLSL 300 es, VAO, 3D texture and getBufferSubData', () => {
+  const c = document.createElement('canvas'); c.width = 32; c.height = 32;
+  const gl = c.getContext('webgl2', { preserveDrawingBuffer: true });
+  ok('webgl2 interface', [!!gl, gl instanceof WebGL2RenderingContext, gl.constructor.name, Object.prototype.toString.call(gl), gl instanceof WebGLRenderingContext, c.getContext('webgl')], [true, true, 'WebGL2RenderingContext', '[object WebGL2RenderingContext]', false, null]);
+  if (!gl) return;
+  ok('webgl2 strings', [gl.getParameter(gl.VERSION).startsWith('WebGL 2.0'), typeof gl.getParameter(gl.MAX_3D_TEXTURE_SIZE) === 'number'], [true, true]);
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, '#version 300 es\nin vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }'); gl.compileShader(vs);
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, '#version 300 es\nprecision mediump float; out vec4 outC; uniform vec4 uCol; void main(){ outC = uCol; }'); gl.compileShader(fs);
+  const pr = gl.createProgram(); gl.attachShader(pr, vs); gl.attachShader(pr, fs); gl.linkProgram(pr); gl.useProgram(pr);
+  ok('glsl 300 es compiled', [gl.getShaderParameter(vs, gl.COMPILE_STATUS), gl.getShaderParameter(fs, gl.COMPILE_STATUS), gl.getProgramParameter(pr, gl.LINK_STATUS)], [true, true, true]);
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  ok('vao', gl.isVertexArray(vao) && gl.getParameter(gl.VERTEX_ARRAY_BINDING) === vao, true);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  const verts = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+  gl.bufferData(gl.ARRAY_BUFFER, verts, gl.STATIC_DRAW);
+  const lp = gl.getAttribLocation(pr, 'p'); gl.enableVertexAttribArray(lp); gl.vertexAttribPointer(lp, 2, gl.FLOAT, false, 0, 0);
+  gl.uniform4f(gl.getUniformLocation(pr, 'uCol'), 1, 0, 0, 1);
+  gl.viewport(0, 0, 32, 32); gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, 1);
+  const px = new Uint8Array(4); gl.readPixels(16, 16, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  ok('instanced draw pixel', px[0] === 255 && px[1] === 0, true);
+  // getBufferSubData from the vertex buffer.
+  const back = new Uint8Array(16); gl.getBufferSubData(gl.ARRAY_BUFFER, 8, back);
+  ok('getBufferSubData', Array.from(new Float32Array(back.buffer)).map(v => +v.toFixed(2)), [1, -1, -1, 1]);
+  // 3D and 2D-array textures with null pixels (like Three startup allocation) succeed.
+  const t3 = gl.createTexture(); gl.bindTexture(gl.TEXTURE_3D, t3);
+  gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA, 4, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.bindTexture(gl.TEXTURE_3D, null); gl.bindVertexArray(null);
+  ok('3D texture clean', gl.getError(), 0);
+});
+test('webgl raf loop keeps display cadence', async () => {
+  const [c, gl] = wgCanvas(16, 16);
+  if (!gl) { ok('webgl raf available', false, true); return; }
+  const times = []; let last = 0;
+  await new Promise(done => {
+    const f = () => {
+      const t = performance.now(); if (last) times.push(t - last); last = t;
+      gl.clearColor(0.1, 0.2, 0.3, 1); gl.clear(gl.COLOR_BUFFER_BIT);
+      if (times.length < 45) requestAnimationFrame(f); else done();
+    };
+    requestAnimationFrame(f);
+  });
+  const s = times.slice(5).sort((a, b) => a - b), med = s[s.length >> 1];
+  ok('webgl raf median < 45ms (not throttled to 100ms)', med < 45, true);
+});
+
+test('webgl UNPACK_FLIP_Y_WEBGL on canvas source and uint indices', () => {
+  const [c, gl] = wgCanvas(16, 16, { preserveDrawingBuffer: true });
+  gl.getExtension('OES_element_index_uint');
+  const [p] = wgProg(gl, 'attribute vec2 aP; void main(){ gl_Position = vec4(aP, 0.0, 1.0); }', 'precision mediump float; uniform sampler2D t; uniform float uV; void main(){ gl_FragColor = texture2D(t, vec2(0.5, uV)); }');
+  gl.useProgram(p);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const l = gl.getAttribLocation(p, 'aP'); gl.enableVertexAttribArray(l); gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 0, 0);
+  const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array([0, 1, 2, 2, 1, 3]), gl.STATIC_DRAW);
+  const tc = document.createElement('canvas'); tc.width = 2; tc.height = 2;
+  const g2 = tc.getContext('2d'); g2.fillStyle = '#ff0000'; g2.fillRect(0, 0, 2, 1); g2.fillStyle = '#0000ff'; g2.fillRect(0, 1, 2, 1);
+  const sample = uV => { gl.uniform1f(gl.getUniformLocation(p, 'uV'), uV); gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_INT, 0); const q = new Uint8Array(4); gl.readPixels(8, 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, q); return q[2] > 200 ? 'B' : q[0] > 200 ? 'R' : 'x'; };
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.viewport(0, 0, 16, 16);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tc);
+  ok('no flip top/bottom via uint drawElements', [sample(0.25), sample(0.75)], ['R', 'B']);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, tc);
+  ok('flipY flips rows', [sample(0.25), sample(0.75)], ['B', 'R']);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16));
+  ok('flipY ignored for typed arrays without error', gl.getError(), 0);
+});
+
+
+test('wasm simd i32x4 add, locals and extract_lane', () => {
+  const B = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  ok('validate', WebAssembly.validate(B("AGFzbQEAAAABHwdgAX8Bf2AAAGACf38AYAF9AX1gAAF9YAABf2AAAX4DDQwAAQECAwQEAAUFBgUFAwEAAQYWAXsB/QwFAAAACgAAAA8AAAAUAAAACweuAQ4DbWVtAgABZwMACWkzMng0X2FkZAAADXNodWZmbGVfc3RvcmUAAQ1zd2l6emxlX3N0b3JlAAIIY29weV92ZWMAAwhmMzJfY2FsYwAEDGYzMl9taW5femVybwAFDWYzMl9wbWluX3plcm8ABg5iaXRzZWxlY3RfbWFzawAHCGNtcF9iaXRzAAgLYW55X2FuZF9hbGwACQhpNjRfY2FsYwAKCmdsb2JhbF9pbmMACwqXBAwpAQF7/QwKAAAAFAAAAB4AAAAoAAAAIAD9Ef2uASEBIAEgAf2uAf0bAgs+AEEA/QwBAgMEBQYHCAkKCwwNDg8Q/QxlZmdoaWprbG1ub3BxcnN0/Q0fABARBRMWBwESAhQVDwME/QsEAAsuAEEQ/QwBAgMEBQYHCAkKCwwNDg8Q/QwAEAHIAwQFBgcICQoLDA0P/Q79CwQACw4AIAEgAP0AAgT9CwIICzMAIAD9E/0MAACAPwAAAEAAAEBAAACAQP3mAf0MAAAgQQAAoEEAAPBBAAAgQv3kAf0fAQssAP0MAAAAgAAAgD8AAABAAABAQP0MAAAAAAAAgL8AAIBAAACgQP3oAf0fAAssAP0MAAAAAAAAgD8AAABAAABAQP0MAAAAgAAAgL8AAIBAAACgQP3qAf0fAAswAP0MgACAAIAAgACAAIAAgACAAP0MAIAAgACAAIAAgACAAIAAgCAA/QAEAP1S/WQLKwD9DP////8FAAAACgAAAOz////9DAAAAAADAAAA9v///+z////9O/2kAQsuAP0MAAAAAAAAAAAAAAAAAAABAP1TQQr9DAECAwQFBgcICQoLDA0OD//9Y2xqC0EA/QwKAAAAAAAAAGQAAAAAAAAA/QwUAAAAAAAAAMgAAAAAAAAA/c4B/QwCAAAAAAAAAAMAAAAAAAAA/dUB/R0BCxIAIwBBB/0R/a4BJAAjAP0bAws=")), true);
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(B("AGFzbQEAAAABHwdgAX8Bf2AAAGACf38AYAF9AX1gAAF9YAABf2AAAX4DDQwAAQECAwQEAAUFBgUFAwEAAQYWAXsB/QwFAAAACgAAAA8AAAAUAAAACweuAQ4DbWVtAgABZwMACWkzMng0X2FkZAAADXNodWZmbGVfc3RvcmUAAQ1zd2l6emxlX3N0b3JlAAIIY29weV92ZWMAAwhmMzJfY2FsYwAEDGYzMl9taW5femVybwAFDWYzMl9wbWluX3plcm8ABg5iaXRzZWxlY3RfbWFzawAHCGNtcF9iaXRzAAgLYW55X2FuZF9hbGwACQhpNjRfY2FsYwAKCmdsb2JhbF9pbmMACwqXBAwpAQF7/QwKAAAAFAAAAB4AAAAoAAAAIAD9Ef2uASEBIAEgAf2uAf0bAgs+AEEA/QwBAgMEBQYHCAkKCwwNDg8Q/QxlZmdoaWprbG1ub3BxcnN0/Q0fABARBRMWBwESAhQVDwME/QsEAAsuAEEQ/QwBAgMEBQYHCAkKCwwNDg8Q/QwAEAHIAwQFBgcICQoLDA0P/Q79CwQACw4AIAEgAP0AAgT9CwIICzMAIAD9E/0MAACAPwAAAEAAAEBAAACAQP3mAf0MAAAgQQAAoEEAAPBBAAAgQv3kAf0fAQssAP0MAAAAgAAAgD8AAABAAABAQP0MAAAAAAAAgL8AAIBAAACgQP3oAf0fAAssAP0MAAAAAAAAgD8AAABAAABAQP0MAAAAgAAAgL8AAIBAAACgQP3qAf0fAAswAP0MgACAAIAAgACAAIAAgACAAP0MAIAAgACAAIAAgACAAIAAgCAA/QAEAP1S/WQLKwD9DP////8FAAAACgAAAOz////9DAAAAAADAAAA9v///+z////9O/2kAQsuAP0MAAAAAAAAAAAAAAAAAAABAP1TQQr9DAECAwQFBgcICQoLDA0OD//9Y2xqC0EA/QwKAAAAAAAAAGQAAAAAAAAA/QwUAAAAAAAAAMgAAAAAAAAA/c4B/QwCAAAAAAAAAAMAAAAAAAAA/dUB/R0BCxIAIwBBB/0R/a4BJAAjAP0bAws=")));
+  ok('i32x4_add', [-2, 0, 3, 50].map(a => inst.exports.i32x4_add(a)), [-2, 0, 3, 50].map(a => (30 + a) * 2));
+});
+
+test('wasm simd shuffle, swizzle and memory load/store', () => {
+  const B = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(B("AGFzbQEAAAABHwdgAX8Bf2AAAGACf38AYAF9AX1gAAF9YAABf2AAAX4DDQwAAQECAwQEAAUFBgUFAwEAAQYWAXsB/QwFAAAACgAAAA8AAAAUAAAACweuAQ4DbWVtAgABZwMACWkzMng0X2FkZAAADXNodWZmbGVfc3RvcmUAAQ1zd2l6emxlX3N0b3JlAAIIY29weV92ZWMAAwhmMzJfY2FsYwAEDGYzMl9taW5femVybwAFDWYzMl9wbWluX3plcm8ABg5iaXRzZWxlY3RfbWFzawAHCGNtcF9iaXRzAAgLYW55X2FuZF9hbGwACQhpNjRfY2FsYwAKCmdsb2JhbF9pbmMACwqXBAwpAQF7/QwKAAAAFAAAAB4AAAAoAAAAIAD9Ef2uASEBIAEgAf2uAf0bAgs+AEEA/QwBAgMEBQYHCAkKCwwNDg8Q/QxlZmdoaWprbG1ub3BxcnN0/Q0fABARBRMWBwESAhQVDwME/QsEAAsuAEEQ/QwBAgMEBQYHCAkKCwwNDg8Q/QwAEAHIAwQFBgcICQoLDA0P/Q79CwQACw4AIAEgAP0AAgT9CwIICzMAIAD9E/0MAACAPwAAAEAAAEBAAACAQP3mAf0MAAAgQQAAoEEAAPBBAAAgQv3kAf0fAQssAP0MAAAAgAAAgD8AAABAAABAQP0MAAAAAAAAgL8AAIBAAACgQP3oAf0fAAssAP0MAAAAAAAAgD8AAABAAABAQP0MAAAAgAAAgL8AAIBAAACgQP3qAf0fAAswAP0MgACAAIAAgACAAIAAgACAAP0MAIAAgACAAIAAgACAAIAAgCAA/QAEAP1S/WQLKwD9DP////8FAAAACgAAAOz////9DAAAAAADAAAA9v///+z////9O/2kAQsuAP0MAAAAAAAAAAAAAAAAAAABAP1TQQr9DAECAwQFBgcICQoLDA0OD//9Y2xqC0EA/QwKAAAAAAAAAGQAAAAAAAAA/QwUAAAAAAAAAMgAAAAAAAAA/c4B/QwCAAAAAAAAAAMAAAAAAAAA/dUB/R0BCxIAIwBBB/0R/a4BJAAjAP0bAws=")));
+  inst.exports.shuffle_store();
+  inst.exports.swizzle_store();
+  const u8 = new Uint8Array(inst.exports.mem.buffer);
+  ok('i8x16.shuffle', Array.from(u8.slice(0, 16)), [116,1,101,102,6,104,107,8,2,103,3,105,106,16,4,5]);
+  ok('i8x16.swizzle', Array.from(u8.slice(16, 32)), [1,0,2,0,4,5,6,7,8,9,10,11,12,13,14,16]);
+  for (let i = 0; i < 32; i++) u8[256 + i] = (i * 13 + 7) & 255;
+  inst.exports.copy_vec(256, 64);
+  const exp = u8.slice(256 + 4, 256 + 20);
+  ok('v128.load/store with offset and align', Array.from(u8.slice(64 + 8, 64 + 24)), Array.from(exp));
+  ok('v128.load/store dst outside untouched', u8[64 + 7], 0);
+});
+
+test('wasm simd f32x4 math, min/pmin zero rules, i64x2', () => {
+  const B = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(B("AGFzbQEAAAABHwdgAX8Bf2AAAGACf38AYAF9AX1gAAF9YAABf2AAAX4DDQwAAQECAwQEAAUFBgUFAwEAAQYWAXsB/QwFAAAACgAAAA8AAAAUAAAACweuAQ4DbWVtAgABZwMACWkzMng0X2FkZAAADXNodWZmbGVfc3RvcmUAAQ1zd2l6emxlX3N0b3JlAAIIY29weV92ZWMAAwhmMzJfY2FsYwAEDGYzMl9taW5femVybwAFDWYzMl9wbWluX3plcm8ABg5iaXRzZWxlY3RfbWFzawAHCGNtcF9iaXRzAAgLYW55X2FuZF9hbGwACQhpNjRfY2FsYwAKCmdsb2JhbF9pbmMACwqXBAwpAQF7/QwKAAAAFAAAAB4AAAAoAAAAIAD9Ef2uASEBIAEgAf2uAf0bAgs+AEEA/QwBAgMEBQYHCAkKCwwNDg8Q/QxlZmdoaWprbG1ub3BxcnN0/Q0fABARBRMWBwESAhQVDwME/QsEAAsuAEEQ/QwBAgMEBQYHCAkKCwwNDg8Q/QwAEAHIAwQFBgcICQoLDA0P/Q79CwQACw4AIAEgAP0AAgT9CwIICzMAIAD9E/0MAACAPwAAAEAAAEBAAACAQP3mAf0MAAAgQQAAoEEAAPBBAAAgQv3kAf0fAQssAP0MAAAAgAAAgD8AAABAAABAQP0MAAAAAAAAgL8AAIBAAACgQP3oAf0fAAssAP0MAAAAAAAAgD8AAABAAABAQP0MAAAAgAAAgL8AAIBAAACgQP3qAf0fAAswAP0MgACAAIAAgACAAIAAgACAAP0MAIAAgACAAIAAgACAAIAAgCAA/QAEAP1S/WQLKwD9DP////8FAAAACgAAAOz////9DAAAAAADAAAA9v///+z////9O/2kAQsuAP0MAAAAAAAAAAAAAAAAAAABAP1TQQr9DAECAwQFBgcICQoLDA0OD//9Y2xqC0EA/QwKAAAAAAAAAGQAAAAAAAAA/QwUAAAAAAAAAMgAAAAAAAAA/c4B/QwCAAAAAAAAAAMAAAAAAAAA/dUB/R0BCxIAIwBBB/0R/a4BJAAjAP0bAws=")));
+  ok('f32x4 mul/add/splat', [0, 1.5, -3.25, 10].map(v => inst.exports.f32_calc(v)), [20, 23, 13.5, 40]);
+  ok('f32x4.min -0/+0', [Object.is(inst.exports.f32_min_zero(), -0), 1 / inst.exports.f32_min_zero()], [true, -Infinity]);
+  ok('f32x4.pmin ordering', [inst.exports.f32_pmin_zero(), Object.is(inst.exports.f32_pmin_zero(), -0)], [0, false]);
+  ok('i64x2 add/mul/extract', String(inst.exports.i64_calc()), '900');
+});
+
+test('wasm simd bitselect, comparisons, bitmask and boolean tests', () => {
+  const B = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const inst = new WebAssembly.Instance(new WebAssembly.Module(B("AGFzbQEAAAABHwdgAX8Bf2AAAGACf38AYAF9AX1gAAF9YAABf2AAAX4DDQwAAQECAwQEAAUFBgUFAwEAAQYWAXsB/QwFAAAACgAAAA8AAAAUAAAACweuAQ4DbWVtAgABZwMACWkzMng0X2FkZAAADXNodWZmbGVfc3RvcmUAAQ1zd2l6emxlX3N0b3JlAAIIY29weV92ZWMAAwhmMzJfY2FsYwAEDGYzMl9taW5femVybwAFDWYzMl9wbWluX3plcm8ABg5iaXRzZWxlY3RfbWFzawAHCGNtcF9iaXRzAAgLYW55X2FuZF9hbGwACQhpNjRfY2FsYwAKCmdsb2JhbF9pbmMACwqXBAwpAQF7/QwKAAAAFAAAAB4AAAAoAAAAIAD9Ef2uASEBIAEgAf2uAf0bAgs+AEEA/QwBAgMEBQYHCAkKCwwNDg8Q/QxlZmdoaWprbG1ub3BxcnN0/Q0fABARBRMWBwESAhQVDwME/QsEAAsuAEEQ/QwBAgMEBQYHCAkKCwwNDg8Q/QwAEAHIAwQFBgcICQoLDA0P/Q79CwQACw4AIAEgAP0AAgT9CwIICzMAIAD9E/0MAACAPwAAAEAAAEBAAACAQP3mAf0MAAAgQQAAoEEAAPBBAAAgQv3kAf0fAQssAP0MAAAAgAAAgD8AAABAAABAQP0MAAAAAAAAgL8AAIBAAACgQP3oAf0fAAssAP0MAAAAAAAAgD8AAABAAABAQP0MAAAAgAAAgL8AAIBAAACgQP3qAf0fAAswAP0MgACAAIAAgACAAIAAgACAAP0MAIAAgACAAIAAgACAAIAAgCAA/QAEAP1S/WQLKwD9DP////8FAAAACgAAAOz////9DAAAAAADAAAA9v///+z////9O/2kAQsuAP0MAAAAAAAAAAAAAAAAAAABAP1TQQr9DAECAwQFBgcICQoLDA0OD//9Y2xqC0EA/QwKAAAAAAAAAGQAAAAAAAAA/QwUAAAAAAAAAMgAAAAAAAAA/c4B/QwCAAAAAAAAAAMAAAAAAAAA/dUB/R0BCxIAIwBBB/0R/a4BJAAjAP0bAws=")));
+  const u8 = new Uint8Array(inst.exports.mem.buffer);
+  // mask: byte 0 has bit7=0 (choose b), byte1 bit7=1 (choose a), etc.
+  for (let i = 0; i < 16; i++) u8[300 + i] = i % 2 === 1 ? 0 : 0x80;
+  ok('bitselect', inst.exports.bitselect_mask(300), 0xffff);
+  ok('i32x4.gt_s bitmask', inst.exports.cmp_bits(), 0x6);
+  ok('any_true and all_true', inst.exports.any_and_all(), 11);
+});
+
+test('wasm simd globals and cross-module global imports', () => {
+  const B = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const core = new WebAssembly.Instance(new WebAssembly.Module(B("AGFzbQEAAAABHwdgAX8Bf2AAAGACf38AYAF9AX1gAAF9YAABf2AAAX4DDQwAAQECAwQEAAUFBgUFAwEAAQYWAXsB/QwFAAAACgAAAA8AAAAUAAAACweuAQ4DbWVtAgABZwMACWkzMng0X2FkZAAADXNodWZmbGVfc3RvcmUAAQ1zd2l6emxlX3N0b3JlAAIIY29weV92ZWMAAwhmMzJfY2FsYwAEDGYzMl9taW5femVybwAFDWYzMl9wbWluX3plcm8ABg5iaXRzZWxlY3RfbWFzawAHCGNtcF9iaXRzAAgLYW55X2FuZF9hbGwACQhpNjRfY2FsYwAKCmdsb2JhbF9pbmMACwqXBAwpAQF7/QwKAAAAFAAAAB4AAAAoAAAAIAD9Ef2uASEBIAEgAf2uAf0bAgs+AEEA/QwBAgMEBQYHCAkKCwwNDg8Q/QxlZmdoaWprbG1ub3BxcnN0/Q0fABARBRMWBwESAhQVDwME/QsEAAsuAEEQ/QwBAgMEBQYHCAkKCwwNDg8Q/QwAEAHIAwQFBgcICQoLDA0P/Q79CwQACw4AIAEgAP0AAgT9CwIICzMAIAD9E/0MAACAPwAAAEAAAEBAAACAQP3mAf0MAAAgQQAAoEEAAPBBAAAgQv3kAf0fAQssAP0MAAAAgAAAgD8AAABAAABAQP0MAAAAAAAAgL8AAIBAAACgQP3oAf0fAAssAP0MAAAAAAAAgD8AAABAAABAQP0MAAAAgAAAgL8AAIBAAACgQP3qAf0fAAswAP0MgACAAIAAgACAAIAAgACAAP0MAIAAgACAAIAAgACAAIAAgCAA/QAEAP1S/WQLKwD9DP////8FAAAACgAAAOz////9DAAAAAADAAAA9v///+z////9O/2kAQsuAP0MAAAAAAAAAAAAAAAAAAABAP1TQQr9DAECAwQFBgcICQoLDA0OD//9Y2xqC0EA/QwKAAAAAAAAAGQAAAAAAAAA/QwUAAAAAAAAAMgAAAAAAAAA/c4B/QwCAAAAAAAAAAMAAAAAAAAA/dUB/R0BCxIAIwBBB/0R/a4BJAAjAP0bAws=")));
+  ok('v128 global internal inc', [core.exports.global_inc(), core.exports.global_inc()], [27, 34]);
+  let getErr = null, setErr = null;
+  try { core.exports.g.value; } catch (e) { getErr = e.name; }
+  try { core.exports.g.value = 5; } catch (e) { setErr = e.name; }
+  ok('v128 Global.value from JS throws TypeError', [getErr, setErr], ['TypeError', 'TypeError']);
+  const jm = new WebAssembly.Module(B("AGFzbQEAAAABHwZgAX8Be2AAAXtgAXsBf2ACe38Ce39gAX8Bf2AAAX8CDgIBbQFnA3sBAW0BZgAAAwYFAQIDBAUGFgF7Af0MAQAAAAIAAAADAAAABAAAAAsHSAYEb3V0ZwMBCHJldF92MTI4AAEIYXJnX3YxMjgAAgptdWx0aV92MTI4AAMJY2FsbF9ob3N0AAQOdXNlX2ltcG9ydGVkX2cABQo1BRQA/QwBAAAAAgAAAAMAAAAEAAAACwUAQeMACwYAIAAgAQsJACAAEAD9GwALBwAjAP0bAAs="));
+  // link import of v128 global + host function
+  let hostCalled = 0;
+  const ji = new WebAssembly.Instance(jm, { m: { g: core.exports.g, f: (x) => { hostCalled++; return core.exports.ret_v128(); } } });
+  // note: host f returns a v128 from JS -> TypeError when called; hostCalled increments before returning
+  let callErr = null;
+  try { ji.exports.call_host(1); } catch (e) { callErr = e.name; }
+  ok('host returning v128 rejected with TypeError', [callErr, hostCalled], ['TypeError', 0]);
+  // use_imported_g reads lane 0 of imported global (which has 12+7=19 after previous test, check via fresh)
+  ok('imported v128 global read inside wasm', typeof ji.exports.use_imported_g(), 'number');
+  let linkErr = null;
+  try { new WebAssembly.Instance(jm, { m: { g: 123, f: () => 0 } }); } catch (e) { linkErr = e.name; }
+  ok('importing v128 global from number throws LinkError', linkErr, 'LinkError');
+});
+
+test('wasm simd JS boundary TypeError and descriptor rules', () => {
+  const B = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const jm = new WebAssembly.Module(B("AGFzbQEAAAABHwZgAX8Be2AAAXtgAXsBf2ACe38Ce39gAX8Bf2AAAX8CDgIBbQFnA3sBAW0BZgAAAwYFAQIDBAUGFgF7Af0MAQAAAAIAAAADAAAABAAAAAsHSAYEb3V0ZwMBCHJldF92MTI4AAEIYXJnX3YxMjgAAgptdWx0aV92MTI4AAMJY2FsbF9ob3N0AAQOdXNlX2ltcG9ydGVkX2cABQo1BRQA/QwBAAAAAgAAAAMAAAAEAAAACwUAQeMACwYAIAAgAQsJACAAEAD9GwALBwAjAP0bAAs="));
+  ok('descriptors have no bogus type', WebAssembly.Module.exports(jm).some(e => e.name === 'ret_v128' && e.kind === 'function'), true);
+  ok('imports descriptors', WebAssembly.Module.imports(jm).map(x => x.kind + ':' + x.module + '.' + x.name), ['global:m.g', 'function:m.f']);
+  // instantiate with valid global & host function via a dummy core global
+  const core = new WebAssembly.Instance(new WebAssembly.Module(B("AGFzbQEAAAABHwdgAX8Bf2AAAGACf38AYAF9AX1gAAF9YAABf2AAAX4DDQwAAQECAwQEAAUFBgUFAwEAAQYWAXsB/QwFAAAACgAAAA8AAAAUAAAACweuAQ4DbWVtAgABZwMACWkzMng0X2FkZAAADXNodWZmbGVfc3RvcmUAAQ1zd2l6emxlX3N0b3JlAAIIY29weV92ZWMAAwhmMzJfY2FsYwAEDGYzMl9taW5femVybwAFDWYzMl9wbWluX3plcm8ABg5iaXRzZWxlY3RfbWFzawAHCGNtcF9iaXRzAAgLYW55X2FuZF9hbGwACQhpNjRfY2FsYwAKCmdsb2JhbF9pbmMACwqXBAwpAQF7/QwKAAAAFAAAAB4AAAAoAAAAIAD9Ef2uASEBIAEgAf2uAf0bAgs+AEEA/QwBAgMEBQYHCAkKCwwNDg8Q/QxlZmdoaWprbG1ub3BxcnN0/Q0fABARBRMWBwESAhQVDwME/QsEAAsuAEEQ/QwBAgMEBQYHCAkKCwwNDg8Q/QwAEAHIAwQFBgcICQoLDA0P/Q79CwQACw4AIAEgAP0AAgT9CwIICzMAIAD9E/0MAACAPwAAAEAAAEBAAACAQP3mAf0MAAAgQQAAoEEAAPBBAAAgQv3kAf0fAQssAP0MAAAAgAAAgD8AAABAAABAQP0MAAAAAAAAgL8AAIBAAACgQP3oAf0fAAssAP0MAAAAAAAAgD8AAABAAABAQP0MAAAAgAAAgL8AAIBAAACgQP3qAf0fAAswAP0MgACAAIAAgACAAIAAgACAAP0MAIAAgACAAIAAgACAAIAAgCAA/QAEAP1S/WQLKwD9DP////8FAAAACgAAAOz////9DAAAAAADAAAA9v///+z////9O/2kAQsuAP0MAAAAAAAAAAAAAAAAAAABAP1TQQr9DAECAwQFBgcICQoLDA0OD//9Y2xqC0EA/QwKAAAAAAAAAGQAAAAAAAAA/QwUAAAAAAAAAMgAAAAAAAAA/c4B/QwCAAAAAAAAAAMAAAAAAAAA/dUB/R0BCxIAIwBBB/0R/a4BJAAjAP0bAws=")));
+  const inst = new WebAssembly.Instance(jm, { m: { g: core.exports.g, f: () => 0 } });
+  const errs = [];
+  const grab = f => { try { f(); return 'none'; } catch (e) { return e.name; } };
+  errs.push(grab(() => inst.exports.ret_v128()));
+  errs.push(grab(() => inst.exports.arg_v128({})));
+  errs.push(grab(() => inst.exports.multi_v128({}, 3)));
+  errs.push(grab(() => new WebAssembly.Global({ value: 'v128' })));
+  errs.push(grab(() => new WebAssembly.Table({ element: 'v128', initial: 1 })));
+  ok('v128 JS boundary all TypeError', errs, ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError']);
+});
+
+test('wasm simd validation rejects bad alignments and lane indices', () => {
+  const B = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const mods = ["AGFzbQEAAAABBQFgAAF7AwIBAAUDAQABBwUBAWYAAAoKAQgAQQD9AAUACw==", "AGFzbQEAAAABBQFgAAF/AwIBAAcFAQFmAAAKGQEXAP0MAAAAAAAAAAAAAAAAAAAAAP0bBAs=", "AGFzbQEAAAABBQFgAAF7AwIBAAcFAQFmAAAKOgE4AP0MAAAAAAAAAAAAAAAAAAAAAP0MAAAAAAAAAAAAAAAAAAAAAP0NIAAAAAAAAAAAAAAAAAAAAAs="].map(B);
+  ok('validate false', mods.map(b => WebAssembly.validate(b)), [false, false, false]);
+  ok('Module throws CompileError', mods.map(b => { try { new WebAssembly.Module(b); return 'ok'; } catch (e) { return e.name; } }), ['CompileError', 'CompileError', 'CompileError']);
+});
+
 window.addEventListener('load', async e => {
   test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');

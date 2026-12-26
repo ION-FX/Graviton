@@ -96,6 +96,16 @@ needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup
 - JavaScript with modules through a copy of QuickJS-ng that needs less memory
   per object and makes functions only when they are first called, shadow DOM,
   custom elements, observers, `fetch` with answers that can be read while they arrive, WebSocket, canvas 2D, Web Animations
+- WebGL 1 and WebGL 2 on the system's OpenGL ES libraries (`libEGL` and `libGLESv2`, loaded at
+  runtime, so a machine without them still runs pages): shaders, textures, framebuffers, vertex
+  array objects and instancing. Not inside Web Workers yet
+- Pointer Lock for games: pages can capture the mouse after a user click (relative `movementX` and
+  `movementY`, hidden cursor) and Escape always releases it
+- Settings page with sections on the left and search over all settings; clicking the lock icon in
+  the address bar shows the site's certificate and TLS details (and any session certificate
+  permission); search suggestions in the address bar from your search engine plus history and open
+  tabs (can be switched off in Settings). Links to other programs (`mailto:`, `roblox-player:`)
+  ask first and open through `xdg-open`
 - Frames: every `<iframe>` runs in its own thread with its own engine, from about 2 MB on.
   Same-origin frames — including `<iframe>` without `src` or `src="about:blank"`, which inherit
   the page's origin and base URL, and `<iframe srcdoc="…">` — open their documents to the page
@@ -104,7 +114,7 @@ needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup
   `postMessage()` and give `null` for `contentDocument`. `sandbox`, `X-Frame-Options` and
   `frame-ancestors` are respected, and cookies and storage of foreign frames are kept apart for
   each site they are part of
-- WebAssembly (version 2 without vectors), checked and then turned into machine code on x86-64;
+- WebAssembly (version 2 with SIMD 1.0), checked and then turned into machine code on x86-64;
   other computers interpret it
 - `crypto.subtle` with everything that is common: AES, HMAC, HKDF, PBKDF2, RSA, ECDSA, ECDH, Ed25519
   and X25519. `ring` does most of it; what it does not offer is in `src/crypto`, small and written so that
@@ -159,7 +169,7 @@ are already there. A tab with nothing to do uses next to no CPU.
   before it starts. Whether signing in helps has not been tested.
 - Subtitles and picture-in-picture for videos, HEVC, decoding on the graphics
   card
-- WebGL, WebAssembly vectors and threads, shared and service workers, WebRTC (voice and
+- WebAssembly threads, shared and service workers, WebRTC (voice and
   video calls), protected video (DRM)
 - Windows that a page opens are tabs: pages cannot reach into each other's document or call each
   other's functions, and cannot send a `MessagePort`.

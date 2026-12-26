@@ -14,7 +14,7 @@ use crate::css::style::*;
 use crate::dom::*;
 use crate::gfx::Rect;
 use crate::layout::{BoxId, Kind as BoxKind};
-use rquickjs::{Ctx, Object};
+use rquickjs::{Ctx, Function, Object};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -108,6 +108,58 @@ pub struct Ui {
     held: NodeId,
     /// The page wants no mouse events after the pointer event of this press.
     mute: bool,
+    /// The element holding the pointer lock, or 0.
+    pub locked: NodeId,
+    /// Last raw pointer position reported while locked, for `movementX`/`movementY`.
+    last_raw: (f32, f32),
+    /// Swallow the Escape key release after Escape ended the pointer lock.
+    esc_up: bool,
+}
+
+/// Status strings used to ask the window to grab or release the pointer (never a link address).
+pub const PLOCK_ON: &str = "\u{1}plock:1";
+pub const PLOCK_OFF: &str = "\u{1}plock:0";
+
+/// DOM `buttons` bitmask for a button number in DOM numbering.
+pub fn button_bit(button: u8) -> u32 {
+    [1, 4, 2, 8, 16].get(button as usize).copied().unwrap_or(0)
+}
+
+/// Movement reported for a locked pointer position `raw` after previous position `last`.
+pub fn locked_delta(last: (f32, f32), raw: (f32, f32)) -> (f32, f32) {
+    (raw.0 - last.0, raw.1 - last.1)
+}
+
+/// Physical `KeyboardEvent.code` for a `key` when the window did not supply one (e.g. synthetic keys).
+pub fn dom_code_for_key(key: &str) -> String {
+    match key {
+        " " | "Spacebar" => return "Space".into(),
+        "Shift" => return "ShiftLeft".into(),
+        "Control" => return "ControlLeft".into(),
+        "Alt" => return "AltLeft".into(),
+        "Meta" => return "MetaLeft".into(),
+        "ShiftLeft" | "ControlLeft" | "AltLeft" | "MetaLeft" => return key.into(),
+        _ => {}
+    }
+    if matches!(key, "Enter" | "Tab" | "Backspace" | "Delete" | "Escape" | "CapsLock" | "ContextMenu" | "Insert" | "Home" | "End" | "PageUp" | "PageDown" | "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "NumLock" | "ScrollLock" | "Pause" | "PrintScreen") || key.starts_with('F') && key.len() <= 3 && key[1..].chars().all(|c| c.is_ascii_digit()) {
+        return key.into();
+    }
+    let mut cs = key.chars();
+    if let (Some(c), None) = (cs.next(), cs.next()) {
+        if c.is_ascii_alphabetic() {
+            return format!("Key{}", c.to_ascii_uppercase());
+        }
+        if c.is_ascii_digit() {
+            return format!("Digit{c}");
+        }
+    }
+    match key {
+        "ShiftRight" => "ShiftRight".into(),
+        "ControlRight" => "ControlRight".into(),
+        "AltRight" => "AltRight".into(),
+        "MetaRight" => "MetaRight".into(),
+        _ => String::new(),
+    }
 }
 
 /// An element that is being dragged, or could be once the pointer moves.
@@ -813,7 +865,7 @@ pub fn hover(cx: &Ctx, h: &Host, t: NodeId) {
         }
         (cur, link)
     };
-    let (cur, status) = frames::shown(h, t).unwrap_or((cur, status));
+    let (cur, status) = if h.ui.borrow().locked != 0 { (Cursor::None, String::new()) } else { frames::shown(h, t).unwrap_or((cur, status)) };
     let mut u = h.ui.borrow_mut();
     if u.cursor != Some(cur) {
         u.cursor = Some(cur);
@@ -825,8 +877,123 @@ pub fn hover(cx: &Ctx, h: &Host, t: NodeId) {
     }
 }
 
+/// Signal from script (`N.observed` with a bit above MutationObserver's): lock to `n` or release.
+/// Only native state here; script owns `pointerLockElement` and its `pointerlockchange` events.
+pub fn plock_signal(h: &Host, n: NodeId, on: bool) {
+    if on {
+        if n == 0 || !h.doc.borrow().d.connected(n) || h.doc.borrow().d.el(n).is_none() {
+            return;
+        }
+        let mut u = h.ui.borrow_mut();
+        if u.at.0 < 0. {
+            let d = h.doc.borrow();
+            u.at = (d.vw / 2., d.vh / 2.);
+        }
+        u.locked = n;
+        u.last_raw = u.at;
+        u.by = (0., 0.);
+        u.over = n;
+        u.cursor = Some(Cursor::None);
+        drop(u);
+        h.send(Out::Cursor(Cursor::None));
+        h.send(Out::Status(PLOCK_ON.into()));
+    } else {
+        let mut u = h.ui.borrow_mut();
+        let had = std::mem::replace(&mut u.locked, 0) != 0;
+        (u.by, u.cursor) = ((0., 0.), None);
+        drop(u);
+        if had {
+            h.send(Out::Status(PLOCK_OFF.into()));
+            h.send(Out::Cursor(Cursor::Default));
+        }
+    }
+}
+
+/// Ends pointer lock from the browser side (Escape, window blur, tab hidden, navigation).
+pub fn unlock_pointer(cx: &Ctx, h: &Host) {
+    if h.ui.borrow().locked == 0 {
+        return;
+    }
+    plock_signal(h, 0, false);
+    let g = cx.globals();
+    if let Ok(d) = g.get::<_, Object>("document") {
+        if let Ok(f) = d.get::<_, Function>("_plSync") {
+            let _ = f.call::<_, ()>((0u32,));
+        }
+    }
+    checkpoint(cx, h);
+    let (x, y) = h.ui.borrow().at;
+    let t = target_at(h, x, y);
+    hover(cx, h, t);
+}
+
+/// Mouse events while locked go to the locked element, with a fixed `clientX`/`clientY` and real deltas.
+fn mouse_locked(cx: &Ctx, h: &Host, m: Mouse, n: NodeId) {
+    {
+        let mut u = h.ui.borrow_mut();
+        if m.kind == MouseKind::Move {
+            u.by = locked_delta(u.last_raw, (m.x, m.y));
+            u.last_raw = (m.x, m.y);
+        } else {
+            u.by = (0., 0.);
+        }
+        let bit = button_bit(m.button);
+        match m.kind {
+            MouseKind::Down => u.buttons |= bit,
+            MouseKind::Up => u.buttons &= !bit,
+            _ => {}
+        }
+    }
+    match m.kind {
+        MouseKind::Move => {
+            for (cls, ty) in [("PointerEvent", "pointermove"), ("MouseEvent", "mousemove")] {
+                if listens(h, ty) {
+                    let p = props(cx, h, 0, m.mods, 0);
+                    if ty == "pointermove" {
+                        let _ = p.set("button", -1);
+                    }
+                    fire(cx, h, n as i64, cls, ty, true, true, Some(p));
+                }
+            }
+        }
+        MouseKind::Down => {
+            let p = props(cx, h, m.button, m.mods, 1);
+            fire(cx, h, n as i64, "PointerEvent", "pointerdown", true, true, Some(p));
+            let p = props(cx, h, m.button, m.mods, 1);
+            fire(cx, h, n as i64, "MouseEvent", "mousedown", true, true, Some(p));
+            if m.button == 0 {
+                focus(cx, h, n, false, false);
+            }
+        }
+        MouseKind::Up => {
+            let p = props(cx, h, m.button, m.mods, 0);
+            fire(cx, h, n as i64, "PointerEvent", "pointerup", true, true, Some(p));
+            let p = props(cx, h, m.button, m.mods, 1);
+            fire(cx, h, n as i64, "MouseEvent", "mouseup", true, true, Some(p));
+            let p = props(cx, h, m.button, m.mods, 1);
+            match m.button {
+                0 => { fire(cx, h, n as i64, "PointerEvent", "click", true, true, Some(p)); }
+                1 | 2 => { fire(cx, h, n as i64, "PointerEvent", "auxclick", true, true, Some(p)); }
+                _ => {}
+            }
+            // No `contextmenu` while locked: right button is aim-down-sights for games.
+        }
+        MouseKind::Leave => {}
+    }
+}
+
 pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) {
     h.arm();
+    if h.ui.borrow().locked != 0 {
+        let n = h.ui.borrow().locked;
+        if !h.doc.borrow().d.connected(n) || h.doc.borrow().d.el(n).is_none() {
+            unlock_pointer(cx, h);
+        } else if m.kind == MouseKind::Leave {
+            return;
+        } else {
+            return mouse_locked(cx, h, m, n);
+        }
+    }
     if m.kind == MouseKind::Leave {
         frames::mouse(cx, h, m);
         if h.ui.borrow().drag == Drag::None && h.ui.borrow().carry.is_none() {
@@ -839,7 +1006,7 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) {
         let mut u = h.ui.borrow_mut();
         u.by = if m.kind == MouseKind::Move && u.at.0 >= 0. { (m.x - u.at.0, m.y - u.at.1) } else { (0., 0.) };
         u.at = (m.x, m.y);
-        let bit = [1, 4, 2, 8, 16].get(m.button as usize).copied().unwrap_or(0);
+        let bit = button_bit(m.button);
         match m.kind {
             MouseKind::Down => u.buttons |= bit,
             MouseKind::Up => u.buttons &= !bit,
@@ -1303,7 +1470,21 @@ pub fn wheel(cx: &Ctx, h: &Host, x: f32, y: f32, dx: f32, dy: f32, mods: Mods, s
     h.arm();
     {
         let mut u = h.ui.borrow_mut();
-        (u.at, u.by) = ((x, y), (0., 0.));
+        u.by = (0., 0.);
+        if u.locked == 0 {
+            u.at = (x, y);
+        }
+    }
+    let locked = h.ui.borrow().locked;
+    if locked != 0 {
+        // Wheel still reaches games while locked (weapon switch), without moving the page.
+        for ty in ["wheel", "mousewheel"] {
+            let p = props(cx, h, 0, mods, 0);
+            let _ = p.set("deltaX", dx);
+            let _ = p.set("deltaY", dy);
+            fire(cx, h, locked as i64, "WheelEvent", ty, true, true, Some(p));
+        }
+        return;
     }
     shut_logins(h);
     if h.ui.borrow().popup.is_some() {
@@ -1853,6 +2034,17 @@ fn along_text(h: &Host, host: NodeId, k: &Key) -> bool {
 
 pub fn key(cx: &Ctx, h: &Host, k: Key) {
     h.arm();
+    if k.key == "Escape" {
+        if k.down && h.ui.borrow().locked != 0 {
+            unlock_pointer(cx, h);
+            h.ui.borrow_mut().esc_up = true;
+            return;
+        }
+        if !k.down && h.ui.borrow().esc_up {
+            h.ui.borrow_mut().esc_up = false;
+            return;
+        }
+    }
     if frames::focused(h, Cmd::Key(k.clone())) {
         return;
     }
@@ -1873,12 +2065,13 @@ pub fn key(cx: &Ctx, h: &Host, k: Key) {
         return;
     }
     let code = key_code(&k);
+    let dom_code = if k.code.is_empty() { dom_code_for_key(&k.key) } else { k.code.clone() };
     let ev = |ty: &str| {
         let o = Object::new(cx.clone()).unwrap();
         let _ = o.set("key", k.key.as_str());
-        let _ = o.set("code", k.code.as_str());
+        let _ = o.set("code", dom_code.as_str());
         let _ = o.set("repeat", k.repeat);
-        let _ = o.set("location", if k.code.starts_with("Numpad") { 3 } else if k.code.ends_with("Right") && k.key.len() > 2 && !k.key.starts_with("Arrow") { 2 } else { k.code.ends_with("Left") as u32 * (!k.key.starts_with("Arrow") && k.key.len() > 2) as u32 });
+        let _ = o.set("location", if dom_code.starts_with("Numpad") { 3 } else if dom_code.ends_with("Right") && k.key.len() > 2 && !k.key.starts_with("Arrow") { 2 } else { dom_code.ends_with("Left") as u32 * (!k.key.starts_with("Arrow") && k.key.len() > 2) as u32 });
         let _ = o.set("keyCode", if ty == "keypress" { k.key.chars().next().map_or(0, |c| c as u32) } else { code });
         if ty == "keypress" {
             let _ = o.set("charCode", k.key.chars().next().map_or(0, |c| c as u32));
@@ -2313,5 +2506,18 @@ mod tests {
         let l: Vec<char> = "ab cd\nef gh\n".chars().collect();
         assert_eq!((around_in(&l, 4, 3, false), around_in(&l, 7, 3, false), around_in(&l, 7, 2, false), around_in(&l, 7, 2, true)), ((0, 6), (6, 12), (6, 8), (0, 12)));
         assert_eq!((word_step(&v, 5, true), word_step(&v, 0, false), word_step(&v, 5, false)), (3, 2, 7));
+    }
+    #[test]
+    fn pointer_lock_deltas_and_codes() {
+        assert_eq!(locked_delta((100., 200.), (130., 180.)), (30., -20.));
+        assert_eq!(locked_delta((10., 10.), (4., 19.)), (-6., 9.));
+        assert_eq!([0, 1, 2, 3, 4].map(button_bit), [1, 4, 2, 8, 16]);
+        assert_eq!(button_bit(9), 0);
+        let c = |k| dom_code_for_key(k);
+        assert_eq!([c("w"), c("W"), c("a"), c("s"), c("d"), c("1"), c(" ")], ["KeyW", "KeyW", "KeyA", "KeyS", "KeyD", "Digit1", "Space"]);
+        assert_eq!([c("Shift"), c("Control"), c("Alt"), c("Meta"), c("ArrowUp"), c("Enter")], ["ShiftLeft", "ControlLeft", "AltLeft", "MetaLeft", "ArrowUp", "Enter"]);
+        assert_eq!(c("ShiftLeft"), "ShiftLeft");
+        assert_eq!(c("é"), "");
+        assert_eq!(c("F12"), "F12");
     }
 }

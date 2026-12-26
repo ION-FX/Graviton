@@ -3,7 +3,7 @@ use super::host::Host;
 use super::js::call;
 use crate::json::Json;
 use crate::obj;
-use crate::wasm::{self, Env, Extern, FuncType, GlobalType, Kind, Limits, Memory, Module, Store, TableType, Trap, EXTERNREF, F32, F64, FUNCREF, I32, I64};
+use crate::wasm::{self, Env, Extern, FuncType, GlobalType, Kind, Limits, Memory, Module, Store, TableType, Trap, EXTERNREF, F32, F64, FUNCREF, I32, I64, V128};
 use rquickjs::function::Args;
 use rquickjs::{ArrayBuffer, Coerced, Ctx, Error, FromJs, Function, IntoJs, Persistent, Result, Value};
 use std::cell::{Cell, RefCell};
@@ -43,6 +43,9 @@ impl Env for Run<'_, '_> {
     fn host(&mut self, f: u32, t: &FuncType, v: &mut [u64]) -> std::result::Result<(), Trap> {
         let (cx, h) = (self.0, self.1);
         let mut go = || -> Result<()> {
+            if t.params.iter().chain(&t.results).any(|&ty| ty == V128) {
+                return Err(fail(cx, h, "TypeError", "type incompatibility when transforming from/to JS"));
+            }
             let f = h.wasm.hosts.borrow().get(&f).cloned().ok_or(Error::Unknown)?.restore(cx)?;
             let mut a = Args::new(cx.clone(), t.params.len());
             for (v, t) in v.iter().zip(&t.params) {
@@ -140,6 +143,10 @@ fn trap(cx: &Ctx, h: &Host, t: Trap) -> Error {
 }
 
 fn to_js<'js>(cx: &Ctx<'js>, h: &Host, v: u64, ty: u8) -> Result<Value<'js>> {
+    if ty == V128 {
+        // Per WebAssembly JS API, v128 cannot be converted to a JavaScript value.
+        return Err(fail(cx, h, "TypeError", "type incompatibility when transforming from/to JS"));
+    }
     Ok(match ty {
         I32 => Value::new_int(cx.clone(), v as i32),
         F32 => Value::new_number(cx.clone(), f32::from_bits(v as u32) as f64),
@@ -151,6 +158,9 @@ fn to_js<'js>(cx: &Ctx<'js>, h: &Host, v: u64, ty: u8) -> Result<Value<'js>> {
     })
 }
 fn from_js<'js>(cx: &Ctx<'js>, h: &Host, v: Value<'js>, ty: u8) -> Result<u64> {
+    if ty == V128 {
+        return Err(fail(cx, h, "TypeError", "type incompatibility when transforming from/to JS"));
+    }
     Ok(match ty {
         I32 => match v.as_int() {
             Some(i) => i as u32 as u64,
@@ -340,11 +350,17 @@ pub fn global<'js>(cx: &Ctx<'js>, h: &Host, ty: u32, mutable: bool, v: Value<'js
 }
 pub fn global_get<'js>(cx: &Ctx<'js>, h: &Host, g: u32) -> Result<Value<'js>> {
     let g = h.wasm.store.globals.borrow()[g as usize].clone();
+    if g.ty.ty == V128 {
+        return Err(fail(cx, h, "TypeError", "Can't get the value of a v128 WebAssembly.Global"));
+    }
     to_js(cx, h, g.v.get(), g.ty.ty)
 }
 /// Returns whether it can be changed.
 pub fn global_set<'js>(cx: &Ctx<'js>, h: &Host, g: u32, v: Value<'js>) -> Result<bool> {
     let g = h.wasm.store.globals.borrow()[g as usize].clone();
+    if g.ty.ty == V128 {
+        return Err(fail(cx, h, "TypeError", "Can't set the value of a v128 WebAssembly.Global"));
+    }
     if g.ty.mutable {
         g.v.set(from_js(cx, h, v, g.ty.ty)?);
     }

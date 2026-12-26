@@ -828,6 +828,33 @@ class Element extends Node {
   getAnimations() { return this._an ? this._an.filter(a => a.playState !== 'finished') : []; }
   setPointerCapture() { N.capture(this[I]); } releasePointerCapture() { if (this.hasPointerCapture()) N.capture(0); } hasPointerCapture() { return N.captured() === this[I]; }
   requestFullscreen() { return fsEnter(this, ''); } webkitRequestFullscreen() { fsEnter(this, 'webkit').catch(() => { }); } webkitRequestFullScreen() { this.webkitRequestFullscreen(); }
+  requestPointerLock(options) {
+    if (this == null || this[I] === undefined || N.type(this[I]) !== 1) throw new TypeError("Failed to execute 'requestPointerLock' on 'Element': Illegal invocation");
+    const el = this;
+    return new Promise((ok, no) => {
+      queueMicrotask(() => {
+        const fail = (name, msg) => { deliver(document, new Event('pointerlockerror')); no(new DOMException(msg, name)); };
+        if (!N.connected(el[I])) return fail('SecurityError', 'The element is not connected to a document.');
+        if (document._plId === el[I]) return ok();
+        if (!N.recent()) return fail('NotAllowedError', 'A user gesture is required to request Pointer Lock.');
+        try { const f = G.frameElement; if (f && f.hasAttribute('sandbox') && !String(f.getAttribute('sandbox')).toLowerCase().split(/\s+/).includes('allow-pointer-lock')) return fail('NotAllowedError', 'The sandboxed frame is not allowed to lock the pointer.'); } catch (e) { }
+        const mo = document._plMo; if (mo) mo.disconnect();
+        hide(document, '_plId', el[I]);
+        N.observed(el[I], 128);
+        deliver(document, new Event('pointerlockchange'));
+        if (document.documentElement && typeof MutationObserver === 'function') {
+          const m = new MutationObserver(() => {
+            const id = document._plId || 0;
+            if (id && (!N.connected(id) || N.computed(id, '', 'display') === 'none')) document._plExit();
+          });
+          m.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+          hide(document, '_plMo', m);
+        }
+        ok();
+      });
+    });
+  }
+  webkitRequestPointerLock(options) { return this.requestPointerLock(options); }
   computedStyleMap() { const c = getComputedStyle(this); return { get: p => ({ toString: () => c.getPropertyValue(p), value: parseFloat(c.getPropertyValue(p)) }) }; }
 }
 native(Element.prototype, 'tagName localName id className', 'getAttribute hasAttribute setAttribute matches closest');
@@ -1331,15 +1358,15 @@ class Document extends Node {
   // Counts as false and undefined, as the standard has it: scripts compare values with it.
   get all() { if (!('_all' in this)) hide(this, '_all', N.undetectable(live(HTMLAllCollection.prototype, () => N.found(this[I], '*', HTMLAllCollection.prototype)))); return this._all; }
   get forms() { return collected(this, 'form'); } get images() { return collected(this, 'img'); } get links() { return collected(this, 'a[href],area[href]'); } get scripts() { return collected(this, 'script'); } get embeds() { return collected(this, 'embed'); } get anchors() { return collected(this, 'a[name]'); }
-  get fonts() { return fontSet; } get implementation() { return impl; } get designMode() { return 'off'; } set designMode(v) { } get dir() { return this.documentElement.dir; } set dir(v) { this.documentElement.dir = v; } get fullscreenElement() { return fsSeen(this); } get webkitFullscreenElement() { return fsSeen(this); } get webkitCurrentFullScreenElement() { return fsSeen(this); } get webkitIsFullScreen() { return !!fsSeen(this); } get fullscreen() { return !!fsSeen(this); } get fullscreenEnabled() { return this === document; } get webkitFullscreenEnabled() { return this === document; } get pictureInPictureEnabled() { return false; } get pointerLockElement() { return null; } get timeline() { return { currentTime: performance.now() }; } get featurePolicy() { return { allowsFeature: f => f === 'fullscreen', features: () => ['fullscreen'] }; }
+  get fonts() { return fontSet; } get implementation() { return impl; } get designMode() { return 'off'; } set designMode(v) { } get dir() { return this.documentElement.dir; } set dir(v) { this.documentElement.dir = v; } get fullscreenElement() { return fsSeen(this); } get webkitFullscreenElement() { return fsSeen(this); } get webkitCurrentFullScreenElement() { return fsSeen(this); } get webkitIsFullScreen() { return !!fsSeen(this); } get fullscreen() { return !!fsSeen(this); } get fullscreenEnabled() { return this === document; } get webkitFullscreenEnabled() { return this === document; } get pictureInPictureEnabled() { return false; } get pointerLockElement() { const id = this._plId || 0; return id && N.connected(id) ? wrap(id) : null; } get webkitPointerLockElement() { return this.pointerLockElement; } get timeline() { return { currentTime: performance.now() }; } get featurePolicy() { return { allowsFeature: f => f === 'fullscreen', features: () => ['fullscreen'] }; }
   write(...a) { if (this !== document) return; const t = a.map(String).join(''); if (!N.write(t)) { this.open(); N.write(t); } } writeln(...a) { this.write(...a, '\n'); }
   open(...a) { if (a.length > 2) return G.open(...a); if (this === document && N.openDoc()) for (const t of [G, this]) { for (const l of Object.values(t[L] || {})) for (const x of l) x.gone = true; delete t[L]; delete t[H]; } return this; } close() { if (this === document) N.closeDoc(); }
   execCommand(c, ui, v) { return command(c, v); }
   queryCommandSupported(c) { c = String(c).toLowerCase(); return c in commands || c === 'copy' || c === 'cut' || c === 'selectall'; } queryCommandEnabled(c) { return this.queryCommandSupported(c); } queryCommandState() { return false; }
-  getSelection() { return selection; } caretRangeFromPoint(x, y) { const p = N.placeAt(x, y); if (!p.length) return null; const r = new Range(); r.setStart(wrap(p[0]), p[1]); r.collapse(true); return r; } caretPositionFromPoint(x, y) { const r = this.caretRangeFromPoint(x, y); return r && { offsetNode: r.startContainer, offset: r.startOffset, getClientRect: () => r.getBoundingClientRect() }; } exitFullscreen() { return fsLeave(); } webkitExitFullscreen() { fsLeave().catch(() => { }); } webkitCancelFullScreen() { this.webkitExitFullscreen(); } evaluate() { throw new DOMException('XPath is not supported', 'NotSupportedError'); } getAnimations() { return []; } hasStorageAccess() { return Promise.resolve(true); } requestStorageAccess() { return Promise.resolve(); } startViewTransition(f) { const p = Promise.resolve().then(() => typeof f === 'function' ? f() : f && f.update && f.update()); return { updateCallbackDone: p, ready: p, finished: p, skipTransition() { } }; }
+  getSelection() { return selection; } caretRangeFromPoint(x, y) { const p = N.placeAt(x, y); if (!p.length) return null; const r = new Range(); r.setStart(wrap(p[0]), p[1]); r.collapse(true); return r; } caretPositionFromPoint(x, y) { const r = this.caretRangeFromPoint(x, y); return r && { offsetNode: r.startContainer, offset: r.startOffset, getClientRect: () => r.getBoundingClientRect() }; } exitPointerLock() { this._plExit(); } webkitExitPointerLock() { this.exitPointerLock(); } _plExit() { const id = document._plId || 0; if (!id) return; const mo = document._plMo; if (mo) { mo.disconnect(); hide(document, '_plMo', null); } hide(document, '_plId', 0); N.observed(0, 129); deliver(document, new Event('pointerlockchange')); } _plSync(id) { const had = document._plId || 0, mo = document._plMo; if (mo) { mo.disconnect(); hide(document, '_plMo', null); } hide(document, '_plId', id || 0); if (had !== (id || 0)) deliver(document, new Event('pointerlockchange')); } exitFullscreen() { return fsLeave(); } webkitExitFullscreen() { fsLeave().catch(() => { }); } webkitCancelFullScreen() { this.webkitExitFullscreen(); } evaluate() { throw new DOMException('XPath is not supported', 'NotSupportedError'); } getAnimations() { return []; } hasStorageAccess() { return Promise.resolve(true); } requestStorageAccess() { return Promise.resolve(); } startViewTransition(f) { const p = Promise.resolve().then(() => typeof f === 'function' ? f() : f && f.update && f.update()); return { updateCallbackDone: p, ready: p, finished: p, skipTransition() { } }; }
 }
 native(Document.prototype, 'documentElement head body', 'getElementById'); parentLike(Document.prototype); def(Document.prototype, byMixin);
-addHandlers(Document.prototype, [...handlers, 'readystatechange', 'visibilitychange', 'DOMContentLoaded', 'fullscreenchange', 'fullscreenerror', 'webkitfullscreenchange', 'webkitfullscreenerror']);
+addHandlers(Document.prototype, [...handlers, 'readystatechange', 'visibilitychange', 'DOMContentLoaded', 'fullscreenchange', 'fullscreenerror', 'webkitfullscreenchange', 'webkitfullscreenerror', 'pointerlockchange', 'pointerlockerror']);
 class HTMLDocument extends Document {}
 class XMLDocument extends Document {}
 const document = wrap(N.doc);
@@ -2746,6 +2773,7 @@ for (const k of Object.getOwnPropertyNames(svgProto)) Object.defineProperty(svgP
 for (const k of Object.getOwnPropertyNames(tagProto)) if (tagProto[k] !== HTMLElement) Object.defineProperty(tagProto[k].prototype, Symbol.toStringTag, { value: tagProto[k].name, configurable: true });
 __IDB__
 __CANVAS__
+__WEBGL__
 tagged([HTMLCanvasElement, CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, TextMetrics, Path2D, OffscreenCanvas]);
 
 // ---------------------------------------------------------------- entry points for the native side

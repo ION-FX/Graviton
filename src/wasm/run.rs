@@ -80,28 +80,30 @@ impl Store {
     /// Calls a function. `v` has the arguments and gets the results.
     pub fn call(&self, env: &mut dyn Env, f: u32, v: &mut Vec<u64>) -> Result<(), Trap> {
         let t = self.type_of(f);
+        let param_words = t.params.iter().map(|t| if *t == V128 { 2 } else { 1 }).sum::<usize>();
+        let result_words = t.results.iter().map(|t| if *t == V128 { 2 } else { 1 }).sum::<usize>();
         match self.func(f).ok_or(SIGNATURE)?.0 {
             Func::Host => {
-                v.resize(t.params.len().max(t.results.len()), 0);
+                v.resize(param_words.max(result_words), 0);
                 env.host(f, &t, v)?;
             }
             Func::Own { inst, at } => {
                 let top = self.stack.top.get();
-                if top + v.len().max(t.results.len()) >= SLOTS {
+                if top + param_words.max(result_words) >= SLOTS {
                     return Err(DEEP);
                 }
                 let inst = self.insts.borrow()[inst as usize].clone();
                 // SAFETY: there is room, as just checked.
                 let fp = unsafe { self.stack.base().add(top) };
-                unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), fp, v.len()) };
+                unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), fp, param_words.min(v.len())) };
                 let r = self.start(env, &inst, at as usize, fp);
                 self.stack.top.set(top);
                 r?;
-                v.resize(t.results.len(), 0);
-                unsafe { std::ptr::copy_nonoverlapping(fp, v.as_mut_ptr(), v.len()) };
+                v.resize(result_words, 0);
+                unsafe { std::ptr::copy_nonoverlapping(fp, v.as_mut_ptr(), result_words) };
             }
         }
-        v.truncate(t.results.len());
+        v.truncate(result_words);
         Ok(())
     }
     fn start(&self, env: &mut dyn Env, inst: &Instance, at: usize, fp: *mut u64) -> Result<(), Trap> {
@@ -149,13 +151,17 @@ macro_rules! run { ($S:tt
     load { $($l:ident $_j1:literal $_j2:ident $lm:ident $lt:ident;)* }
     store { $($s:ident $_k1:literal $_k2:ident $sm:ident;)* }
     other { $($_o:ident)* }
+    simd { $($_sd:ident)* }
 ) => {
     impl Store {
         /// Does one of the operations that are rare or only look at slots. They have to be in the frame.
         #[cold]
-        pub fn step(&self, env: &mut dyn Env, inst: &Instance, o: &Op, fp: *mut u64) -> Result<(), Trap> {
+        pub fn step(&self, env: &mut dyn Env, inst: &Instance, code: &Code, o: &Op, fp: *mut u64) -> Result<(), Trap> {
             let Op { k, a, b, c, x } = *o;
             let (mem, len) = inst.mems.first().map_or((std::ptr::null_mut(), 0), |m| (m.block.borrow().ptr, m.len() as u64));
+            if self.simd_step(inst, o, fp, code, mem, len)? {
+                return Ok(());
+            }
             // SAFETY: as in `run`.
             macro_rules! r { ($S t:ty, $S n:expr) => { <$S t as Slot>::get(unsafe { *fp.add($S n as usize) }) } }
             macro_rules! w { ($S n:expr, $S v:expr) => {{ let v = Slot::put($S v); unsafe { *fp.add($S n as usize) = v } }} }
@@ -353,7 +359,7 @@ macro_rules! run { ($S:tt
                     K::MemorySize => w!(a, (len / PAGE as u64) as u32),
                     K::Unreachable => return Err(UNREACHABLE),
                     _ => {
-                        self.step(env, unsafe { &*inst }, &Op { k, a, b, c, x }, fp)?;
+                        self.step(env, unsafe { &*inst }, unsafe { &*code }, &Op { k, a, b, c, x }, fp)?;
                         look!();
                     }
                 }

@@ -32,6 +32,7 @@ pub mod storage;
 pub mod tab;
 pub mod windows;
 pub mod worker;
+mod webgl;
 
 use crate::css::style::Cursor;
 use crate::gfx::{Bitmap, IRect, Rect};
@@ -496,7 +497,7 @@ fn builtin(host: &str, path: &str) -> Option<(Vec<u8>, String)> {
         ($($f:literal),*) => { &[$(($f, include_str!(concat!("../../ui/", $f)))),*] };
     }
     const FILES: &[(&str, &str)] = files!(
-        "index.html", "css/theme-vars.css", "css/chrome.css", "css/ntp.css", "js/icons.js", "js/galaxy-bg.js", "js/palette.js", "js/files.js", "js/settings-ui.js", "js/ask.js", "js/renderer.js", "js/loads.js", "ntp/index.html"
+        "index.html", "css/theme-vars.css", "css/chrome.css", "css/settings2.css", "css/ntp.css", "js/icons.js", "js/galaxy-bg.js", "js/palette.js", "js/files.js", "js/settings-ui.js", "js/ask.js", "js/renderer.js", "js/loads.js", "ntp/index.html", "js/omni-extra.js", "css/omni-pop.css"
     );
     let name = match (host, path) {
         ("newtab", "") => "ntp/index.html",

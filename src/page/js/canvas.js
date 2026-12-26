@@ -123,7 +123,7 @@ const cvRule = r => { if (r !== undefined && r !== 'nonzero' && r !== 'evenodd')
 // The element with the pixels of something that can be drawn, or nothing if it is not there yet.
 function cvSource(s) {
   if (s instanceof OffscreenCanvas || s instanceof ImageBitmap) s = s._c;
-  if (s instanceof HTMLCanvasElement) { if (!s.width || !s.height) cvErr('InvalidStateError', 'The image argument is a canvas element with a width or height of 0.'); if (!s._cx) s.getContext('2d'); return s; }
+  if (s instanceof HTMLCanvasElement) { if (!s.width || !s.height) cvErr('InvalidStateError', 'The image argument is a canvas element with a width or height of 0.'); if (!s._cx) s.getContext('2d'); else if (s._cx._present) s._cx._present(true); return s; }
   if (s instanceof HTMLVideoElement) return s;
   if (!(s instanceof HTMLImageElement)) throw new TypeError('The provided value is not of a supported type');
   const k = N.image(s[I]); if (k[0] === 0 && k[3]) cvErr('InvalidStateError', "The HTMLImageElement provided is in the 'broken' state."); return k[0] === 2 ? s : null;
@@ -148,9 +148,23 @@ for (const k in cvProps) {
 const cvDim = (v, or) => { v >>>= 0; return v > 0x7fffffff ? or : v; };
 const HTMLCanvasElement = html('HTMLCanvasElement', 'canvas', null, {
   get width() { const v = parseInt(this.getAttribute('width')); return v >= 0 ? v : 300; }, set width(v) { this.setAttribute('width', cvDim(v, 300)); }, get height() { const v = parseInt(this.getAttribute('height')); return v >= 0 ? v : 150; }, set height(v) { this.setAttribute('height', cvDim(v, 150)); },
-  _sz() { if (this._cx) { this._cx._reset(); N.cvSize(this[I], this.width, this.height, !this._cx._at.alpha); } },
-  getContext(t, o) { if (t !== '2d') return null; if (!this._cx) { hide(this, '_cx', new CanvasRenderingContext2D(this, { alpha: !(o && o.alpha === false), often: !!(o && o.willReadFrequently) })); this._sz(); } return this._cx; },
-  toDataURL() { if (!this.width || !this.height) return 'data:,'; const b = this._cx ? N.cvPng(this[I]) : N.blankPng(this.width, this.height); if (!b) throw new DOMException('Tainted canvases may not be exported.', 'SecurityError'); return 'data:image/png;base64,' + N.b64(b); }, toBlob(f) { const u = this.toDataURL(); setTimeout(() => f(u === 'data:,' ? null : new Blob([new Uint8Array(N.unb64(u.slice(22)))], { type: 'image/png' })), 0); }, captureStream() { throw new DOMException('Not supported', 'NotSupportedError'); }, transferControlToOffscreen() { throw new DOMException('Not supported', 'NotSupportedError'); },
+  _sz() { if (this._cx) { if (this._ctxKind && this._ctxKind !== '2d') { this._cx._dw = this.width; this._cx._dh = this.height; N.wResize(this._cx._id, this.width, this.height, this._cx._attrs.alpha); } else { this._cx._reset(); N.cvSize(this[I], this.width, this.height, !this._cx._at.alpha); } } },
+  getContext(t, o) {
+    if (t === 'webgl' || t === 'experimental-webgl' || t === 'webgl2') {
+      if (this._ctxKind && this._ctxKind !== (t === 'webgl2' ? 'webgl2' : 'webgl')) return null;
+      if (this._ctxKind === (t === 'webgl2' ? 'webgl2' : 'webgl')) return this._cx;
+      const p = o || {}, ai = { alpha: p.alpha !== false, antialias: p.antialias !== false, depth: p.depth !== false, stencil: p.stencil === true, premultipliedAlpha: p.premultipliedAlpha !== false, preserveDrawingBuffer: p.preserveDrawingBuffer === true, failIfMajorPerformanceCaveat: p.failIfMajorPerformanceCaveat === true, powerPreference: ['default', 'high-performance', 'low-power'].includes(p.powerPreference) ? p.powerPreference : 'default' };
+      const w = this.width, h = this.height, is2 = t === 'webgl2';
+      const id = N.wCreate(this[I], w, h, [ai.alpha ? 1 : 0, ai.depth ? 1 : 0, ai.stencil ? 1 : 0, ai.antialias ? 1 : 0, ai.premultipliedAlpha ? 1 : 0, ai.preserveDrawingBuffer ? 1 : 0], is2);
+      if (!id) { this.dispatchEvent(new Event('webglcontextcreationerror')); return null; }
+      hide(this, '_ctxKind', is2 ? 'webgl2' : 'webgl');
+      hide(this, '_cx', is2 ? createWebGL2Context(this, id, ai, w, h) : createWebGLContext(this, id, ai, w, h));
+      return this._cx;
+    }
+    if (t !== '2d' || (this._ctxKind && this._ctxKind !== '2d')) return null;
+    if (!this._cx) { hide(this, '_ctxKind', '2d'); hide(this, '_cx', new CanvasRenderingContext2D(this, { alpha: !(o && o.alpha === false), often: !!(o && o.willReadFrequently) })); this._sz(); } return this._cx;
+  },
+  toDataURL() { if (!this.width || !this.height) return 'data:,'; if (this._cx && this._cx._present) this._cx._present(true); const b = this._cx ? N.cvPng(this[I]) : N.blankPng(this.width, this.height); if (!b) throw new DOMException('Tainted canvases may not be exported.', 'SecurityError'); return 'data:image/png;base64,' + N.b64(b); }, toBlob(f) { const u = this.toDataURL(); setTimeout(() => f(u === 'data:,' ? null : new Blob([new Uint8Array(N.unb64(u.slice(22)))], { type: 'image/png' })), 0); }, captureStream() { throw new DOMException('Not supported', 'NotSupportedError'); }, transferControlToOffscreen() { throw new DOMException('Not supported', 'NotSupportedError'); },
 });
 class OffscreenCanvas extends EventTarget { constructor(w, h) { super(); const c = document.createElement('canvas'); c.width = w; c.height = h; hide(this, '_c', c); } get width() { return this._c.width; } set width(v) { this._c.width = v; } get height() { return this._c.height; } set height(v) { this._c.height = v; } getContext(t, o) { const x = this._c.getContext(t, o); if (x) hide(x, 'canvas', this); return x; } transferToImageBitmap() { const c = this._c, b = new ImageBitmap(cvCopy(c, 0, 0, c.width, c.height, c.width, c.height)); c._sz(); return b; }  convertToBlob() { return new Promise(r => this._c.toBlob(r)); } }
 class ImageBitmap { constructor(c) { if (!(c instanceof HTMLCanvasElement)) throw new TypeError('Illegal constructor'); hide(this, '_c', c); } get width() { return this._c.width; } get height() { return this._c.height; } close() { this._c.width = this._c.height = 0; } }

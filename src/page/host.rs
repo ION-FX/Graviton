@@ -223,6 +223,11 @@ pub fn script_request(u: Url, module: bool, site: &Url) -> Request {
 
 impl Host {
     pub fn observe(&self, n: NodeId, what: u8) {
+        // Pointer lock bridge: script uses bits above MutationObserver's (1..=63) for it.
+        if what >= 128 {
+            super::input::plock_signal(self, n, what == 128);
+            return;
+        }
         let mut l = self.observed.borrow_mut();
         if what == 0 { l.remove(&n) } else { l.insert(n, what) };
     }
@@ -1279,6 +1284,7 @@ impl Host {
                 s.force_sync.remove(&n);
                 s.parser_scripts.remove(&n);
                 s.canvases.remove(&n);
+                super::webgl::drop_node(n);
                 s.players.remove(&n);
                 st.extend(d.d.children(n));
             }

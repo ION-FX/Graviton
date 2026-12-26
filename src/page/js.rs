@@ -31,6 +31,7 @@ use std::time::Instant;
 
 const DOM_JS: &str = include_str!("js/dom.js");
 const CANVAS_JS: &str = include_str!("js/canvas.js");
+const WEBGL_JS: &str = include_str!("js/webgl.js");
 const MEDIA_JS: &str = include_str!("js/media.js");
 const EDIT_JS: &str = include_str!("js/edit.js");
 const WASM_JS: &str = include_str!("js/wasm.js");
@@ -45,7 +46,7 @@ static DOM: Own = OnceLock::new();
 static SCRIPTLETS: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 fn dom_text() -> String {
-    DOM_JS.replacen("__MEDIA__", MEDIA_JS, 1).replacen("__CANVAS__", CANVAS_JS, 1).replacen("__EDIT__", EDIT_JS, 1).replacen("__WASM__", WASM_JS, 1).replacen("__XPATH__", XPATH_JS, 1).replacen("__CRYPTO__", CRYPTO_JS, 1).replacen("__IDB__", IDB_JS, 1).replacen("__FILES__", FILES_JS, 1).replacen("__WINDOWS__", WINDOWS_JS, 1)
+    DOM_JS.replacen("__MEDIA__", MEDIA_JS, 1).replacen("__CANVAS__", CANVAS_JS, 1).replacen("__WEBGL__", WEBGL_JS, 1).replacen("__EDIT__", EDIT_JS, 1).replacen("__WASM__", WASM_JS, 1).replacen("__XPATH__", XPATH_JS, 1).replacen("__CRYPTO__", CRYPTO_JS, 1).replacen("__IDB__", IDB_JS, 1).replacen("__FILES__", FILES_JS, 1).replacen("__WINDOWS__", WINDOWS_JS, 1)
 }
 /// Loads the browser's own scripts, as every page needs them.
 pub fn prepare() {
@@ -918,6 +919,7 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     styles(cx, h, &o)?;
     platform(cx, h, &o)?;
     canvas(cx, h, &o)?;
+    super::webgl::install(cx, h, &o)?;
     media(cx, h, &o)?;
     web_assembly(cx, h, &o)?;
     super::idb::install(cx, h, &o)?;

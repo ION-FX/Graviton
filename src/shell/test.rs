@@ -12,6 +12,8 @@ struct Shown {
     clip: String,
     frames: usize,
     cursor: String,
+    /// Pointer lock holds the cursor hidden until the page or user releases it.
+    locked: bool,
     /// The size before the window filled the screen.
     small: Option<(i32, i32)>,
     /// For the timeline: when the picture changed, and the sums of the colours in its squares.
@@ -86,7 +88,15 @@ impl Window for Memory {
         self.0.lock().unwrap().title = t.into();
     }
     fn cursor(&mut self, c: Cursor, e: Option<Edge>) {
-        self.0.lock().unwrap().cursor = e.map_or_else(|| format!("{c:?}"), |e| format!("{e:?}"));
+        let mut s = self.0.lock().unwrap();
+        if !s.locked {
+            s.cursor = e.map_or_else(|| format!("{c:?}"), |e| format!("{e:?}"));
+        }
+    }
+    fn mouse_lock(&mut self, on: bool) {
+        let mut s = self.0.lock().unwrap();
+        s.locked = on;
+        s.cursor = if on { "None".into() } else { "Default".into() };
     }
     fn minimize(&mut self) {}
     fn toggle_max(&mut self) {}
@@ -110,8 +120,29 @@ impl Window for Memory {
     }
 }
 
-pub fn run(a: &[String], start: Start) -> i32 {
-    let dir = start.dir.clone();
+/// `key` and physical `code` for a `--do key:NAME` argument such as `w`, `Space` or `ShiftLeft`.
+fn key_code_for(k: &str) -> (String, String) {
+    let named = match k {
+        "Space" | "space" => Some((" ", "Space")),
+        "ShiftLeft" => Some(("Shift", "ShiftLeft")),
+        "ShiftRight" => Some(("Shift", "ShiftRight")),
+        "ControlLeft" => Some(("Control", "ControlLeft")),
+        "ControlRight" => Some(("Control", "ControlRight")),
+        _ => None,
+    };
+    if let Some((key, code)) = named {
+        return (key.into(), code.into());
+    }
+    let mut cs = k.chars();
+    let code = match (cs.next(), cs.next()) {
+        (Some(c), None) if c.is_ascii_alphabetic() => format!("Key{}", c.to_ascii_uppercase()),
+        (Some(c), None) if c.is_ascii_digit() => format!("Digit{c}"),
+        _ => k.into(),
+    };
+    (k.into(), code)
+}
+
+pub fn run(a: &[String], start: Start) -> i32 {    let dir = start.dir.clone();
     let val = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
     let size = |s: &str| s.split_once('x').and_then(|(w, h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)));
     let scale = val("--scale").and_then(|s| s.parse().ok()).unwrap_or(1.);
@@ -155,7 +186,8 @@ pub fn run(a: &[String], start: Start) -> i32 {
                 key = r;
             }
             for down in [true, false] {
-                send(WinEv::Key(Key { down, key: key.into(), code: String::new(), mods: m, repeat: false }));
+                let (key, code) = key_code_for(key);
+                send(WinEv::Key(Key { down, key, code, mods: m, repeat: false }));
             }
         };
         let mut settle = 300;
