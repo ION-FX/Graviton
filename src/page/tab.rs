@@ -2073,7 +2073,7 @@ pub fn external_url_ok(s: &str) -> bool {
     if !(2..=32).contains(&b.len()) || !b[0].is_ascii_lowercase() || !letters || rest.is_empty() {
         return false;
     }
-    if matches!(scheme, "http" | "https" | "ws" | "wss" | "file" | "javascript" | "data" | "blob" | "about" | "view-source" | "graviton" | "chrome" | "resource") {
+    if scheme.starts_with("graviton") || matches!(scheme, "http" | "https" | "ws" | "wss" | "file" | "javascript" | "data" | "blob" | "about" | "view-source" | "chrome" | "resource") {
         return false;
     }
     Url::parse(s).is_some_and(|u| u.scheme == scheme)
@@ -2141,6 +2141,7 @@ mod tests {
             "about:blank",
             "view-source:https://example.com",
             "graviton:settings",
+            "graviton-cert:0123456789abcdef",
             "chrome://settings",
             "resource://x",
             "ROBLOX-PLAYER://1",
