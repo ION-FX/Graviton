@@ -9,6 +9,7 @@ pub mod drag;
 mod early;
 pub mod fetch;
 pub mod files;
+pub mod frame_doc;
 pub mod forms;
 pub mod frames;
 pub mod host;
@@ -73,6 +74,8 @@ pub enum Msg {
     Idb { gen: u32, data: Vec<u8> },
     /// `postMessage()` from the window `from`, for a page of the origin `to`.
     Mail { from: u32, origin: String, to: String, data: Vec<u8> },
+    /// A same-origin window left a request in this engine's bridge inbox, or wants a callback run.
+    Bridge,
     Cmd(Cmd),
 }
 
@@ -355,6 +358,8 @@ pub enum Out {
     Status(String),
     /// `from` is the page that wants it.
     OpenTab { url: String, background: bool, from: Option<Url> },
+    /// Asks the window whether a program on this computer may open this address.
+    OpenExternal(String),
     Download { url: String, name: String, body: Option<Arc<Vec<u8>>> },
     Copy(String),
     /// The page wants an element to fill the screen, or is done with that. `Cmd::Fullscreen` answers.

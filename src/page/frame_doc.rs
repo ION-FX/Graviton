@@ -1,0 +1,247 @@
+//! Reaching into the document of a same-origin frame. A frame keeps its own thread and script
+//! engine, which paint and run its scripts as for any frame. A page that is allowed to reach a
+//! frame's document sends small requests over an in-process channel and waits for the answer.
+//! While it waits, it answers requests that came the other way (events, or a callback that calls
+//! back into the frame), so two windows never wait for each other without doing work.
+//!
+//! Security: the outer envelope (caller's window number and origin) is written by native code on
+//! the calling thread, never by script. The thread that owns the document checks it against its
+//! own current origin when it executes the request, not before it was sent. An opaque origin
+//! (`sandbox` without `allow-same-origin`, `data:`) or a cross-origin document never answers.
+use super::host::Host;
+use super::js::call;
+use super::{Msg, worker};
+use rquickjs::{CatchResultExt, Ctx, FromJs, Object, Value, qjs};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// One call to another thread's document (or into a script callback in that thread), and where to reply.
+pub struct BridgeMsg {
+    req: Vec<u8>,
+    reply: SyncSender<Vec<u8>>,
+}
+
+/// One side of a window's bridge: the inbox of its script engine, and a way to wake its thread.
+#[derive(Clone)]
+struct Peer {
+    tx: Sender<BridgeMsg>,
+    wake: Sender<Msg>,
+    /// Windows above the one owning this inbox, closest first.
+    above: Vec<u32>,
+}
+
+static PEERS: Mutex<Option<HashMap<u32, Peer>>> = Mutex::new(None);
+
+fn peers<R>(f: impl FnOnce(&mut HashMap<u32, Peer>) -> R) -> R {
+    f(PEERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+}
+
+/// Gives a window's bridge inbox to the windows of this process. One per tab thread, shared by
+/// every document that window has while it lives, so messages never land in a retired engine.
+pub fn register(win: u32, above: Vec<u32>, tx: &Sender<BridgeMsg>, wake: &Sender<Msg>) {
+    peers(|p| p.insert(win, Peer { tx: tx.clone(), wake: wake.clone(), above }));
+}
+
+/// Forgets a window that closed. Old engines of a page that moved on keep no inbox once dropped.
+pub fn forget(win: u32) {
+    peers(|p| p.remove(&win));
+}
+
+/// Whether `win` is a frame directly inside this page.
+pub fn is_kid(h: &Host, win: u32) -> bool {
+    h.frames.borrow().kids.values().any(|k| k.win == win)
+}
+
+/// Whether `win` is a page above this one or a frame below it in the frame tree.
+/// Whether the two windows are related in the same frame tree (caller or callee can be any depth).
+fn kin_windows(h: &Host, win: u32) -> bool {
+    is_kid(h, win) || h.within.as_ref().is_some_and(|w| w.above.iter().any(|a| a.0 == win)) || peers(|p| p.get(&win).is_some_and(|peer| peer.above.contains(&h.win)))
+}
+
+/// Only a non-opaque origin that is exactly the caller's own origin may have its document read.
+fn same_origin(doc_origin: &str, caller_origin: &str) -> bool {
+    doc_origin != "null" && doc_origin == caller_origin
+}
+
+fn answer(cx: &Ctx, ok: bool, denied: bool) -> Option<Vec<u8>> {
+    let o = Object::new(cx.clone()).ok()?;
+    o.set("ok", ok).ok()?;
+    if denied {
+        o.set("denied", true).ok()?;
+    }
+    worker::pack(&o.into_value()).catch(cx).ok()
+}
+
+/// Runs one request on this thread's document, if the sender and its origin allow it.
+fn serve(cx: &Ctx, h: &Host, bytes: &[u8]) -> Option<Vec<u8>> {
+    let env: Value = worker::unpack(cx, bytes).catch(cx).ok()?;
+    let obj = Object::from_js(cx, env).ok()?;
+    let req: Value = obj.get("req").ok()?;
+    let from_origin: String = obj.get("fromOrigin").ok()?;
+    let from_win: u32 = obj.get("fromWin").ok()?;
+    let op = Object::from_js(cx, req.clone()).ok().and_then(|r| r.get::<_, String>("op").ok()).unwrap_or_default();
+    // Workers are not windows, and unrelated windows are not part of this frame tree.
+    if h.worker.is_some() || !kin_windows(h, from_win) {
+        return answer(cx, false, true);
+    }
+    if op != "cb" && !same_origin(&h.origin(), &from_origin) {
+        return answer(cx, false, true);
+    }
+    let res = call::<_, Value>(cx, h, "bridge", (req, from_win))?;
+    Some(worker::pack(&res).catch(cx).ok()?)
+}
+
+/// Runs all requests waiting in this thread's bridge inbox. Never holds the inbox borrow while
+/// script runs, since handling one request can re-enter `pump` on the same thread.
+pub fn pump(cx: &Ctx, h: &Host) {
+    let jobs: Vec<BridgeMsg> = h.bridge_rx.borrow().try_iter().collect();
+    for job in jobs {
+        if let Some(b) = serve(cx, h, &job.req) {
+            // One reply at most, into a queue with room for one: never blocks here.
+            let _ = job.reply.send(b);
+        }
+    }
+}
+
+/// Sends a request to a related window and waits for its answer, serving incoming requests of
+/// our own meanwhile. Returns `None` if the window is not reachable, foreign or gone.
+pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> Option<Value<'js>> {
+    // Direct kid or ancestor, or a descendant deeper down once its engine has registered.
+    let kin = |target: u32| is_kid(h, target) || h.within.as_ref().is_some_and(|w| w.above.iter().any(|a| a.0 == target)) || peers(|p| p.get(&target).is_some_and(|peer| peer.above.contains(&h.win)));
+    if target == 0 || target == h.win || !kin(target) {
+        return None;
+    }
+    let env = Object::new(cx.clone()).ok()?;
+    env.set("req", req).ok()?;
+    env.set("fromOrigin", h.origin()).ok()?;
+    env.set("fromWin", h.win).ok()?;
+    let bytes = worker::pack(&env.into_value()).catch(cx).ok()?;
+    let (tx, rx) = sync_channel(1);
+    let start = Instant::now();
+    let mut sent = false;
+    // A frame just made may still be starting its engine. Give its inbox a moment to appear.
+    while start.elapsed() < Duration::from_secs(4) && !h.stop.load(Ordering::Relaxed) {
+        let peer = peers(|p| p.get(&target).cloned());
+        if let Some(p) = peer {
+            if p.tx.send(BridgeMsg { req: bytes.clone(), reply: tx.clone() }).is_ok() {
+                let _ = p.wake.send(Msg::Bridge);
+                sent = true;
+                break;
+            }
+        }
+        pump(cx, h);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if !sent {
+        return None;
+    }
+    let end = Instant::now() + Duration::from_secs(15);
+    let mut spins = 0;
+    loop {
+        match rx.try_recv() {
+            Ok(b) => return worker::unpack(cx, &b).catch(cx).ok(),
+            Err(TryRecvError::Disconnected) => return None,
+            Err(TryRecvError::Empty) => {}
+        }
+        if Instant::now() > end || h.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        pump(cx, h);
+        if spins < 32 {
+            spins += 1;
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+}
+
+/// The shared inbox type of one tab window, used by all of its documents in turn.
+pub type Inbox = Rc<RefCell<Receiver<BridgeMsg>>>;
+
+/// Creates the channel halves for a tab window's bridge inbox.
+pub fn channels() -> (Sender<BridgeMsg>, Inbox) {
+    let (tx, rx) = channel();
+    (tx, Rc::new(RefCell::new(rx)))
+}
+
+/// One native bridge function's target: window, function id in its table, constructor flag and
+/// the engine instance the table belongs to.
+pub type FnTarget = (u32, u32, bool, String);
+
+unsafe extern "C" fn fn_magic_c(raw_cx: *mut qjs::JSContext, this: qjs::JSValue, argc: std::ffi::c_int, argv: *mut qjs::JSValue, magic: std::ffi::c_int) -> qjs::JSValue {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> rquickjs::Result<qjs::JSValue> {
+        let Some(home) = super::bind::home(raw_cx) else { return Err(rquickjs::Error::Exception) };
+        let h = &home.h;
+        let Some((win, id, ctor, inst)) = h.fn_handles.borrow().get(&magic).cloned() else { return Err(rquickjs::Error::Exception) };
+        // SAFETY: called by the engine while this context is running and argv holds argc values.
+        let cx = home.cx.clone();
+        // SAFETY: this is a live JS value on this context's stack.
+        let this_val = unsafe { Value::from_raw(cx.clone(), qjs::JS_DupValue(raw_cx, this)) };
+        // For constructor_or_func C functions `this` is new_target on `new`, undefined on a call.
+        let is_new = ctor && !this_val.is_undefined();
+        let args = rquickjs::Array::new(cx.clone())?;
+        for i in 0..argc.max(0) as usize {
+            // SAFETY: argv[i] is a live JS value for this call.
+            let v = unsafe { Value::from_raw(cx.clone(), qjs::JS_DupValue(raw_cx, *argv.add(i))) };
+            args.set(i, v)?;
+        }
+        let entry = h.entry.borrow().clone().ok_or(rquickjs::Error::Exception)?;
+        let obj: Object = entry.restore(&cx)?;
+        let f: rquickjs::Function = obj.get("winFnCall")?;
+        let res: Value = f.call((win, id, is_new, this_val, args, inst))?;
+        // SAFETY: one owned reference for the engine to take over.
+        Ok(unsafe { qjs::JS_DupValue(raw_cx, res.as_raw()) })
+    }));
+    match r {
+        Ok(Ok(v)) => v,
+        Ok(Err(rquickjs::Error::Exception)) => qjs::JS_EXCEPTION,
+        Ok(Err(_)) | Err(_) => unsafe { qjs::JS_ThrowTypeError(raw_cx, c"frame bridge call failed".as_ptr()) },
+    }
+}
+
+/// Makes a native function of this context that runs a function of another same-origin window.
+/// Native class means `Function.prototype.toString` gives native code text, and its real name
+/// and length and whether it is a constructor all match the function in the frame.
+pub fn make_win_fn<'js>(cx: &Ctx<'js>, h: &Host, win: u32, id: u32, name: &str, len: u32, ctor: bool, inst: &str) -> rquickjs::Result<Value<'js>> {
+    let magic = {
+        let mut map = h.fn_handles.borrow_mut();
+        // Bounded table: an evicted handle's native call fails cleanly rather than growing forever.
+        if map.len() >= 65536 { if let Some(old) = map.keys().next().copied() { map.remove(&old); } }
+        let mut next = h.fn_next.get().max(1);
+        while map.contains_key(&next) {
+            next = next.wrapping_add(1).max(1);
+        }
+        h.fn_next.set(next.wrapping_add(1).max(1));
+        map.insert(next, (win, id, ctor, inst.to_string()));
+        next
+    };
+    let clean = name.replace('\0', "");
+    let cname = std::ffi::CString::new(clean.as_str()).unwrap_or_default();
+    let cproto = if ctor { qjs::JSCFunctionEnum_JS_CFUNC_constructor_or_func_magic } else { qjs::JSCFunctionEnum_JS_CFUNC_generic_magic };
+    let jft = qjs::JSCFunctionType { generic_magic: Some(fn_magic_c) };
+    // SAFETY: cproto matches generic_magic, and the context owns the new reference returned.
+    let v = unsafe { qjs::JS_NewCFunction2(cx.as_raw().as_ptr(), jft.generic, cname.as_ptr(), len.clamp(0, 64) as std::ffi::c_int, cproto, magic) };
+    if unsafe { qjs::JS_IsException(v) } {
+        Err(rquickjs::Error::Exception)
+    } else {
+        Ok(unsafe { Value::from_raw(cx.clone(), v) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_origin;
+
+    #[test]
+    fn bridge_origins() {
+        assert!(same_origin("https://a.test", "https://a.test"));
+        assert!(!same_origin("null", "null") && !same_origin("https://a.test", "http://a.test"));
+        assert!(!same_origin("https://a.test:8443", "https://a.test") && !same_origin("https://b.test", "https://a.test"));
+    }
+}

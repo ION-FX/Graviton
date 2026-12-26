@@ -451,10 +451,10 @@ impl Kid {
         }
         let page = req.kind == Kind::Document;
         // All others are pages that a site cannot send the user to.
-        if page && !req.url.is_http() {
+        if page && !req.url.is_http() && req.url.scheme != "graviton-cert" {
             return no(&format!("unsupported scheme {}", req.url.scheme));
         }
-        if page && self.bound.get().is_some_and(|b| **b != *site(&req.url)) {
+        if page && req.url.scheme != "graviton-cert" && self.bound.get().is_some_and(|b| **b != *site(&req.url)) {
             self.away(req, n);
             return no(ELSEWHERE);
         }
@@ -741,6 +741,7 @@ impl Kid {
             }
             Out::Download { url, name, .. } => Out::Download { url, name, body: None },
             Out::OpenTab { url, background, from } => Out::OpenTab { from: self.sender(from, &url), url, background },
+            Out::OpenExternal(ref u) if !crate::page::tab::external_url_ok(u) => return,
             // Nor can it speak for another site.
             Out::Ask { ticket, kind, from, framed, text, default } => {
                 let own = from.is_empty() || plain(&from) && self.own(&format!("http://{from}/"));

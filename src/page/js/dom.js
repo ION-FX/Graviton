@@ -1017,8 +1017,8 @@ const HTMLImageElement = html('HTMLImageElement', 'img', { alt: 's', src: 'u', s
 html('HTMLSourceElement', 'source', { src: 'u', srcset: 's', sizes: 's', media: 's', type: 's' });
 html('HTMLIFrameElement', 'iframe', { src: 'u', name: 's', allow: 's', srcdoc: 's', width: 's', height: 's', allowFullscreen: 'b', referrerPolicy: 's', loading: ['e', 'loading', 'eager', 'lazy'], align: 's', frameBorder: 's', scrolling: 's', marginWidth: 's', marginHeight: 's' }, {
   get contentWindow() { if (!N.connected(this[I])) return null; const id = N.frame(this[I]); return id ? windowOf(id) : this._cw || (hide(this, '_cw', stubWindow(this)), this._cw); },
-  // The page of a real frame cannot be reached from here. One of the same site gets an empty document, so that scripts that look into it go on.
-  get contentDocument() { if (!N.connected(this[I]) || N.frame(this[I]) && !(this.src && new URL(this.src).origin === N.origin())) return null; return (this._cw || (hide(this, '_cw', stubWindow(this)), this._cw)).document; }, get sandbox() { return new DOMTokenList(this, 'sandbox'); }, set sandbox(v) { this.setAttribute('sandbox', v); } });
+  // Same-origin frames expose their real document through the frame bridge; foreign and opaque ones give null.
+  get contentDocument() { if (!N.connected(this[I])) return null; const st = winDocState(N.frame(this[I])); return st ? st.doc : null; }, get sandbox() { return new DOMTokenList(this, 'sandbox'); }, set sandbox(v) { this.setAttribute('sandbox', v); } });
 html('HTMLEmbedElement', 'embed', { src: 'u', type: 's' }); html('HTMLObjectElement', 'object', { data: 'u', type: 's' });
 __MEDIA__
 html('HTMLDetailsElement', 'details', { open: 'b', name: 's' });
@@ -2217,7 +2217,7 @@ class Worker extends EventTarget {
     const bad = N.worker(id, h, o.name === undefined ? '' : String(o.name), o.type === 'module');
     if (bad !== null) { workers.delete(id); throw new DOMException(`Failed to construct 'Worker': ${bad}`, 'SecurityError'); }
   }
-  postMessage(d, o) { if (workers.has(this._id)) sendTo(this._id, d, o); }
+  postMessage(d, o) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Worker': 1 argument required, but only 0 present."); if (workers.has(this._id)) sendTo(this._id, d, o); }
   terminate() { workers.delete(this._id); N.endWorker(this._id); }
 }
 addHandlers(Worker.prototype, ['message', 'messageerror', 'error']);
@@ -2252,6 +2252,7 @@ function workerScope() {
 const ports = new Map();
 class MessagePort extends EventTarget {
   postMessage(d, o) {
+    if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'MessagePort': 1 argument required, but only 0 present.");
     if (this._cl || this._gone) return; if (transfers(o).includes(this)) throw new DOMException('A port cannot be sent through itself.', 'DataCloneError');
     if (this._id) { const [p, done] = packed(d, o); N.portPost(this._id ^ 1, p, false); done(); return; }
     const t = this._o; if (!t || t._cl) return; const l = transfers(o).filter(p => p instanceof MessagePort); t._got({ data: structuredClone(d, o), ports: l }, true);
@@ -2345,7 +2346,7 @@ const locDesc = {
   assign(v) { this.href = v; }, replace(v) { goTo(v, true); }, reload() { N.reload(); }, toString() { return this.href; }, get ancestorOrigins() { const l = [...N.ancestors]; l.item = i => l[i] ?? null; l.contains = o => l.includes(o); return l; },
 };
 for (const k of ['protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(locDesc, k, { get() { return new URL(this.href)[k]; }, set(v) { const u = new URL(this.href), o = u.hash; u[k] = v; if (k !== 'hash') this.href = u.href; else if (u.hash !== o) this.href = u.hash ? u.href : u.href + '#'; }, enumerable: true });
-Object.defineProperty(locDesc, 'origin', { get() { return new URL(this.href).origin; }, enumerable: true });
+Object.defineProperty(locDesc, 'origin', { get() { return this.href.startsWith('about:') ? N.origin() : new URL(this.href).origin; }, enumerable: true });
 class Location {} class History {} class Navigator {} class Screen {} class Storage {}
 const location = Object.create(Location.prototype, Object.getOwnPropertyDescriptors(locDesc));
 const history = Object.create(History.prototype);
@@ -2409,16 +2410,225 @@ function stubWindow(el) {
   // An empty frame has no page. Scripts that poke at it get an inert document.
   const d = impl.createHTMLDocument(''), go = u => N.frameGo(el[I], abs(u)), own = () => N.connected(el[I]) && N.frame(el[I]), loc = { get href() { return 'about:blank'; }, set href(u) { go(u); }, replace: go, assign: go, toString: () => 'about:blank' };
   // It may have got a page since script asked for this.
-  const w = Object.assign(new EventTarget(), { document: d, navigator, parent: G, top: G, console: G.console, setTimeout, clearTimeout, Array, Object, JSON, Date, Math, Function, String, Promise, fetch, postMessage(...a) { const id = own(); if (id) windowOf(id).postMessage(...a); } }); Object.defineProperty(w, 'location', { get: () => loc, set: go });
+  const w = Object.assign(new EventTarget(), { document: d, navigator, parent: G, top: G, console: G.console, setTimeout, clearTimeout, setInterval, clearInterval: clearTimeout, eval: G.eval, Array, Object, JSON, Date, Math, Function, String, Promise, fetch, name: el.getAttribute('name') || '', closed: false, status: '', length: 0, frameElement: el, postMessage(...a) { const id = own(); if (id) windowOf(id).postMessage(...a); } }); Object.defineProperty(w, 'location', { get: () => loc, set: go });
+  // Globals a fresh about:blank frame exposes before any page of its own loads.
+  for (const k of Object.getOwnPropertyNames(G)) if (!(k in w)) try { Object.defineProperty(w, k, { value: G[k], writable: true, configurable: true }); } catch { }
+  Object.defineProperty(w, Symbol.toStringTag, { value: 'Window', configurable: true });
   w.window = w.self = w.frames = w; blankDoc(d, w); return w;
 }
 function blankDoc(d, w) {
   const own = (k, v) => Object.defineProperty(d, k, { value: v, configurable: true, writable: true });
   own('write', () => { }); own('writeln', () => { }); own('close', () => { }); own('open', () => d); own('readyState', 'complete'); own('cookie', ''); own('defaultView', w); own('location', w.location);
 }
+// Same-origin bridge to documents of other windows in this process. Native code checks both
+// windows' origins on every call, so what is on this side is only the shape of objects and calls.
+const BR = Symbol('frame bridge'), WIN_REF = Symbol('window ref');
+const brObjs = new Map(), brIds = new WeakMap(), brCbs = new Map(), brCbIds = new WeakMap(), brWraps = new Map(), brStates = new Map(), brWinFns = new Map();
+let brNext = 1, brCbNext = 1;
+const brInst = Math.random().toString(36).slice(2) + Date.now().toString(36);
+function brStore(v) {
+  let id = brIds.get(v);
+  if (id === undefined) {
+    id = brNext++; brIds.set(v, id); brObjs.set(id, v);
+    if (brObjs.size > 20000) { let n = 10000; for (const k of brObjs.keys()) { if (n-- <= 0) break; const o = brObjs.get(k); if (o !== undefined) brIds.delete(o); brObjs.delete(k); } }
+  }
+  return id;
+}
+const isCtor = f => { try { Reflect.construct(String, [], f); return true; } catch { return false; } };
+const isBigTA = v => typeof v.BYTES_PER_ELEMENT === 'number' && (typeof BigInt64Array !== 'undefined' && v instanceof BigInt64Array || typeof BigUint64Array !== 'undefined' && v instanceof BigUint64Array);
+// Records and namespaces are told apart so Math/JSON/Reflect keep their methods through the bridge.
+const plainRecord = v => {
+  const p = Object.getPrototypeOf(v);
+  if (p !== Object.prototype && p !== null) return false;
+  return !(Object.keys(v).length === 0 && Object.getOwnPropertyNames(v).length > 1);
+};
+// A value sent to another window. Objects carry the window that owns them, so a receiver knows
+// whether to look in its own table or wrap a proxy to the other window. When `res` is set the
+// value is an answer going back: functions become native function handles and data is copied.
+function brPack(v, res, seen, depth = 0) {
+  if (v === null || v === undefined || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return v;
+  if (typeof v !== 'object' && typeof v !== 'function') return String(v);
+  const wr = v[WIN_REF];
+  if (wr) return { __winRef: wr.win };
+  const tag = v[BR];
+  if (tag) return { __o: tag.id, __w: tag.win, __i: tag.inst };
+  if (typeof v === 'function') {
+    if (res) return { __fn: brStore(v), __w: N.win, __i: brInst, name: String(v.name || ''), len: typeof v.length === 'number' ? v.length : 0, ctor: isCtor(v) };
+    let id = brCbIds.get(v);
+    if (id !== undefined) return { __cb: id, __w: N.win };
+    id = brCbNext++; brCbIds.set(v, id); brCbs.set(id, v);
+    if (brCbs.size > 8000) { let n = 4000; for (const k of brCbs.keys()) { if (n-- <= 0) break; brCbs.delete(k); } }
+    return { __cb: id, __w: N.win };
+  }
+  if (v === G) return { __win: N.win };
+  if (v === document) return { __o: 0, __w: N.win, __i: brInst };
+  if (v instanceof Date) return { __dt: +v };
+  if (v instanceof RegExp) return { __re: [v.source, v.flags] };
+  if (typeof v.BYTES_PER_ELEMENT === 'number' && !isBigTA(v) && !(v instanceof DataView)) return v.length <= 262144 ? { __ta: v.constructor.name, d: Array.from(v) } : { __o: brStore(v), __w: N.win, __i: brInst };
+  if (seen && seen.has(v) || depth > 10) return { __o: brStore(v), __w: N.win, __i: brInst, a: Array.isArray(v) ? 1 : 0 };
+  const s2 = new Set(seen || []); s2.add(v);
+  if (Array.isArray(v)) return v.map(x => brPack(x, res, s2, depth + 1));
+  if (v instanceof Map && v.size <= 4096) return { __map: [...v].map(([k, x]) => [brPack(k, res, s2, depth + 1), brPack(x, res, s2, depth + 1)]) };
+  if (v instanceof Set && v.size <= 4096) return { __set: [...v].map(x => brPack(x, res, s2, depth + 1)) };
+  if (v instanceof Error) return { __err: [String(v.name || 'Error'), String(v.message || '')] };
+  if (plainRecord(v)) { const o = {}; try { for (const k of Object.keys(v)) o[k] = brPack(v[k], res, s2, depth + 1); return o; } catch { return {}; } }
+  return { __o: brStore(v), __w: N.win, __i: brInst, f: 0, a: 0 };
+}
+// The other half of brPack, in whichever window received the value.
+function brUnpack(v) {
+  if (v === null || v === undefined || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map(brUnpack);
+  if (v.__win !== undefined) return v.__win === N.win ? G : windowOf(v.__win);
+  if (v.__winRef !== undefined) return v.__winRef === N.win ? G : windowOf(v.__winRef);
+  if (v.__dt !== undefined) return new Date(v.__dt);
+  if (v.__re !== undefined) return new RegExp(v.__re[0], v.__re[1]);
+  if (v.__ta !== undefined) { const C = G[v.__ta]; return new (typeof C === 'function' ? C : Uint8Array)(v.d || []); }
+  if (v.__map !== undefined) return new Map((v.__map || []).map(e => [brUnpack(e[0]), brUnpack(e[1])]));
+  if (v.__set !== undefined) return new Set((v.__set || []).map(brUnpack));
+  if (v.__err !== undefined) { const C = G[v.__err[0]]; const e = new (typeof C === 'function' && C.prototype instanceof Error ? C : Error)(v.__err[1]); if (e.name !== v.__err[0]) try { e.name = v.__err[0]; } catch { } return e; }
+  if (v.__fn !== undefined) {
+    const key = v.__w + ':' + (v.__i || '') + ':' + v.__fn;
+    let f = brWinFns.get(key);
+    if (!f) {
+      f = N.frameFn(v.__w, v.__fn, v.name || '', v.len || 0, !!v.ctor, v.__i || '');
+      brWinFns.set(key, f);
+      if (brWinFns.size > 8000) brWinFns.delete(brWinFns.keys().next().value);
+    }
+    return f;
+  }
+  if (v.__cb !== undefined) {
+    const key = v.__w + ':' + v.__cb;
+    let f = brWraps.get(key);
+    if (!f) {
+      const owner = v.__w, cid = v.__cb;
+      f = function (...a) {
+        const r = N.frameBridge(owner, { op: 'cb', cb: cid, self: brPack(this, false), args: a.map(x => brPack(x, false)) });
+        return r && r.ok ? brUnpack(r.v) : undefined;
+      };
+      brWraps.set(key, f);
+      if (brWraps.size > 8000) brWraps.delete(brWraps.keys().next().value);
+    }
+    return f;
+  }
+  if (v.__o !== undefined) {
+    if (v.__w === N.win) return v.__o === 0 ? document : brObjs.get(v.__o);
+    const st = brState(v.__w, v.__i);
+    if (v.__o === 0) return st.doc;
+    let p = st.objs.get(v.__o);
+    if (!p) { p = brMakeProxy(st, { o: v.__o }, !!v.a, !!v.f); st.objs.set(v.__o, p); }
+    return p;
+  }
+  const o = {}; for (const k of Object.keys(v)) o[k] = brUnpack(v[k]); return o;
+}
+function brError(name, msg) {
+  const C = G[name];
+  if (name !== 'DOMException' && typeof C === 'function' && (C === Error || C.prototype instanceof Error)) return new C(msg);
+  return new DOMException(msg || '', name);
+}
+function brVal(r) {
+  if (!r || r.ok !== true) { if (r && r.name) throw brError(r.name, r.message); return undefined; }
+  return brUnpack(r.v);
+}
+const brGetProp = (st, spec, k) => brVal(N.frameBridge(st.win, { op: 'get', i: st.inst, t: spec, k }));
+function brSetProp(st, spec, k, v) {
+  const r = N.frameBridge(st.win, { op: 'set', i: st.inst, t: spec, k, v: brPack(v, false) });
+  if (r && r.name) throw brError(r.name, r.message);
+  return true;
+}
+function brMakeProxy(st, spec, isArr, isFn) {
+  const base = isFn ? function () { } : isArr ? [] : {};
+  return new Proxy(base, {
+    get(target, k) {
+      if (k === BR) return { id: spec === 'doc' ? 0 : spec.o, win: st.win, inst: st.inst };
+      if (typeof k === 'symbol') {
+        if (k === Symbol.iterator) return function* () { const n = brGetProp(st, spec, 'length') || 0; for (let i = 0; i < n; i++) yield brGetProp(st, spec, String(i)); };
+        return undefined;
+      }
+      if (spec === 'doc' && k === 'defaultView') return windowOf(st.win);
+      return brGetProp(st, spec, k);
+    },
+    set(target, k, v) { return brSetProp(st, spec, k, v); },
+    apply(target, thisArg, args) {
+      if (!isFn) throw new TypeError('not a function');
+      return brVal(N.frameBridge(st.win, { op: 'callFn', i: st.inst, fn: { __o: spec.o, __w: st.win, __i: st.inst }, self: brPack(thisArg, false), args: args.map(a => brPack(a, false)) }));
+    },
+  });
+}
+function brState(win, inst) {
+  let st = brStates.get(win);
+  if (!st || (inst !== undefined && st.inst !== inst)) {
+    st = { win, inst, doc: null, objs: new Map() };
+    st.doc = brMakeProxy(st, 'doc', false, false);
+    brStates.set(win, st);
+  }
+  return st;
+}
+// Runs a native bridge function in its owner window's realm.
+function winFnCall(win, id, isNew, thisVal, argsArr, inst) {
+  const req = { op: 'winFn', i: inst || undefined, fn: { o: id }, isNew: !!isNew, self: brPack(thisVal, false), args: Array.from(argsArr, x => brPack(x, false)) };
+  return brVal(N.frameBridge(win, req));
+}
+// What a script on the other side runs. Everything here touches this window's own objects.
+const brTarget = t => t === 'doc' ? document : t === 'win' ? G : t ? brObjs.get(t.o) : undefined;
+function bridgeEntry(req) {
+  try {
+    if (!req || typeof req !== 'object') return { ok: false };
+    if (req.op === 'info') return { ok: true, v: { i: brInst, url: document.URL, base: document.baseURI, origin: N.origin(), ready: document.readyState } };
+    if (req.op === 'winFn') {
+      if (req.i !== undefined && req.i !== brInst) return { ok: false };
+      const f = brObjs.get(req.fn && req.fn.o);
+      if (typeof f !== 'function') return { ok: false, name: 'TypeError', message: 'not a function' };
+      const a = (req.args || []).map(brUnpack), self = brUnpack(req.self);
+      const out = req.isNew ? Reflect.construct(f, a) : Reflect.apply(f, self, a);
+      return { ok: true, v: brPack(out, true) };
+    }
+    if (req.t !== 'win' && req.t !== 'doc' && req.i !== undefined && req.i !== brInst) return { ok: false };
+    if (req.op === 'cb') {
+      const f = brCbs.get(req.cb);
+      return { ok: true, v: f ? brPack(f.apply(req.self !== undefined ? brUnpack(req.self) : undefined, (req.args || []).map(brUnpack)), true) : undefined };
+    }
+    const obj = brTarget(req.t);
+    if (obj === undefined || obj === null) return { ok: false };
+    if (req.op === 'get') return { ok: true, v: brPack(Reflect.get(obj, req.k), true) };
+    if (req.op === 'set') { Reflect.set(obj, req.k, brUnpack(req.v)); return { ok: true, v: true }; }
+    if (req.op === 'has') return { ok: true, v: req.k in obj };
+    if (req.op === 'call') return { ok: true, v: brPack(Reflect.apply(Reflect.get(obj, req.k), obj, (req.args || []).map(brUnpack)), true) };
+    if (req.op === 'callFn') return { ok: true, v: brPack(Reflect.apply(brUnpack(req.fn), req.self !== undefined ? brUnpack(req.self) : undefined, (req.args || []).map(brUnpack)), true) };
+    return { ok: false };
+  } catch (e) {
+    return { ok: false, name: e && e.name ? String(e.name) : 'Error', message: String(e && e.message !== undefined ? e.message : e) };
+  }
+}
+// A frame's contentDocument is reachable only if its own origin is non-opaque and matches ours.
+// The script check here avoids waiting on foreign loads; native code decides again on the child.
+function mayOpenDoc(el) {
+  if (!el || el.tagName !== 'IFRAME') return true;
+  if (el.hasAttribute('sandbox') && !(el.getAttribute('sandbox') || '').toLowerCase().split(/\s+/).includes('allow-same-origin')) return false;
+  if (el.hasAttribute('srcdoc')) return true;
+  const s = el.getAttribute('src');
+  if (s === null || !s.trim()) return true;
+  let u; try { u = new URL(s, document.baseURI); } catch { return false; }
+  if (u.protocol === 'about:') return u.pathname === 'blank';
+  return u.origin === N.origin() && u.origin !== 'null';
+}
+// Returns the state of a reachable related window's document, `false` when known foreign/opaque,
+// `null` on a transient bridge failure. Never throws and never hands out a foreign document.
+function winDocState(win) {
+  if (!win) return false;
+  const kid = N.kidWin(win);
+  if (!kid && N.above.indexOf(win) < 0) return false;
+  try {
+    if (kid) { const n = N.frameNode(win); if (n && !mayOpenDoc(wrap(n))) return false; }
+    const r = N.frameBridge(win, { op: 'info' });
+    if (r && r.ok && r.v) return brState(win, r.v.i);
+    return r && r.denied ? false : null;
+  } catch { return null; }
+}
 // Windows of frames and of pages around this one, which run elsewhere. Each has a number, and one
-// object that stands for it here. All that can be done with it is to send it messages.
+// object that stands for it here. Cross-origin ones follow cross-origin Window rules; same-origin
+// child frames also give their document and window properties through the bridge.
 const winds = new Map(), denied = () => new DOMException(`Blocked a frame with origin "${N.origin()}" from accessing a cross-origin frame.`, 'SecurityError');
+const XWIN = ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage'];
 const abs = u => new URL(String(u), document.baseURI).href;
 const mailTo = (o, x) => {
   const own = typeof o === 'object' && o !== null, t = own ? o.targetOrigin === undefined ? '/' : String(o.targetOrigin) : o === undefined ? '/' : String(o);
@@ -2429,11 +2639,44 @@ function windowOf(id) {
   if (id === N.win) return G; if (winds.has(id)) return winds.get(id); if (N.winAt(id) !== null) { const w = farWindow(id); winds.set(id, w); return w; }
   const go = u => N.winGo(id, abs(u)), away = f => new Proxy({}, { get: (t, k) => typeof k === 'symbol' || k === 'then' ? undefined : f(k), getPrototypeOf: () => null, getOwnPropertyDescriptor: () => undefined, ownKeys() { throw denied(); }, defineProperty() { throw denied(); }, deleteProperty() { throw denied(); }, setPrototypeOf: () => false, has: (t, k) => { if (typeof k === 'symbol' || k === 'then') return false; throw denied(); }, set(t, k, v) { if (k !== 'href' && k !== 'location') throw denied(); go(v); return true; } });
   const loc = away(k => { if (k === 'replace' || k === 'assign') return go; throw denied(); }), i = N.above.indexOf(id);
-  const own = { postMessage(d, o, x) { const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, length: 0 };
-  const w = away(k => {
-    if (Object.hasOwn(own, k)) return own[k]; if (k === 'window' || k === 'self' || k === 'frames') return w; if (k === 'closed') return !N.winAlive(id); if (k === 'location') return loc;
-    if (k === 'top') return N.above.length ? windowOf(N.above[N.above.length - 1]) : G; if (k === 'parent') return i < 0 ? G : windowOf(N.above[Math.min(i + 1, N.above.length - 1)]);
-    if (/^\d+$/.test(k)) return undefined; throw denied();
+  const own = { postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { if (!N.kidWin(id)) return 0; const st = winDocState(id); return st && st.doc ? brGetProp(st, 'win', 'length') || 0 : 0; } };
+  const kidGet = (k) => {
+    const r = N.frameBridge(id, { op: 'get', t: 'win', k });
+    if (r && r.ok) return [true, brUnpack(r.v)];
+    if (r && r.name) throw brError(r.name, r.message);
+    return [false, undefined];
+  };
+  const wSet = (t, k, v) => {
+    if (k === 'href' || k === 'location') { go(v); return true; }
+    // Same-origin windows take property writes; cross-origin WindowProxy ignores expando writes.
+    if (N.kidWin(id) && typeof k === 'string') {
+      try { const r = N.frameBridge(id, { op: 'set', t: 'win', k, v: brPack(v, false) }); if (r && r.ok) return true; } catch { return true; }
+    }
+    return true;
+  };
+  const w = new Proxy({}, {
+    get(t, k) {
+      if (k === WIN_REF) return { win: id };
+      if (typeof k === 'symbol' || k === 'then') return k === Symbol.toStringTag ? 'Window' : undefined;
+      if (Object.hasOwn(own, k)) return own[k]; if (k === 'window' || k === 'self' || k === 'frames') return w; if (k === 'closed') return !N.winAlive(id);
+      if (k === 'frameElement') { const n = N.frameNode(id); return n ? wrap(n) : null; }
+      if (k === 'document') { const st = winDocState(id); if (st) return st.doc; if (st === false) throw denied(); return null; }
+      if (k === 'location') { if (N.kidWin(id) || N.above.indexOf(id) >= 0) { const [yes, l] = kidGet('location'); if (yes && l !== undefined) return l; } return loc; }
+      if (k === 'top') return N.above.length ? windowOf(N.above[N.above.length - 1]) : G; if (k === 'parent') return i < 0 ? G : windowOf(N.above[Math.min(i + 1, N.above.length - 1)]);
+      if ((N.kidWin(id) || N.above.indexOf(id) >= 0) && typeof k === 'string') { const [yes, v] = kidGet(k); if (yes) return v; }
+      if (/^\d+$/.test(k)) return undefined;
+      throw denied();
+    },
+    set(t, k, v) { return wSet(t, k, v); },
+    defineProperty(t, k, d) { if (d && 'value' in d && typeof k === 'string') wSet(t, k, d.value); return true; },
+    has(t, k) {
+      if (typeof k !== 'string') return false;
+      if (!N.kidWin(id)) return XWIN.includes(k) || /^\d+$/.test(k);
+      try { const r = N.frameBridge(id, { op: 'has', t: 'win', k }); if (r && r.ok) return !!r.v; } catch { }
+      return XWIN.includes(k);
+    },
+    ownKeys() { return XWIN.slice(); },
+    getOwnPropertyDescriptor(t, k) { if (XWIN.includes(k)) return { configurable: true, enumerable: false, writable: true, value: undefined }; return undefined; },
   });
   if (winds.size > 40) for (const k of [...winds.keys()]) if (!N.winAlive(k)) winds.delete(k);
   winds.set(id, w); return w;
@@ -2477,7 +2720,7 @@ const own = { XPathEvaluator, XPathExpression, XPathResult, EventTarget, SVGText
     const on = {}; for (const p of String(f ?? '').toLowerCase().split(/[\s,]+/)) { const [n, v = ''] = p.split('='); on[n] = v === '' || v === 'yes' || v === 'true' || !!parseInt(v); }
     const id = N.winOpen(h, k[0] === '_' ? '' : t, !on.noopener && !on.noreferrer, !!on.noreferrer); return id ? windowOf(id) : null;
   },
-  postMessage(d, o, x) { const [t, l] = mailTo(o, x); if (t !== '*' && t !== N.origin()) return; const p = transfers(l).filter(p => p instanceof MessagePort); d = structuredClone(d, l); soon(() => deliver(G, new MessageEvent('message', { data: d, origin: N.origin(), source: G, ports: p }))); },
+  postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x); if (t !== '*' && t !== N.origin()) return; const p = transfers(l).filter(p => p instanceof MessagePort); d = structuredClone(d, l); soon(() => deliver(G, new MessageEvent('message', { data: d, origin: N.origin(), source: G, ports: p }))); },
   scrollTo(x, y) { document.documentElement && document.documentElement.scrollTo(x, y); }, scrollBy(x, y) { document.documentElement && document.documentElement.scrollBy(x, y); }, reportError: report,
   Image: function Image(w, h) { const i = document.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; }, Option: function Option(t = '', v, d, s) { const o = document.createElement('option'); if (t) o.textContent = t; if (v !== undefined) o.value = v; if (d) o.defaultSelected = true; if (s) o.selected = true; return o; }, Audio: function Audio(s) { const a = document.createElement('audio'); if (s) a.src = s; return a; },
 };
@@ -2624,6 +2867,8 @@ return {
   import: bring,
   // Detached trees nobody references any more are handed back to be freed.
   sweep(roots, gc) { attrsOf = attrList = null; const cand = loosen(roots); gc(); return fasten(cand); },
+  bridge: bridgeEntry,
+  winFnCall,
   wrap,
 };
 })

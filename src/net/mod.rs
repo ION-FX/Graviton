@@ -13,7 +13,8 @@ pub mod ws;
 use crate::apart::inside;
 use crate::given::{Body, Gone, PIECE};
 use cookies::Jar;
-use rustls::pki_types::ServerName;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -644,6 +645,10 @@ pub struct Net {
     pub cache: cache::Cache,
     /// How to encrypt; the second is only for HTTP/1.1.
     tls: OnceLock<[Arc<rustls::ClientConfig>; 2]>,
+    /// One-time permissions to see a site's bad certificate page and choose to go on. Never written to disk.
+    cert_tokens: Mutex<HashMap<String, PendingCert>>,
+    /// Certificates the user approved for this session, by host and port, with the leaf's SHA-256.
+    cert_ok: Mutex<HashMap<(String, u16), (Vec<u8>, Instant)>>,
     pub filter: RwLock<Option<Filter>>,
     pub strict_third_party: AtomicBool,
     pub bytes_in: AtomicU64,
@@ -675,6 +680,8 @@ impl Net {
             jar: Default::default(),
             cache: Default::default(),
             tls: OnceLock::new(),
+            cert_tokens: Default::default(),
+            cert_ok: Default::default(),
             filter: RwLock::new(None),
             strict_third_party: AtomicBool::new(true),
             bytes_in: AtomicU64::new(0),
@@ -713,7 +720,104 @@ impl Net {
         req.pieces.take_if(|_| tape::tape().is_some_and(|t| !t.plays()));
         let key = req.url.origin();
         let local = self.cache.has_fresh(&req);
-        self.push(Job { req, done, key, got: None, local, old: None, hops: 0, tries: 0, login: None }, false);
+        let job = Job { req, done, key, got: None, local, old: None, hops: 0, tries: 0, login: None };
+        // A one-time link from a certificate warning, which only a document navigation may follow.
+        if job.req.url.scheme == "graviton-cert" {
+            return self.open_cert_token(job);
+        }
+        self.push(job, false);
+    }
+
+    /// Spends a one-time token from a certificate warning and opens the exact `https:` address that failed.
+    fn open_cert_token(&'static self, mut job: Job) {
+        let req = &job.req;
+        if req.kind != Kind::Document || req.method != "GET" || req.url.query.is_some() || !valid_token(&req.url.path) {
+            return (job.done)(Err(CERT_EXPIRED.into()));
+        }
+        match self.redeem_cert(&req.url.path, Instant::now()) {
+            Ok(t) => {
+                // Old pooled connections were made before this approval; start with a fresh one.
+                self.idle.lock().unwrap().remove(&t.origin());
+                job.req.url = t;
+                job.key = job.req.url.origin();
+                job.local = self.cache.has_fresh(&job.req);
+                job.hops += 1;
+                self.push(job, true);
+            }
+            Err(e) => (job.done)(Err(e)),
+        }
+    }
+
+    /// Takes a token out of the map (once, even if it is expired), approves that exact certificate
+    /// for that exact host and port, and returns the address to open.
+    fn redeem_cert(&self, token: &str, now: Instant) -> Result<Url, String> {
+        let Some(p) = self.cert_tokens.lock().unwrap().remove(token) else { return Err(CERT_EXPIRED.into()) };
+        if now >= p.expires {
+            return Err(CERT_EXPIRED.into());
+        }
+        let Some(t) = Url::parse(&p.target).filter(|u| u.scheme == "https" && u.fragment.is_none()) else { return Err(CERT_EXPIRED.into()) };
+        let port = t.port.or(url::default_port(&t.scheme)).unwrap_or(443);
+        if port != p.port || !t.host.trim_matches(['[', ']']).eq_ignore_ascii_case(&p.host) {
+            return Err(CERT_EXPIRED.into());
+        }
+        self.cert_ok.lock().unwrap().insert((p.host, p.port), (p.sha256, now));
+        Ok(t)
+    }
+
+    /// The TLS settings for a connection, using the pinned certificate only when this host and port were approved.
+    fn tls_for_host(&self, host: &str, port: u16, old: bool) -> Arc<rustls::ClientConfig> {
+        if let Some((sha, _)) = self.cert_ok.lock().unwrap().get(&(host.to_string(), port)).cloned() {
+            let v = Arc::new(PinnedCertVerifier { host: host.to_string(), sha256: sha, inner: webpki_verifier() });
+            return custom_tls(v, old);
+        }
+        self.tls(old)
+    }
+
+    /// When a handshake failed because of the certificate, look at the leaf once more on its own connection
+    /// so the warning names that exact certificate, and hand back an error carrying a one-time token.
+    fn cert_failed(&self, u: &Url, addrs: &[std::net::SocketAddr], host: &str, port: u16, e: io::Error) -> String {
+        let Some(cert) = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()).and_then(|r| match r {
+            rustls::Error::InvalidCertificate(c) => Some(c.clone()),
+            _ => None,
+        }) else {
+            return why_not_safe(host, e);
+        };
+        if u.scheme != "https" {
+            return format!("no safe connection to {host}: {}", cert_why(&cert));
+        }
+        let mut seen = None;
+        for a in addrs.iter().take(2) {
+            let Ok(mut s) = TcpStream::connect_timeout(a, Duration::from_secs(5)) else { continue };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+            let _ = s.set_write_timeout(Some(Duration::from_secs(8)));
+            let slot = Arc::new(Mutex::new(None));
+            let v = Arc::new(CapturingVerifier { inner: webpki_verifier(), seen: slot.clone() });
+            let Ok(name) = ServerName::try_from(host.to_string()) else { break };
+            if let Ok(mut c) = rustls::ClientConnection::new(custom_tls(v, true), name) {
+                while c.is_handshaking() {
+                    if c.complete_io(&mut s).is_err() {
+                        break;
+                    }
+                }
+            }
+            let got = slot.lock().unwrap().take();
+            if let Some(sha) = got {
+                seen = Some(sha);
+                break;
+            }
+        }
+        let Some(sha256) = seen else { return format!("no safe connection to {host}: {}", cert_why(&cert)) };
+        let mut raw = [0u8; 32];
+        use ring::rand::SecureRandom;
+        if ring::rand::SystemRandom::new().fill(&mut raw).is_err() {
+            return format!("no safe connection to {host}: {}", cert_why(&cert));
+        }
+        let token = hex_lower(&raw);
+        let now = Instant::now();
+        self.cert_tokens.lock().unwrap().retain(|_, p| p.expires > now);
+        let target = Url { fragment: None, ..u.clone() }.to_string();
+        self.cert_tokens.lock().unwrap().insert(token.clone(), PendingCert { host: host.to_string(), port, sha256, target: target.clone(), expires: now + CERT_TOKEN_TTL });
+        format!("{CERT_ERR}{token}\t{target}\t{}", cert_why(&cert))
     }
 
     /// Connects to a server that a page is about to need, unless it is one that is blocked anyway.
@@ -1078,9 +1182,12 @@ impl Net {
                         return Ok((s, None));
                     }
                     let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
-                    let mut c = rustls::ClientConnection::new(self.tls(old), name).map_err(|e| e.to_string())?;
+                    let host_key = host.to_ascii_lowercase();
+                    let mut c = rustls::ClientConnection::new(self.tls_for_host(&host_key, port, old), name).map_err(|e| e.to_string())?;
                     while c.is_handshaking() {
-                        c.complete_io(&mut s).map_err(|e| why_not_safe(host, e))?;
+                        if let Err(e) = c.complete_io(&mut s) {
+                            return Err(self.cert_failed(u, &addrs, &host_key, port, e));
+                        }
                     }
                     return Ok((s, Some(c)));
                 }
@@ -1424,18 +1531,151 @@ fn why(e: io::Error) -> String {
 
 /// Why there is no encrypted connection, in words that say what to do.
 fn why_not_safe(host: &str, e: io::Error) -> String {
+    match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+        Some(rustls::Error::InvalidCertificate(c)) => format!("no safe connection to {host}: {}", cert_why(c)),
+        _ => format!("no safe connection to {host}: {e}"),
+    }
+}
+
+/// Prefix of a certificate failure string that carries a token, the target URL and the reason, tab-separated.
+const CERT_ERR: &str = "cert-error\t";
+const CERT_EXPIRED: &str = "that permission to open this site has expired or was already used — reload it and try again";
+const CERT_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// A permission the user has not granted yet: shown once on a warning page, spent by the first click.
+struct PendingCert {
+    host: String,
+    port: u16,
+    sha256: Vec<u8>,
+    target: String,
+    expires: Instant,
+}
+
+fn valid_token(t: &str) -> bool {
+    t.len() == 64 && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn hex_lower(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
+}
+
+fn sha256_of(b: &[u8]) -> Vec<u8> {
+    ring::digest::digest(&ring::digest::SHA256, b).as_ref().to_vec()
+}
+
+/// Plain words for a certificate problem, without `Other(OtherError(...))` wrappers.
+fn cert_why(c: &rustls::CertificateError) -> String {
     use rustls::CertificateError::*;
-    let what = match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
-        Some(rustls::Error::InvalidCertificate(c)) => match c {
-            Expired | ExpiredContext { .. } => "its certificate has expired, or the clock of this computer is wrong",
-            NotValidYet | NotValidYetContext { .. } => "its certificate is not valid yet, or the clock of this computer is wrong",
-            NotValidForName | NotValidForNameContext { .. } => "its certificate is for another address",
-            UnknownIssuer => "its certificate comes from somebody unknown",
-            _ => return format!("no safe connection to {host}: {c:?}"),
-        },
-        _ => return format!("no safe connection to {host}: {e}"),
+    let what = match c {
+        Expired | ExpiredContext { .. } => "its certificate has expired, or this computer's clock is wrong",
+        NotValidYet | NotValidYetContext { .. } => "its certificate is not valid yet, or this computer's clock is wrong",
+        NotValidForName | NotValidForNameContext { .. } => "its certificate is for another name or address, not this one",
+        UnknownIssuer => "its certificate is self-signed or not signed by a trusted certificate authority",
+        Revoked => "its certificate has been revoked by its issuer",
+        BadEncoding => "its certificate could not be read",
+        InvalidPurpose | InvalidPurposeContext { .. } => "its certificate is not meant for securing websites",
+        _ if format!("{c:?}").contains("CaUsedAsEndEntity") => "its certificate is self-signed (it is marked as a certificate authority, which a website must not use)",
+        _ => "its certificate is not trusted by this browser",
     };
-    format!("no safe connection to {host}: {what}")
+    what.to_string()
+}
+
+/// The normal web roots and algorithms, for chain/signature checks we still want to run.
+#[allow(deprecated)]
+fn webpki_verifier() -> Arc<rustls::client::WebPkiServerVerifier> {
+    static V: OnceLock<Arc<rustls::client::WebPkiServerVerifier>> = OnceLock::new();
+    V.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build().expect("webpki roots")
+    })
+    .clone()
+}
+
+#[allow(deprecated)]
+fn custom_tls(v: Arc<dyn ServerCertVerifier>, old: bool) -> Arc<rustls::ClientConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .dangerous()
+        .with_custom_certificate_verifier(v)
+        .with_no_client_auth();
+    tls.alpn_protocols = if old { vec![b"http/1.1".to_vec()] } else { vec![b"h2".to_vec(), b"http/1.1".to_vec()] };
+    Arc::new(tls)
+}
+
+/// Whether the name the TLS handshake asked about is the host that was approved.
+fn name_matches(server_name: &ServerName<'_>, host: &str) -> bool {
+    match server_name {
+        ServerName::DnsName(d) => host.parse::<std::net::IpAddr>().is_err() && d.as_ref().eq_ignore_ascii_case(host),
+        ServerName::IpAddress(ip) => host.parse::<std::net::IpAddr>().is_ok_and(|want| want == std::net::IpAddr::from(*ip)),
+        _ => false,
+    }
+}
+
+/// Lets through only the exact leaf certificate the user approved for this host, while still checking
+/// that the server proves possession of the matching private key in the TLS handshake.
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    host: String,
+    sha256: Vec<u8>,
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+}
+
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], server_name: &ServerName<'_>, ocsp_response: &[u8], now: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        if let Ok(r) = self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
+            return Ok(r);
+        }
+        if name_matches(server_name, &self.host) && sha256_of(end_entity.as_ref()) == self.sha256 {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
+        }
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Records the leaf's fingerprint during one extra handshake that is still expected to fail.
+#[derive(Debug)]
+struct CapturingVerifier {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    seen: Arc<Mutex<Option<Vec<u8>>>>,
+}
+
+impl ServerCertVerifier for CapturingVerifier {
+    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], server_name: &ServerName<'_>, ocsp_response: &[u8], now: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
+        *self.seen.lock().unwrap() = Some(sha256_of(end_entity.as_ref()));
+        self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// Has the system find out when a server cannot be reached any more: networks lose connections without a word.
@@ -1853,6 +2093,67 @@ mod tests {
         roots.add(cert.into()).unwrap();
         let _ = net.tls.set(tls_for(roots));
         assert_eq!(wait(ask(net, "GET", &at, |_| ())).unwrap(), "old");
+    }
+
+    #[test]
+    fn cert_token_urls_parse_cleanly() {
+        let hex = "0123456789abcdef".repeat(4);
+        let s = format!("graviton-cert:{hex}");
+        let u = Url::parse(&s).expect("parses");
+        assert_eq!((u.scheme.as_str(), u.host.as_str(), u.path.as_str(), u.opaque), ("graviton-cert", "", hex.as_str(), true));
+        assert_eq!(u.to_string(), s);
+        assert_eq!(Url::parse(&u.to_string()).unwrap(), u);
+        assert!(u.query.is_none() && valid_token(&u.path));
+        assert!(!valid_token(&format!("{hex}x")) && !valid_token(&hex.to_uppercase()));
+    }
+
+    #[test]
+    fn cert_tokens_are_single_use_and_expire() {
+        let net = client();
+        let now = Instant::now();
+        let tok = "a".repeat(64);
+        net.cert_tokens.lock().unwrap().insert(tok.clone(), PendingCert { host: "example.test".into(), port: 8443, sha256: vec![7; 32], target: "https://example.test:8443/a/b?q=1".into(), expires: now + Duration::from_secs(60) });
+        let t = net.redeem_cert(&tok, now).expect("first use works");
+        assert_eq!(t.to_string(), "https://example.test:8443/a/b?q=1");
+        assert!(net.cert_ok.lock().unwrap().get(&("example.test".into(), 8443)).is_some_and(|(sha, _)| *sha == vec![7; 32]));
+        assert!(net.redeem_cert(&tok, now).is_err(), "second use of the same token must fail");
+
+        // Expired: removed, nothing approved.
+        net.cert_tokens.lock().unwrap().insert(tok.clone(), PendingCert { host: "other.test".into(), port: 8443, sha256: vec![8; 32], target: "https://other.test:8443/".into(), expires: now });
+        assert!(net.redeem_cert(&tok, now).is_err());
+        assert!(!net.cert_ok.lock().unwrap().contains_key(&("other.test".into(), 8443)));
+
+        // Only exact https targets can ever approve anything, and only document loads redeem.
+        net.cert_tokens.lock().unwrap().insert(tok.clone(), PendingCert { host: "plain.test".into(), port: 80, sha256: vec![9; 32], target: "http://plain.test/".into(), expires: now + Duration::from_secs(60) });
+        assert!(net.redeem_cert(&tok, now).is_err());
+        assert!(!net.cert_ok.lock().unwrap().contains_key(&("plain.test".into(), 80)));
+
+        let tok2 = "b".repeat(64);
+        net.cert_tokens.lock().unwrap().insert(tok2.clone(), PendingCert { host: "sub.test".into(), port: 443, sha256: vec![1; 32], target: "https://sub.test/".into(), expires: now + Duration::from_secs(60) });
+        assert_eq!(wait(ask(net, "GET", &format!("graviton-cert:{tok2}"), |r| r.kind = Kind::Fetch)).unwrap_err(), CERT_EXPIRED);
+        assert!(net.cert_tokens.lock().unwrap().contains_key(&tok2), "refused non-document load did not spend or approve");
+        assert!(net.cert_ok.lock().unwrap().get(&("sub.test".into(), 443)).is_none());
+    }
+
+    #[test]
+    fn pinned_verifier_checks_fingerprint_and_name() {
+        let cert: CertificateDer<'static> = include_bytes!("../../tests/tls.crt").to_vec().into();
+        let sha = sha256_of(cert.as_ref());
+        let v = PinnedCertVerifier { host: "localhost".into(), sha256: sha.clone(), inner: webpki_verifier() };
+        let name = ServerName::try_from("localhost").unwrap();
+        let now = UnixTime::now();
+        assert!(v.verify_server_cert(&cert, &[], &name, &[], now).is_ok());
+        let wrong_name = ServerName::try_from("other.example").unwrap();
+        assert!(v.verify_server_cert(&cert, &[], &wrong_name, &[], now).is_err());
+        let bad_sha = PinnedCertVerifier { host: "localhost".into(), sha256: vec![0; 32], inner: webpki_verifier() };
+        assert!(bad_sha.verify_server_cert(&cert, &[], &name, &[], now).is_err());
+
+        assert!(name_matches(&ServerName::try_from("127.0.0.1").unwrap(), "127.0.0.1"));
+        assert!(!name_matches(&ServerName::try_from("127.0.0.2").unwrap(), "127.0.0.1"));
+        assert!(name_matches(&ServerName::try_from("LOCALHOST").unwrap(), "localhost"));
+        assert!(!name_matches(&ServerName::try_from("127.0.0.1").unwrap(), "localhost"));
+        assert_eq!(v.supported_verify_schemes(), v.inner.supported_verify_schemes());
+        assert!(!v.supported_verify_schemes().is_empty());
     }
 }
 

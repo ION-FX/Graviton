@@ -31,6 +31,8 @@ enum About {
     Login(Box<Login>),
     /// The page wants to save one file after the other.
     Save,
+    /// Whether a program on this computer may open this address. The address is kept here, never trusted from an answer.
+    External(String),
 }
 struct Ask {
     no: u32,
@@ -118,6 +120,42 @@ impl Browser {
             self.ask(id, About::Save).who = who;
         }
     }
+
+    /// Offers to open a link for another program. Only just after the user did something, only one at a
+    /// time per tab, and never on its own. Escape, closing or cancelling runs nothing.
+    pub(super) fn ask_external(&mut self, id: u32, url: &str) {
+        if !crate::page::tab::external_url_ok(url) || self.touched.elapsed() >= Duration::from_secs(5) {
+            return;
+        }
+        if self.get(id).is_none_or(|t| t.coming.is_some() || t.told.leaving.is_some()) {
+            return;
+        }
+        if self.asks.list.iter().any(|a| a.tab == id && matches!(a.about, About::External(_))) {
+            return;
+        }
+        let Some(u) = Url::parse(url) else { return };
+        let who = self.host_of(id);
+        let text = format!("Protocol: {}\n\n{}", u.scheme, crate::page::ask::short(url, 600));
+        let a = self.ask(id, About::External(url.to_string()));
+        (a.who, a.framed, a.text, a.default, a.more) = (who, false, text, String::new(), false);
+    }
+
+    /// Runs `xdg-open` outside the window's lock through the helper, off the window's thread.
+    fn open_external_url(&self, url: String) {
+        if !crate::page::tab::external_url_ok(&url) {
+            return;
+        }
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new().name("ext-open".into()).stack_size(256 << 10).spawn(move || {
+            use std::io::Read;
+            let ok = helper::ask(&["ext-open", &url]).and_then(|mut s| {
+                let mut b = [0u8; 1];
+                s.read_exact(&mut b).map(|_| b[0] == b'y')
+            }).unwrap_or(false);
+            let _ = tx.send(Ev::ExtOpened(ok));
+        });
+    }
+
     /// The user has done something in a page.
     pub(super) fn touched(&mut self, id: u32) {
         let Some(t) = self.get_mut(id) else { return };
@@ -270,6 +308,8 @@ impl Browser {
                 self.get_mut(a.tab).into_iter().for_each(|t| t.told.saver = Some(ok));
                 self.may_save(a.tab, ok);
             }
+            About::External(url) if ok => self.open_external_url(url),
+            About::External(_) => {}
             About::Login(l) => {
                 let who = ok.then(|| (p.s("user").to_string(), p.s("pass").to_string()));
                 // Others that wait for the same need not be asked.
@@ -295,6 +335,7 @@ impl Ask {
             About::Quit(..) => "quit",
             About::Login(_) => "login",
             About::Save => "save",
+            About::External(_) => "external",
         }.into());
         match &self.about {
             About::Quit(pages, loads, runs) => {

@@ -98,7 +98,7 @@ pub struct Open {
 
 pub struct Kid {
     handle: Handle,
-    win: u32,
+    pub win: u32,
     size: (f32, f32, f32),
     seen: bool,
     loading: bool,
@@ -156,6 +156,7 @@ pub fn tell_window(id: u32, c: Cmd) {
 }
 pub fn end_window(id: u32) {
     windows(|w| w.remove(&id));
+    super::frame_doc::forget(id);
 }
 /// One whose element has left the page is closed at once.
 pub fn alive(h: &Host, id: u32) -> bool {
@@ -212,7 +213,9 @@ pub fn leave_to(h: &Host, nav: Nav, top: bool) {
 
 // ---------------------------------------------------------------- coming and going
 
+#[derive(Debug, PartialEq)]
 enum Source {
+    Blank,
     Text(String),
     At(Url),
 }
@@ -223,7 +226,14 @@ fn source(d: &Doc, n: NodeId) -> Option<Source> {
     if let Some(t) = d.d.attr(n, "srcdoc") {
         return Some(Source::Text(t.into()));
     }
-    let u = d.d.attr(n, "src").filter(|s| !s.trim().is_empty()).and_then(|s| d.resolve(s))?;
+    let raw = d.d.attr(n, "src").map(str::trim).unwrap_or("");
+    if raw.is_empty() || raw.eq_ignore_ascii_case("about:blank") {
+        return Some(Source::Blank);
+    }
+    let u = d.resolve(raw)?;
+    if u.scheme == "about" {
+        return (u.path == "blank").then_some(Source::Blank);
+    }
     has_page(d, &u).then_some(Source::At(u))
 }
 fn has_page(d: &Doc, u: &Url) -> bool {
@@ -301,6 +311,7 @@ fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Body)>) -> u32 {
 }
 fn open(s: Source, from: Url, d: &Doc) -> Open {
     let (url, text) = match s {
+        Source::Blank => ("about:blank".into(), Some((String::new(), d.base.clone()))),
         Source::At(u) => (u.to_string(), None),
         Source::Text(t) => ("about:srcdoc".into(), Some((t, d.base.clone()))),
     };
@@ -678,6 +689,10 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) -> bool {
     }
     true
 }
+/// The element of a frame window that is already a kid of this page, without making one.
+pub fn node_of_win(h: &Host, win: u32) -> NodeId {
+    h.frames.borrow().kids.iter().find(|(_, k)| k.win == win).map_or(0, |(&n, _)| n)
+}
 /// Whether a frame with a page of its own is there.
 pub fn is_kid(h: &Host, n: NodeId) -> bool {
     h.frames.borrow().kids.contains_key(&n)
@@ -722,6 +737,24 @@ mod tests {
         };
         assert!(sand("default-src 'none'; img-src x", None).is_none() && sand("default-src 'none'; Sandbox", None) == Some(Allow::read("")));
         assert!(sand("sandbox allow-scripts allow-forms", Some("allow-scripts")) == Some(Allow::read("allow-scripts")) && sand("x", Some("allow-forms")) == Some(Allow::read("allow-forms")));
+    }
+    #[test]
+    fn blank_and_srcdoc_sources() {
+        use crate::page::doc::env_for;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut d = Doc::new(Url::parse("https://site.test/dir/page.html").unwrap(), env_for(800., 600., 1., false), tx, 1);
+        let html = "<!doctype html><iframe id=a></iframe><iframe id=b src=''></iframe><iframe id=c src='about:blank'></iframe><iframe id=d srcdoc='<p>hi</p>' src='other.html'></iframe><iframe id=e src='sub/f.html'></iframe><iframe id=f src='data:text/html,x'></iframe>";
+        d.d = crate::html::parse_document(html.into());
+        let by_id = |s: &str| { let root = d.d.root; let mut n = d.d.next_in(root, root); while n != 0 { if d.d.attr(n, "id") == Some(s) { return n; } n = d.d.next_in(n, root); } panic!("{s}") };
+        assert_eq!(source(&d, by_id("a")), Some(Source::Blank));
+        assert_eq!(source(&d, by_id("b")), Some(Source::Blank));
+        assert_eq!(source(&d, by_id("c")), Some(Source::Blank));
+        assert_eq!(source(&d, by_id("d")), Some(Source::Text("<p>hi</p>".into())));
+        assert_eq!(source(&d, by_id("e")), Some(Source::At(Url::parse("https://site.test/dir/sub/f.html").unwrap())));
+        assert_eq!(source(&d, by_id("f")), Some(Source::At(Url::parse("data:text/html,x").unwrap())));
+        let o = open(Source::Blank, d.site(), &d);
+        assert_eq!(o.nav.url, "about:blank");
+        assert_eq!(o.text.as_ref().map(|t| &t.1), Some(&Url::parse("https://site.test/dir/page.html").unwrap()));
     }
     #[test]
     fn site_around() {

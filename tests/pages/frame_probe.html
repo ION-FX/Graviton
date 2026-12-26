@@ -1,0 +1,9 @@
+<!doctype html><title>probe</title><p id="probe">foreign</p>
+<script>
+window.addEventListener('message', e => {
+  if (e.data !== 'probe') return;
+  let ls = 'ok';
+  try { ls = localStorage.length; } catch (x) { ls = x.name; }
+  parent.postMessage({ kind: 'probe-answer', origin: location.origin, cookie: document.cookie, ls, path: location.pathname, upDoc: (() => { try { return parent.document ? 'open' : 'empty'; } catch (x) { return x.name; } })() }, '*');
+});
+</script>

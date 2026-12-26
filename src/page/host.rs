@@ -179,6 +179,12 @@ pub struct Host {
     /// The number of this window, and its place if it is a frame.
     pub win: u32,
     pub within: Option<Arc<super::frames::Within>>,
+    /// Inbox for same-origin windows reaching this window's documents from another thread.
+    pub bridge_rx: super::frame_doc::Inbox,
+    pub bridge_tx: std::sync::mpsc::Sender<super::frame_doc::BridgeMsg>,
+    /// Native bridge functions in this context by magic number: window, object id, constructor and instance.
+    pub fn_handles: RefCell<std::collections::HashMap<i32, super::frame_doc::FnTarget>>,
+    pub fn_next: Cell<i32>,
     /// Those in other tabs that it has to do with.
     pub far: Rc<super::windows::Far>,
     pub frames: RefCell<super::frames::Frames>,
@@ -238,6 +244,7 @@ impl Host {
     }
 
     pub fn new(doc: Doc, parser: Option<Parser>, out: Sink, sessions: Sessions, privileged: bool, headless: bool, screen: (f32, f32), stop: Arc<AtomicBool>) -> Host {
+        let (bridge_tx, bridge_rx) = super::frame_doc::channels();
         Host {
             doc: RefCell::new(doc),
             s: RefCell::new(State {
@@ -302,6 +309,10 @@ impl Host {
             wasm: Default::default(),
             win: 0,
             within: None,
+            bridge_rx,
+            bridge_tx,
+            fn_handles: Default::default(),
+            fn_next: Cell::new(1),
             far: Default::default(),
             frames: Default::default(),
             ports: Default::default(),

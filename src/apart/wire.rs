@@ -299,6 +299,7 @@ choices!(Out {
     47 WinDo { no, what },
     48 Heard { no, n },
     49 Here { url, coop, new },
+    50 OpenExternal(a),
 } rest);
 choices!(Step { 1 Over(a), 2 Leave, 3 Drop(a) });
 choices!(Ev { 1 Open(a), 2 Text(a), 3 Binary(a), 4 Closed { code, reason, clean } });
@@ -366,6 +367,9 @@ mod tests {
         same(&Ok::<(u8, i64), String>((1, -5)));
         same(&(Instant::now(), Some(Duration::from_millis(5)), Kind::Frame, (Cursor::Other, Asked::Leave)));
         let mut b = vec![];
+        Out::OpenExternal("roblox-player://1/places/123?a=1&b=2".into()).put(&mut b);
+        assert!(matches!(Out::get(&mut &b[..]), Some(Out::OpenExternal(u)) if u == "roblox-player://1/places/123?a=1&b=2"));
+        b.clear();
         Out::Pick { ticket: 1, url: "u".into(), code: true, key: "k".into() }.put(&mut b);
         assert!(matches!(Out::get(&mut &b[..]), Some(Out::Pick { ticket: 1, code: true, .. })));
         // A length that nobody could have sent.

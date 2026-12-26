@@ -297,6 +297,28 @@ fn show(what: impl AsRef<std::ffi::OsStr>) {
     let _ = Command::new("xdg-open").arg(what).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
+/// Gives a confirmed link for another program to the desktop. Never a shell, so punctuation in the
+/// address is only text, and the address itself is checked again here. Waits a bounded time.
+fn ext_open(url: &str) -> bool {
+    if !crate::page::tab::external_url_ok(url) {
+        return false;
+    }
+    let child = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let Ok(mut child) = child else { return false };
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success(),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(40)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// Who is at the other end of a line.
 fn peer(s: &UnixStream) -> i32 {
     let (mut who, mut len) = ([0i32; 3], 12);
@@ -480,6 +502,10 @@ impl Helper {
                 show(downloads_dir())
             }
             ["show", l] if l.starts_with(pass::SIGN_IN) => show(l),
+            ["ext-open", u] => {
+                let r: &[u8] = if ext_open(u) { b"y" } else { b"n" };
+                let _ = send(&s, r, None);
+            }
             ["pass", how @ ..] => pass::serve(&self.dir, how, s),
             ["update", what] => {
                 let _ = match update::serve(&self.exe, what) {

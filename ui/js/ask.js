@@ -15,6 +15,7 @@
     switch (a.kind) {
       case 'leave': return ['Leave this page?', 'Changes you made may not be saved.', '', 'Stay', 'Leave'];
       case 'save': return ['Save more files?', `${a.who || 'This page'} wants to save one file after the other.`, '', 'Don’t save', 'Save'];
+      case 'external': return ['Open this link in another app?', a.text, `${site} wants to open another program on this computer. Only open it if you expected this link.`, 'Cancel', 'Open'];
       case 'quit': return ['Quit Graviton?', [
         a.loads && `${some(a.loads, 'download')} ${a.loads === 1 ? 'is' : 'are'} ${a.runs ? 'still running' : 'not finished'}.`,
         a.pages && `Changes on ${some(a.pages, 'page')} may not be saved.`,

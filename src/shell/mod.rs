@@ -121,6 +121,8 @@ pub enum Ev {
     Load,
     /// From the dialog for files with this number.
     Give(u32, give::Note),
+    /// Whether `xdg-open` could open a confirmed link for another program.
+    ExtOpened(bool),
 }
 
 /// What runs the page of a tab: a process of its own, or a thread if Graviton is not locked in.
@@ -1826,6 +1828,8 @@ impl Browser {
             Ev::Login(l) => self.some_server_asks(l),
             Ev::Load => self.loads.news(),
             Ev::Give(no, n) => self.give_note(no, n),
+            Ev::ExtOpened(false) => self.toast("toast", "No program for this link was found on this computer"),
+            Ev::ExtOpened(true) => {}
         }
     }
 
@@ -1865,6 +1869,13 @@ impl Browser {
     }
 
     fn page_out(&mut self, id: u32, o: Out) {
+        // Links for programs on this computer are asked about, never loaded as a page or a tab.
+        match &o {
+            Out::OpenExternal(url) => return self.ask_external(id, url),
+            Out::OpenTab { url, .. } if crate::page::tab::external_url_ok(url) => return self.ask_external(id, url),
+            Out::OpenWin { nav, .. } if crate::page::tab::external_url_ok(&nav.url) => return self.ask_external(id, &nav.url),
+            _ => {}
+        }
         let active = id == self.active;
         let cat = self.get(id).unwrap().category.clone();
         let (menu, quiet) = (self.set.v.b("contextMenu"), self.headless);

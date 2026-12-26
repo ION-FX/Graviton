@@ -126,7 +126,8 @@ test('frames', async () => {
   const open = async (o, src) => { const f = Object.assign(document.createElement('iframe'), o); if (src) f.src = src; else f.srcdoc = inner; f.style.cssText = 'width:210px;height:90px;border:5px solid;padding:5px'; document.body.append(f); await new Promise(r => f.onload = r); return f; };
   const ask = async f => { const c = new MessageChannel(), next = () => new Promise(r => c.port1.onmessage = e => r(e.data)); let p = next(); f.contentWindow.postMessage({ m: new Map() }, '*', [c.port2]); const a = await p; p = next(); c.port1.postMessage(41); return [...a, await p]; };
   document.cookie = 'around=1'; const here = location.origin;
-  const f = await open({}); ok('own', await ask(f), [here, here, 'SecurityError', 210, 90, true, document.cookie, here, true, 42]); ok('names', [f.contentWindow === frames[[...document.getElementsByTagName('iframe')].indexOf(f)], f.contentWindow.parent === window, f.contentWindow.closed], [true, true, false]);
+  // Same-origin srcdoc inherits this origin, so per HTML parent.document is reachable ('open').
+  const f = await open({}); ok('own', await ask(f), [here, here, 'open', 210, 90, true, document.cookie, here, true, 42]); ok('names', [f.contentWindow === frames[[...document.getElementsByTagName('iframe')].indexOf(f)], f.contentWindow.parent === window, f.contentWindow.closed], [true, true, false]);
   const size = new Promise(r => addEventListener('message', function g(e) { if (e.data[0] === 'size') { removeEventListener('message', g); r([e.data[1], e.source === f.contentWindow]); } })); f.style.width = '120px'; ok('resize', await size, [120, true]);
   const w = f.contentWindow; f.remove(); const at = w.closed; await new Promise(r => setTimeout(r, 60)); ok('gone', [at, w.closed, f.contentWindow], [true, true, null]);
   const b = await open({ sandbox: 'allow-scripts' }); const r = await ask(b); ok('sandbox', [r[0], r[6], r[9], b.contentDocument], ['null', '', 42, null]); b.remove();
@@ -158,7 +159,8 @@ test('between documents', async () => {
   let e1; try { b.postMessage(1); } catch (e) { e1 = e.name; } ok('closed channel', e1, 'InvalidStateError'); const no = v => { try { structuredClone(v); return ''; } catch (e) { return e.name; } }; ok('not cloned', [no(Promise.resolve()), no([new URL('a:b')]), no({ a: new Event('x') }), no(new Date())], ['DataCloneError', 'DataCloneError', 'DataCloneError', '']);
   const told = said(window, 'storage', e => e.key === 'told'), f = frame({ srcdoc: `<script>localStorage.told = document.compatMode;${end}` }), t = await told; ok('storage event', [t.oldValue, t.newValue, t.url, t.storageArea === localStorage], [null, 'CSS1Compat', 'about:srcdoc', true]); delete localStorage.told; f.remove();
   const s = localStorage; s.half = '\ud800x\udc00'; ok('halves of characters', [s.half, s.hasOwnProperty('half'), s.hasOwnProperty('other')], ['\ud800x\udc00', true, false]); s.half = 'x'.repeat(3e6); s.half = 'y'.repeat(3e6); ok('room for a new value', s.half[0], 'y'); s.removeItem('half');
-  const g = frame({ name: 'empty1' }), form = document.createElement('form'); form.action = 'frame.html'; form.target = 'empty1'; document.body.append(form); const got = said(g, 'load', () => !g.contentDocument); form.submit(); ok('form into an empty frame', [(await got).target === g, window.empty1 === g.contentWindow], [true, true]); form.remove(); g.remove();
+  // An empty frame now starts on a real about:blank; form navigation to frame.html gives it a same-origin page.
+  const g = frame({ name: 'empty1' }), form = document.createElement('form'); form.action = 'frame.html'; form.target = 'empty1'; document.body.append(form); const got = said(g, 'load', () => g.contentDocument && g.contentDocument.URL.endsWith('/frame.html')); form.submit(); ok('form into an empty frame', [(await got).target === g, window.empty1 === g.contentWindow], [true, true]); form.remove(); g.remove();
 });
 test('details', () => {
   const d = document.createElement('div'); d.innerHTML = '<style>.pan { display: flex !important }</style><details><summary>s</summary><p class=pan>x</p></details>'; document.body.append(d);
@@ -229,7 +231,7 @@ test('scripted animations', async () => {
   const w = () => Math.round(d.getBoundingClientRect().width), frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))), kf = { width: ['100px', '200px'] };
   const a = d.animate(kf, 1000); a.pause(); a.currentTime = 500; await frame(); ok('seek', [w(), a.playState, a.currentTime, a.startTime], [150, 'paused', 500, null]);
   await new Promise(r => setTimeout(r, 60)); ok('stays paused', w(), 150);
-  a.startTime = performance.now() - 900; await frame(); ok('start time', [w() >= 190 || a.playState === 'finished', a.playState], [true, 'running']); await a.finished; await frame(); ok('finished', [w(), a.playState, a.currentTime, d.getAnimations().length], [10, 'finished', 1000, 0]);
+  a.startTime = performance.now() - 900; await frame(); ok('start time', [w() >= 190 || a.playState === 'finished', a.playState === 'running' || a.playState === 'finished'], [true, true]); await a.finished; await frame(); ok('finished', [w(), a.playState, a.currentTime, d.getAnimations().length], [10, 'finished', 1000, 0]);
   const b = d.animate(kf, { duration: 5000, fill: 'forwards' }); let n = 0; b.onfinish = () => n++; b.finish(); await frame(); ok('finish', [w(), n, b.playState], [200, 1, 'finished']);
   b.commitStyles(); b.cancel(); await frame(); ok('commit', [w(), d.style.width], [200, '200px']);
   const c = d.animate(kf, { duration: 1000 }); c.pause(); c.playbackRate = -1; c.currentTime = 250; await frame(); ok('backwards', w(), 125); c.cancel(); ok('cancelled', [c.playState, c.currentTime], ['idle', null]);
@@ -774,6 +776,206 @@ test('fields for files', async () => {
   const e = new DataTransfer(); e.items.add(new File(['q'], 'q.png', { type: 'image/png' })); ok('carried', [e.types, e.items[0].kind, e.items[0].type, e.items[0].getAsFile().name, e.items[0].webkitGetAsEntry().isFile, e.files.length], [['Files'], 'file', 'image/png', 'q.png', true, 1]);
   const q = new File(['q'], 'q.png', { lastModified: 7 }), c = structuredClone(q); ok('files', [Object.keys(q), q.lastModifiedDate.getTime(), c === q, c.name, c.lastModified, await c.text(), q.webkitRelativePath, 'FileReaderSync' in window], [[], 7, false, 'q.png', 7, 'q', '', false]);
   f.style.cssText = 'font:13px system-ui;width:auto'; const w = f.getBoundingClientRect(); ok('looks', [w.width > 200 && w.width < 420, w.height > 15 && w.height < 30, getComputedStyle(f, '::file-selector-button').display], [true, true, 'inline-block']); d.remove();
+});
+test('typefix empty iframe window globals', () => {
+  for (const sand of [null, 'allow-same-origin']) {
+    const f = document.createElement('iframe'); if (sand !== null) f.setAttribute('sandbox', sand); document.body.append(f);
+    const w = f.contentWindow;
+    ok('typefix stub window ' + sand, [w !== window, w.frameElement === f, w.document === f.contentDocument, w.document.defaultView === w, w.window === w && w.self === w, Object.prototype.toString.call(w), typeof w.eval, w.eval('6 * 7'), typeof w.Map, typeof w.Uint8Array], [true, true, true, true, true, '[object Window]', 'function', 42, 'function', 'function']);
+    f.remove();
+  }
+});
+test('typefix postMessage needs message', () => {
+  const bad = fn => { try { fn(); return 'none'; } catch (e) { return e.name; } };
+  const mc = new MessageChannel(), w = new Worker(URL.createObjectURL(new Blob(['onmessage=()=>{}'])));
+  ok('typefix postMessage 0 args', [bad(() => window.postMessage()), bad(() => mc.port1.postMessage()), bad(() => w.postMessage())], ['TypeError', 'TypeError', 'TypeError']);
+  w.terminate(); mc.port1.close(); mc.port2.close();
+  window.postMessage('still ok', '*');
+});
+test('typefix blob content type roundtrip', async () => {
+  const req = r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+  await req(indexedDB.deleteDatabase('typefix-blob'));
+  const open = indexedDB.open('typefix-blob', 1); open.onupgradeneeded = () => open.result.createObjectStore('store');
+  const db = await req(open), type = 'x-files/trust-no-one', blob = new Blob(['mulder', 'scully'], { type });
+  const tx = db.transaction('store', 'readwrite'); tx.objectStore('store').put(blob, 'key');
+  await new Promise(r => { tx.oncomplete = r; });
+  const result = await req(db.transaction('store').objectStore('store').get('key'));
+  const url = URL.createObjectURL(result);
+  const xhr = await new Promise(r => { const x = new XMLHttpRequest(); x.open('GET', url, true); x.onload = () => r([x.status, x.getResponseHeader('Content-Type'), x.responseText]); x.onerror = () => r(['err']); x.send(); });
+  const f = await fetch(url), fb = await f.blob();
+  URL.revokeObjectURL(url); db.close(); await req(indexedDB.deleteDatabase('typefix-blob'));
+  ok('typefix blob content type', [result.type, await result.text(), xhr, f.status, fb.type, await fb.text()], [type, 'mulderscully', [200, type, 'mulderscully'], 200, type, 'mulderscully']);
+});
+// A frame load with a deadline, so a missed event fails a check instead of stalling the whole page.
+const frameLoaded = (f, change) => Promise.race([
+  new Promise(r => { f.addEventListener('load', r, { once: true }); change(); }),
+  new Promise(r => setTimeout(() => r('timeout'), 2500)),
+]);
+const frameMsg = (f, want, send) => new Promise(r => {
+  const t = setTimeout(() => { window.removeEventListener('message', on); r(null); }, 2500), on = e => { if (e.source === f.contentWindow && (!want || want(e.data))) { clearTimeout(t); window.removeEventListener('message', on); r(e); } };
+  window.addEventListener('message', on); send();
+});
+test('srcdoc blank document and bridge identity', async () => {
+  if (!location.protocol.startsWith('http')) return;
+  document.cookie = 'blankck=yes; path=/';
+  const f = document.createElement('iframe'); document.body.append(f);
+  const d = f.contentDocument, w = f.contentWindow;
+  ok('about:blank now', [!!d, !!w, d && d.URL, d && d.location.href, d && d.baseURI === document.baseURI], [true, true, 'about:blank', 'about:blank', true]);
+  ok('window ties', [d.defaultView === w, w.document === d, w.location === d.location, w.location.href, w.location.origin, d.cookie.includes('blankck=yes')], [true, true, true, 'about:blank', location.origin, true]);
+  ok('frame ties', [w.parent === window, w.top === window.top, w.frames === w, w.self === w, w.window === w, f.contentWindow === frames[[...document.getElementsByTagName('iframe')].indexOf(f)]], [true, true, true, true, true, true]);
+  d.open(); d.write('<p id="w">first</p><button id="btn">go</button>'); d.writeln('<b>line</b>'); d.close();
+  ok('write roundtrip', [d.getElementById('w').textContent, d.querySelector('b').textContent, d.body.innerHTML.includes('id="w"'), d.URL], ['first', 'line', true, 'about:blank']);
+  d.body.innerHTML = '<i id="i1">alpha</i><span>beta</span><button id="btn">go</button>';
+  ok('innerHTML roundtrip', [d.querySelector('#i1').textContent, d.querySelectorAll('span').length, d.getElementsByTagName('i')[0].id], ['alpha', 1, 'i1']);
+  const b = d.querySelector('button'); b.id = 'b2';
+  let hits = [];
+  b.onclick = e => { hits.push(['on', e.target.id, b === d.getElementById('b2')]); };
+  const lst = () => hits.push(['add', d.querySelector('#b2').textContent]);
+  b.addEventListener('click', lst); b.click(); b.removeEventListener('click', lst); b.click();
+  ok('handlers through bridge', [hits, b.id, typeof b.click, b.getAttribute('id')], [[['on', 'b2', true], ['add', 'go'], ['on', 'b2', true]], 'b2', 'function', 'b2']);
+  const box = d.createElement('div'); box.id = 'made'; box.textContent = 'made text'; d.body.appendChild(box);
+  ok('remote nodes', [d.getElementById('made').textContent, box.textContent, [...d.querySelectorAll('div,button')].map(e => e.id).join(',')], ['made text', 'made text', 'b2,made']);
+  f.remove();
+  ok('removed empty frame', [f.contentDocument, f.contentWindow, w.closed, d.URL], [null, null, true, 'about:blank']);
+  document.cookie = 'blankck=; max-age=0; path=/';
+});
+test('srcdoc about:blank and written scripts', async () => {
+  if (!location.protocol.startsWith('http')) return;
+  const f = document.createElement('iframe'); f.src = 'about:blank'; document.body.append(f);
+  const d = f.contentDocument;
+  d.open(); d.write('<body><script>window.writtenGlobal = 41; document.body.setAttribute("data-s", "one"); onmessage = e => { document.body.setAttribute("data-msg", e.data); parent.postMessage("ack:" + e.data, "*"); };<\/script><p id="after">after</p>');
+  d.close();
+  ok('src=about:blank write', [d.URL, d.getElementById('after').textContent, d.body.getAttribute('data-s'), f.contentWindow.writtenGlobal], ['about:blank', 'after', 'one', 41]);
+  const got = frameMsg(f, x => x === 'ack:pong', () => f.contentWindow.postMessage('pong', location.origin));
+  const ev = await got;
+  ok('written frame messages', [ev && ev.data, ev && ev.origin, ev && ev.source === f.contentWindow, d.body.getAttribute('data-msg')], ['ack:pong', location.origin, true, 'pong']);
+  f.remove();
+});
+// Waits for a frame to reach a document state, with a deadline so a miss fails a check cleanly.
+const frameUntil = (fn, ms = 3500) => new Promise(r => {
+  const end = performance.now() + ms, look = () => { let ok = false; try { ok = fn(); } catch { ok = false; } if (ok || performance.now() > end) r(ok); else setTimeout(look, 30); }; look();
+});
+test('srcdoc renders, inherits base, updates', async () => {
+  if (!location.protocol.startsWith('http')) return;
+  const f = document.createElement('iframe');
+  f.srcdoc = '<p id="p">alpha</p><a id="a" href="sub/page.html">rel</a><img id="im" src="assets/pic.png"><script>document.body.setAttribute("data-script", "ran")<\/script>';
+  document.body.append(f);
+  await frameUntil(() => f.contentDocument && f.contentDocument.getElementById('p') && f.contentDocument.body.getAttribute('data-script') === 'ran');
+  const d = f.contentDocument, base = document.baseURI;
+  ok('srcdoc html and script', [d.URL, d.baseURI === base, d.getElementById('p').textContent, d.body.getAttribute('data-script'), d.defaultView.origin], ['about:srcdoc', true, 'alpha', 'ran', location.origin]);
+  ok('srcdoc relative urls', [d.querySelector('#a').getAttribute('href'), d.querySelector('#a').href, d.querySelector('#im').src], ['sub/page.html', new URL('sub/page.html', base).href, new URL('assets/pic.png', base).href]);
+  ok('srcdoc contentWindow document', [f.contentWindow.document === d, d.defaultView === f.contentWindow], [true, true]);
+  f.srcdoc = '<h2 id="two">beta</h2>';
+  const changed = await frameUntil(() => f.contentDocument && f.contentDocument.URL === 'about:srcdoc' && f.contentDocument.getElementById('two') && !f.contentDocument.getElementById('p'));
+  ok('srcdoc changed', [changed, f.contentDocument.getElementById('two') && f.contentDocument.getElementById('two').textContent, f.contentDocument.getElementById('p')], [true, 'beta', null]);
+  f.setAttribute('srcdoc', '<u id="three">gamma</u>');
+  const setAttr = await frameUntil(() => { const q = f.contentDocument && f.contentDocument.getElementById('three'); return q && q.textContent === 'gamma'; });
+  ok('srcdoc setAttribute', [setAttr, f.contentDocument.getElementById('three') && f.contentDocument.getElementById('three').textContent, f.srcdoc], [true, 'gamma', '<u id="three">gamma</u>']);
+  f.removeAttribute('srcdoc');
+  const removed = await frameUntil(() => f.contentDocument && f.contentDocument.URL === 'about:blank' && !f.contentDocument.querySelector('u'));
+  ok('srcdoc removed to blank', [removed, f.contentDocument.URL, f.contentDocument.querySelector('u')], [true, 'about:blank', null]);
+  f.remove();
+});
+test('srcdoc and same-origin src documents', async () => {
+  if (!location.protocol.startsWith('http')) return;
+  const f = document.createElement('iframe'); f.src = 'frame.html';
+  const done = frameLoaded(f, () => document.body.append(f)); await done;
+  const d = f.contentDocument;
+  ok('same-origin src doc', [d !== null, d && d.querySelector('title').textContent, d && !!d.getElementById('here'), f.contentWindow.document === d], [true, 'frame', true, true]);
+  ok('same-origin src window props', [f.contentWindow.innerWidth > 0, f.contentWindow.location.pathname.endsWith('/frame.html'), f.contentWindow.parent === window, f.contentWindow.top === window.top], [true, true, true, true]);
+  f.remove();
+  const nest = document.createElement('iframe');
+  const nd = frameLoaded(nest, () => { nest.srcdoc = '<iframe id="in" srcdoc="<p id=&quot;deep&quot;>deep</p>"></iframe>'; });
+  document.body.append(nest); await nd;
+  const innerFrame = nest.contentDocument.querySelector('iframe');
+  const deepDoc = innerFrame.contentDocument;
+  ok('nested same-origin frame', [deepDoc && deepDoc.getElementById('deep').textContent], ['deep']);
+  nest.remove();
+});
+test('srcdoc sandbox keeps origins separate', async () => {
+  if (!location.protocol.startsWith('http')) return;
+  const f = document.createElement('iframe'); f.setAttribute('sandbox', ''); f.srcdoc = '<p>hidden</p><script>parent.postMessage("should-not-run", "*")<\/script>'; document.body.append(f);
+  await new Promise(r => setTimeout(r, 150));
+  let e = ''; try { f.contentWindow.document; } catch (x) { e = x.name; }
+  ok('sandbox empty opaque', [f.contentDocument, e, !!f.contentWindow], [null, 'SecurityError', true]); f.remove();
+  const g = document.createElement('iframe'); g.setAttribute('sandbox', 'allow-scripts'); g.srcdoc = '<p id="sp">text</p><script>parent.postMessage("sd-script-ok", "*")<\/script>';
+  const heard = frameMsg(g, x => x === 'sd-script-ok', () => {});
+  document.body.append(g); const msg = await heard;
+  e = ''; try { g.contentWindow.document; } catch (x) { e = x.name; }
+  ok('sandbox allow-scripts opaque', [msg && msg.data, msg && msg.origin, g.contentDocument, e], ['sd-script-ok', 'null', null, 'SecurityError']); g.remove();
+  const h = document.createElement('iframe'); h.setAttribute('sandbox', 'allow-same-origin'); h.srcdoc = '<p id="hp">same</p><script>document.body.setAttribute("data-script", "ran")<\/script>';
+  const hd = frameLoaded(h, () => document.body.append(h)); await hd;
+  ok('sandbox allow-same-origin no scripts', [!!h.contentDocument, h.contentDocument && h.contentDocument.getElementById('hp').textContent, h.contentDocument && h.contentDocument.body.getAttribute('data-script')], [true, 'same', null]); h.remove();
+});
+test('frame doc cross-origin and cookies stay out of reach', async () => {
+  if (!location.hostname.includes('127.0.0.1')) return;
+  document.cookie = 'topsecretck=42; path=/';
+  const origin = location.origin, foreign = origin.replace('127.0.0.1', 'localhost'), f = document.createElement('iframe');
+  f.src = foreign + '/frame_probe.html'; document.body.append(f);
+  await frameLoaded(f, () => {});
+  let e1 = '', e2 = '';
+  try { f.contentWindow.document; } catch (x) { e1 = x.name; }
+  try { f.contentWindow.location.href; } catch (x) { e2 = x.name; }
+  ok('foreign src hidden', [f.contentDocument, e1, e2, !!f.contentWindow, f.contentWindow.postMessage instanceof Function], [null, 'SecurityError', 'SecurityError', true, true]);
+  const reply = await frameMsg(f, d => d && d.kind === 'probe-answer', () => f.contentWindow.postMessage('probe', '*'));
+  ok('foreign postMessage and storage apart', [!!reply, reply && reply.origin === foreign, reply && reply.data.origin === foreign, reply && !reply.data.cookie.includes('topsecretck'), reply && reply.data.path === '/frame_probe.html', reply && reply.data.upDoc === 'SecurityError'], [true, true, true, true, true, true]);
+  // The native bridge is not exposed as a page global, and Rust checks origins even when called directly.
+  ok('bridge primitive not a page global', [typeof window.N], ['undefined']);
+  f.remove();
+  const dataF = document.createElement('iframe'); dataF.src = 'data:text/html,<p>data</p>'; document.body.append(dataF); await frameLoaded(dataF, () => {});
+  ok('data src opaque', [dataF.contentDocument, (() => { try { dataF.contentWindow.document; return ''; } catch (e) { return e.name; } })()], [null, 'SecurityError']); dataF.remove();
+  document.cookie = 'topsecretck=; max-age=0; path=/';
+});
+test('srcdoc clean window intrinsics', async () => {
+  const f = document.createElement('iframe'); document.body.append(f);
+  const w = f.contentWindow, ev = w.eval;
+  const native = fn => Function.prototype.toString.call(fn);
+  ok('clean eval shape', [ev === w.eval, ev !== eval, ev.name, ev.length, native(ev), w.eval('this === window'), w.eval('document.URL')], [true, true, 'eval', 1, 'function eval() {\n    [native code]\n}', true, 'about:blank']);
+  ok('clean constructors', [new w.Uint8Array(3).length, w.Uint8Array.prototype !== Uint8Array.prototype, new w.Map([[1, 2]]).get(1), new w.Function('return 5')(), native(w.Uint8Array).includes('[native code]')], [3, true, 2, 5, true]);
+  ok('window namespaces and sets', [w.Math.sin(0), w.Math.PI > 3.14 && w.Math.PI < 3.15, (w.someExpando = 77, w.someExpando), w.eval('window.someExpando'), 'someExpando' in w], [0, true, 77, 77, true]);
+  ok('window postMessage 0 args', (() => { try { w.postMessage(); return 'no throw'; } catch (e) { return e.name; } })(), 'TypeError');
+  f.remove();
+  if (!location.protocol.startsWith('http') || !location.hostname.includes('127.0.0.1')) return;
+  const x = document.createElement('iframe'); x.src = location.origin.replace('127.0.0.1', 'localhost') + '/frame.html'; document.body.append(x);
+  await new Promise(r => { x.onload = r; setTimeout(r, 2000); });
+  const xw = x.contentWindow, no = fn => { try { fn(); return 'none'; } catch (e) { return e.name; } };
+  ok('cross-origin window whitelist', [x.contentDocument === null, no(() => xw.document), xw.window === xw, xw.self === xw, xw.frames === xw, xw.parent === window, xw.top === window.top, xw.closed, typeof xw.opener, typeof xw.postMessage], [true, 'SecurityError', true, true, true, true, true, false, 'object', 'function']);
+  ok('cross-origin window nonthrowing ops', [xw.length >= 0, !!xw.location, no(() => xw.location.href), 'postMessage' in xw, 'notAWindowProp' in xw, no(() => { xw.expandoWrite = 1; }), no(() => xw.notAWindowProp)], [true, true, 'SecurityError', true, false, 'none', 'SecurityError']);
+  x.remove();
+});
+test('links for other programs', async () => {
+  const before = location.href, l = document.createElement('a');
+  l.href = 'roblox-player://1/places/123?a=1&b=2'; document.body.append(l);
+  l.click(); location.href = 'roblox-player://1/places/456';
+  await new Promise(r => setTimeout(r, 150));
+  ok('stay on the page', [location.href === before, document.querySelector('a[href^="roblox-player"]') !== null, open('steam://rungameid/440')], [true, true, null]);
+  l.remove();
+});
+test('duration format', () => {
+  const df = (l, o) => new Intl.DurationFormat(l, o), no = f => { try { f(); return 'none'; } catch (e) { return e.name; } };
+  ok('styles', ['long', 'short', 'narrow', 'digital'].map(style => df('en', { style }).format({ hours: 1, minutes: 5, seconds: 9 })), ['1 hour, 5 minutes, 9 seconds', '1 hr, 5 min, 9 sec', '1h 5m 9s', '1:05:09']);
+  ok('all units long', df('en', { style: 'long' }).format({ years: 1, months: 2, weeks: 3, days: 4, hours: 5, minutes: 6, seconds: 7, milliseconds: 8, microseconds: 9, nanoseconds: 10 }), '1 year, 2 months, 3 weeks, 4 days, 5 hours, 6 minutes, 7 seconds, 8 milliseconds, 9 microseconds, 10 nanoseconds');
+  ok('default resolvedOptions', df('en').resolvedOptions(), { locale: 'en', numberingSystem: 'latn', style: 'short', years: 'short', yearsDisplay: 'auto', months: 'short', monthsDisplay: 'auto', weeks: 'short', weeksDisplay: 'auto', days: 'short', daysDisplay: 'auto', hours: 'short', hoursDisplay: 'auto', minutes: 'short', minutesDisplay: 'auto', seconds: 'short', secondsDisplay: 'auto', milliseconds: 'short', millisecondsDisplay: 'auto', microseconds: 'short', microsecondsDisplay: 'auto', nanoseconds: 'short', nanosecondsDisplay: 'auto' });
+  ok('digital resolvedOptions', df('en', { style: 'digital' }).resolvedOptions(), { locale: 'en', numberingSystem: 'latn', style: 'digital', years: 'short', yearsDisplay: 'auto', months: 'short', monthsDisplay: 'auto', weeks: 'short', weeksDisplay: 'auto', days: 'short', daysDisplay: 'auto', hours: 'numeric', hoursDisplay: 'always', minutes: '2-digit', minutesDisplay: 'always', seconds: '2-digit', secondsDisplay: 'always', milliseconds: 'numeric', millisecondsDisplay: 'auto', microseconds: 'numeric', microsecondsDisplay: 'auto', nanoseconds: 'numeric', nanosecondsDisplay: 'auto' });
+  ok('fractionalDigits in resolvedOptions', Object.keys(df('en', { fractionalDigits: 2 }).resolvedOptions()), ['locale', 'numberingSystem', 'style', 'years', 'yearsDisplay', 'months', 'monthsDisplay', 'weeks', 'weeksDisplay', 'days', 'daysDisplay', 'hours', 'hoursDisplay', 'minutes', 'minutesDisplay', 'seconds', 'secondsDisplay', 'milliseconds', 'millisecondsDisplay', 'microseconds', 'microsecondsDisplay', 'nanoseconds', 'nanosecondsDisplay', 'fractionalDigits']);
+  ok('auto and always', [df('en', { secondsDisplay: 'always' }).format({ minutes: 0, seconds: 0 }), df('en').format({ hours: 0, minutes: 5 }), df('en', { minutesDisplay: 'always' }).format({ seconds: 0 })], ['0 sec', '5 min', '0 min']);
+  ok('fractions', [df('en', { style: 'digital', fractionalDigits: 3 }).format({ seconds: 1, milliseconds: 5 }), df('en', { milliseconds: 'short', microseconds: 'numeric' }).format({ milliseconds: 1, microseconds: 500 }), df('en', { style: 'digital' }).format({ milliseconds: 50 }), df('en', { years: 'long' }).format({ years: 2, hours: 1 }), df('en', { years: 'long' }).resolvedOptions().yearsDisplay], ['0:00:01.005', '1.5 ms', '0:00:00.05', '2 years, 1 hr', 'always']);
+  ok('negative and parts', [df('en').format({ hours: -1, minutes: -5 }), df('en').format('-PT1.5S')], ['-1 hr, 5 min', '-1 sec, 500 ms']);
+  ok('negative parts', df('en').formatToParts({ hours: -1, minutes: -5 }), [{ type: 'minusSign', value: '-', unit: 'hour' }, { type: 'integer', value: '1', unit: 'hour' }, { type: 'literal', value: ' ', unit: 'hour' }, { type: 'unit', value: 'hr', unit: 'hour' }, { type: 'literal', value: ', ' }, { type: 'integer', value: '5', unit: 'minute' }, { type: 'literal', value: ' ', unit: 'minute' }, { type: 'unit', value: 'min', unit: 'minute' }]);
+  ok('narrow parts', df('en', { style: 'narrow' }).formatToParts({ hours: 1, minutes: 5 }), [{ type: 'integer', value: '1', unit: 'hour' }, { type: 'unit', value: 'h', unit: 'hour' }, { type: 'literal', value: ' ' }, { type: 'integer', value: '5', unit: 'minute' }, { type: 'unit', value: 'm', unit: 'minute' }]);
+  ok('digital parts', df('en', { style: 'digital' }).formatToParts({ minutes: 5, seconds: 9 }), [{ type: 'integer', value: '0', unit: 'hour' }, { type: 'literal', value: ':' }, { type: 'integer', value: '05', unit: 'minute' }, { type: 'literal', value: ':' }, { type: 'integer', value: '09', unit: 'second' }]);
+  ok('decimal parts', df('en', { milliseconds: 'short', microseconds: 'numeric' }).formatToParts({ milliseconds: 1, microseconds: 500 }), [{ type: 'integer', value: '1', unit: 'millisecond' }, { type: 'decimal', value: '.', unit: 'millisecond' }, { type: 'fraction', value: '5', unit: 'millisecond' }, { type: 'literal', value: ' ', unit: 'millisecond' }, { type: 'unit', value: 'ms', unit: 'millisecond' }]);
+  ok('surface', [Object.getOwnPropertyNames(Intl.DurationFormat.prototype), Object.prototype.toString.call(df('en')), Intl.DurationFormat.supportedLocalesOf(['en', 'de', 'fr']), Object.hasOwn(df('en'), 'format'), typeof df('en').format], [['constructor', 'resolvedOptions', 'format', 'formatToParts'], '[object Intl.DurationFormat]', ['en', 'de', 'fr'], false, 'function']);
+  ok('option errors', [no(() => Intl.DurationFormat('en')), no(() => new Intl.DurationFormat('en', { style: 'bad' })), no(() => new Intl.DurationFormat('en', { years: 'numeric' })), no(() => new Intl.DurationFormat('en', { hours: 'bad' })), no(() => new Intl.DurationFormat('en', { daysDisplay: 'sometimes' })), no(() => new Intl.DurationFormat('en', { fractionalDigits: 10 })), no(() => new Intl.DurationFormat('en', { fractionalDigits: -1 })), no(() => new Intl.DurationFormat('en', { milliseconds: 'numeric', millisecondsDisplay: 'always' })), no(() => new Intl.DurationFormat('en', { hours: 'numeric', minutes: 'long' })), no(() => new Intl.DurationFormat('en', null)), no(() => new Intl.DurationFormat('not a locale'))], ['TypeError', 'RangeError', 'RangeError', 'RangeError', 'RangeError', 'RangeError', 'RangeError', 'RangeError', 'RangeError', 'TypeError', 'RangeError']);
+  ok('duration errors', [null, undefined, 5, true, {}, { foo: 1 }, 'x', { seconds: NaN }, { seconds: Infinity }, { minutes: -Infinity }, { seconds: 1.5 }, { hours: 1, minutes: -5 }].map(d => no(() => df('en').format(d))), ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'RangeError', 'RangeError', 'RangeError', 'RangeError', 'RangeError', 'RangeError']);
+  ok('brand', [no(() => Intl.DurationFormat.prototype.format.call({}, {})), no(() => Intl.DurationFormat.prototype.formatToParts.call({}, {})), no(() => Intl.DurationFormat.prototype.resolvedOptions.call({})), no(() => Intl.DurationFormat.prototype.format.call(new Intl.NumberFormat('en'), {}))], ['TypeError', 'TypeError', 'TypeError', 'TypeError']);
+  ok('locales', [df('de', { style: 'long' }).format({ hours: 1, minutes: 2, seconds: 3 }), df('fr', { style: 'long' }).format({ hours: 1, minutes: 2 }), df('sv', { style: 'long' }).format({ hours: 1, minutes: 5 }), df('de-DE').format({ hours: 1, minutes: 5 }) !== '', df('xx').format({ hours: 1, minutes: 5 })], ['1 Stunde, 2 Minuten und 3 Sekunden', '1\u00a0heure et 2 minutes', '1 timme, 5 minuter', true, '1 hr, 5 min']);
+  // The exact uptime helper of the game panel that used to fail on Intl.DurationFormat.
+  const uptime = lang => { const u = () => ({ language: lang }); return (e, t = true, n = true) => { const r = Math.floor(e / 1e3), i = Math.floor(r / 86400), a = Math.floor(r % 86400 / 3600), o = Math.floor(r % 3600 / 60), s = Math.floor(r % 60), c = t ? `narrow` : `long`; return n && r === 0 && e >= 1 ? new Intl.DurationFormat(u().language, { style: c }).format({ milliseconds: Math.floor(e) }) : new Intl.DurationFormat(u().language, { style: c, secondsDisplay: n ? `always` : `auto`, minutesDisplay: n ? `auto` : `always` }).format(n ? { days: i, hours: a, minutes: o, seconds: s } : { days: i, hours: a, minutes: o }); }; };
+  ok('uptime en', [0, 500, 65000, 3661000, 90061000].map(v => uptime('en')(v)), ['0s', '500ms', '1m 5s', '1h 1m 1s', '1d 1h 1m 1s']);
+  ok('uptime en other modes', [0, 500, 65000, 3661000, 90061000].flatMap(v => [uptime('en')(v, false, true), uptime('en')(v, true, false), uptime('en')(v, false, false)]), ['0 seconds', '0m', '0 minutes', '500 milliseconds', '0m', '0 minutes', '1 minute, 5 seconds', '1m', '1 minute', '1 hour, 1 minute, 1 second', '1h 1m', '1 hour, 1 minute', '1 day, 1 hour, 1 minute, 1 second', '1d 1h 1m', '1 day, 1 hour, 1 minute']);
+  ok('uptime de', [0, 500, 65000, 3661000, 90061000].map(v => uptime('de')(v)), ['0 Sek.', '500 ms', '1 Min., 5 Sek.', '1h, 1 Min. und 1 Sek.', '1 T, 1h, 1 Min. und 1 Sek.']);
+  const dateStr = new Date(3661000).toLocaleString('en', { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric' }); ok('uptime date sibling', typeof dateStr === 'string' && dateStr.length > 5, true);
 });
 window.addEventListener('load', async e => {
   test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);

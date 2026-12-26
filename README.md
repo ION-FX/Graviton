@@ -96,10 +96,14 @@ needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup
 - JavaScript with modules through a copy of QuickJS-ng that needs less memory
   per object and makes functions only when they are first called, shadow DOM,
   custom elements, observers, `fetch` with answers that can be read while they arrive, WebSocket, canvas 2D, Web Animations
-- Frames: every `<iframe>` runs in its own thread with its own engine, from about 2 MB on, and
-  talks to the page only through `postMessage()`. Captchas and embedded players work this way.
-  `sandbox`, `X-Frame-Options` and `frame-ancestors` are respected, and cookies and storage of
-  foreign frames are kept apart for each site they are part of
+- Frames: every `<iframe>` runs in its own thread with its own engine, from about 2 MB on.
+  Same-origin frames — including `<iframe>` without `src` or `src="about:blank"`, which inherit
+  the page's origin and base URL, and `<iframe srcdoc="…">` — open their documents to the page
+  through `contentDocument` and `contentWindow.document` (`doc.open`/`write`/`close`, `innerHTML`,
+  events and scripts all reach the frame's real page). Other frames only talk through
+  `postMessage()` and give `null` for `contentDocument`. `sandbox`, `X-Frame-Options` and
+  `frame-ancestors` are respected, and cookies and storage of foreign frames are kept apart for
+  each site they are part of
 - WebAssembly (version 2 without vectors), checked and then turned into machine code on x86-64;
   other computers interpret it
 - `crypto.subtle` with everything that is common: AES, HMAC, HKDF, PBKDF2, RSA, ECDSA, ECDH, Ed25519
@@ -143,8 +147,10 @@ are already there. A tab with nothing to do uses next to no CPU.
 
 ## What is missing
 
-- **Frames that a page fills by itself.** An `<iframe>` without an address stays empty, and pages
-  cannot reach into the documents of their frames. Some cookie dialogs and editors need that.
+- **Live nodes moving between frames.** Same-origin frame documents reached over the bridge
+  support DOM reads, writes and events, but `instanceof` against the other window's DOM classes
+  is false on them and `adoptNode`/`appendChild` with a live node from another document is not
+  supported.
 - **Getting past bot checks.** Captchas (hCaptcha, reCAPTCHA, Turnstile) load and can be answered,
   but Graviton says honestly that it is Graviton. It does not pretend to be Chrome, and a site can
   turn it away for that.

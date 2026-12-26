@@ -256,6 +256,9 @@ pub struct Tab {
     early: Vec<Cmd>,
     /// The number of the window.
     win: u32,
+    /// Bridge inbox of this tab's window, shared by its pages, and its sender.
+    bridge_rx: super::frame_doc::Inbox,
+    bridge_tx: std::sync::mpsc::Sender<super::frame_doc::BridgeMsg>,
     /// Not so for frames that are out of sight.
     seen: bool,
     calm: Calm,
@@ -322,9 +325,12 @@ const BLINKS: u32 = 20;
 impl Tab {
     fn new(cfg: Config, out: Sink, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>, away: Arc<AtomicU64>) -> Tab {
         let (win, sessions) = cfg.within.as_ref().map_or_else(|| (frames::new_window(&tx), cfg.sessions.clone()), |w| (w.win, w.sessions.clone()));
+        let (bridge_tx, bridge_rx) = super::frame_doc::channels();
+        let above = cfg.within.as_ref().map_or_else(Vec::new, |w| w.above.iter().map(|a| a.0).collect());
+        super::frame_doc::register(win, above, &bridge_tx, &tx);
         let focused = cfg.within.is_none();
         let calm = Calm { since: Instant::now(), ran: (0, 0), hold: Instant::now(), pause: Instant::now(), spent: Duration::ZERO, packed: 0 };
-        Tab { win, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![] }
+        Tab { win, bridge_rx, bridge_tx, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![] }
     }
 
     fn run(mut self) {
@@ -558,6 +564,7 @@ impl Tab {
             let timers = !slow && h.next_timer(Due::All).is_some_and(|t| t.is_zero());
             more = p.js.cx.with(|cx| {
                 h.arm();
+                super::frame_doc::pump(&cx, h);
                 timed("answers", || h.deliver(&cx));
                 let more = h.progress(&cx);
                 if timers {
@@ -1054,6 +1061,15 @@ impl Tab {
                 }
             }
             Msg::Post(_) => {}
+            Msg::Bridge => {
+                if let Some(p) = &self.page {
+                    p.js.cx.with(|cx| {
+                        super::frame_doc::pump(&cx, &p.host);
+                        p.host.arm();
+                        js::checkpoint(&cx, &p.host);
+                    });
+                }
+            }
             Msg::Kid { gen, node, win, ev } => {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
                 match ev {
@@ -1416,9 +1432,12 @@ impl Tab {
         if u.scheme == "javascript" {
             return;
         }
+        if external_url_ok(&u.to_string()) {
+            return self.open_external(&u, from_page);
+        }
         // What cannot be shown must not cost the user the page.
         if let (Some(p), Some(c), true) = (&self.page, &cur, from_page) {
-            let ok = u.is_http() || u.scheme == c.scheme || matches!(u.scheme.as_str(), "about" | "blob") || u.scheme == "data" && self.cfg.within.is_some();
+            let ok = u.is_http() || u.scheme == c.scheme || matches!(u.scheme.as_str(), "about" | "blob") || u.scheme == "data" && self.cfg.within.is_some() || (u.scheme == "graviton-cert" && self.cfg.within.is_none() && n.post.is_none());
             if !ok {
                 p.host.log("error", format!("Web pages cannot open this address: {:.200}", n.url));
                 if !matches!(u.scheme.as_str(), "data" | "file" | "graviton") && p.host.ui.borrow().last_input.is_some() {
@@ -1461,7 +1480,19 @@ impl Tab {
         }
     }
 
+    /// Offers a link for another program to the window, which asks the user. The page stays as it is.
+    fn open_external(&self, u: &Url, from_page: bool) {
+        let recent = self.page.as_ref().is_some_and(|p| p.host.ui.borrow().last_input.is_some_and(|t| t.elapsed() < Duration::from_secs(5)));
+        // `cfg.headless` is also set in `--ui` tests, which do have a window; real headless ignores this.
+        if !from_page || recent {
+            (self.out)(Out::OpenExternal(u.to_string()));
+        }
+    }
+
     pub fn start(&mut self, u: Url, how: How, post: Option<(String, Body)>, referrer: String, from: Option<Url>, kept: Kept) {
+        if external_url_ok(&u.to_string()) {
+            return self.open_external(&u, from.is_some());
+        }
         if let Some(l) = self.load.take() {
             l.stop.store(true, Ordering::Relaxed);
         }
@@ -1497,7 +1528,7 @@ impl Tab {
             let save = |m: &str| framed.is_none() && ["image/", "video/", "audio/"].iter().any(|t| m.starts_with(t));
             return send(b.and_then(|(b, mime)| Some((b.whole().ok()?, mime))).map(|(body, mime)| Response { url: u, status: 200, status_text: "OK".into(), headers: [save(&mime).then(|| ("content-disposition".into(), "attachment".into())), Some(("content-type".into(), mime))].into_iter().flatten().collect(), body, redirected: false }).ok_or("The address does not exist any more.".into()));
         }
-        if !u.is_http() && u.scheme != "data" {
+        if !u.is_http() && u.scheme != "data" && !(u.scheme == "graviton-cert" && framed.is_none() && post.is_none()) {
             // Web pages must not open local files.
             let ok = from.as_ref().is_none_or(|f| f.scheme == u.scheme) || u.scheme == "about";
             return send(if ok { local(&u) } else { Err("Web pages cannot open this address.".into()) });
@@ -1555,6 +1586,8 @@ impl Tab {
     fn engine(&self, d: Doc) -> Result<Js, String> {
         let mut host = Host::new(d, None, self.out.clone(), self.sessions.clone(), self.cfg.privileged, self.cfg.headless, self.cfg.screen, self.stop.clone());
         (host.win, host.within, host.asks.away, host.far) = (self.win, self.cfg.within.clone(), self.away.clone(), self.far.clone());
+        host.bridge_rx = self.bridge_rx.clone();
+        host.bridge_tx = self.bridge_tx.clone();
         timed("script engine", || Js::new(Rc::new(host)))
     }
 
@@ -2027,10 +2060,105 @@ pub fn scroll_to_fragment(d: &mut Doc, u: &Url) {
     }
 }
 
+/// Whether an address belongs to another program on this computer (such as `roblox-player:`, `steam:` or
+/// `mailto:`) and may be offered to the desktop after the user agrees. Never web, local files, scripts,
+/// or pages of our own. Also checks the text itself so nothing hidden is cleaned up by the URL parser.
+pub fn external_url_ok(s: &str) -> bool {
+    if s.is_empty() || s.len() > 2048 || s.chars().any(char::is_control) || s.trim() != s {
+        return false;
+    }
+    let Some((scheme, rest)) = s.split_once(':') else { return false };
+    let b = scheme.as_bytes();
+    let letters = b[1..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'+' | b'.' | b'-'));
+    if !(2..=32).contains(&b.len()) || !b[0].is_ascii_lowercase() || !letters || rest.is_empty() {
+        return false;
+    }
+    if matches!(scheme, "http" | "https" | "ws" | "wss" | "file" | "javascript" | "data" | "blob" | "about" | "view-source" | "graviton" | "chrome" | "resource") {
+        return false;
+    }
+    Url::parse(s).is_some_and(|u| u.scheme == scheme)
+}
+
 fn error_page(e: &str) -> String {
+    // Only a well-formed warning from `net` with a random token and an `https:` target gets a proceed link.
+    if let Some(rest) = e.strip_prefix("cert-error\t") {
+        let parts: Vec<&str> = rest.splitn(3, '\t').collect();
+        if let [token, target, reason] = parts.as_slice() {
+            let good_tok = token.len() == 64 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+            if let (true, Some(u)) = (good_tok, Url::parse(target).filter(|u| u.scheme == "https" && !u.host.is_empty())) {
+                let mut why = (*reason).to_string();
+                if let Some(first) = why.get_mut(0..1) {
+                    first.make_ascii_uppercase();
+                }
+                let mut host = String::new();
+                escape(&u.host_port(), false, &mut host);
+                let mut why_esc = String::new();
+                escape(&why, false, &mut why_esc);
+                let mut target_esc = String::new();
+                escape(target, true, &mut target_esc);
+                return format!(
+                    "<!doctype html><title>Connection not private</title><meta name=color-scheme content=\"light dark\"><style>body{{margin:0;background:#0d0d14}}main{{position:fixed;left:40px;top:32px;width:640px;padding:24px 28px;font:15px/1.6 sans-serif;background:#151520;color:#d8d8e4;border:1px solid #2c2c3c;border-radius:10px}}h1{{font-size:21px;margin:0 0 10px}}p{{margin:0 0 12px;color:#b8b8cc}}.warn{{color:#e8b86d;font-size:13px}}.btns{{height:232px}}a.btn{{position:fixed;left:68px;width:440px;height:44px;line-height:44px;text-align:center;border-radius:6px;text-decoration:none;font-weight:600}}a.try{{top:206px;background:#2a2a3d;color:#e8e8f2}}a.go{{top:262px;background:#4a3418;color:#ffd28a;border:1px solid #7a5828}}</style><main><h1>Connection to {host} is not private</h1><p>{why_esc}.</p><div class=btns><a class=\"btn try\" href=\"{target_esc}\">Try again</a><a class=\"btn go\" href=\"graviton-cert:{token}\">Continue to {host} anyway (this session)</a></div><p class=warn>Warning: anyone on the network between you and this server could read or change everything you send or receive. Only continue if you trust this server and the network. This permission applies only to this exact certificate on this address and lasts until the browser closes.</p></main>"
+                );
+            }
+        }
+    }
     let mut t = String::new();
     escape(e, false, &mut t);
     format!(
         "<!doctype html><title>Page not loaded</title><meta name=color-scheme content=\"light dark\"><style>body{{font:15px/1.6 sans-serif;margin:0;height:100vh;display:grid;place-items:center;background:#0d0d14;color:#d8d8e4}}main{{max-width:30em;padding:2em}}h1{{font-size:22px;margin:0 0 .5em}}p{{margin:0 0 1em;color:#9a9ab0}}code{{font-size:13px}}</style><main><h1>This page could not be loaded</h1><p><code>{t}</code></p><p>Check the address and your connection, then reload.</p></main>"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::external_url_ok;
+
+    #[test]
+    fn external_links_are_only_for_other_programs() {
+        for good in [
+            "roblox-player://1/places/123?a=1&b=2",
+            "roblox-player://place/1/?token=\"x;y'$(touch no)`z`",
+            "mailto:someone@example.com?subject=Hi",
+            "steam://rungameid/440",
+            "spotify:track:0e7wfFJEGwoLBaHNtwzOis",
+            "ms-teams:chat/1",
+            "a1:go",
+            "a.b+c-1:x",
+        ] {
+            assert!(external_url_ok(good), "{good}");
+        }
+        for bad in [
+            "",
+            "a:x",
+            "http://example.com/",
+            "https://example.com/",
+            "ws://example.com/",
+            "wss://example.com/",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "blob:https://example.com/1234",
+            "about:blank",
+            "view-source:https://example.com",
+            "graviton:settings",
+            "chrome://settings",
+            "resource://x",
+            "ROBLOX-PLAYER://1",
+            "1steam:run",
+            "-steam:run",
+            "steam:",
+            "file\n:///etc/passwd",
+            "roblox-player://1\r\nX-Injected: 1",
+            " steam:run",
+            "steam:run ",
+            "steam:run\0",
+            "steam:\u{7f}",
+            &format!("steam://{}", "x".repeat(2041)),
+        ] {
+            assert!(!external_url_ok(bad), "{bad:?}");
+        }
+        assert!(external_url_ok(&format!("steam://{}", "x".repeat(2048 - 8))));
+        assert!(external_url_ok("roblox-player://1/places/123?a=1&b=2;touch_X"));
+        assert!(external_url_ok("mailto:me@example.com?body='; rm -rf ~ & $HOME"));
+    }
 }
