@@ -4,12 +4,14 @@ pub mod cache;
 pub mod cookies;
 mod h2;
 mod hpack;
+pub mod login;
 pub mod pieces;
 pub mod tape;
 pub mod url;
 pub mod ws;
 
 use crate::apart::inside;
+use crate::given::{Body, Gone, PIECE};
 use cookies::Jar;
 use rustls::pki_types::ServerName;
 use std::collections::{HashMap, VecDeque};
@@ -59,7 +61,9 @@ pub struct Request {
     pub url: Url,
     pub method: String,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Body,
+    /// Hears how much of that has gone out.
+    pub gone: Option<Gone>,
     pub kind: Kind,
     /// Document that initiated the request; drives Referer, Origin and blocking.
     pub initiator: Option<Url>,
@@ -79,6 +83,8 @@ pub struct Request {
     pub bound: Option<Arc<str>>,
     /// Gets the request for a page as soon as it leads to another site than that.
     pub away: Option<Away>,
+    /// Asks the user if the server wants a login.
+    pub asks: Option<login::Asker>,
 }
 #[derive(Clone)]
 pub struct Away(pub Arc<dyn Fn(Request) + Send + Sync>);
@@ -100,7 +106,7 @@ pub fn kept_apart(part: String, site: &str, bound: Option<&str>, from: Option<&s
 
 impl Request {
     pub fn get(url: Url, kind: Kind, initiator: Option<Url>) -> Self {
-        Request { url, method: "GET".into(), headers: vec![], body: vec![], kind, initiator, cors: false, credentials: true, follow: true, kept: Kept::Fresh, late: false, cancel: None, pieces: None, replace: false, bound: None, away: None }
+        Request { url, method: "GET".into(), headers: vec![], body: Body::default(), gone: None, kind, initiator, cors: false, credentials: true, follow: true, kept: Kept::Fresh, late: false, cancel: None, pieces: None, replace: false, bound: None, away: None, asks: None }
     }
     /// How soon it is needed, in the words of RFC 9218.
     fn urgency(&self) -> &'static str {
@@ -118,10 +124,17 @@ impl Request {
     /// How long the server may think about it. Some pages, and most of what scripts wait for on purpose, take
     /// their time. That the server is not there any more is found out in other ways.
     fn patience(&self) -> Duration {
+        // A file can go on where it has stopped.
+        if self.pieces.as_ref().is_some_and(|p| p.stop().is_some()) {
+            return Duration::from_secs(30);
+        }
         Duration::from_secs(if matches!(self.kind, Kind::Document | Kind::Frame | Kind::Fetch) { 300 } else { 60 })
     }
     fn cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+        self.stop().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+    fn stop(&self) -> Option<Arc<AtomicBool>> {
+        self.pieces.as_ref().and_then(|p| p.stop()).or_else(|| self.cancel.clone())
     }
     fn endless(&self) -> bool {
         self.pieces.as_ref().is_some_and(|p| p.endless())
@@ -182,14 +195,19 @@ impl Response {
         self.header("content-disposition").is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("attachment"))
     }
     /// The same, or there is nothing that could show it.
+    /// Whether it is a packed file that is said to be packed for the way, too. People want the file, and
+    /// some servers say so about files that are packed only once.
+    pub fn stays_packed(&self) -> bool {
+        let n = self.file_name("").to_ascii_lowercase();
+        let gz = ["application/gzip", "application/x-gzip", "application/x-gtar", "application/x-tgz", "application/x-compressed-tar"].contains(&&*self.mime()) || [".gz", ".tgz", ".svgz"].iter().any(|e| n.ends_with(e));
+        gz && self.header("content-encoding").is_some_and(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "gzip" | "x-gzip"))
+    }
     pub fn for_saving(&self) -> bool {
         let m = self.mime();
-        let shown = m.is_empty() || ["text/", "image/", "video/", "audio/"].iter().any(|t| m.starts_with(t)) || m.ends_with("xml") || m.ends_with("json") || m == "application/javascript";
+        // Films only in what can be read here.
+        let film = ["video/", "audio/"].iter().any(|t| m.starts_with(t)) && crate::media::mime(&m).is_some();
+        let shown = m.is_empty() || film || ["text/", "image/"].iter().any(|t| m.starts_with(t)) || m.ends_with("xml") || m.ends_with("json") || m == "application/javascript";
         self.attached() || !shown
-    }
-    /// Whether people should hear that a download has begun.
-    pub fn takes_long(&self) -> bool {
-        self.header("content-length").and_then(|n| n.parse::<u64>().ok()).is_none_or(|n| n > 4 << 20)
     }
     /// What it is called when it is saved: as the server says, or else as `wish`, or else like its address.
     pub fn file_name(&self, wish: &str) -> String {
@@ -458,6 +476,45 @@ impl Read for Wire {
     }
 }
 impl Wire {
+    /// Sends something.
+    fn put(&mut self, mut b: &[u8]) -> io::Result<()> {
+        let mut since = Instant::now();
+        loop {
+            match if b.is_empty() { self.s.flush().map(|_| 0) } else { self.s.write(b) } {
+                Ok(0) if b.is_empty() => return Ok(()),
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => (b, since) = (&b[n..], Instant::now()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(io::Error::other("aborted"));
+                    }
+                    if since.elapsed() > Duration::from_secs(30) {
+                        return Err(io::Error::other("timed out"));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    /// Sends the body of a request from `at` on.
+    fn pass(&mut self, req: &Request, mut at: u64) -> io::Result<()> {
+        if at < req.body.len() {
+            little_ahead(self.sock());
+        }
+        let mut b = Vec::with_capacity(if at < req.body.len() { PIECE } else { 0 });
+        while at < req.body.len() {
+            if req.cancelled() {
+                return Err(io::Error::other("aborted"));
+            }
+            b.clear();
+            req.body.read(at, PIECE, &mut b)?;
+            self.put(&b)?;
+            at += b.len() as u64;
+            req.gone.iter().for_each(|g| g.tell(at));
+        }
+        Ok(())
+    }
     fn sock(&self) -> &TcpStream {
         match &self.s {
             Stream::Plain(s) => s,
@@ -491,6 +548,8 @@ struct Job {
     old: Option<cache::Entry>,
     hops: u8,
     tries: u8,
+    /// The login that went along, see `login.rs`.
+    login: Option<String>,
 }
 
 /// How to talk to a server.
@@ -588,6 +647,7 @@ pub struct Net {
     pub filter: RwLock<Option<Filter>>,
     pub strict_third_party: AtomicBool,
     pub bytes_in: AtomicU64,
+    pub logins: login::Logins,
 }
 
 pub fn net() -> &'static Net {
@@ -618,6 +678,7 @@ impl Net {
             filter: RwLock::new(None),
             strict_third_party: AtomicBool::new(true),
             bytes_in: AtomicU64::new(0),
+            logins: Default::default(),
         }
     }
 
@@ -652,7 +713,7 @@ impl Net {
         req.pieces.take_if(|_| tape::tape().is_some_and(|t| !t.plays()));
         let key = req.url.origin();
         let local = self.cache.has_fresh(&req);
-        self.push(Job { req, done, key, got: None, local, old: None, hops: 0, tries: 0 }, false);
+        self.push(Job { req, done, key, got: None, local, old: None, hops: 0, tries: 0, login: None }, false);
     }
 
     /// Connects to a server that a page is about to need, unless it is one that is blocked anyway.
@@ -667,7 +728,7 @@ impl Net {
         }
         let mut req = Request::get(u, Kind::Fetch, Some(page.clone()));
         req.method = "CONNECT".into();
-        self.push(Job { req, done: Box::new(|_| ()), key, got: None, local: false, old: None, hops: 0, tries: 0 }, false);
+        self.push(Job { req, done: Box::new(|_| ()), key, got: None, local: false, old: None, hops: 0, tries: 0, login: None }, false);
     }
 
     fn begin(&self, req: &Request) -> u64 {
@@ -820,6 +881,7 @@ impl Net {
         if let Some(t) = tape::tape().filter(|t| t.plays() && way.is_some()) {
             return t.play(self, job, trying);
         }
+        job.login = self.logins.of(&job.req);
         let mut conn = None;
         let way = match way {
             // The cache has let it go in the meantime.
@@ -871,7 +933,7 @@ impl Net {
     }
 
     /// Hands over a response, or follows it to another address.
-    fn answer(&'static self, mut job: Job, mut resp: Response, packed: Option<Packed>) {
+    fn answer(&'static self, mut job: Job, resp: Response, packed: Option<Packed>) {
         if let Some(e) = job.old.take().filter(|_| resp.status == 304) {
             let r = guard(|| self.cache.renew(&job.req, e, &resp).open());
             // It may have been kept with another fragment.
@@ -911,6 +973,13 @@ impl Net {
                 return self.push(job, true);
             }
         }
+        if let Some((job, resp)) = self.log_in(job, resp) {
+            self.done(job, resp, packed);
+        }
+    }
+
+    /// The end of a job.
+    fn done(&'static self, job: Job, mut resp: Response, packed: Option<Packed>) {
         resp.redirected = job.hops > 0;
         if !job.req.endless() {
             self.cache.put(&job.req, &resp, packed);
@@ -1099,6 +1168,7 @@ impl Net {
             let c = self.jar.lock().unwrap().get(u, false, req.reach(), &req.part());
             put("Cookie", &c);
         }
+        put("Authorization", job.login.as_deref().unwrap_or(""));
         if job.req.kept == Kept::Checked {
             h.push(("Cache-Control".into(), "max-age=0".into()));
         }
@@ -1117,7 +1187,10 @@ impl Net {
         let req = &job.req;
         let key = req.url.origin();
         let fields: String = self.head(job).iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
-        let msg = [format!("{} {} HTTP/1.1\r\nHost: {}\r\n{fields}Connection: keep-alive\r\n\r\n", req.method, req.url.path_query(), req.url.host_port()).as_bytes(), &req.body].concat();
+        let mut msg = format!("{} {} HTTP/1.1\r\nHost: {}\r\n{fields}Connection: keep-alive\r\n\r\n", req.method, req.url.path_query(), req.url.host_port()).into_bytes();
+        // Large ones follow piece by piece.
+        let begun = if req.body.len() <= PIECE as u64 { req.body.len() } else { 0 };
+        req.body.read(0, begun as usize, &mut msg).map_err(why)?;
         loop {
             let pooled = loop {
                 let Some((mut c, t)) = self.idle.lock().unwrap().get_mut(&key).filter(|_| first.is_none()).and_then(|v| v.pop()) else { break None };
@@ -1133,7 +1206,7 @@ impl Net {
             };
             let w = conn.get_mut();
             (w.cancel, w.patience, w.heard) = (req.cancel.clone(), req.patience(), false);
-            let sent = w.s.write_all(&msg).and_then(|_| w.s.flush()).map_err(why);
+            let sent = w.put(&msg).and_then(|_| w.pass(req, begun)).map_err(why);
             let r = match sent {
                 Err(e) if !e.starts_with("closed") => Err(e),
                 // Some answer and hang up before they have heard everything.
@@ -1189,7 +1262,7 @@ impl Net {
 
 /// Reads the next `n` bytes of a body.
 fn read_part(req: &Request, c: &mut Conn, mut n: usize, body: &mut Vec<u8>) -> Result<(), String> {
-    if n > MAX_BODY.saturating_sub(body.len()) {
+    if n > MAX_BODY.saturating_sub(body.len()) && !req.endless() {
         return Err("response too large".into());
     }
     let mut b = vec![0; n.min(32 << 10)];
@@ -1255,6 +1328,9 @@ fn read_response(net: &Net, req: &Request, c: &mut Conn) -> Result<(Raw, bool), 
                 }
             }
             *keep = false;
+            if req.cancelled() {
+                return Err("aborted".into());
+            }
         }
         Ok(body)
     };
@@ -1291,6 +1367,9 @@ fn read_response(net: &Net, req: &Request, c: &mut Conn) -> Result<(Raw, bool), 
         let mut keep = !v10 && get("connection").map_or(true, |v| !v.contains("close"));
         if let Some(p) = &req.pieces {
             p.head(net, req, status, &text, &headers);
+            if let Some(s) = p.stop() {
+                (c.get_mut().cancel, c.get_mut().patience) = (Some(s), req.patience());
+            }
         }
         // What comes along with a redirect is for nobody, so it may be as broken as it likes.
         let goes = req.follow && matches!(status, 301 | 302 | 303 | 307 | 308) && get("location").is_some();
@@ -1321,7 +1400,7 @@ fn guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 
 fn plain(s: TcpStream, tls: Option<rustls::ClientConnection>) -> Conn {
     // Whoever waits looks up now and then, see `Wire`.
-    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = (s.set_read_timeout(Some(Duration::from_millis(500))), s.set_write_timeout(Some(Duration::from_millis(500))));
     let s = match tls {
         Some(c) => Stream::Tls(Box::new(rustls::StreamOwned::new(c, s))),
         None => Stream::Plain(s),
@@ -1361,11 +1440,19 @@ fn why_not_safe(host: &str, e: io::Error) -> String {
 
 /// Has the system find out when a server cannot be reached any more: networks lose connections without a word.
 fn watch(s: &TcpStream) {
+    // SO_KEEPALIVE; TCP_KEEPIDLE and TCP_KEEPINTVL in seconds; TCP_USER_TIMEOUT, for what it does not confirm.
+    set(s, &[(1, 9, 1), (6, 4, 45), (6, 5, 10), (6, 18, 60_000)]);
+}
+/// The system takes no more of an upload than it can send soon, so that it is known how far that is.
+fn little_ahead(s: &TcpStream) {
+    // TCP_NOTSENT_LOWAT
+    set(s, &[(6, 25, 2 * PIECE as i32)]);
+}
+fn set(s: &TcpStream, l: &[(i32, i32, i32)]) {
     extern "C" {
         fn setsockopt(fd: i32, level: i32, name: i32, v: *const i32, n: u32) -> i32;
     }
-    // SO_KEEPALIVE; TCP_KEEPIDLE and TCP_KEEPINTVL in seconds; TCP_USER_TIMEOUT, for what it does not confirm.
-    for (level, name, v) in [(1, 9, 1), (6, 4, 45), (6, 5, 10), (6, 18, 60_000)] {
+    for &(level, name, v) in l {
         // SAFETY: the descriptor is open and `v` is as long as it says.
         unsafe { setsockopt(std::os::fd::AsRawFd::as_raw_fd(s), level, name, &v, 4) };
     }
@@ -1518,6 +1605,34 @@ mod tests {
         net.fetch(r, move |r| drop(tx.send(r)));
         rx
     }
+    /// Files go out in pieces, once more if the server sends the request on, and not at all if they have changed.
+    #[test]
+    fn files_on_the_way() {
+        use crate::given::{tests::file, Given, Part};
+        let at = server(|_, h| {
+            let (path, body) = (h.split(' ').nth(1).unwrap(), h.split("\r\n\r\n").nth(1).unwrap());
+            if path == "/on" {
+                return ("HTTP/1.1 307 On\r\nLocation: /up\r\nContent-Length: 0\r\n\r\n".into(), false);
+            }
+            let t = h[..4].to_string() + body;
+            (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{t}", t.len()), false)
+        });
+        let text: String = (0..400_000u32).map(|i| char::from(b'a' + (i * i % 23) as u8)).collect();
+        let g = Given::new(file(text.as_bytes()), None).unwrap();
+        let part = |at, n| Part::File { file: g.clone(), at, n };
+        let body = Body::new(vec![Part::Bytes(Arc::new(b"head".to_vec())), part(7, 300_000), part(0, 0), part(399_990, 10)]).unwrap();
+        let all = format!("head{}{}", &text[7..300_007], &text[399_990..]);
+        let (net, heard) = (client(), Arc::new(Mutex::new(vec![])));
+        for path in ["/up", "/on"] {
+            let l = heard.clone();
+            let r = ask(net, "POST", &format!("{at}{path}"), |r| (r.body, r.gone) = (body.clone(), Some(Gone::new(body.len(), move |n| l.lock().unwrap().push(n)))));
+            assert!(wait(r).unwrap() == format!("POST{all}"), "{path}");
+            let l = std::mem::take(&mut *heard.lock().unwrap());
+            assert!(l.last() == Some(&(all.len() as u64)) && l.windows(2).all(|w| w[0] < w[1]), "{l:?}");
+        }
+        assert!(Body::new(vec![part(399_990, 11)]).is_none());
+    }
+
     fn wait(r: Receiver<Result<Response, String>>) -> Result<String, String> {
         r.recv_timeout(Duration::from_secs(20)).unwrap().map(|r| r.text())
     }
@@ -1543,7 +1658,7 @@ mod tests {
         });
         let net = client();
         let get = |p: &str| wait(ask(net, "GET", &format!("{at}{p}"), |_| ()));
-        let post = |p: &str, n: usize| wait(ask(net, "POST", &format!("{at}{p}"), |r| r.body = vec![b'x'; n]));
+        let post = |p: &str, n: usize| wait(ask(net, "POST", &format!("{at}{p}"), |r| r.body = vec![b'x'; n].into()));
         // The server has got it, whatever happens to its answer.
         for p in ["/half", "/chunks"] {
             get("/").unwrap();
@@ -1562,6 +1677,55 @@ mod tests {
         assert_ne!(get("/").unwrap(), "something else");
         get("/more").unwrap();
         assert_ne!(post("/", 3).unwrap(), "something else");
+    }
+
+    #[test]
+    fn logins() {
+        let right = crate::page::js::base64(b"admin:a:b");
+        let at = server(move |_, h| {
+            let (path, given) = (h.split(' ').nth(1).unwrap().to_string(), h.split("Authorization: ").nth(1).map(|a| a.split('\r').next().unwrap()));
+            match given {
+                _ if path == "/free" => (ok(given.unwrap_or("none")), false),
+                Some(g) if g == format!("Basic {right}") => (ok("in"), false),
+                _ if path == "/digest" => ("HTTP/1.1 401 No\r\nWWW-Authenticate: Digest realm=\"x\", nonce=\"y\"\r\nContent-Length: 3\r\n\r\nout".into(), false),
+                _ => ("HTTP/1.1 401 No\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 3\r\n\r\nout".into(), false),
+            }
+        });
+        let net = client();
+        // What the user types, one after the other. `None` is a click on Cancel.
+        let (asked, says) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(std::collections::VecDeque::new())));
+        let (a, s) = (asked.clone(), says.clone());
+        let asker = login::Asker(Arc::new(move |l| {
+            a.lock().unwrap().push((l.realm.clone(), l.again, l.safe));
+            let who: Option<(&str, &str)> = s.lock().unwrap().pop_front().flatten();
+            l.answer(who.map(|w| (w.0.into(), w.1.into())));
+        }));
+        let own = Url::parse(&at).unwrap();
+        let get = |p: &str, from: Option<&Url>, change: &dyn Fn(&mut Request)| {
+            wait(ask(net, "GET", &format!("{at}{p}"), |r| {
+                (r.initiator, r.kind, r.asks) = (from.cloned(), if from.is_none() { Kind::Document } else { Kind::Image }, Some(asker.clone()));
+                change(r);
+            })).unwrap()
+        };
+        let times = || std::mem::take(&mut *asked.lock().unwrap());
+        let x = |again| ("x".to_string(), again, false);
+        // Cancelled, a kind that is not known, a part from elsewhere, and one that has its own.
+        assert_eq!((get("/", None, &|_| ()), times()), ("out".into(), vec![x(false)]));
+        assert_eq!((get("/digest", None, &|_| ()), times()), ("out".into(), vec![]));
+        let other = Url::parse("https://evil.example/").unwrap();
+        assert_eq!((get("/", Some(&other), &|_| ()), times()), ("out".into(), vec![]));
+        assert_eq!((get("/", Some(&own), &|r| r.headers.push(("Authorization".into(), "Bearer x".into()))), times()), ("out".into(), vec![]));
+        // Wrong first, and then it is known for the whole origin, but for nobody else.
+        *says.lock().unwrap() = [Some(("admin", "wrong")), Some(("admin", "a:b"))].into();
+        assert_eq!((get("/", None, &|_| ()), times()), ("in".into(), vec![x(false), x(true)]));
+        assert_eq!((get("/free", Some(&own), &|_| ()), times()), (format!("Basic {}", crate::page::js::base64(b"admin:a:b")), vec![]));
+        assert_eq!((get("/free", Some(&other), &|_| ()), times()), ("none".into(), vec![]));
+        assert_eq!(get("/free", Some(&own), &|r| r.credentials = false), "none");
+        net.logins.clear();
+        assert_eq!(get("/free", Some(&own), &|_| ()), "none");
+        // In the address.
+        let named = Url::parse(&at.replace("http://", "http://admin:a%3Ab@")).unwrap();
+        assert_eq!((get("/", None, &|r| r.url = named.clone()), times()), ("in".into(), vec![]));
     }
 
     #[test]
@@ -1601,7 +1765,7 @@ mod tests {
             s.read_exact(&mut [0; 100]).unwrap();
             s.write_all(ok("too much").as_bytes()).unwrap();
         });
-        assert_eq!(wait(ask(client(), "POST", &at, |r| r.body = vec![0; 20 << 20])).unwrap(), "too much");
+        assert_eq!(wait(ask(client(), "POST", &at, |r| r.body = vec![0; 20 << 20].into())).unwrap(), "too much");
         // Packed data without its end.
         let z = miniz_oxide::deflate::compress_to_vec(&[7; 100_000], 6);
         let gz = [&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3][..], &z].concat();

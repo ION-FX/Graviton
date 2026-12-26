@@ -54,6 +54,7 @@
         <div id="status-row">
           <span id="stat-mem" title="Memory"></span>
           <span class="spacer"></span>
+          <button id="btn-loads" title="Downloads" hidden></button>
           <button id="btn-theme" title="Switch theme (Ctrl+Shift+D)"></button>
           <button id="btn-settings" title="Settings (Ctrl+,)"></button>
         </div>
@@ -70,6 +71,7 @@
         <div id="content-hint">
           <div class="mark"></div>
         </div>
+        <div id="ask" data-dim="0.4" hidden></div>
       </main>
     </div>
   </div>
@@ -94,11 +96,19 @@
   <div id="ctx-menu" data-over hidden></div>
   <div id="drag-ghost" data-over hidden></div>
   <div id="popover" data-over hidden></div>
+  <div id="loads-panel" data-over hidden>
+    <header><h2>Downloads</h2><button id="loads-clear" class="btn sm">Clear</button><button id="loads-folder" class="btn sm">Open folder</button></header>
+    <div id="loads-list"></div>
+  </div>
+  <div id="file-picker" data-dim="0.55" hidden></div>
 
   <script src="js/icons.js"></script>
   <script src="js/galaxy-bg.js"></script>
   <script src="js/palette.js"></script>
+  <script src="js/files.js"></script>
   <script src="js/settings-ui.js"></script>
+  <script src="js/ask.js"></script>
   <script src="js/renderer.js"></script>
+  <script src="js/loads.js"></script>
 </body>
 </html>

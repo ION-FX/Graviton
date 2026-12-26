@@ -72,13 +72,21 @@ needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup
 
 - Tabs in a sidebar on either side or in a strip along the top, sorted into
   folders by dragging; suspension of idle tabs, session restore, command
-  palette, history, find in page, downloads, zoom, two themes
+  palette, history, find in page, zoom, two themes
+- Downloads of any size, which can pause and go on after a lost connection if the server allows it.
+  Until they are complete their names end with `.part`; quitting deletes what is not
 - Dark websites: those with a dark design show it, and on request all others are
   recoloured, except for sites you leave out
 - Fills in logins and one-time codes from Proton Pass, through Proton's own command line program
   `pass-cli` (needs a paid Proton plan). Settings → Proton Pass fetches it and signs in. The vault
   stays there: Graviton keeps names, user names and addresses in memory, and asks for a password when
   its login is picked. Logins are only offered on the site they were saved for
+- Files for websites: buttons and fields for uploads, files dropped on a page, and pictures pasted
+  into one. The desktop's own dialog shows up where there is one (`xdg-desktop-portal`), else one of
+  ours. Files are sent straight from the disk, however large they are
+- Windows that a page opens (`window.open`, "sign in with …"): messages between them, `opener`, and
+  a blocker for those that no click asked for. Page questions (`alert`, `confirm`, `prompt`,
+  `beforeunload`) and server password prompts (`Basic`)
 - Ad blocker with a built-in list. It fetches EasyList, EasyPrivacy and the uBlock filters from
   their authors, updates them every four days, and keeps their 125,000 rules in a 3 MB file that is
   mapped instead of loaded. Removes the ads from YouTube videos and blocks pop-ups
@@ -94,9 +102,15 @@ needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup
   foreign frames are kept apart for each site they are part of
 - WebAssembly (version 2 without vectors), checked and then turned into machine code on x86-64;
   other computers interpret it
+- `crypto.subtle` with everything that is common: AES, HMAC, HKDF, PBKDF2, RSA, ECDSA, ECDH, Ed25519
+  and X25519. `ring` does most of it; what it does not offer is in `src/crypto`, small and written so that
+  the time it takes tells nothing about keys
 - HTTP/2 and HTTP/1.1 with TLS 1.2/1.3, gzip, deflate, brotli and cookies; a
   cache on disk (at most 250 MB) for files and compiled scripts, separate for
   each site so that none can see what others have loaded
+- IndexedDB, also in workers. What a site stores survives crashes, and a power cut takes at most the
+  last seconds. A site gets a quarter of the free disk and at most 4 GB; "Clear cookies and site
+  data" in the settings deletes it
 - Video and sound in MP4 and WebM, from files and in pieces (Media Source
   Extensions). They are decoded by the FFmpeg libraries of the system (package
   `ffmpeg`, versions 4 to 9) and played through ALSA (`libasound`). Both are loaded when a page
@@ -121,8 +135,8 @@ needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup
 - "Copy a problem report" in the page's menu puts failed requests, script errors
   and the state of video support on the clipboard, without cookies, page texts
   or the values in addresses
-- PNG, JPEG, WebP, GIF (first frame), ICO, BMP, SVG; TrueType, OpenType, WOFF
-  and WOFF2 fonts
+- PNG, JPEG, WebP, GIF, ICO, BMP, SVG, also those that move (GIF, WebP, APNG);
+  TrueType, OpenType, WOFF and WOFF2 fonts
 
 Only what changed is painted, on all cores, and scrolling moves the pixels that
 are already there. A tab with nothing to do uses next to no CPU.
@@ -139,15 +153,15 @@ are already there. A tab with nothing to do uses next to no CPU.
   before it starts. Whether signing in helps has not been tested.
 - Subtitles and picture-in-picture for videos, HEVC, decoding on the graphics
   card
-- WebGL, WebAssembly vectors and threads, shared and service workers, IndexedDB, WebRTC (voice and
+- WebGL, WebAssembly vectors and threads, shared and service workers, WebRTC (voice and
   video calls), protected video (DRM)
-- Popup windows that talk to the page that opened them, which many "sign in with
-  …" buttons need. `window.open()` opens a tab and returns `null`.
+- Windows that a page opens are tabs: pages cannot reach into each other's document or call each
+  other's functions, and cannot send a `MessagePort`.
 - HTTP/3
-- File uploads, input methods for Chinese, Japanese, Korean
-- Right-to-left and complex scripts (Arabic, Indic), AVIF, animated GIF
-- `confirm()` and `prompt()` (they return as if cancelled); `Intl` is mostly
-  English
+- Input methods for Chinese, Japanese, Korean
+- Right-to-left and complex scripts (Arabic, Indic), AVIF
+- `Intl` is mostly English
+- Logins of servers other than `Basic` (`Digest`, `Negotiate`)
 - GPU rendering, extensions, developer tools
 - Windows and macOS
 
@@ -160,7 +174,7 @@ your files or start programs, on Linux 5.13 or newer; with version 9 of Landlock
 other services. The settings say at the bottom whether the lock is on, and `GRAVITON_LOG=lock` why not.
 
 A second, very small process stays outside. It creates downloads (always new files, never over one
-that is there), opens folders, runs Proton's program, and opens the pages from your disk that you
+that is there), names and deletes only those that are not complete, opens folders, runs Proton's program, and opens the pages from your disk that you
 started Graviton with: `graviton page.html`, also while it is running, or `--allow DIR` for a folder.
 
 Every tab is a process of its own, locked in much further: it can read the libraries and fonts of the
@@ -168,6 +182,14 @@ system and nothing else, and has no network. All it has is a line to the browser
 the page needs. Such a process belongs to one website and gets only the cookies, logins and stored data
 of that one, whatever it asks for; when you go to another site, a new process takes over. So a page
 that finds a bug in the engine gets what it could have had anyway. If a tab crashes, the others stay.
+Pages that have opened each other can exchange messages. The browser passes them on: only between those
+two, only with the sender's real site, and only to a page of the site that the message is meant for.
+
+Websites get the files that you choose, drop or paste, and nothing else: their process receives each
+as an open file that it can only read, with its name, never where it is. The dialog that lets you
+choose belongs to the small process outside. If the desktop has none, the browser shows one of its own, and
+so could look for files itself if somebody took it over; hidden files, where keys and passwords are, are
+never given to it that way.
 
 New versions of Graviton are signed with a key that is not on GitHub, and only a program with a good signature and
 a higher version is taken. The browser itself has no part in it: a process of its own fetches, checks and installs
@@ -180,7 +202,7 @@ process again. Nobody else has checked any of this yet, so better not use Gravit
 ## Dependencies
 
 Kept few, and all under permissive licenses: `rustls`, `ring` and
-`webpki-roots` (TLS), `rquickjs` (JavaScript; its C code is in `third_party`,
+`webpki-roots` (TLS, and `ring` also for `crypto.subtle`), `rquickjs` (JavaScript; its C code is in `third_party`,
 with changes), `ttf-parser` (font outlines),
 `miniz_oxide`, `brotli-decompressor`, `zune-jpeg` and `image-webp`
 (decompression), `x11rb` (window).
@@ -196,6 +218,8 @@ with changes), `ttf-parser` (font outlines),
 | `src/gfx`, `src/paint.rs`, `src/svg.rs` | rasteriser, fonts, images, painting; `gfx/tone.rs` darkens pages |
 | `src/media`  | MP4 and WebM files, buffers, player, FFmpeg and ALSA bindings |
 | `src/wasm`   | WebAssembly: checker, interpreter, machine code for x86-64 |
+| `src/crypto` | what `crypto.subtle` needs beyond `ring`: AES modes, RSA, curves |
+| `src/idb`    | IndexedDB: files, trees, transactions                    |
 | `src/page`   | a tab: scripts, DOM bindings, input, event loop          |
 | `src/shell`  | the window, tabs, settings, ad blocker; `helper.rs` is the process outside of the lock |
 | `src/lock.rs` | the lock: Landlock and the filter for system calls      |

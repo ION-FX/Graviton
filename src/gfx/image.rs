@@ -1,23 +1,24 @@
 //! Raster image decoding (PNG, JPEG, WebP, GIF, BMP, ICO) and resampling.
-use super::canvas::Bitmap;
+use super::canvas::{Bitmap, IRect};
+use super::{moving, row};
 
-fn be32(b: &[u8], o: usize) -> Option<u32> {
+pub(super) fn be32(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(o..o + 4)?.try_into().ok()?))
 }
-fn le16(b: &[u8], o: usize) -> Option<u32> {
+pub(super) fn le16(b: &[u8], o: usize) -> Option<u32> {
     Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?) as u32)
 }
-fn le32(b: &[u8], o: usize) -> Option<u32> {
+pub(super) fn le32(b: &[u8], o: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
 }
 
 const MAX_PIXELS: u64 = 64_000_000;
-fn sane(w: u32, h: u32) -> Option<()> {
+pub(super) fn sane(w: u32, h: u32) -> Option<()> {
     (w > 0 && h > 0 && w < 32768 && h < 32768 && (w as u64 * h as u64) < MAX_PIXELS).then_some(())
 }
 
 #[inline]
-fn px(r: u8, g: u8, b: u8, a: u8) -> u32 {
+pub(super) fn px(r: u8, g: u8, b: u8, a: u8) -> u32 {
     if a == 255 {
         return 0xff00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32;
     }
@@ -33,7 +34,7 @@ pub fn is_svg(b: &[u8]) -> bool {
 }
 
 /// How a photo has to be turned, as its EXIF data say: 1 to 8.
-fn turned(b: &[u8]) -> u8 {
+pub(super) fn turned(b: &[u8]) -> u8 {
     let read = |t: &[u8]| -> Option<u8> {
         let small = t.starts_with(b"II");
         let u16_ = |o: usize| le16(t, o).map(|v| if small { v } else { (v as u16).swap_bytes() as u32 });
@@ -110,7 +111,7 @@ pub fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
             i += 2 + ((*b.get(i + 2)? as usize) << 8 | *b.get(i + 3)? as usize);
         }
     } else if b.starts_with(b"GIF8") {
-        (le16(b, 6)?, le16(b, 8)?)
+        moving::gif_size(b)?
     } else if b.starts_with(b"RIFF") {
         image_webp::WebPDecoder::new(std::io::Cursor::new(b)).ok()?.dimensions()
     } else if b.starts_with(b"BM") {
@@ -133,7 +134,7 @@ pub fn decode(b: &[u8]) -> Option<Bitmap> {
     } else if b.starts_with(b"\xff\xd8") {
         decode_jpeg(b).map(|p| turn(p, turned(b)))
     } else if b.starts_with(b"GIF8") {
-        decode_gif(b)
+        moving::first_of_gif(b)
     } else if b.starts_with(b"RIFF") {
         decode_webp(b)
     } else if b.starts_with(b"BM") {
@@ -170,7 +171,7 @@ fn decode_jpeg(b: &[u8]) -> Option<Bitmap> {
     Some(bm)
 }
 
-fn decode_webp(b: &[u8]) -> Option<Bitmap> {
+pub(super) fn decode_webp(b: &[u8]) -> Option<Bitmap> {
     let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(b)).ok()?;
     let (w, h) = d.dimensions();
     let mut v = vec![0; d.output_buffer_size()?];
@@ -179,25 +180,57 @@ fn decode_webp(b: &[u8]) -> Option<Bitmap> {
     Some(Bitmap { w: w as i32, h: h as i32, px: p, solid: !d.has_alpha() })
 }
 
-pub fn decode_png(b: &[u8]) -> Option<Bitmap> {
-    let (w, h) = (be32(b, 16)?, be32(b, 20)?);
-    sane(w, h)?;
-    let (depth, ct, lace) = (*b.get(24)?, *b.get(25)?, *b.get(28)?);
-    let (mut pal, mut trns, mut z): (Vec<[u8; 3]>, &[u8], Vec<u8>) = (vec![], &[], vec![]);
-    let mut i = 33;
-    while let Some(len) = be32(b, i) {
-        let len = len as usize;
-        let ty = b.get(i + 4..i + 8)?;
-        let d = b.get(i + 8..(i + 8).checked_add(len)?.min(b.len()))?;
-        match ty {
-            b"PLTE" => pal = d.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
-            b"tRNS" => trns = d,
-            b"IDAT" => z.extend_from_slice(d),
-            b"IEND" => break,
+/// The parts of a PNG from `i` on: what they are, what is in them, and where they begin. Of a cut
+/// file, those that are there.
+pub(super) fn chunks(b: &[u8], mut i: usize) -> impl Iterator<Item = (&[u8], &[u8], usize)> {
+    std::iter::from_fn(move || {
+        let end = (i + 8).checked_add(be32(b, i)? as usize)?;
+        let r = (b.get(i + 4..i + 8)?, &b[i + 8..end.min(b.len())], i);
+        i = end.checked_add(4)?;
+        Some(r)
+    })
+}
+/// How the pixels of a PNG are written down.
+#[derive(Default)]
+pub(super) struct Kind<'a> {
+    depth: u8,
+    color: u8,
+    laced: bool,
+    pal: Vec<[u8; 3]>,
+    trns: &'a [u8],
+}
+impl<'a> Kind<'a> {
+    pub fn new(b: &[u8]) -> Option<Kind<'a>> {
+        Some(Kind { depth: *b.get(24)?, color: *b.get(25)?, laced: *b.get(28)? == 1, ..Default::default() })
+    }
+    /// Takes over a part that belongs to all pictures in the file.
+    pub fn part(&mut self, name: &[u8], d: &'a [u8]) {
+        match name {
+            b"PLTE" => self.pal = d.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+            b"tRNS" => self.trns = d,
             _ => {}
         }
-        i += 12 + len;
     }
+    pub fn opaque(&self) -> bool {
+        self.trns.is_empty() && matches!(self.color, 0 | 2 | 3)
+    }
+}
+
+pub fn decode_png(b: &[u8]) -> Option<Bitmap> {
+    let (w, h) = (be32(b, 16)?, be32(b, 20)?);
+    let (mut k, mut z) = (Kind::new(b)?, vec![]);
+    for (name, d, _) in chunks(b, 33).take_while(|c| c.0 != b"IEND") {
+        k.part(name, d);
+        if name == b"IDAT" {
+            z.extend_from_slice(d);
+        }
+    }
+    png_pixels(&k, w, h, z)
+}
+
+pub(super) fn png_pixels(k: &Kind, w: u32, h: u32, z: Vec<u8>) -> Option<Bitmap> {
+    sane(w, h)?;
+    let Kind { depth, color: ct, laced, ref pal, trns } = *k;
     let ch = match ct {
         0 if matches!(depth, 1 | 2 | 4 | 8 | 16) => 1,
         3 if matches!(depth, 1 | 2 | 4 | 8) => 1,
@@ -208,7 +241,7 @@ pub fn decode_png(b: &[u8]) -> Option<Bitmap> {
     };
     let bits = ch * depth as usize;
     let bpp = bits.div_ceil(8);
-    let passes: &[(usize, usize, usize, usize)] = if lace == 1 { &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] } else { &[(0, 0, 1, 1)] };
+    let passes: &[(usize, usize, usize, usize)] = if laced { &[(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] } else { &[(0, 0, 1, 1)] };
     let (w, h) = (w as usize, h as usize);
     let need: usize = passes.iter().map(|p| {
         let (pw, ph) = ((w.saturating_sub(p.0)).div_ceil(p.2), (h.saturating_sub(p.1)).div_ceil(p.3));
@@ -298,68 +331,7 @@ pub fn decode_png(b: &[u8]) -> Option<Bitmap> {
     Some(out)
 }
 
-/// First frame of a GIF.
-fn decode_gif(b: &[u8]) -> Option<Bitmap> {
-    let (w, h) = (le16(b, 6)? as usize, le16(b, 8)? as usize);
-    let mut out = Bitmap::new(w as i32, h as i32);
-    let fl = b[10];
-    let mut i = 13;
-    let mut pal: &[u8] = &[];
-    if fl & 0x80 != 0 {
-        let n = 3 << ((fl & 7) + 1);
-        pal = b.get(i..i + n)?;
-        i += n;
-    }
-    let mut trans = None;
-    loop {
-        match *b.get(i)? {
-            0x21 => {
-                if *b.get(i + 1)? == 0xf9 && b.get(i + 3)? & 1 != 0 {
-                    trans = Some(*b.get(i + 6)?);
-                }
-                i += 2;
-                while *b.get(i)? != 0 {
-                    i += b[i] as usize + 1;
-                }
-                i += 1;
-            }
-            0x2c => {
-                let (x0, y0, iw, ih) = (le16(b, i + 1)? as usize, le16(b, i + 3)? as usize, le16(b, i + 5)? as usize, le16(b, i + 7)? as usize);
-                let f = *b.get(i + 9)?;
-                i += 10;
-                sane(iw as u32, ih as u32)?;
-                if f & 0x80 != 0 {
-                    let n = 3 << ((f & 7) + 1);
-                    pal = b.get(i..i + n)?;
-                    i += n;
-                }
-                let min = *b.get(i)? as u32;
-                i += 1;
-                let mut data = vec![];
-                while let Some(&n) = b.get(i).filter(|n| **n != 0) {
-                    data.extend_from_slice(b.get(i + 1..(i + 1 + n as usize).min(b.len()))?);
-                    i += n as usize + 1;
-                }
-                let idx = lzw(&data, min, iw * ih);
-                let rows: Vec<usize> = if f & 0x40 != 0 { [(0, 8), (4, 8), (2, 4), (1, 2)].iter().flat_map(|&(s, d)| (s..ih).step_by(d)).collect() } else { (0..ih).collect() };
-                for (r, y) in rows.into_iter().enumerate() {
-                    for x in 0..iw {
-                        let Some(&c) = idx.get(r * iw + x) else { return Some(out) };
-                        if Some(c) != trans && y0 + y < h && x0 + x < w {
-                            if let Some(p) = pal.get(c as usize * 3..c as usize * 3 + 3) {
-                                out.px[(y0 + y) * w + x0 + x] = px(p[0], p[1], p[2], 255);
-                            }
-                        }
-                    }
-                }
-                return Some(out);
-            }
-            _ => return None,
-        }
-    }
-}
-
-fn lzw(d: &[u8], min: u32, max: usize) -> Vec<u8> {
+pub(super) fn lzw(d: &[u8], min: u32, max: usize) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(max);
     if min > 11 {
         return out;
@@ -467,6 +439,12 @@ pub fn resize(b: &Bitmap, w: i32, h: i32) -> Bitmap {
     if (w, h) == (b.w, b.h) {
         return b.clone();
     }
+    let mut out = Bitmap { solid: b.solid, ..Bitmap::new(w, h) };
+    resize_part(b, &mut out, &IRect { x0: 0, y0: 0, x1: b.w, y1: b.h });
+    out
+}
+/// Makes those pixels of the resized picture `out` again to which `part` of the original contributes.
+pub fn resize_part(b: &Bitmap, out: &mut Bitmap, part: &IRect) {
     // Separable weights per destination pixel.
     let weights = |src: i32, dst: i32| -> Vec<(i32, Vec<f32>)> {
         let r = src as f32 / dst as f32;
@@ -485,44 +463,34 @@ pub fn resize(b: &Bitmap, w: i32, h: i32) -> Bitmap {
             })
             .collect()
     };
-    let wx = weights(b.w, w);
-    let wy = weights(b.h, h);
+    let hit = |v: &[(i32, Vec<f32>)], a: i32, z: i32| (v.partition_point(|w| w.0 + w.1.len() as i32 <= a), v.partition_point(|w| w.0 < z));
+    let wx = weights(b.w, out.w);
+    let wy = weights(b.h, out.h);
+    let ((x0, x1), (top, end)) = (hit(&wx, part.x0, part.x1), hit(&wy, part.y0, part.y1));
+    if x0 >= x1 {
+        return;
+    }
+    let wx = &wx[x0..x1];
     // Rows are produced in order, so only the source rows in use need to be kept.
     let mut rows: std::collections::VecDeque<(i32, Vec<[f32; 4]>)> = Default::default();
-    let mut out = Bitmap { solid: b.solid, ..Bitmap::new(w, h) };
-    for (y, (y0, vy)) in wy.iter().enumerate() {
-        while rows.front().is_some_and(|r| r.0 < *y0) {
-            rows.pop_front();
+    let (mut spare, mut sums) = (vec![], vec![[0.; 4]; wx.len()]);
+    for (y, (y0, vy)) in wy.iter().enumerate().take(end).skip(top) {
+        while let Some(r) = rows.pop_front_if(|r| r.0 < *y0) {
+            spare.push(r.1);
         }
         for sy in *y0..*y0 + vy.len() as i32 {
             if rows.back().is_none_or(|r| r.0 < sy) {
-                let src = &b.px[(sy * b.w) as usize..((sy + 1) * b.w) as usize];
-                let row = wx.iter().map(|(x0, vx)| {
-                    let mut s = [0f32; 4];
-                    for (k, f) in vx.iter().enumerate() {
-                        let p = src[*x0 as usize + k];
-                        s[0] += (p & 255) as f32 * f;
-                        s[1] += (p >> 8 & 255) as f32 * f;
-                        s[2] += (p >> 16 & 255) as f32 * f;
-                        s[3] += (p >> 24) as f32 * f;
-                    }
-                    s
-                }).collect();
+                let mut row = spare.pop().unwrap_or_else(|| vec![[0.; 4]; wx.len()]);
+                row::gather(&mut row, &b.px[(sy * b.w) as usize..((sy + 1) * b.w) as usize], wx);
                 rows.push_back((sy, row));
             }
         }
-        let used: Vec<(&Vec<[f32; 4]>, f32)> = rows.iter().filter(|r| r.0 >= *y0 && r.0 < y0 + vy.len() as i32).map(|r| (&r.1, vy[(r.0 - y0) as usize])).collect();
-        for x in 0..w as usize {
-            let mut s = [0.5f32; 4];
-            for (r, f) in &used {
-                for c in 0..4 {
-                    s[c] += r[x][c] * f;
-                }
-            }
-            out.px[y * w as usize + x] = (s[3] as u32) << 24 | (s[2] as u32) << 16 | (s[1] as u32) << 8 | s[0] as u32;
+        sums.fill([0.5; 4]);
+        for (r, f) in rows.iter().filter(|r| r.0 >= *y0).zip(vy) {
+            row::add_times(&mut sums, &r.1, *f);
         }
+        row::pack(&mut out.px[y * out.w as usize..][x0..x1], &sums);
     }
-    out
 }
 
 pub fn crc(b: &[u8]) -> u32 {

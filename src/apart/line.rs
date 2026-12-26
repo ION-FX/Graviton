@@ -121,6 +121,10 @@ impl Packet {
     fn len(&self) -> usize {
         self.b.len() + self.tail.as_ref().map_or(0, |t| t.len())
     }
+    /// What it counts for among those that wait. The long ones are there anyway.
+    fn weight(&self) -> usize {
+        (self.len() - self.sent).min(MOST)
+    }
     /// Sends as much as goes. True when that was all.
     fn go(&mut self, fd: RawFd, wait: bool) -> Result<bool> {
         while self.sent < self.len() {
@@ -175,9 +179,13 @@ impl Line {
         v.resize(HEAD, 0);
         v
     }
-    pub fn send(self: &Arc<Self>, mut b: Vec<u8>, tail: Option<Arc<Vec<u8>>>, fd: Option<OwnedFd>, secret: bool) -> bool {
+    pub fn send(self: &Arc<Self>, b: Vec<u8>, tail: Option<Arc<Vec<u8>>>, fd: Option<OwnedFd>, secret: bool) -> bool {
+        tail.as_ref().is_none_or(|t| t.len() <= MOST) && self.send_long(b, tail, fd, secret)
+    }
+    /// For a tail that the other side takes piece by piece.
+    pub fn send_long(self: &Arc<Self>, mut b: Vec<u8>, tail: Option<Arc<Vec<u8>>>, fd: Option<OwnedFd>, secret: bool) -> bool {
         let n = tail.as_ref().map_or(0, |t| t.len());
-        if n > MOST || b.len() > MOST {
+        if n > u32::MAX as usize || b.len() > MOST {
             return false;
         }
         let len = (b.len() - HEAD) as u32;
@@ -199,7 +207,7 @@ impl Line {
                 }
             }
         }
-        q.size += p.len() - p.sent;
+        q.size += p.weight();
         q.wait.push_back(p);
         if q.size > UNREAD {
             drop(q);
@@ -216,7 +224,7 @@ impl Line {
     fn rest(&self) {
         let mut q = self.q.lock().unwrap();
         while let Some(mut p) = q.wait.pop_front().filter(|_| !q.gone) {
-            q.size -= p.len() - p.sent;
+            q.size -= p.weight();
             drop(q);
             let r = p.go(self.fd.as_raw_fd(), true);
             drop(p);
@@ -302,12 +310,29 @@ impl Reader {
     }
     /// The next message with its tail and file. `None` at the end, or if it makes no sense.
     pub fn next(&mut self) -> Option<(Vec<u8>, Vec<u8>, Option<OwnedFd>)> {
+        self.next_or(|_, _| None)
+    }
+    /// The same, but `f` may take the tail of a message piece by piece, however long that is.
+    pub fn next_or(&mut self, f: impl FnOnce(&[u8], usize) -> Option<Box<dyn FnMut(&[u8])>>) -> Option<(Vec<u8>, Vec<u8>, Option<OwnedFd>)> {
         let h = self.bytes(HEAD)?;
         let n = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap()) as usize;
-        if n(0) > MOST || n(4) > MOST {
+        if n(0) > MOST {
             return None;
         }
-        let (b, tail) = (self.bytes(n(0))?, self.bytes(n(4))?);
+        let b = self.bytes(n(0))?;
+        let tail = if let Some(mut to) = f(&b, n(4)) {
+            let mut left = n(4);
+            while left > 0 {
+                let v = self.bytes(left.min(1 << 20))?;
+                left -= v.len();
+                to(&v);
+            }
+            vec![]
+        } else if n(4) > MOST {
+            return None;
+        } else {
+            self.bytes(n(4))?
+        };
         let fd = if h[8] == 1 { Some(self.fds.pop_front()?) } else { None };
         // Those of the next packets may be here already, but nobody sends files that are not announced.
         (self.fds.len() < 8).then_some((b, tail, fd))

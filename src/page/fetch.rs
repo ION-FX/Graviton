@@ -3,6 +3,7 @@ use super::doc::Want;
 use super::host::Host;
 use super::js::{call, Buf};
 use super::Msg;
+use crate::given::{Body, Gone, PIECE};
 use crate::net::url::Url;
 use crate::net::ws::{Ev, Ws};
 use crate::net::pieces::{Piece, Pieces};
@@ -22,13 +23,15 @@ pub struct Call {
     pub url: String,
     /// Alternating names and values.
     pub headers: Vec<String>,
-    pub body: Vec<u8>,
+    pub body: Body,
     pub credentials: String,
     pub redirect: String,
     pub cache: String,
     pub mode: String,
     /// Script wants to read the answer while it arrives.
     pub flows: bool,
+    /// It wants to know how much of the body has gone out.
+    pub tells: bool,
 }
 /// What there is of an answer so far.
 pub enum Part {
@@ -269,6 +272,10 @@ pub fn start(h: &Host, c: Call) {
             let mut d = h.doc.borrow_mut();
             if c.flows {
                 req.pieces = Some(flow(d.tx.clone(), d.gen, id, req.url.clone(), info.clone()));
+            }
+            if c.tells && req.body.len() > PIECE as u64 {
+                let (tx, gen, all) = (d.tx.clone(), d.gen, req.body.len());
+                req.gone = Some(Gone::new(all, move |n| drop(tx.send(Msg::Files { gen, ev: super::files::Ev::Sent(id, n) }))));
             }
             if !req.url.is_http() {
                 d.request(req, Want::Js(id));

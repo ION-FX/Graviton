@@ -1,5 +1,6 @@
 html, body, div, p, section, article, aside, nav, main, header, footer, address, blockquote, center, dialog, dd, dl, dt, fieldset, figure, figcaption, form, h1, h2, h3, h4, h5, h6, hgroup, hr, legend, listing, menu, ol, ul, optgroup, option, plaintext, pre, search, summary, details, xmp, frameset, frame, dir { display: block }
-head, link, meta, script, style, title, base, template, noembed, noframes, param, datalist, area, source, track, rp, noscript { display: none }
+head, link, meta, script, style, title, base, template, noembed, noframes, param, datalist, area, source, track, rp { display: none }
+noscript { display: none !important }
 [hidden] { display: none }
 slot { display: contents }
 body { margin: 8px }
@@ -62,7 +63,10 @@ input:is([type=checkbox i], [type=radio i]) { width: 13px; height: 13px; margin:
 input[type=radio i] { margin: 3px 3px 0 5px }
 input[type=range i] { width: 129px; height: 16px; margin: 2px; padding: 0; border: 0; cursor: default; background: transparent }
 input[type=color i] { width: 50px; height: 27px; padding: 1px 2px; cursor: default }
-input[type=file i] { border: 0; cursor: default }
+input[type=file i] { background: none; border: 0; padding: 0; cursor: default }
+input[type=file i]:disabled { color: #545454 }
+input[type=file i]::file-selector-button { display: inline-block; box-sizing: border-box; margin-inline-end: 4px; background: buttonface; color: buttontext; border: 1px solid #767676; border-radius: 3px; padding: 2px 7px; text-align: center; white-space: pre; cursor: default }
+input[type=file i]:disabled::file-selector-button { opacity: .3 }
 input[type=image i] { border: 0; padding: 0; background: none; cursor: pointer }
 :is(button, input, select, textarea):disabled { color: #808080; cursor: default }
 ::placeholder { color: #757575 }

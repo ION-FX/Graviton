@@ -5,7 +5,7 @@ use super::frames::{may_show, Within};
 use super::host::script_request;
 use super::Msg;
 use crate::html::{lines, Scan};
-use crate::net::pieces::{Piece, Pieces, Utf8};
+use crate::net::pieces::{Piece, Pieces, Took, Utf8};
 use crate::net::url::Url;
 use crate::net::{charset, decode_as, decode_text, net, old_charset, unsaid, Kept, Kind, Request, Response};
 use std::collections::HashMap;
@@ -85,17 +85,18 @@ pub struct Early {
 
 impl Early {
     /// Reads along while the answer to `r` arrives.
-    pub fn follow(r: &mut Request, within: Option<Arc<Within>>, begin: impl FnOnce(Response) + Send + 'static) -> Arc<Early> {
+    /// `save` may take it for a file.
+    pub fn follow(r: &mut Request, within: Option<Arc<Within>>, mut save: impl FnMut(&Response) -> Option<Took> + Send + 'static, begin: impl FnOnce(Response) + Send + 'static) -> Arc<Early> {
         let e: Arc<Early> = Arc::default();
         e.text.lock().unwrap().begin = Some(Box::new(begin));
         let me = Arc::downgrade(&e);
         r.pieces = Some(Pieces::new(move |p| {
-            let Some(e) = me.upgrade() else { return true };
+            let Some(e) = me.upgrade() else { return Took::Pieces };
             match p {
-                Piece::Head(r) => e.head(&r, within.as_deref()),
+                Piece::Head(r) => save(&r).unwrap_or_else(|| e.head(&r, within.as_deref()).into()),
                 Piece::Body(b) => {
                     e.body(b);
-                    true
+                    Took::Pieces
                 }
             }
         }));

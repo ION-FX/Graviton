@@ -43,6 +43,22 @@ pub fn room<T>(v: &mut Vec<T>) {
     }
 }
 
+/// Lets this process have as many files open as it may: those that the user gives to pages count.
+pub fn many_files() {
+    extern "C" {
+        fn getrlimit(what: i32, l: *mut [u64; 2]) -> i32;
+        fn setrlimit(what: i32, l: *const [u64; 2]) -> i32;
+    }
+    let mut l = [0; 2];
+    // SAFETY: 7 is RLIMIT_NOFILE, and `l` is a `struct rlimit`: what counts now and the most there can be.
+    unsafe {
+        if getrlimit(7, &mut l) == 0 {
+            l[0] = l[1].min(1 << 16).max(l[0]);
+            setrlimit(7, &l);
+        }
+    }
+}
+
 /// Bytes in memory or in a file that is mapped.
 pub enum Bytes {
     Own(Vec<u8>),

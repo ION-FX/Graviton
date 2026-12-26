@@ -1,20 +1,22 @@
 //! A small second process that stays outside of the lock (`lock.rs`) and does the few things that the
 //! browser itself may not: it creates new files in the downloads folder, opens the files that the user
-//! named when starting Graviton, opens folders, runs Proton's program for passwords, and starts the one that fetches a new
+//! named when starting Graviton, opens folders, runs Proton's program for passwords, lets the user choose files for a page (`give.rs`), and starts the one that fetches a new
 //! version of Graviton (`update.rs`). The processes
 //! of tabs are copies of it (`apart/`), which lock themselves in before they see anything of a page.
 //!
 //! It does not trust the browser. Each request is one of those below, and none of them names a program,
-//! or a place to write to. A request is a packet of words with zeros in between, and comes with one end
+//! or a place to write to. If the desktop has no dialog for files, the browser shows one, and has to be
+//! believed what the user wants in there; but nothing hidden is given to it that way. A request is a packet of words with zeros in between, and comes with one end
 //! of a line of its own, on which the answer goes back: `y` or `n`, then a text, and perhaps an open file.
-use super::{pass, update};
+use super::{give, pass, update};
 use crate::apart::{inside, line};
 use crate::net::url::percent_decode;
 use crate::net::url::Url;
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Error, ErrorKind, IsTerminal, Read, Result, Write};
+use std::io::{Error, ErrorKind, IsTerminal, Read, Result};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -38,6 +40,7 @@ extern "C" {
     fn prctl(what: i32, ...) -> i32;
     fn socketpair(domain: i32, ty: i32, protocol: i32, fds: *mut i32) -> i32;
     fn fallocate(fd: i32, mode: i32, from: i64, len: i64) -> i32;
+    fn fstatvfs(fd: i32, to: *mut u64) -> i32;
     fn getsockopt(fd: i32, level: i32, name: i32, value: *mut i32, len: *mut u32) -> i32;
 }
 
@@ -110,12 +113,34 @@ pub fn open(path: &str) -> Result<File> {
         r => r,
     }
 }
-/// Stores a download under a name that is not taken yet, and returns that.
-pub fn save(name: &str, body: &[u8]) -> Result<String> {
-    let (mut f, name) = ask_file(&["save", name, &body.len().to_string()])?;
-    f.write_all(body)?;
-    Ok(name)
+/// A new file for a download that is still to come, with room for so many bytes, and what it is called.
+pub fn part(name: &str, size: u64) -> Result<(File, String)> {
+    ask_file(&["part", name, &size.to_string()])
 }
+/// Gives it the name that it is to have, or a similar one if that is taken. Returns that.
+pub fn keep(part: &str, name: &str) -> Result<String> {
+    let mut t = String::new();
+    ask(&["keep", part, name])?.read_to_string(&mut t)?;
+    match t.strip_prefix('y') {
+        Some(n) => Ok(n.into()),
+        None => Err(Error::other(t.get(1..).filter(|t| !t.is_empty()).unwrap_or("no answer").to_string())),
+    }
+}
+/// Deletes it. Waits until that is done if `now`.
+pub fn discard(part: &str, now: bool) {
+    if let Ok(mut s) = ask(&["discard", part]) {
+        let _ = now.then(|| s.read_to_end(&mut vec![]));
+    }
+}
+/// How much still fits on the disk that a file is on.
+pub fn space(f: &File) -> Option<u64> {
+    let mut b = [0u64; 32];
+    // SAFETY: `struct statvfs` begins with the sizes and numbers of blocks and is shorter than this.
+    let r = unsafe { fstatvfs(f.as_raw_fd(), b.as_mut_ptr()) };
+    (r == 0).then(|| b[1].saturating_mul(b[4]))
+}
+/// Programs need some room, too. What is small may use it.
+pub const SPARE: u64 = 500 << 20;
 /// Hands over the addresses that other starts of Graviton want opened, for as long as it runs.
 pub fn watch(f: impl Fn(Vec<String>) + Send + 'static) {
     let _ = std::thread::Builder::new().name("helper".into()).stack_size(128 << 10).spawn(move || {
@@ -149,6 +174,8 @@ struct Helper {
     kids: Mutex<Vec<Kid>>,
     /// This program. After an update, there is another one in its place.
     exe: PathBuf,
+    /// Downloads that are not complete. They stay open, or a file of somebody else could get the same number.
+    parts: Mutex<HashMap<String, (PathBuf, File)>>,
 }
 /// Whether to start again after the end.
 static AGAIN: AtomicBool = AtomicBool::new(false);
@@ -185,7 +212,7 @@ pub fn start(s: Setup, apart: bool) -> Result<()> {
         let _ = std::fs::rename(s.dir.join("pass/pass-cli"), p.join("pass-cli"));
     }
     let (mine, yours) = pair()?;
-    let h = Helper { files: Mutex::new([s.folders, s.urls.iter().filter_map(|u| room(u)).collect()].concat()), dir: s.dir, line: yours, apart, kids: Default::default(), exe: std::env::current_exe().unwrap_or_default() };
+    let h = Helper { files: Mutex::new([s.folders, s.urls.iter().filter_map(|u| room(u)).collect()].concat()), dir: s.dir, line: yours, apart, kids: Default::default(), exe: std::env::current_exe().unwrap_or_default(), parts: Default::default() };
     if apart {
         // SAFETY: there is only this thread, so the copy is complete.
         match unsafe { fork() } {
@@ -220,6 +247,9 @@ fn room(url: &str) -> Option<PathBuf> {
 }
 
 pub fn downloads_dir() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("graviton-downloads-{}", std::process::id()));
+    }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let conf = std::env::var_os("XDG_CONFIG_HOME").map_or(home.join(".config"), PathBuf::from);
     let t = std::fs::read_to_string(conf.join("user-dirs.dirs")).unwrap_or_default();
@@ -236,11 +266,17 @@ fn create(dir: &Path, name: &str, size: i64) -> Result<(File, String)> {
     let (stem, ext) = name.rsplit_once('.').filter(|(s, _)| !s.is_empty()).map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
     for i in 0..1000 {
         let n = if i == 0 { name.to_string() } else { format!("{stem} ({i}){ext}") };
-        match File::options().write(true).create_new(true).open(dir.join(&n)) {
+        match File::options().read(true).write(true).create_new(true).open(dir.join(&n)) {
             Ok(f) => {
                 const KEEP_SIZE: i32 = 1;
                 // SAFETY: a plain call for a file of our own. Not every file system can do it.
-                let e = if unsafe { fallocate(f.as_raw_fd(), KEEP_SIZE, 0, size) } == 0 { None } else { Error::last_os_error().raw_os_error() };
+                let e = if size > 50 << 20 && space(&f).is_some_and(|s| s < SPARE + size as u64) {
+                    Some(28)
+                } else if unsafe { fallocate(f.as_raw_fd(), KEEP_SIZE, 0, size) } == 0 {
+                    None
+                } else {
+                    Error::last_os_error().raw_os_error()
+                };
                 // Too large, the disk is full, or the user's part of it: half a file is of no use.
                 if let Some(e @ (27 | 28 | 122)) = e {
                     let _ = std::fs::remove_file(dir.join(&n));
@@ -327,6 +363,9 @@ impl Helper {
                 _ => break,
             }
         }
+        // Nobody can go on with these.
+        let parts: Vec<String> = h.parts.lock().unwrap().keys().cloned().collect();
+        parts.iter().for_each(|p| h.discard(p));
         if listen {
             let _ = std::fs::remove_file(sock);
         }
@@ -367,7 +406,7 @@ impl Helper {
                 let mut l = self.kids.lock().unwrap();
                 l.iter_mut().filter(|k| k.tab && pid.parse() == Ok(k.pid)).for_each(|k| k.due = Some(Instant::now() + Duration::from_secs(2)));
             }
-            ["read" | "save", ..] => self.answer(&words, fd.into()),
+            ["read" | "part" | "keep" | "discard", ..] => self.answer(&words, fd.into()),
             ["update", "restart"] => AGAIN.store(true, Ordering::Relaxed),
             _ if self.apart => {
                 if let Some(true) = self.copy(false) {
@@ -429,7 +468,12 @@ impl Helper {
     fn answer(&self, words: &[&str], s: UnixStream) {
         match words {
             ["read", p] => reply(s, self.read(p).map(|f| (f, String::new()))),
-            ["save", name, size] => reply(s, create(&downloads_dir(), name, size.parse().unwrap_or(0))),
+            ["part", name, size] => reply(s, self.part(&downloads_dir(), name, size.parse().unwrap_or(0))),
+            ["keep", part, name] => {
+                let r = self.keep(part, name);
+                let _ = send(&s, r.map_or_else(|e| format!("n{e}"), |n| format!("y{n}")).as_bytes(), None);
+            }
+            ["discard", part] => self.discard(part),
             ["show", "data"] => show(&self.dir),
             ["show", "downloads"] => {
                 let _ = std::fs::create_dir_all(downloads_dir());
@@ -443,8 +487,33 @@ impl Helper {
                     Err(e) => send(&s, format!("n{e}").as_bytes(), None),
                 };
             }
+            ["choose", how @ ..] => give::serve(&self.dir, how, s),
+            ["give"] => give::bring(&self.dir, s),
             _ => reply(s, Err(ErrorKind::Unsupported.into())),
         }
+    }
+
+    fn part(&self, dir: &Path, name: &str, size: i64) -> Result<(File, String)> {
+        let (f, n) = create(dir, &format!("{name}.part"), size)?;
+        self.parts.lock().unwrap().insert(n.clone(), (dir.join(&n), f.try_clone()?));
+        Ok((f, n))
+    }
+    /// Only for files that have been made here, and as long as they are still those.
+    fn known(&self, part: &str) -> Result<PathBuf> {
+        let (p, f) = self.parts.lock().unwrap().remove(part).ok_or(ErrorKind::PermissionDenied)?;
+        let m = std::fs::symlink_metadata(&p).map_err(|_| Error::other("the file is not there any more"))?;
+        let own = f.metadata()?;
+        if (m.dev(), m.ino()) == (own.dev(), own.ino()) { Ok(p) } else { Err(Error::other("there is another file in its place")) }
+    }
+    fn keep(&self, part: &str, name: &str) -> Result<String> {
+        let p = self.known(part)?;
+        // An empty file keeps the name free from everybody else until the other one takes its place.
+        let (_, n) = create(p.parent().unwrap_or(Path::new("/")), name, 0)?;
+        std::fs::rename(&p, p.with_file_name(&n)).inspect_err(|_| drop(std::fs::remove_file(p.with_file_name(&n))))?;
+        Ok(n)
+    }
+    fn discard(&self, part: &str) {
+        let _ = self.known(part).and_then(std::fs::remove_file);
     }
 
     fn read(&self, p: &str) -> Result<File> {
@@ -468,6 +537,7 @@ fn reply(s: UnixStream, r: Result<(File, String)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn files_and_downloads() {
@@ -481,7 +551,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(d.join("other/c"), d.join("site/link")).unwrap();
         let (_mine, line) = pair().unwrap();
-        let h = Helper { dir: d.join("profile"), files: Mutex::new(vec![room(&format!("file://{}/site/a%20page.html", d.display())).unwrap()]), line, apart: false, kids: Default::default(), exe: PathBuf::new() };
+        let h = Helper { dir: d.join("profile"), files: Mutex::new(vec![room(&format!("file://{}/site/a%20page.html", d.display())).unwrap()]), line, apart: false, kids: Default::default(), exe: PathBuf::new(), parts: Default::default() };
         let text = |p: &str| h.read(d.join(p).to_str().unwrap()).and_then(|mut f| { let mut t = String::new(); f.read_to_string(&mut t).map(|_| t) });
         assert_eq!(text("site/a page.html").unwrap(), "site/a page.html");
         assert_eq!(text("site/pictures/b").unwrap(), "site/pictures/b");
@@ -499,6 +569,25 @@ mod tests {
         for n in ["", "..", "../x", "/etc/x"] {
             assert!(new(n).is_err(), "{n}");
         }
+        // What is not complete has another name, and only what was made here can be renamed or deleted.
+        let dir = d.join("new");
+        let (mut f, p) = h.part(&dir, "a.tar", 3).unwrap();
+        f.write_all(b"abc").unwrap();
+        assert_eq!((p.as_str(), h.keep(&p, "a.tar").unwrap(), std::fs::read(dir.join("a (2).tar")).unwrap()), ("a.tar.part", "a (2).tar".into(), b"abc".to_vec()));
+        assert_eq!(std::fs::read(dir.join("a.tar")).unwrap(), b"");
+        for bad in ["a.tar", "a.tar.part", "../site/link", ""] {
+            assert!(h.keep(bad, "x").is_err(), "{bad}");
+            h.discard(bad);
+        }
+        assert!(dir.join("a.tar").exists() && !dir.join("x").exists());
+        let (_, p) = h.part(&dir, "c", 0).unwrap();
+        assert!(h.keep(&p, "../y").is_err() && !d.join("y").exists());
+        let (_, p) = h.part(&dir, "e", 0).unwrap();
+        (std::fs::remove_file(dir.join(&p)).unwrap(), std::os::unix::fs::symlink(d.join("other/c"), dir.join(&p)).unwrap());
+        assert!(h.keep(&p, "z").is_err() && !dir.join("z").exists());
+        let (_, p) = h.part(&dir, "g", 0).unwrap();
+        h.discard(&p);
+        assert!(!dir.join(&p).exists() && d.join("other/c").exists());
         // Nothing stays of a file that there is no room for.
         assert!(create(&d.join("new"), "huge", i64::MAX).is_err() && !d.join("new/huge").exists());
 

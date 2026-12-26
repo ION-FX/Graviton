@@ -18,6 +18,8 @@ pub mod shared;
 pub mod wire;
 
 use crate::gfx::IRect;
+use crate::given::{self, Body, Given};
+use crate::page::drag::{Drag, Step};
 use crate::net::cookies::Reach;
 use crate::net::url::Url;
 use crate::net::ws::Ev;
@@ -25,8 +27,9 @@ use crate::net::{Request, Response};
 use crate::page::host::Nav;
 use crate::page::storage::Map;
 use crate::page::{Cmd, Look, Out};
-use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::collections::{HashMap, HashSet};
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use wire::{choices, records, Wire};
 
@@ -106,6 +109,14 @@ pub enum Up {
     Blocked,
     /// Something for the `BroadcastChannel`s of other tabs, as its tail.
     Cast { origin: String, name: String },
+    /// Somebody wants the databases of an origin; then what is to be done, as the tail (`idb::talk`); and that this is over.
+    Bases { id: u32, origin: String },
+    BasesDo(u32),
+    BasesEnd(u32),
+    /// A file that the page has made is to be saved. It is the tail.
+    Save(String),
+    /// A file comes along that the next request with this number in its body sends.
+    Lend(u32),
 }
 pub enum Sound {
     /// Pairs of samples as the tail.
@@ -144,6 +155,12 @@ pub enum Down {
     Socket { id: u32, ev: Ev },
     /// From a `BroadcastChannel` in another tab, with what it is as its tail.
     Cast { origin: String, name: String },
+    /// What the databases say, as its tail.
+    Bases(u32),
+    /// A file comes along for what the next `Cmd` has under this number.
+    Lend(u32),
+    /// So much of the body of a request has gone out.
+    Sent { id: u32, n: u64 },
 }
 
 records! {
@@ -156,16 +173,94 @@ choices!(Up {
     1 Hello(a), 2 Out(a), 3 Frame { size, full, moved, parts, film }, 4 Memory(a), 5 Forget(a), 6 Fetch { id, req, flows, lasts }, 7 Cancel(a), 8 Warm { url, page }, 9 Cookies { ask, url, reach, part },
     10 Cookie { url, text, reach, part }, 11 Storage { ask, origin }, 12 Store { origin, key, value }, 13 Code { ask, key }, 14 Keep(a), 15 Trouble { ask, origin }, 16 File { ask, path },
     17 Socket { id, url, page, protocols }, 18 Say { id, text }, 19 Seen { id, n }, 20 Hang { id, code, reason }, 21 Unsent { ask, id }, 22 Drop(a), 23 Voice { ask, id, hz }, 24 Sound { id, what }, 25 Blocked, 26 Cast { origin, name },
+    65 Bases { id, origin }, 66 BasesDo(a), 67 BasesEnd(a),
+    75 Save(a),
+    55 Lend(a),
 });
 choices!(Down {
     1 Start(a), 2 Settings(a), 3 Rules(a), 4 Clock, 5 Cmd(a), 6 Sessions(a), 7 End, 8 Answer { id, res }, 9 Head { id, res }, 10 Body(a), 11 Reply(a), 12 Storage { ask, origin, map },
     13 Stored { origin, key, value, mine }, 14 Done(a), 15 Socket { id, ev }, 16 Cast { origin, name },
+    65 Bases(a),
+    55 Lend(a), 56 Sent { id, n },
 });
+
+/// Files go by their numbers, and separately before this.
+impl Wire for Body {
+    fn put(&self, o: &mut Vec<u8>) {
+        self.parts().len().put(o);
+        for p in self.parts() {
+            match p {
+                given::Part::Bytes(b) => (0u8.put(o), b.put(o)).1,
+                given::Part::File { file, at, n } => (1u8.put(o), (file.no, *at, *n).put(o)).1,
+                given::Part::Sent { no, at, n } => (1u8.put(o), (*no, *at, *n).put(o)).1,
+            }
+        }
+    }
+    fn get(i: &mut &[u8]) -> Option<Body> {
+        let mut l = vec![];
+        // Each takes more room here than on the way.
+        for _ in 0..Some(usize::get(i)?).filter(|n| *n <= given::PARTS)? {
+            l.push(if u8::get(i)? == 0 {
+                given::Part::Bytes(Arc::new(Wire::get(i)?))
+            } else {
+                let (no, at, n) = Wire::get(i)?;
+                given::Part::Sent { no, at, n }
+            });
+        }
+        Body::new(l)
+    }
+}
+
+/// Everything in a command that can have files in it.
+fn files_of(c: &mut Cmd, mut f: impl FnMut(&mut Body)) {
+    match c {
+        Cmd::Open(o) => o.nav.post.iter_mut().for_each(|p| f(&mut p.1)),
+        Cmd::Chosen { files: Some(l), .. } | Cmd::PasteFiles { files: l, .. } | Cmd::Drag(Drag { step: Step::Drop(l), .. }) => Arc::make_mut(l).iter_mut().for_each(|p| f(&mut p.body)),
+        _ => {}
+    }
+}
+
+/// Files that have come over the line, by the numbers they have on the other side, until what they are for
+/// is there, too.
+#[derive(Default)]
+pub struct Lent(Mutex<HashMap<u32, Arc<Given>>>);
+impl Lent {
+    /// How many can wait here.
+    const MOST: usize = given::MOST;
+    pub fn put(&self, no: u32, fd: Option<OwnedFd>, one: Option<Arc<()>>) {
+        let Some(g) = fd.and_then(|f| Given::new(f.into(), one).ok()) else { return };
+        let mut l = self.0.lock().unwrap();
+        if l.len() < Lent::MOST {
+            l.insert(no, g);
+        }
+    }
+    /// A body with its files, which are not here any more after this.
+    pub fn fill(&self, b: &Body) -> Option<Body> {
+        if !b.on_disk() {
+            return Some(b.clone());
+        }
+        let mut l = self.0.lock().unwrap();
+        let r = b.filled(|no| l.get(&no).cloned());
+        for p in b.parts() {
+            if let given::Part::Sent { no, .. } = p {
+                l.remove(no);
+            }
+        }
+        r
+    }
+    /// Sends the files in `b` ahead, each once.
+    pub fn send<'a>(b: impl IntoIterator<Item = &'a Body>, mut to: impl FnMut(u32, OwnedFd)) {
+        let mut seen = HashSet::new();
+        for g in b.into_iter().flat_map(Body::files).filter(|g| seen.insert(g.no)) {
+            g.copy().into_iter().for_each(|fd| to(g.no, fd));
+        }
+    }
+}
 
 /// Without what only makes sense in its own process.
 impl Wire for Request {
     fn put(&self, o: &mut Vec<u8>) {
-        let Request { url, method, headers, body, kind, initiator, cors, credentials, follow, kept, late, replace, cancel: _, pieces: _, bound: _, away: _ } = self;
+        let Request { url, method, headers, body, kind, initiator, cors, credentials, follow, kept, late, replace, gone: _, cancel: _, pieces: _, bound: _, away: _, asks: _ } = self;
         (url.put(o), method.put(o), headers.put(o), body.put(o), kind.put(o), initiator.put(o));
         ([cors, credentials, follow, late, replace].map(|b| b.put(o)), kept.put(o));
     }

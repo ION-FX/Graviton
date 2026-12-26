@@ -99,6 +99,9 @@ impl Window for Memory {
     }
     fn raise(&mut self) {}
     fn grab(&mut self, _: Edge) {}
+    fn dragged(&mut self, ok: bool) {
+        println!("dragged: {}", if ok { "yes" } else { "no" });
+    }
     fn copy(&mut self, t: &str) {
         self.0.lock().unwrap().clip = t.into();
     }
@@ -174,6 +177,16 @@ pub fn run(a: &[String], start: Start) -> i32 {
                     send(WinEv::Size(w, h));
                 }
             }
+            // Files from another program: `drop:X,Y,FILE,FILE`, or `drag` without letting go. `clip` pastes a picture.
+            "drag" | "drop" => {
+                let uris: Vec<String> = arg.split(',').skip(2).map(|p| p.bytes().fold("file://".to_string(), |s, b| if b.is_ascii_alphanumeric() || b == b'/' { s + &(b as char).to_string() } else { format!("{s}%{b:02X}") })).collect();
+                send(WinEv::Drag(give::Guest::Over { x: at(0), y: at(1), names: give::names(&uris) }));
+                b.run(ms(300));
+                if kind == "drop" {
+                    send(WinEv::Drag(give::Guest::Drop { uris }));
+                }
+            }
+            "clip" => send(WinEv::Clip { text: String::new(), uris: vec![], png: std::fs::read(arg).ok() }),
             "wait" => settle = arg.parse().unwrap_or(500),
             // Runs script in the interface or in the active page; prints `eval` results.
             "ui" => b.ui.send(Cmd::Eval(arg.into())),

@@ -1,5 +1,6 @@
 //! The JavaScript runtime of a document: engine setup, module loading and the native
 //! primitives (`N` in `js/dom.js`) that the DOM classes are built on.
+use super::ask::Kind as Asked;
 use super::bind::{self, T};
 use super::nodes::{self, Web};
 use super::{caret, wasm};
@@ -7,7 +8,7 @@ use super::canvas2d::{self, Ctx2d, Line, Params, Source};
 use super::doc::{split_rules, Doc};
 use super::host::{Host, Nav};
 use super::compile::{self, Scripts};
-use super::{fetch, input, ports, storage, worker, Msg, Out};
+use super::{fetch, files, input, ports, storage, windows, worker, Msg, Out};
 use crate::css::cascade::media_matches;
 use crate::css::computed;
 use crate::css::parse::{parse_decl, parse_decls, parse_sheet_at, plain_name, supports, to_css, tokenize, Decl, Rule, Tok};
@@ -34,13 +35,17 @@ const MEDIA_JS: &str = include_str!("js/media.js");
 const EDIT_JS: &str = include_str!("js/edit.js");
 const WASM_JS: &str = include_str!("js/wasm.js");
 const XPATH_JS: &str = include_str!("js/xpath.js");
+const CRYPTO_JS: &str = include_str!("js/crypto.js");
+const IDB_JS: &str = include_str!("js/idb.js");
+const FILES_JS: &str = include_str!("js/files.js");
+const WINDOWS_JS: &str = include_str!("js/windows.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 static INTL: Own = OnceLock::new();
 static DOM: Own = OnceLock::new();
 static SCRIPTLETS: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 fn dom_text() -> String {
-    DOM_JS.replacen("__MEDIA__", MEDIA_JS, 1).replacen("__CANVAS__", CANVAS_JS, 1).replacen("__EDIT__", EDIT_JS, 1).replacen("__WASM__", WASM_JS, 1).replacen("__XPATH__", XPATH_JS, 1)
+    DOM_JS.replacen("__MEDIA__", MEDIA_JS, 1).replacen("__CANVAS__", CANVAS_JS, 1).replacen("__EDIT__", EDIT_JS, 1).replacen("__WASM__", WASM_JS, 1).replacen("__XPATH__", XPATH_JS, 1).replacen("__CRYPTO__", CRYPTO_JS, 1).replacen("__IDB__", IDB_JS, 1).replacen("__FILES__", FILES_JS, 1).replacen("__WINDOWS__", WINDOWS_JS, 1)
 }
 /// Loads the browser's own scripts, as every page needs them.
 pub fn prepare() {
@@ -82,6 +87,17 @@ impl<'js> FromJs<'js> for Buf {
         let Some(b) = ArrayBuffer::from_value(v) else { return Ok(Buf(vec![])) };
         // The bytes are copied before any script can run again.
         Ok(Buf(b.as_raw().map_or(vec![], |p| unsafe { p.as_ref() }.to_vec())))
+    }
+}
+/// A copy of an `ArrayBuffer` or a `Uint8Array`; anything else reads as empty.
+pub struct Bytes(pub Vec<u8>);
+impl<'js> FromJs<'js> for Bytes {
+    fn from_js(cx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<Bytes> {
+        match rquickjs::TypedArray::<u8>::from_value(v.clone()) {
+            // SAFETY: the bytes are copied before any script can run again.
+            Ok(a) => Ok(Bytes(unsafe { a.as_bytes() }.map_or(vec![], |b| b.to_vec()))),
+            Err(_) => Buf::from_js(cx, v).map(|b| Bytes(b.0)),
+        }
     }
 }
 impl<'js> IntoJs<'js> for Buf {
@@ -147,7 +163,7 @@ pub fn checkpoint(cx: &Ctx, h: &Host) {
         }
         let l = std::mem::take(&mut *h.rejections.borrow_mut());
         if l.is_empty() {
-            return;
+            return super::idb::rest(cx, h);
         }
         for (p, r) in l {
             if let (Ok(p), Ok(r)) = (p.restore(cx), r.restore(cx)) {
@@ -225,6 +241,7 @@ impl Drop for Js {
         self.host.entry.borrow_mut().take();
         self.host.rejections.borrow_mut().clear();
         self.host.wasm.clear();
+        self.host.idb.close();
         self.rt.set_host_promise_rejection_tracker(None);
         self.rt.set_interrupt_handler(None);
     }
@@ -588,6 +605,7 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
         "placeholder" => Some(Pseudo::Placeholder),
         "marker" => Some(Pseudo::Marker),
         "selection" => Some(Pseudo::Selection),
+        "file-selector-button" => Some(Pseudo::FileButton),
         _ => Some(Pseudo::Other),
     };
     let own = d.st.style_of(&d.d, n);
@@ -788,21 +806,6 @@ fn source_bitmap(h: &Host, n: NodeId) -> Option<(std::sync::Arc<Bitmap>, bool)> 
     d.imgs.full(n).map(|b| (b, foreign))
 }
 
-fn hash_alg(n: &str) -> Option<&'static ring::digest::Algorithm> {
-    Some(match n {
-        "SHA-1" => &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
-        "SHA-256" => &ring::digest::SHA256,
-        "SHA-384" => &ring::digest::SHA384,
-        "SHA-512" => &ring::digest::SHA512,
-        _ => return None,
-    })
-}
-pub fn random(n: usize) -> Vec<u8> {
-    use ring::rand::SecureRandom;
-    let mut b = vec![0; n.min(65536)];
-    let _ = ring::rand::SystemRandom::new().fill(&mut b);
-    b
-}
 pub fn base64(b: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut o = String::with_capacity(b.len().div_ceil(3) * 4);
@@ -858,7 +861,7 @@ fn session_of(h: &Host, o: &str) -> String {
     format!("{:p}{o}", std::sync::Arc::as_ptr(&h.sessions))
 }
 /// Its name, and whether it is the one that lasts.
-fn store(h: &Host, k: u32) -> (String, bool) {
+pub fn store(h: &Host, k: u32) -> (String, bool) {
     let (o, part) = (h.origin(), h.part());
     // Pages without an origin have nothing that lasts.
     let lasts = k == 1 && !(o == "null" && h.within.is_some());
@@ -888,6 +891,7 @@ macro_rules! prims {
         bind::add($o, L)?;
     };
 }
+pub(super) use prims;
 
 fn home(cx: &Ctx) -> rquickjs::Result<&'static bind::Home> {
     bind::home(cx.as_raw().as_ptr()).ok_or(Error::Unknown)
@@ -903,7 +907,7 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     o.set("win", h.win)?;
     o.set("above", h.within.iter().flat_map(|w| w.above.iter().map(|a| a.0)).collect::<Vec<_>>())?;
     o.set("ancestors", h.within.iter().flat_map(|w| w.above.iter().map(|a| a.1.origin())).collect::<Vec<_>>())?;
-    o.set("frameName", h.within.as_ref().map_or(String::new(), |w| w.name.clone()))?;
+    o.set("frameName", h.within.as_ref().map_or_else(|| h.far.name.borrow().clone(), |w| w.name.clone()))?;
     let f = Object::new(cx.clone())?;
     bind::add(&f, nodes::LIST)?;
     bind::add(&f, nodes::HIDE)?;
@@ -916,6 +920,7 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     canvas(cx, h, &o)?;
     media(cx, h, &o)?;
     web_assembly(cx, h, &o)?;
+    super::idb::install(cx, h, &o)?;
     Ok(o)
 }
 
@@ -1405,23 +1410,17 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         now | | h.now();
         timer |ms: f64, rep: bool| h.add_timer(ms, rep);
         clearTimer |id: f64| h.clear_timer(id as u32);
-        random |n: u32| Buf(random(n as usize));
-        digest |a: S, b: Buf| Nul(hash_alg(&a.0).map(|a| Buf(ring::digest::digest(a, &b.0).as_ref().to_vec())));
-        zip |f: S, pack: bool, b: Buf| Nul(crate::net::zip(&f.0, pack, &b.0).map(Buf));
-        rsaMake |bits: u32| Buf(crate::rsa::make(bits as usize));
-        rsaPublic |k: Buf| Buf(crate::rsa::public(&k.0));
-        rsaSpki |n: Buf| Buf(crate::rsa::spki(&n.0));
-        rsaSeal |n: Buf, a: S, l: Buf, b: Buf| Nul(hash_alg(&a.0).and_then(|a| crate::rsa::encrypt(&n.0, a, &l.0, &b.0)).map(Buf));
-        rsaOpen |k: Buf, a: S, l: Buf, b: Buf| Nul(hash_alg(&a.0).and_then(|a| crate::rsa::decrypt(&k.0, a, &l.0, &b.0)).map(Buf));
-        hmac |a: S, k: Buf, b: Buf| {
-            let alg = match a.0.as_str() {
-                "SHA-1" => ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-                "SHA-384" => ring::hmac::HMAC_SHA384,
-                "SHA-512" => ring::hmac::HMAC_SHA512,
-                _ => ring::hmac::HMAC_SHA256,
-            };
-            Buf(ring::hmac::sign(&ring::hmac::Key::new(alg, &k.0), &b.0).as_ref().to_vec())
+        random |n: u32| Buf(crate::crypto::random(n.min(65536) as usize));
+        crypt |id: u32, op: S, name: S, hash: S, n: Vec<f64>, b: Rest<Bytes>| {
+            let j = crate::crypto::Job { op: op.0, name: name.0, hash: hash.0, n, b: b.0.into_iter().map(|b| b.0).collect() };
+            let (tx, gen) = { let d = h.doc.borrow(); (d.tx.clone(), d.gen) };
+            // An empty list means that it takes a while.
+            Nul(match crate::crypto::start(j, std::sync::Arc::downgrade(&h.alive), move |res| drop(tx.send(Msg::Crypto { gen, id, res }))) {
+                crate::crypto::Start::Done(r) => r.map(|r| r.into_iter().map(Buf).collect::<Vec<_>>()),
+                crate::crypto::Start::Later => Some(vec![]),
+            })
         };
+        zip |f: S, pack: bool, b: Buf| Nul(crate::net::zip(&f.0, pack, &b.0).map(Buf));
         utf8 |s: S| Buf(s.0.into_bytes());
         decode |b: Buf, label: S, fatal: bool| {
             let l = label.0.trim().to_ascii_lowercase();
@@ -1479,16 +1478,22 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         winGo |id: u32, u: S| super::frames::go(&h, id, u.0);
         frameGo |n: u32, u: S| super::frames::send(&h, n, Nav { url: u.0, ..Default::default() });
         mail |id: u32, to: S, v: Value<'js>| super::frames::mail(&h, id, to.0, &v);
-        blobPut |u: S, b: Buf, t: S| {
+        blobPut |c: Ctx<'js>, u: S, b: Value<'js>, t: S| files::body(&h, &c, b).map(|b| {
             let mut d = h.doc.borrow_mut();
-            d.blobs.lock().unwrap().insert(u.0.clone(), (std::sync::Arc::new(b.0), t.0));
+            d.blobs.lock().unwrap().insert(u.0.clone(), (b, t.0));
             d.lent.names.insert(u.0);
-        };
+        });
         blobDel |u: S| {
             let mut d = h.doc.borrow_mut();
             d.blobs.lock().unwrap().remove(&u.0);
             d.lent.names.remove(&u.0);
         };
+        blobRead |c: Ctx<'js>, id: u32, b: Value<'js>| files::body(&h, &c, b).map(|b| files::read(&h, id, b));
+        blobNow |c: Ctx<'js>, b: Value<'js>| files::body(&h, &c, b).map(|b| Nul(files::now(&b).map(Buf)));
+        fileDrop |no: u32| files::drop(&h, no);
+        fileSend |no: u32| files::send(&h, no);
+        fileTake |no: u32| files::take(&h, no);
+        choose |many: bool, folder: bool, accept: S| files::choose(&h, many, folder, accept.0);
         worker |id: u32, u: S, name: S, module: bool| Nul(worker::start(&h, id, &u.0, name.0, module).err());
         endWorker |id: u32| { let w = h.workers.borrow_mut().remove(&id); drop(w); };
         post |id: u32, v: Value<'js>| worker::pack(&v).map(|b| match &h.worker {
@@ -1502,11 +1507,11 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             let c = a.0[0].ctx().clone();
             let g = |i: usize| a.0.get(i).cloned().unwrap_or_else(|| Value::new_null(c.clone()));
             let s = |i: usize| S::from_js(&c, g(i)).map(|s| s.0);
-            fetch::start(&h, fetch::Call { id: u32::from_js(&c, g(0))?, method: s(1)?, url: s(2)?, headers: Vec::<String>::from_js(&c, g(3))?, body: Buf::from_js(&c, g(4))?.0, credentials: s(5)?, redirect: s(6)?, cache: s(7)?, mode: s(8)?, flows: bool::from_js(&c, g(9))? });
+            fetch::start(&h, fetch::Call { id: u32::from_js(&c, g(0))?, method: s(1)?, url: s(2)?, headers: Vec::<String>::from_js(&c, g(3))?, body: files::body(&h, &c, g(4))?, credentials: s(5)?, redirect: s(6)?, cache: s(7)?, mode: s(8)?, flows: bool::from_js(&c, g(9))?, tells: bool::from_js(&c, g(10))? });
             Ok(())
         })();
-        fetchSync |c: Ctx<'js>, m: S, u: S, hd: Vec<String>, b: Buf, cr: S| (|| -> rquickjs::Result<Vec<Value<'js>>> {
-            fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: b.0, credentials: cr.0, flows: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into() }).into_values(&c)
+        fetchSync |c: Ctx<'js>, m: S, u: S, hd: Vec<String>, b: Value<'js>, cr: S| (|| -> rquickjs::Result<Vec<Value<'js>>> {
+            fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: files::body(&h, &c, b)?, credentials: cr.0, flows: false, tells: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into() }).into_values(&c)
         })();
         abort |id: u32| h.doc.borrow_mut().abort(id);
         wsOpen |id: u32, u: S, protocols: Vec<String>| fetch::open_socket(&h, id, &u.0, protocols);
@@ -1515,10 +1520,10 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         wsClose |id: u32, code: u32, why: S| if let Some(w) = h.sockets.borrow().get(&id) { w.close((code != 0).then_some(code as u16), why.0); };
         wsUnsent |id: u32| h.sockets.borrow().get(&id).map_or(0, |w| w.unsent()) as f64;
         // `GET` is what links do, `get` and `POST` come from forms.
-        navigate |c: Ctx<'js>, u: S, replace: bool, method: S, ct: S, body: Buf, target: S| if method.0 != "GET" && !h.allowed(|a| a.forms) {
+        navigate |c: Ctx<'js>, u: S, replace: bool, method: S, ct: S, body: Value<'js>, target: S| if method.0 != "GET" && !h.allowed(|a| a.forms) {
             h.log("error", format!("A frame may not send forms: {:.200}", u.0));
         } else {
-            let post = method.0.eq_ignore_ascii_case("post").then_some((ct.0, body.0));
+            let post = method.0.eq_ignore_ascii_case("post").then(|| (ct.0, files::body(&h, &c, body).unwrap_or_default()));
             let was = h.nested.replace(true);
             h.go_to(&c, Nav { url: u.0, replace, post, target: target.0 });
             h.nested.set(was);
@@ -1530,9 +1535,23 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         histGo |n: i32| h.s.borrow_mut().go.push(n);
         histManual |on: bool| h.s.borrow_mut().manual = on;
         histLen | | h.s.borrow().hist_len;
-        openTab |u: S, quiet: bool| h.popup(u.0, quiet);
+        winOpen |u: S, name: S, link: bool, quiet: bool| windows::open(&h, Nav { url: u.0, target: name.0, ..Default::default() }, windows::Way { link, quiet, asked: false });
+        winAt |id: u32| Nul(windows::at(&h, id));
+        winName |id: u32| windows::name(&h, id);
+        winOpener | | windows::opener(&h);
+        winDisown | | windows::disown(&h);
+        winNav |id: u32, u: S, replace: bool| windows::go(&h, id, Nav { url: u.0, replace, ..Default::default() });
+        winClose |id: u32| windows::close(&h, id);
+        winFocus |id: u32| windows::act(&h, id, windows::Do::Focus);
+        winReload |id: u32| windows::act(&h, id, windows::Do::Reload);
+        winWrite |id: u32, t: S| windows::write(&h, id, t.0);
+        winSay |id: u32, to: S, t: S, b: Buf| windows::say(&h, id, to.0, t.0, b.0);
         closeWindow | | h.s.borrow_mut().close = true;
-        notify |s: S| h.send(Out::Notify(s.0));
+        // `null` if the user did not agree, or was not asked.
+        ask |kind: u32, text: S, default: S| Nul({
+            let kind = [Asked::Alert, Asked::Confirm, Asked::Prompt][kind.min(2) as usize];
+            super::ask::ask(&h, kind, &text.0, &default.0).filter(|a| a.0).map(|a| a.1)
+        });
         // What the user has copied is not lost to a page, or an ad in it, that nobody has clicked.
         copy |s: S| { let ok = { let u = h.ui.borrow(); u.touched || u.last_input.is_some() }; if ok { h.send(Out::Copy(s.0)); } ok };
         log |l: S, s: S| h.log(&l.0, s.0);

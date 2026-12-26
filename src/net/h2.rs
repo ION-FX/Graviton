@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
+use crate::given::PIECE;
 use crate::util::Moment;
 use std::time::Duration;
 
@@ -79,6 +80,8 @@ struct Stream {
     owed: usize,
     seen: Moment,
     begun: Moment,
+    /// Its body has not gone out completely.
+    open: bool,
 }
 
 fn frame(o: &mut Vec<u8>, kind: u8, flags: u8, id: u32, body: &[u8]) {
@@ -122,7 +125,7 @@ impl H2 {
 
     /// Sends a request, or gives it back if the connection has been closed.
     pub fn send(&self, net: &'static Net, job: Job, head: &[(String, String)]) -> Result<(), Box<Job>> {
-        let body = job.req.body.clone();
+        let (body, gone) = (job.req.body.clone(), job.req.gone.clone());
         let mut st = self.st.lock().unwrap();
         // Request numbers must not run out. And if the computer has slept, nobody is there any more.
         st.closed |= st.next > i32::MAX as u32 - 2 || st.heard.elapsed() > QUIET + PATIENCE;
@@ -133,7 +136,7 @@ impl H2 {
         st.next += 2;
         let packed = st.enc.encode(head);
         let send = st.initial;
-        st.streams.insert(id, Stream { job, raw: Raw::default(), send, owed: 0, seen: Moment::now(), begun: Moment::now() });
+        st.streams.insert(id, Stream { job, raw: Raw::default(), send, owed: 0, seen: Moment::now(), begun: Moment::now(), open: !body.is_empty() });
         {
             // Still under the lock: requests have to go out in order.
             let mut o = self.out.lock().unwrap();
@@ -145,12 +148,30 @@ impl H2 {
         }
         drop(st);
         self.flush();
-        let mut left = &body[..];
-        while !left.is_empty() {
+        let (total, gone) = (body.len(), gone.filter(|_| !body.is_empty()));
+        if total > PIECE as u64 {
+            super::little_ahead(&self.sock);
+        }
+        // What has been read of it, and how much of that is on its way.
+        let (mut at, mut b, mut used) = (0, vec![], 0);
+        while at < total {
+            if used == b.len() {
+                (b.clear(), used = 0);
+                if let Err(e) = body.read(at, PIECE, &mut b) {
+                    self.give_up(net, id, End::Failed(e.to_string()));
+                    return Ok(());
+                }
+            }
+            let left = &b[used..];
             let mut st = self.st.lock().unwrap();
             let n = loop {
                 let all = st.send;
                 let Some(s) = st.streams.get(&id) else { return Ok(()) };
+                if s.job.req.cancelled() {
+                    drop(st);
+                    self.give_up(net, id, End::Failed("aborted".into()));
+                    return Ok(());
+                }
                 let n = s.send.min(all).min(FRAME.min(left.len()) as i64);
                 if n > 0 {
                     break n as usize;
@@ -167,11 +188,22 @@ impl H2 {
             let s = st.streams.get_mut(&id).unwrap();
             // As long as the server takes something in, all is well.
             (s.send, s.seen) = (s.send - n as i64, Moment::now());
-            let (now, rest) = left.split_at(n);
-            left = rest;
-            frame(&mut self.out.lock().unwrap(), DATA, if left.is_empty() { END_STREAM } else { 0 }, id, now);
+            (at, used) = (at + n as u64, used + n);
+            s.open = at < total;
+            let waits = {
+                let mut o = self.out.lock().unwrap();
+                frame(&mut o, DATA, if at == total { END_STREAM } else { 0 }, id, &left[..n]);
+                o.len()
+            };
             drop(st);
+            if waits > 4 * PIECE {
+                // Somebody else is writing, and nothing is won by reading more before that is done.
+                drop(self.writer.lock());
+            }
             self.flush();
+            if used == b.len() {
+                gone.iter().for_each(|g| g.tell(at));
+            }
         }
         Ok(())
     }
@@ -454,6 +486,10 @@ impl H2 {
     // ---------------------------------------------------------------- ends
 
     fn done(&self, net: &'static Net, id: u32) {
+        if self.st.lock().unwrap().streams.get(&id).is_some_and(|s| s.open) {
+            // It has seen enough of the request.
+            self.post(RESET, 0, id, &8u32.to_be_bytes());
+        }
         let end = |s: &mut Stream| if s.raw.status == 0 { End::Failed("malformed response".into()) } else { End::Done(std::mem::take(&mut s.raw)) };
         self.finish(net, id, end);
     }
@@ -506,6 +542,7 @@ mod tests {
     use super::super::{Host, Kind, Request, Response, Way};
     use super::*;
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{channel, Receiver};
 
     /// The server's side of a connection.
@@ -568,7 +605,7 @@ mod tests {
         (l, p, move |path: &str, body: &[u8]| {
             let (tx, rx) = channel();
             let method = if body.is_empty() { "GET" } else { "POST" };
-            let req = Request { method: method.into(), body: body.to_vec(), ..Request::get(super::super::Url::parse(&format!("{key}{path}")).unwrap(), Kind::Fetch, None) };
+            let req = Request { method: method.into(), body: body.to_vec().into(), ..Request::get(super::super::Url::parse(&format!("{key}{path}")).unwrap(), Kind::Fetch, None) };
             net.fetch(req, move |r| tx.send(r).unwrap());
             rx
         }, c)
@@ -663,6 +700,51 @@ mod tests {
         let h = p.head(&[(":status", "204")]);
         p.put(HEADERS, END_HEADERS | END_STREAM, id, &h);
         assert_eq!(wait(a).unwrap().status, 204);
+    }
+
+    #[test]
+    fn a_file_goes_out() {
+        use crate::given::{tests::file, Body, Given, Gone, Part};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let net: &'static Net = Box::leak(Box::new(Net::new()));
+        let key = format!("http://{}", l.local_addr().unwrap());
+        let c = H2::start(net, &key, TcpStream::connect(l.local_addr().unwrap()).unwrap(), None).unwrap();
+        net.queue.lock().unwrap().hosts.insert(key.clone(), Host { way: Way::Two(c), active: 0 });
+        let mut p = Peer::new(&l);
+        let bytes: Vec<u8> = (0..500_000u32).map(|i| (i % 249) as u8).collect();
+        let body = Body::new(vec![Part::File { file: Given::new(file(&bytes), None).unwrap(), at: 0, n: 500_000 }]).unwrap();
+        let start = |path: &str| {
+            let (stop, heard, (tx, rx)) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(vec![])), channel());
+            let (s, h) = (stop.clone(), heard.clone());
+            let gone = Some(Gone::new(body.len(), move |n| h.lock().unwrap().push(n)));
+            let req = Request { method: "POST".into(), body: body.clone(), gone, cancel: Some(s), ..Request::get(super::super::Url::parse(&format!("{key}{path}")).unwrap(), Kind::Fetch, None) };
+            net.fetch(req, move |r| drop(tx.send(r)));
+            (stop, heard, rx)
+        };
+        let (_, heard, a) = start("/up");
+        let (id, _, more) = p.request();
+        let (mut got, mut last) = (vec![], !more);
+        while !last {
+            let (kind, flags, _, b) = p.get().unwrap();
+            if kind == DATA {
+                last = flags & END_STREAM != 0;
+                got.extend(b);
+                p.put(WINDOW, 0, 0, &(FRAME as u32).to_be_bytes());
+                p.put(WINDOW, 0, id, &(FRAME as u32).to_be_bytes());
+            }
+        }
+        assert!(got == bytes);
+        assert_eq!(heard.lock().unwrap().last(), Some(&500_000));
+        let h = p.head(&[(":status", "204")]);
+        p.put(HEADERS, END_HEADERS | END_STREAM, id, &h);
+        assert_eq!(wait(a).unwrap().status, 204);
+        // Given up in the middle, while the server takes nothing more.
+        let (stop, heard, a) = start("/up2");
+        let (id, ..) = p.request();
+        while p.get().unwrap().0 != DATA {}
+        stop.store(true, Ordering::Relaxed);
+        assert!(wait(a).is_err() && heard.lock().unwrap().last() != Some(&500_000));
+        while !matches!(p.get().unwrap(), (RESET, _, n, _) if n == id) {}
     }
 
     /// Reads a request over HTTP/1.1 and answers with its path.

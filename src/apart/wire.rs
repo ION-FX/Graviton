@@ -3,15 +3,19 @@
 //! nothing here panics or takes memory for something that has not arrived.
 use crate::css::style::Cursor;
 use crate::gfx::{IRect, Rect};
+use crate::given::Picked;
+use crate::page::drag::{Drag, Step};
 use crate::net::cookies::Reach;
 use crate::net::url::{Around, Url};
 use crate::net::ws::Ev;
 use crate::net::{Kept, Kind, Response};
+use crate::page::ask::Kind as Asked;
 use crate::page::frames::Open;
 use crate::page::host::Nav;
 use crate::page::input::{Key, Mods, Mouse, MouseKind};
 use crate::page::rest::Rest;
 use crate::page::tab::Entry;
+use crate::page::windows::{At, Coop, Do, Policy, Role};
 use crate::page::{Cmd, Filled, Look, Out};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
@@ -204,7 +208,7 @@ macro_rules! records {
         }
     })* };
 }
-pub(super) use records;
+pub(crate) use records;
 /// Names without anything else.
 macro_rules! names {
     ($($t:ident: $($v:ident)*;)*) => { $(impl Wire for $t {
@@ -243,13 +247,16 @@ macro_rules! choices {
         }
     };
 }
-pub(super) use choices;
+pub(crate) use choices;
 
 names! {
     MouseKind: Move Down Up Leave;
     Reach: Same Link Any;
     Kind: Document Script Style Image Font Media Fetch Frame;
     Kept: Fresh Recent Checked Never;
+    Asked: Alert Confirm Prompt Leave;
+    Role: Opened Opener Former;
+    Coop: None Popups Same Alone NoOpener;
     Cursor: Auto Default Pointer Text Move Grab Grabbing NotAllowed ColResize RowResize Wait Crosshair Help None Other;
 }
 records! {
@@ -262,21 +269,38 @@ records! {
     Mouse { kind, x, y, button, mods }
     Key { down, key, code, mods, repeat }
     Nav { url, replace, post, target }
+    Picked { name, path, date, body }
+    Drag { x, y, mods, step }
     Open { nav, from, text }
     Entry { url, title, state, doc, scroll, post }
     Rest { hist, at, sessions, film, back }
+    Policy { coop, origin, first }
 }
+choices!(At { 1 Blank, 2 Foreign, 3 Here(a), 4 Gone });
+choices!(Do { 1 Go { nav, from }, 2 Write(a, b), 3 Close, 4 Focus, 5 Reload, 6 Disown });
 choices!(Cmd {
     1 Navigate(a), 2 Sleep(a), 3 Trim, 4 Restore(a), 5 Open(a), 6 Seen(a), 7 TabIn(a), 8 Reload(a), 9 Stop, 10 Go(a), 11 Resize { w, h, scale }, 12 Show(a), 13 Look(a), 14 Focus(a),
     15 Fullscreen(a), 16 Mouse(a), 17 Wheel { x, y, dx, dy, mods, smooth }, 18 Key(a), 19 Paste(a), 20 Copy, 21 Cut, 22 SelectAll, 23 Find { text, step }, 24 Eval(a), 25 Emit { chan, args },
     26 Reply { id, ok, json }, 27 AskLogins, 28 Logins { ticket, head, rows }, 29 Fill(a), 30 Report, 31 Mem, 32 Bare(a), 33 Verify, 34 Close, 35 Around(a, b),
+    75 Answer { ticket, ok, text, hush }, 76 Leaving, 77 Redraw,
+    55 Chosen { ticket, files }, 56 Drag(a), 57 PasteFiles { text, files },
+    45 Kin { win, no, name, role, at, was },
+    46 Said { win, no, origin, to, text, data },
 });
 // Pictures go their own way, see `Up::Frame`, and the rest is between a frame and the page around it.
 choices!(Out {
     1 Title(a), 2 Favicon(a), 3 Url(a), 4 Committed, 5 Loading(a), 6 Slept(a), 7 Media(a), 8 Nav { back, forward }, 9 Cursor(a), 10 Status(a), 11 OpenTab { url, background, from },
     12 Download { url, name, body }, 13 Copy(a), 14 Fullscreen(a), 15 Console(a, b), 16 Notify(a), 17 Advise(a), 18 Report(a), 19 Menu { x, y, link, img, text, editable }, 20 Found { count, at },
     21 Field { ticket, url, code, asked }, 22 Pick { ticket, url, code, key }, 23 Closed, 24 Crashed(a), 25 Past(a), 26 Anew,
+    75 Ask { ticket, kind, from, framed, text, default }, 76 Object(a),
+    55 Choose { ticket, many, folder, accept }, 56 Dragged(a),
+    45 OpenWin { no, win, name, nav, from, policy },
+    46 WinSay { no, origin, to, text, data },
+    47 WinDo { no, what },
+    48 Heard { no, n },
+    49 Here { url, coop, new },
 } rest);
+choices!(Step { 1 Over(a), 2 Leave, 3 Drop(a) });
 choices!(Ev { 1 Open(a), 2 Text(a), 3 Binary(a), 4 Closed { code, reason, clean } });
 
 impl Wire for Filled {
@@ -323,7 +347,7 @@ mod tests {
     #[test]
     fn there_and_back() {
         let u = Url::parse("https://a.b:81/c?d#e").unwrap();
-        let rest = Rest { hist: vec![Entry { url: "u".into(), title: "é".into(), state: "{}".into(), doc: 3, scroll: (1., 2.5), post: Some(("t".into(), vec![1, 2])) }], at: 0, sessions: HashMap::from([("o".into(), BTreeMap::from([("k".into(), "v".into())]))]), film: "f".into(), back: true };
+        let rest = Rest { hist: vec![Entry { url: "u".into(), title: "é".into(), state: "{}".into(), doc: 3, scroll: (1., 2.5), post: Some(("t".into(), vec![1, 2].into())) }], at: 0, sessions: HashMap::from([("o".into(), BTreeMap::from([("k".into(), "v".into())]))]), film: "f".into(), back: true };
         for c in [
             Cmd::Open(Box::new(Open { nav: Nav { url: "x".into(), replace: true, post: None, target: "_top".into() }, from: u.clone(), text: Some(("t".into(), u.clone())) })),
             Cmd::Restore(Box::new(rest)),
@@ -332,12 +356,15 @@ mod tests {
             Cmd::Look(Look { dark: true, force: false, except: Arc::new(vec!["a.b".into()]) }),
             Cmd::Logins { ticket: 9, head: "h".into(), rows: vec![("a".into(), "b".into())] },
             Cmd::Close,
+            Cmd::Answer { ticket: 3, ok: true, text: "é".into(), hush: true },
+            Cmd::Kin { win: 1, no: 2, name: "n".into(), role: Role::Opener, at: At::Here("https://a.b/".into()), was: Some(Policy { coop: Coop::Popups, origin: "https://a.b".into(), first: true }) },
+            Cmd::Said { win: 0, no: 3, origin: "o".into(), to: "*".into(), text: "[]".into(), data: vec![1, 2] },
         ] {
             same(&c);
         }
         same(&Response { url: u, status: 200, status_text: "OK".into(), headers: vec![("a".into(), "b".into())], body: Default::default(), redirected: true });
         same(&Ok::<(u8, i64), String>((1, -5)));
-        same(&(Instant::now(), Some(Duration::from_millis(5)), Kind::Frame, Cursor::Other));
+        same(&(Instant::now(), Some(Duration::from_millis(5)), Kind::Frame, (Cursor::Other, Asked::Leave)));
         let mut b = vec![];
         Out::Pick { ticket: 1, url: "u".into(), code: true, key: "k".into() }.put(&mut b);
         assert!(matches!(Out::get(&mut &b[..]), Some(Out::Pick { ticket: 1, code: true, .. })));

@@ -379,17 +379,17 @@
     exitSec.innerHTML = `<div class="grow">Clear on exit <span class="sub">wipes the chosen data every time you quit</span></div>`;
     data.appendChild(exitSec);
     data.appendChild(switchRow('…cache on exit', st.clearOnExit.cache === true, v => NT.saveSettings({ clearOnExit: { cache: v } })));
-    data.appendChild(switchRow('…cookies on exit', st.clearOnExit.cookies === true, v => NT.saveSettings({ clearOnExit: { cookies: v } })));
+    data.appendChild(switchRow('…cookies and site data on exit', st.clearOnExit.cookies === true, v => NT.saveSettings({ clearOnExit: { cookies: v } })));
     data.appendChild(switchRow('…history on exit', st.clearOnExit.history === true, v => NT.saveSettings({ clearOnExit: { history: v } })));
     const dataRow = document.createElement('div');
     dataRow.className = 'set-row';
     dataRow.innerHTML = `
       <button class="btn sm" data-c>Clear cache</button>
-      <button class="btn sm" data-k>Clear cookies</button>
+      <button class="btn sm" data-k>Clear cookies and site data</button>
       <button class="btn sm" data-h>Clear history</button>
       <button class="btn sm" data-d>Open data folder</button>`;
     dataRow.querySelector('[data-c]').addEventListener('click', () => { NT.invoke('data:clear', { cache: true }); NT.toast('trash', 'Cache cleared'); });
-    dataRow.querySelector('[data-k]').addEventListener('click', () => { NT.invoke('data:clear', { cookies: true }); NT.toast('trash', 'Cookies cleared'); });
+    dataRow.querySelector('[data-k]').addEventListener('click', () => { NT.invoke('data:clear', { cookies: true }); NT.toast('trash', 'Cookies and site data cleared'); });
     dataRow.querySelector('[data-h]').addEventListener('click', () => { NT.invoke('data:clear', { history: true }); NT.toast('trash', 'History cleared'); });
     dataRow.querySelector('[data-d]').addEventListener('click', () => NT.invoke('app:openDataDir'));
     data.appendChild(dataRow);

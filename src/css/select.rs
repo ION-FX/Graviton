@@ -26,6 +26,7 @@ pub enum Pseudo {
     ScrollbarThumb,
     ScrollbarTrack,
     Backdrop,
+    FileButton,
     Other,
 }
 
@@ -249,7 +250,8 @@ fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
                                 "-webkit-scrollbar-thumb" => Pseudo::ScrollbarThumb,
                                 "-webkit-scrollbar-track" => Pseudo::ScrollbarTrack,
                                 "backdrop" => Pseudo::Backdrop,
-                                _ if n.starts_with("-webkit-") || matches!(n.as_str(), "first-line" | "first-letter" | "file-selector-button" | "details-content" | "cue") => Pseudo::Other,
+                                "file-selector-button" | "-webkit-file-upload-button" => Pseudo::FileButton,
+                                _ if n.starts_with("-webkit-") || matches!(n.as_str(), "first-line" | "first-letter" | "details-content" | "cue") => Pseudo::Other,
                                 _ => return None,
                             });
                             spec += 1;
@@ -639,6 +641,10 @@ pub fn is_text_input(d: &Dom, id: NodeId) -> bool {
     }
 }
 
+pub fn is_file(d: &Dom, id: NodeId) -> bool {
+    d.is_html(id, "input") && d.attr(id, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("file"))
+}
+
 /// Current value of a form control.
 pub fn control_value(d: &Dom, id: NodeId) -> String {
     let Some(e) = d.el(id) else { return String::new() };
@@ -647,6 +653,7 @@ pub fn control_value(d: &Dom, id: NodeId) -> String {
     }
     match e.tag.as_str() {
         "textarea" => d.text_content(id),
+        "input" if is_file(d, id) => String::new(),
         _ => d.attr(id, "value").unwrap_or("").to_string(),
     }
 }

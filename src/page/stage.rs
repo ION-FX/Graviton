@@ -15,7 +15,7 @@ pub struct Drawn {
     pub blank: u32,
     pub items: Vec<Item>,
     pub scrolls: Vec<Scroll>,
-    /// The operations, as long as videos change some of them.
+    /// The operations, as long as videos and pictures that move change some of them.
     pub list: Option<List>,
 }
 
@@ -33,6 +33,8 @@ pub struct Set {
     spare: Vec<Arc<Bitmap>>,
     /// How many pictures players have shown, and what that took.
     pub count: (u32, std::time::Duration),
+    /// The same for frames of pictures that move.
+    pub moves: (u32, std::time::Duration),
 }
 impl Set {
     /// Draws parts of a list.
@@ -60,19 +62,25 @@ impl Set {
         };
         if !Arc::ptr_eq(&self.films[i].1, &new.bm) {
             let old = std::mem::replace(&mut self.films[i].1, new.bm.clone());
-            list.swap(&[(old, new.bm.clone())]);
-            list.again(&self.kept);
-            let areas: Vec<IRect> = crate::gfx::damage::compare(&d.items, &list.items).iter().map(|r| r.and(&d.view)).filter(|r| !r.is_empty()).collect();
-            let parts = self.draw(&mut list, &areas);
-            d.items = std::mem::take(&mut list.items);
+            self.change(&mut d, &mut list, &[(old, new.bm.clone())], &out, Some((new.pts, new.due)));
             self.count = (self.count.0 + 1, self.count.1 + t.elapsed());
-            if !parts.is_empty() {
-                out(Out::Frame(Frame { size: (d.view.x1, d.view.y1), full: areas.first() == Some(&d.view), moved: None, parts, hole: None, over: vec![], dim: 0., film: Some((new.pts, new.due)) }));
-            }
         }
         d.list = Some(list);
         self.drawn = Some(d);
         true
+    }
+    /// Puts pictures in the place of others of the same size, and sends what that changes. Returns in
+    /// how many places they were.
+    fn change(&mut self, d: &mut Drawn, list: &mut List, new: &[(Arc<Bitmap>, Arc<Bitmap>)], out: &Sink, film: Option<(i64, Instant)>) -> usize {
+        let n = list.swap(new);
+        list.again(&self.kept);
+        let areas: Vec<IRect> = crate::gfx::damage::compare(&d.items, &list.items).iter().map(|r| r.and(&d.view)).filter(|r| !r.is_empty()).collect();
+        let parts = self.draw(list, &areas);
+        d.items = std::mem::take(&mut list.items);
+        if !parts.is_empty() {
+            out(Out::Frame(Frame { size: (d.view.x1, d.view.y1), full: areas.first() == Some(&d.view), moved: None, parts, hole: None, over: vec![], dim: 0., film }));
+        }
+        n
     }
 }
 
@@ -100,6 +108,20 @@ impl Stage {
             Ok(mut s) => s.film(no, new),
             Err(_) => false,
         }
+    }
+    /// Puts the next frames of pictures into the last frame of the page. Returns in how many places.
+    pub fn swap(&self, new: &[(Arc<Bitmap>, Arc<Bitmap>)]) -> usize {
+        let mut s = self.lock();
+        let (t, out) = (Instant::now(), s.out.clone());
+        let Some(mut d) = s.drawn.take() else { return 0 };
+        let mut n = 0;
+        if let (Some(out), Some(mut list)) = (out, d.list.take()) {
+            n = s.change(&mut d, &mut list, new, &out, None);
+            s.moves = (s.moves.0 + 1, s.moves.1 + t.elapsed());
+            d.list = Some(list);
+        }
+        s.drawn = Some(d);
+        n
     }
     /// The same for the page's thread.
     pub fn show_late(&self, no: u32, new: &Shown) -> bool {

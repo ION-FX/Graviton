@@ -3,7 +3,8 @@
 use super::line::{Line, Reader};
 use super::shared::{self, Map};
 use super::wire::Wire;
-use super::{Down, Settings, Sound, Up};
+use super::{files_of, Down, Lent, Settings, Sound, Up};
+use crate::given::Gone;
 use crate::media::sound::Voice;
 use crate::net::cache::Code;
 use crate::net::cookies::Reach;
@@ -35,6 +36,7 @@ struct Wait {
     done: Callback,
     cancel: Option<Arc<AtomicBool>>,
     pieces: Option<Arc<Pieces>>,
+    gone: Option<Gone>,
     /// The body, if nobody takes it in pieces.
     body: Vec<u8>,
 }
@@ -46,8 +48,11 @@ pub struct Me {
     line: Arc<Line>,
     next: AtomicU32,
     waits: Mutex<HashMap<u32, Wait>>,
+    /// Whoever sends files does that alone.
+    lends: Mutex<()>,
     asks: Mutex<HashMap<u32, SyncSender<Reply>>>,
     sockets: Mutex<HashMap<u32, Box<dyn Fn(Ev) + Send>>>,
+    bases: Mutex<HashMap<u32, Box<dyn Fn(Vec<u8>) + Send>>>,
     /// Changes when cookies do.
     clock: OnceLock<Map>,
     cookies: Mutex<Seen>,
@@ -97,12 +102,15 @@ impl Me {
     // ---------------------------------------------------------------- network
 
     pub fn fetch(&self, mut req: Request, done: Callback) {
-        let (id, cancel, pieces) = (self.number(), req.cancel.take(), req.pieces.take());
+        let (id, cancel, pieces, gone) = (self.number(), req.cancel.take(), req.pieces.take(), req.gone.take());
         if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
             return done(Err("aborted".into()));
         }
         let (flows, lasts) = (pieces.is_some(), cancel.is_none());
-        self.waits.lock().unwrap().insert(id, Wait { done, cancel, pieces, body: vec![] });
+        self.waits.lock().unwrap().insert(id, Wait { done, cancel, pieces, gone, body: vec![] });
+        // Another thread may send the same file, and nothing may come between.
+        let _one = req.body.on_disk().then(|| self.lends.lock().unwrap());
+        Lent::send([&req.body], |no, fd| _ = send(&self.line, &Up::Lend(no), None, Some(fd)));
         self.say(&Up::Fetch { id, req: Box::new(req), flows, lasts });
     }
     /// Lets the browser know what nobody waits for any more.
@@ -145,6 +153,10 @@ impl Me {
             None => w.body.extend(b),
         }
     }
+    fn sent(&self, id: u32, n: u64) {
+        let g = self.waits.lock().unwrap().get(&id).and_then(|w| w.gone.clone());
+        g.iter().for_each(|g| g.tell(n));
+    }
     pub fn warm(&self, url: Url, page: &Url) {
         self.say(&Up::Warm { url, page: page.clone() });
     }
@@ -183,6 +195,13 @@ impl Me {
     }
 
     // ---------------------------------------------------------------- stores
+
+    pub fn databases(&'static self, origin: String, hear: Box<dyn Fn(Vec<u8>) + Send>) -> Databases {
+        let id = self.number();
+        self.bases.lock().unwrap().insert(id, hear);
+        self.say(&Up::Bases { id, origin });
+        Databases { id, me: self }
+    }
 
     pub fn code(&self, key: &str) -> Option<Arc<Code>> {
         let b = self.ask(|ask| Up::Code { ask, key: key.into() }).0;
@@ -234,9 +253,13 @@ impl Me {
     fn out(&self, o: Out) {
         match o {
             Out::Frame(f) => self.frame(f),
-            Out::Download { url, name, body } => drop(send(&self.line, &Up::Out(Out::Download { url, name, body: body.as_ref().map(|_| Default::default()) }), body, None)),
+            Out::Download { name, body: Some(b), .. } => {
+                let mut m = Line::message();
+                Up::Save(name).put(&mut m);
+                self.line.send_long(m, Some(b), None, false);
+            }
             // Between a page and its frames, or of the browser's own page.
-            Out::Leave { .. } | Out::Rolled { .. } | Out::Tabbed(_) | Out::DragWindow | Out::Invoke { .. } | Out::Beyond(_) => {}
+            Out::Leave { .. } | Out::Rolled { .. } | Out::Tabbed(_) | Out::DragWindow | Out::Invoke { .. } | Out::Beyond(_) | Out::Login(_) | Out::Load(_) => {}
             o => self.say(&Up::Out(o)),
         }
     }
@@ -306,6 +329,23 @@ impl Drop for Socket {
     }
 }
 
+/// A page's end of its databases (`page/idb.rs`).
+pub struct Databases {
+    id: u32,
+    me: &'static Me,
+}
+impl Databases {
+    pub fn send(&self, b: Vec<u8>) {
+        send(&self.me.line, &Up::BasesDo(self.id), Some(Arc::new(b)), None);
+    }
+}
+impl Drop for Databases {
+    fn drop(&mut self) {
+        self.me.bases.lock().unwrap().remove(&self.id);
+        self.me.say(&Up::BasesEnd(self.id));
+    }
+}
+
 // ---------------------------------------------------------------- the process
 
 /// Does in advance what every tab would do for itself: all of them are copies of this process.
@@ -354,11 +394,12 @@ pub fn run(line: OwnedFd) -> ! {
     // SAFETY: there is only this thread so far.
     unsafe { forget_variables() };
     crate::page::statm();
+    crate::util::many_files();
     crate::lock::tab();
     let line = Line::new(line, true);
     say(&line, &Up::Hello(std::process::id()));
     shared::share(&line);
-    let me = Me { line: line.clone(), next: AtomicU32::new(1), waits: Default::default(), asks: Default::default(), sockets: Default::default(), clock: OnceLock::new(), cookies: Default::default(), flying: Default::default() };
+    let me = Me { line: line.clone(), next: AtomicU32::new(1), waits: Default::default(), lends: Default::default(), asks: Default::default(), sockets: Default::default(), bases: Default::default(), clock: OnceLock::new(), cookies: Default::default(), flying: Default::default() };
     let _ = ME.set(me);
     listen(ME.get().unwrap(), line.reader());
     // SAFETY: ends the process at once. The browser has closed the line, or does not want it any more.
@@ -370,6 +411,7 @@ fn listen(me: &'static Me, mut r: Reader) {
     READS.set(true);
     let mut tab: Option<Handle> = None;
     let sessions = Sessions::default();
+    let lent = Lent::default();
     while let Some((b, tail, fd)) = r.next() {
         let Some(m) = Down::get(&mut &b[..]) else { return };
         match m {
@@ -392,7 +434,12 @@ fn listen(me: &'static Me, mut r: Reader) {
             Down::Clock => {
                 fd.and_then(|f| Map::open(f, false).ok()).map(|m| me.clock.set(m));
             }
-            Down::Cmd(c) => tab.iter().for_each(|t| t.send(c.clone())),
+            Down::Cmd(mut c) => {
+                files_of(&mut c, |b| *b = lent.fill(b).unwrap_or_default());
+                tab.iter().for_each(|t| t.send(c.clone()))
+            }
+            Down::Lend(no) => lent.put(no, fd, None),
+            Down::Sent { id, n } => me.sent(id, n),
             Down::Sessions(l) => sessions.lock().unwrap().extend(l),
             Down::End => tab = None,
             Down::Answer { id, res } => me.answer(id, res, tail),
@@ -415,6 +462,7 @@ fn listen(me: &'static Me, mut r: Reader) {
                 let data = Arc::new(tail);
                 ports::tell(&ports::channel_of(&origin, &name), None, |gen| Msg::Cast { gen, name: name.clone(), data: data.clone() });
             }
+            Down::Bases(id) => drop(me.bases.lock().unwrap().get(&id).map(|f| f(tail))),
             Down::Done(no) => me.landed(no),
             Down::Socket { id, ev } => {
                 let mut l = me.sockets.lock().unwrap();

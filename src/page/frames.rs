@@ -1,20 +1,22 @@
 //! Frames: pages within a page. Each is a tab of its own, with its own thread and engine, whose
 //! picture and messages go to the page around it instead of the window. The two never touch each
 //! other's documents; what they have to say to each other goes through `postMessage()`.
+use super::drag::Drag;
 use super::doc::{Blobs, Doc};
 use super::host::{Host, Nav, Sessions};
 use super::input::{self, Mouse, MouseKind};
 use super::js::{call, fire};
 use super::tab::{self, Config, Handle};
-use super::{worker, Cmd, Look, Msg, Out};
+use super::{windows as far, worker, Cmd, Look, Msg, Out};
 use crate::css::style::Cursor;
 use crate::dom::{NodeId, BUILD};
 use crate::gfx::{Bitmap, Rect};
+use crate::given::Body;
 use crate::net::url::Url;
 use crate::net::{net, Kind, Response, Verdict};
 use rquickjs::{Ctx, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -32,16 +34,17 @@ pub struct Allow {
     /// May send the whole tab elsewhere: at any time, or after a click.
     pub top: bool,
     pub top_click: bool,
+    pub modals: bool,
 }
 impl Allow {
     fn read(t: &str) -> Allow {
         let has = |w: &str| t.split_ascii_whitespace().any(|x| x.eq_ignore_ascii_case(w));
-        Allow { scripts: has("allow-scripts"), origin: has("allow-same-origin"), popups: has("allow-popups"), forms: has("allow-forms"), top: has("allow-top-navigation"), top_click: has("allow-top-navigation-by-user-activation") }
+        Allow { scripts: has("allow-scripts"), origin: has("allow-same-origin"), popups: has("allow-popups"), forms: has("allow-forms"), top: has("allow-top-navigation"), top_click: has("allow-top-navigation-by-user-activation"), modals: has("allow-modals") }
     }
     /// What two of them leave together: what is not allowed around a frame is not allowed in it.
     fn and(self, b: Option<Allow>) -> Allow {
         let (a, b) = (self, b.unwrap_or(self));
-        Allow { scripts: a.scripts && b.scripts, origin: a.origin && b.origin, popups: a.popups && b.popups, forms: a.forms && b.forms, top: a.top && b.top, top_click: a.top_click && b.top_click }
+        Allow { scripts: a.scripts && b.scripts, origin: a.origin && b.origin, popups: a.popups && b.popups, forms: a.forms && b.forms, top: a.top && b.top, top_click: a.top_click && b.top_click, modals: a.modals && b.modals }
     }
     /// The same for a page whose server puts it into a sandbox, as those do that keep files of strangers.
     pub fn of(r: &Response, outer: Option<Allow>) -> Option<Allow> {
@@ -104,6 +107,8 @@ pub struct Kid {
     pub media: u8,
     /// The ticket of the last field for a login.
     ticket: u64,
+    /// The same of the last question for files.
+    choice: u32,
     full: bool,
 }
 
@@ -123,6 +128,8 @@ pub struct Frames {
     /// The frame that a button was pressed in, and the one below the pointer.
     held: NodeId,
     inside: NodeId,
+    /// Nobody takes their pictures now (1), and there have been some (2).
+    held_up: Arc<AtomicU8>,
 }
 
 // ---------------------------------------------------------------- windows
@@ -139,11 +146,22 @@ pub fn new_window(tx: &Sender<Msg>) -> u32 {
     windows(|w| w.insert(id, tx.clone()));
     id
 }
+/// The number for a window that is not here, see `windows.rs`.
+pub fn number() -> u32 {
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+/// Passes on what the browser has to say to the window of a frame.
+pub fn tell_window(id: u32, c: Cmd) {
+    windows(|w| w.get(&id).map(|t| t.send(Msg::Cmd(c))));
+}
 pub fn end_window(id: u32) {
     windows(|w| w.remove(&id));
 }
 /// One whose element has left the page is closed at once.
 pub fn alive(h: &Host, id: u32) -> bool {
+    if far::at(h, id).is_some() {
+        return true;
+    }
     let out = h.frames.borrow().kids.iter().any(|(n, k)| k.win == id && !h.doc.borrow().d.connected(*n));
     !out && windows(|w| w.contains_key(&id))
 }
@@ -233,7 +251,7 @@ fn shut(d: &mut Doc, n: NodeId, on: bool) {
     }
 }
 /// `post`: the content type and body of a form that goes there.
-fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Vec<u8>)>) -> u32 {
+fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Body)>) -> u32 {
     let mut d = h.doc.borrow_mut();
     if !d.d.connected(n) || h.privileged || h.worker.is_some() {
         return 0;
@@ -267,13 +285,18 @@ fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Vec<u8>)>) -> u3
     let (win, gen, tx) = (NEXT.fetch_add(1, Ordering::Relaxed), d.gen, d.tx.clone());
     let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark };
     let cfg = Config { w: r.w / z, h: r.h / z, scale: d.scale, look: fr.look.clone(), visible: d.visible, screen: h.screen, privileged: false, headless: h.headless, within: Some(Arc::new(w)), around: (0, 0), sessions: Default::default() };
-    let handle = tab::spawn(cfg, Arc::new(move |ev| drop(tx.send(Msg::Kid { gen, node: n, win, ev }))));
+    let up = fr.held_up.clone();
+    let handle = tab::spawn(cfg, Arc::new(move |ev| {
+        if !(matches!(ev, Out::Frame(_)) && (up.load(Ordering::SeqCst) == 2 || up.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok())) {
+            let _ = tx.send(Msg::Kid { gen, node: n, win, ev });
+        }
+    }));
     windows(|w| w.insert(win, handle.tx.clone()));
     let mut o = open(src, from, &d);
     o.nav.post = post;
     handle.send(Cmd::Open(Box::new(o)));
     d.imgs.frames.insert(n, Arc::new(Bitmap::new(0, 0)));
-    fr.kids.insert(n, Kid { handle, win, size: (r.w / z, r.h / z, d.scale), seen: true, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, full: false });
+    fr.kids.insert(n, Kid { handle, win, size: (r.w / z, r.h / z, d.scale), seen: true, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false });
     win
 }
 fn open(s: Source, from: Url, d: &Doc) -> Open {
@@ -507,6 +530,11 @@ pub fn news(cx: &Ctx, h: &Host, n: NodeId, win: u32, ev: Out) {
             kid(&mut |k| k.ticket = ticket);
             h.send(ev);
         }
+        Out::Choose { ticket, .. } => {
+            kid(&mut |k| k.choice = ticket);
+            h.send(ev);
+        }
+        Out::Dragged(_) => h.send(ev),
         Out::Rolled { dx, dy, smooth } => {
             let mut d = h.doc.borrow_mut();
             d.flush();
@@ -522,7 +550,9 @@ pub fn news(cx: &Ctx, h: &Host, n: NodeId, win: u32, ev: Out) {
             h.log("error", format!("A frame stopped working: {e}"));
             drop_kid(h, n);
         }
-        Out::OpenTab { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
+        // The policy that counts is that of the page around.
+        Out::OpenWin { no, win, name, nav, from, .. } => h.send(Out::OpenWin { no, win, name, nav, from, policy: h.policy() }),
+        Out::OpenTab { .. } | Out::Ask { .. } | Out::Load(_) | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
         _ => {}
     }
 }
@@ -572,11 +602,21 @@ pub fn go_named(h: &Host, nav: &Nav) -> bool {
 pub fn tell(h: &Host, c: Cmd) {
     h.frames.borrow().kids.values().for_each(|k| k.handle.send(c.clone()));
 }
+/// The page stands still, perhaps for hours, and pictures of its frames would only pile up.
+pub fn hold(h: &Host, on: bool) {
+    if h.frames.borrow().held_up.swap(on as u8, Ordering::SeqCst) == 2 && !on {
+        tell(h, Cmd::Redraw);
+    }
+}
 /// Passes something on to the frame that has the focus. False if there is none.
 pub fn focused(h: &Host, c: Cmd) -> bool {
     let n = h.doc.borrow().d.focus;
     let f = h.frames.borrow();
     f.kids.get(&n).map(|k| k.handle.send(c)).is_some()
+}
+/// Passes files on to the frame that asked for them.
+pub fn chose(h: &Host, ticket: u32, c: Cmd) -> bool {
+    h.frames.borrow().kids.values().find(|k| k.choice == ticket).map(|k| k.handle.send(c)).is_some()
 }
 /// Passes something on to the frame that asked for logins with this ticket.
 pub fn asked(h: &Host, ticket: u64, c: Cmd) -> bool {
@@ -636,6 +676,18 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) -> bool {
     if m.kind == MouseKind::Up && h.ui.borrow().buttons() == 0 {
         h.frames.borrow_mut().held = 0;
     }
+    true
+}
+/// Whether a frame with a page of its own is there.
+pub fn is_kid(h: &Host, n: NodeId) -> bool {
+    h.frames.borrow().kids.contains_key(&n)
+}
+/// Lets a frame have what is dragged over it. Returns whether there is one.
+pub fn drag(h: &Host, n: NodeId, m: &Drag) -> bool {
+    let f = h.frames.borrow();
+    let Some(kid) = f.kids.get(&n) else { return false };
+    let (r, k) = place(&h.doc.borrow(), n).unwrap_or((Rect::default(), 1.));
+    kid.handle.send(Cmd::Drag(Drag { x: (m.x - r.x) / k, y: (m.y - r.y) / k, ..m.clone() }));
     true
 }
 pub fn wheel(h: &Host, n: NodeId, c: Cmd) -> bool {

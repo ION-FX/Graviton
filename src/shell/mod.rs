@@ -3,9 +3,14 @@
 //! The interface (`ui/`) is an ordinary page rendered by the same engine. It fills the window and
 //! reports with every frame where the active tab belongs; `compose` puts the two together.
 pub mod adblock;
+mod ask;
+pub mod downloads;
 mod filters;
+mod give;
 pub mod helper;
+pub mod links;
 pub mod pass;
+mod portal;
 mod regex;
 mod screen;
 pub mod settings;
@@ -17,7 +22,7 @@ use crate::apart::outside::{self, Peer};
 use crate::css::style::Cursor;
 use crate::gfx::{IRect, Rect};
 use crate::json::{self, Json};
-use crate::net::pieces::{Piece, Pieces};
+use crate::net::login::Asker;
 use crate::net::url::Url;
 use crate::net::{net, Kind, Request};
 use crate::obj;
@@ -27,10 +32,13 @@ use crate::page::host::Nav;
 use crate::page::storage::Map;
 use crate::page::tab::{spawn, Config, Handle};
 use crate::page::rest::{self, Rest};
+use crate::page::windows::At;
 use crate::page::{Cmd, Look, Out, Sink};
 use crate::util::Bytes;
 use adblock::Engine;
+use ask::Then;
 use filters::Builder;
+use links::{Act, Links};
 use screen::Screen;
 use settings::{address, History, Settings};
 use std::collections::HashMap;
@@ -53,6 +61,10 @@ pub enum WinEv {
     Wheel { x: f32, y: f32, dx: f32, dy: f32, mods: Mods },
     Key(Key),
     Paste(String),
+    /// The clipboard has more than text: files, by their addresses, or a picture.
+    Clip { text: String, uris: Vec<String>, png: Option<Vec<u8>> },
+    /// Files from another program are dragged across the window.
+    Drag(give::Guest),
     Expose,
     Close,
 }
@@ -71,6 +83,10 @@ pub trait Window {
     /// Shows parts of the buffer.
     fn present(&mut self, parts: &[IRect]);
     fn title(&mut self, t: &str);
+    /// What other programs call it, for their dialogs.
+    fn name(&self) -> String {
+        String::new()
+    }
     fn cursor(&mut self, c: Cursor, edge: Option<Edge>);
     fn minimize(&mut self);
     fn toggle_max(&mut self);
@@ -80,8 +96,12 @@ pub trait Window {
     /// Lets the window manager move or resize the window with the pressed button.
     fn grab(&mut self, e: Edge);
     fn copy(&mut self, text: &str);
-    /// Asks for the clipboard; it arrives as `WinEv::Paste`.
+    /// Asks for the clipboard; it arrives as `WinEv::Paste` or `WinEv::Clip`.
     fn paste(&mut self);
+    /// Tells the other program whether its files can be dropped here; asked for by each `Guest::Over`.
+    fn dragged(&mut self, _ok: bool) {}
+    /// They have been taken, or not.
+    fn dropped(&mut self, _ok: bool) {}
 }
 
 pub enum Ev {
@@ -92,10 +112,15 @@ pub enum Ev {
     Open(Vec<String>),
     /// Filter lists were loaded: their contents by id, for the request to answer.
     Lists(Vec<(String, Result<(), String>)>, Option<u32>),
-    Toast(&'static str, String),
     Pass(pass::Note),
     /// What has become of looking for a new version.
     Update(Result<String, String>),
+    /// Not from the process of a page.
+    Login(crate::net::login::Login),
+    /// Something has happened to a download.
+    Load,
+    /// From the dialog for files with this number.
+    Give(u32, give::Note),
 }
 
 /// What runs the page of a tab: a process of its own, or a thread if Graviton is not locked in.
@@ -156,10 +181,13 @@ struct Tab {
     rest: Option<Box<Rest>>,
     /// The page that has opened it, until its own page is asked for.
     from: Option<Url>,
+    /// A form that goes there.
+    post: Option<(String, Vec<u8>)>,
     /// The tab with that page, and whether nothing has been shown here since then.
     by: Option<(u32, bool)>,
     /// What plays, as bits from `rest.rs`.
     media: u8,
+    told: ask::Told,
 }
 
 /// A process that is going to show a page of another site than the one before.
@@ -170,6 +198,10 @@ struct Coming {
     /// Where the page is that can be seen until then, and what it has said about its history.
     was: String,
     rest: Option<Box<Rest>>,
+    /// What it has said about where it is, for other windows.
+    here: Option<Out>,
+    /// The page of another tab wants it, not the one that can be seen until then.
+    pushed: bool,
     /// How many places it is before or after those of the page that can be seen, if somebody goes back or forward.
     far: i32,
 }
@@ -307,6 +339,7 @@ pub struct Browser {
     /// Hash of the cookies that were saved last.
     cookies: u64,
     tabs: Vec<Tab>,
+    links: Links,
     active: u32,
     next: u32,
     ui: Handle,
@@ -348,6 +381,8 @@ pub struct Browser {
     lists_again: bool,
     /// Logins from Proton Pass.
     pass: pass::Pass,
+    /// Files that pages ask for.
+    give: give::Give,
     /// The number of blocked requests that the interface shows, and since when.
     blocked: usize,
     counted: Instant,
@@ -377,6 +412,8 @@ pub struct Browser {
     report: Option<Instant>,
     /// How long the last picture of a page that wakes up in front may stay.
     veil: Option<Instant>,
+    asks: ask::Asks,
+    loads: downloads::Loads,
 }
 
 pub struct Options {
@@ -421,6 +458,7 @@ impl Browser {
         let _ = crate::gfx::font::LIST.set(o.dir.join("fonts.tsv"));
         let _ = crate::page::compile::OWN.set(o.dir.join("code"));
         crate::page::storage::set_dir(o.dir.join("storage"));
+        crate::idb::set_dir(o.dir.join("databases"));
         net().cache.open(o.dir.join("cache"));
         let (w, h) = (o.size.0 as f32 / o.scale, o.size.1 as f32 / o.scale);
         let t = tx.clone();
@@ -439,6 +477,7 @@ impl Browser {
             hist,
             cookies,
             tabs: vec![],
+            links: Links::default(),
             active: 0,
             next: 1,
             ui,
@@ -477,6 +516,7 @@ impl Browser {
             headless: o.headless,
             update: Default::default(),
             pass: Default::default(),
+            give: Default::default(),
             lists_at: Instant::now(),
             lists_busy: false,
             lists_again: false,
@@ -488,8 +528,15 @@ impl Browser {
             trimmed: None,
             report: None,
             veil: None,
+            asks: Default::default(),
+            loads: Default::default(),
             films: crate::util::logs("film").then(Vec::new),
         };
+        if !b.apart {
+            let tx = b.tx.clone();
+            *net().logins.asker.write().unwrap() = Some(Asker(Arc::new(move |l| drop(tx.send(Ev::Login(l))))));
+        }
+        b.loads_start();
         b.apply_settings();
         b.pass_start();
         b.load_lists(false, None);
@@ -514,7 +561,7 @@ impl Browser {
             if self.scr.ui.0 > 0 && adblock::BLOCKED.load(Ordering::Relaxed) != self.blocked {
                 wait = wait.min(COUNT.saturating_sub(self.counted.elapsed()).max(Duration::from_millis(20)));
             }
-            for t in [self.blank, end, self.veil, self.report, self.full.since.map(|t| self.full.heard.map_or(t + PATIENCE, |h| h + PATIENCE / 4))].into_iter().flatten() {
+            for t in [self.blank, end, self.veil, self.report, self.ask_due(), self.loads.due(), self.full.since.map(|t| self.full.heard.map_or(t + PATIENCE, |h| h + PATIENCE / 4))].into_iter().flatten() {
                 wait = wait.min(t.saturating_duration_since(Instant::now()));
             }
             match self.rx.recv_timeout(wait) {
@@ -554,6 +601,8 @@ impl Browser {
             });
             text.into_iter().for_each(|t| self.reported(t));
         }
+        self.loads_turn();
+        self.ask_turn();
         if self.ticked.elapsed() >= Duration::from_secs(5) {
             self.tick();
         }
@@ -585,13 +634,14 @@ impl Browser {
     }
 
     fn snapshot(&mut self) -> Json {
+        let asks: Vec<u32> = self.tabs.iter().map(|t| t.id).filter(|id| self.asking(*id)).collect();
         let tabs: Vec<Json> = self
             .tabs
             .iter_mut()
             .map(|t| {
                 let mut v = obj! {
                     "id": t.id.to_string(), "url": t.url.as_str(), "title": t.title.as_str(), "category": t.category.as_str(),
-                    "live": t.live.is_some(), "loading": t.loading, "crashed": t.crashed, "audible": t.media & rest::HEARD != 0, "parked": t.parked,
+                    "live": t.live.is_some(), "loading": t.loading, "crashed": t.crashed, "audible": t.media & rest::HEARD != 0, "parked": t.parked, "asks": asks.contains(&t.id),
                 };
                 // The interface keeps the icons that it knows.
                 let k = Some(filters::hash(t.icon.as_bytes()));
@@ -624,8 +674,11 @@ impl Browser {
         match chan {
             "win:minimize" => self.win.minimize(),
             "win:maximize" | "win:toggleMax" => self.win.toggle_max(),
-            "win:close" | "app:quit" => self.quit = true,
+            "win:close" | "app:quit" => self.want_quit(),
+            "ask:answer" => self.answered(&p),
+            "load:pause" | "load:go" | "load:cancel" | "load:clear" => self.load_do(&chan[5..], p.n("id") as u32),
             "win:isMaximized" => out = self.maximized.into(),
+            "files:say" | "files:cancel" => self.give_say(&chan[6..], &p),
 
             "tabs:create" => {
                 let url = if p.s("url").is_empty() { NEW_TAB.to_string() } else { address(p.s("url"), &self.set) };
@@ -633,7 +686,7 @@ impl Browser {
                 out = id.to_string().into();
             }
             "tabs:activate" => self.activate(tab),
-            "tabs:close" => self.close(tab),
+            "tabs:close" => self.close_asking(tab),
             "tabs:closeOthers" => {
                 let cat = self.get(tab).map(|t| t.category.clone());
                 let l: Vec<u32> = self.tabs.iter().filter(|t| t.id != tab && Some(&t.category) == cat.as_ref()).map(|t| t.id).collect();
@@ -641,7 +694,7 @@ impl Browser {
                 if l.contains(&self.active) {
                     self.activate(tab);
                 }
-                l.into_iter().for_each(|i| self.close(i));
+                l.into_iter().for_each(|i| self.close_asking(i));
             }
             "tabs:duplicate" => self.duplicate(tab),
             "tabs:move" => self.move_tab(tab, p.s("category"), p.s("beforeId").parse().ok()),
@@ -663,6 +716,11 @@ impl Browser {
                 // Tabs of other folders can be parked, too, if those are not restored at the start.
                 let (a, set) = (self.active, &self.set);
                 self.tabs.retain(|t| !t.parked || t.id == a || !set.is_waste(&t.category));
+                let gone: Vec<u32> = self.links.tabs().filter(|i| self.get(*i).is_none()).collect();
+                for id in gone {
+                    let l = self.links.gone(id);
+                    self.acts(l);
+                }
                 self.changed();
             }
 
@@ -686,6 +744,8 @@ impl Browser {
             }
 
             // The interface has just started.
+            // It may have missed the first one.
+            "app:ready" if self.asks_again() => {}
             "app:ready" if self.focus == Side::Ui => self.emit("ui:omniboxFocus", Json::Null),
             "app:ready" => {}
             "settings:get" => out = self.set.v.clone(),
@@ -798,6 +858,7 @@ impl Browser {
         }
         if cookies {
             net().jar.lock().unwrap().list.clear();
+            net().logins.clear();
             outside::cookies_changed();
             outside::cleared();
             self.tabs.iter_mut().for_each(|t| t.sessions.clear());
@@ -950,6 +1011,8 @@ impl Browser {
         let (active, touched) = (self.active, self.touched);
         let mut old = vec![];
         let idle = self.set.v.s("suspendWhen") != "full";
+        let asks: Vec<u32> = self.tabs.iter().map(|t| t.id).filter(|id| self.asking(*id)).collect();
+        let awake: Vec<u32> = self.tabs.iter().filter(|t| t.live.is_some()).map(|t| t.id).collect();
         for t in self.tabs.iter_mut().filter(|t| t.live.is_some()) {
             if t.media & rest::HEARD != 0 {
                 // Somebody listens.
@@ -962,7 +1025,8 @@ impl Browser {
             } else {
                 (t.seen, any)
             };
-            let due = idle && mins > 0. && !t.loading && since.elapsed().as_secs_f64() > mins * 60.;
+            // Sleep would end what goes on between a page and the windows that it has opened.
+            let due = idle && mins > 0. && !t.loading && !asks.contains(&t.id) && !self.links.any(t.id, |b| awake.contains(&b)) && since.elapsed().as_secs_f64() > mins * 60.;
             if due || t.asleep.is_some() {
                 old.push(t.id);
             }
@@ -1004,7 +1068,7 @@ impl Browser {
             return;
         }
         let wait = Duration::from_secs(if fill >= 1. { 3 } else { 20 });
-        let can = |t: &&Tab| t.live.is_some() && t.id != self.active && !t.loading && t.media & rest::HEARD == 0 && t.seen.elapsed() > wait;
+        let can = |t: &&Tab| t.live.is_some() && t.id != self.active && !t.loading && !self.asking(t.id) && t.media & rest::HEARD == 0 && t.seen.elapsed() > wait && !self.links.any(t.id, |b| self.get(b).is_some_and(|b| b.live.is_some()));
         if let Some(id) = self.tabs.iter().filter(can).min_by_key(|t| t.seen).map(|t| t.id) {
             self.suspend(id, false);
             return;
@@ -1142,8 +1206,10 @@ impl Browser {
             asleep: None,
             rest: None,
             from: None,
+            post: None,
             by: None,
             media: 0,
+            told: Default::default(),
             live: None,
             coming: None,
             past: vec![],
@@ -1280,34 +1346,41 @@ impl Browser {
         let Some(t) = self.get_mut(id).filter(|t| t.live.is_none()) else { return };
         (t.coming, t.loading, t.parked, t.crashed) = (None, true, false, false);
         let (r, home) = (t.rest.take().filter(|r| r.url() == t.url), t.url.starts_with(NEW_TAB));
+        let post = t.post.take();
         if let Some(r) = &r {
             t.sessions.extend(r.sessions.clone());
         }
         let sessions = t.sessions.clone();
         let new = self.start(id, visible, home, Some(sessions));
+        let known = self.links.meet(id);
         let t = self.get_mut(id).unwrap();
         let Some((inst, h)) = new else {
             (t.crashed, t.loading) = (true, false);
             return self.toast("toast", "This tab cannot start. The computer may be out of memory.");
         };
         h.send(Cmd::Around(places(&t.past), places(&t.future)));
+        known.into_iter().for_each(|c| h.send(c));
         h.send(match r {
             Some(r) => Cmd::Restore(r),
             None => match t.from.take() {
-                Some(from) => Cmd::Open(Box::new(Open { nav: Nav { url: t.url.clone(), ..Default::default() }, from, text: None })),
+                Some(from) => Cmd::Open(Box::new(Open { nav: Nav { url: t.url.clone(), post: post.map(|(t, b)| (t, b.into())), ..Default::default() }, from, text: None })),
                 None => Cmd::Navigate(t.url.clone()),
             },
         });
         (t.inst, t.live) = (inst, Some(h));
+        let l = self.links.moved(id);
+        self.acts(l);
     }
 
     // ---------------------------------------------------------------- from one process to the next
 
     /// Lets a new process load a page. The one before stays until that is there.
     fn swap(&mut self, id: u32, url: &str, way: Way, c: Cmd) {
+        self.unask(id);
         self.stay(id);
         let (home, visible) = (url.starts_with(NEW_TAB), self.visible && id == self.active);
         let Some((inst, page)) = self.start(id, visible, home, None) else { return self.toast("toast", "This page cannot start. The computer may be out of memory.") };
+        self.links.meet(id).into_iter().for_each(|c| page.send(c));
         let t = self.get_mut(id).unwrap();
         let was = t.url.clone();
         page.send(c);
@@ -1319,7 +1392,7 @@ impl Browser {
         if site(&t.url) != site(url) {
             t.icon.clear();
         }
-        (t.url, t.loading, t.coming) = (url.into(), true, Some(Coming { inst, page, way, was, rest: None, far: 0 }));
+        (t.url, t.loading, t.coming) = (url.into(), true, Some(Coming { inst, page, way, was, rest: None, here: None, pushed: false, far: 0 }));
         self.changed();
     }
     /// Nothing comes of it: what is there stays.
@@ -1348,6 +1421,11 @@ impl Browser {
     }
     /// So many places before or after what the process has.
     fn travel(&mut self, id: u32, n: i32) {
+        if !self.guard(id, Then::Travel(n)) {
+            self.travel_now(id, n);
+        }
+    }
+    fn travel_now(&mut self, id: u32, n: i32) {
         let Some(t) = self.get(id) else { return };
         let mut left = n.unsigned_abs() as usize;
         let mut l: Box<dyn Iterator<Item = (usize, &Rest)>> = if n < 0 { Box::new(t.past.iter().enumerate().rev()) } else { Box::new(t.future.iter().enumerate().map(|(i, r)| (t.past.len() + 1 + i, r))) };
@@ -1374,6 +1452,7 @@ impl Browser {
             Some(_) if self.get(id).is_some_and(|t| if n < 0 { t.back } else { t.forward }) => self.stay(id),
             _ => {}
         }
+        self.unask(id);
         self.send(Cmd::Go(n));
     }
 
@@ -1381,9 +1460,15 @@ impl Browser {
     fn coming_out(&mut self, id: u32, o: Out) {
         let t = self.get_mut(id).unwrap();
         match o {
+            Out::Here { .. } => if let Some(c) = &mut t.coming {
+                c.here = Some(o);
+            }
             Out::Committed => {
+                let here = t.coming.as_mut().and_then(|c| c.here.take());
                 self.arrive(id);
-                self.page_out(id, Out::Committed);
+                let l = self.links.moved(id);
+                self.acts(l);
+                here.into_iter().chain([Out::Committed]).for_each(|o| self.page_out(id, o));
             }
             Out::Loading(false) => self.stay(id),
             Out::Url(u) if t.url != u => {
@@ -1395,7 +1480,9 @@ impl Browser {
                 self.stay(id);
                 self.toast("toast", "This page stopped working before it was there.");
             }
-            Out::Beyond(_) | Out::Download { .. } | Out::Notify(_) | Out::Advise(_) => self.page_out(id, o),
+            Out::Beyond(_) | Out::Download { .. } | Out::Load(_) | Out::Notify(_) | Out::Advise(_) => self.page_out(id, o),
+            // A script that asks before the page is there gets no.
+            Out::Ask { .. } | Out::Login(_) | Out::Object(_) => self.page_out(id, o),
             _ => {}
         }
     }
@@ -1442,12 +1529,17 @@ impl Browser {
     }
 
     fn close(&mut self, id: u32) {
+        self.unask(id);
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
+        // From a window that a page has opened people get back to that page.
+        let opener = self.links.opener(id).filter(|o| self.get(*o).is_some());
         let t = self.tabs.remove(i);
+        let l = self.links.gone(id);
+        self.acts(l);
         if self.active == id {
             // The neighbour in the same category comes first.
             let near = |same: bool| self.tabs.iter().enumerate().filter(|(_, o)| !o.parked && (!same || o.category == t.category)).min_by_key(|(j, _)| if *j >= i { (*j - i) * 2 } else { (i - *j) * 2 - 1 }).map(|(_, o)| o.id);
-            match near(true).or_else(|| near(false)) {
+            match opener.or_else(|| near(true)).or_else(|| near(false)) {
                 Some(n) => self.activate(n),
                 None => {
                     self.create(NEW_TAB, Some(&t.category), None, true);
@@ -1464,6 +1556,75 @@ impl Browser {
         self.close(id);
     }
 
+    /// Does what follows for other windows from something that a page has said or that has become of it.
+    fn acts(&mut self, l: Vec<Act>) {
+        for a in l {
+            match a {
+                Act::Tell(id, c) => {
+                    let Some(t) = self.get(id) else { continue };
+                    if let (Cmd::Kin { at, .. }, Some(n)) = (&c, &t.coming) {
+                        // It knows the others by other numbers.
+                        self.links.meet(id).into_iter().for_each(|c| n.page.send(c));
+                        if *at == At::Gone {
+                            n.page.send(c.clone());
+                        }
+                    }
+                    t.live.iter().for_each(|h| h.send(c.clone()));
+                }
+                Act::Open { by, nav, from, link } => {
+                    let Some(cat) = self.get(by).map(|t| t.category.clone()) else { continue };
+                    // Closed at once, if there cannot be one.
+                    let new = self.may_open(&nav.url).then(|| self.add(&nav.url, &cat, Some(by)));
+                    let id = new.unwrap_or(u32::MAX >> 2);
+                    link.into_iter().for_each(|n| self.links.join(by, id, n));
+                    let Some(t) = self.get_mut(id) else {
+                        let l = self.links.gone(id);
+                        self.acts(l);
+                        continue;
+                    };
+                    (t.from, t.post, t.by) = (from, nav.post.and_then(|(t, b)| b.whole().ok().map(|v| (t, v.as_ref().clone()))), Some((by, true)));
+                    self.show_new(id, true);
+                }
+                Act::Go(id, nav, from) => self.send_to(id, *nav, from),
+                Act::Reload(id) => self.get(id).and_then(|t| t.live.as_ref()).into_iter().for_each(|h| h.send(Cmd::Reload(false))),
+                Act::Close(id) => self.close_for(id),
+                // Not out of the blue.
+                Act::Show(by, id) => if by == self.active && self.opened == 0 && self.touched.elapsed() < Duration::from_secs(5) {
+                    self.activate(id);
+                }
+            }
+        }
+    }
+    /// Pages may open web pages, nothing else, and not without end: the count of clicks that they
+    /// keep themselves may be a lie.
+    fn may_open(&mut self, url: &str) -> bool {
+        let ok = (Url::parse(url).is_some_and(|u| u.is_http()) || url == "about:blank") && self.opened < 8;
+        self.opened += ok as u32;
+        ok
+    }
+    /// The page of another tab sends this one somewhere.
+    fn send_to(&mut self, id: u32, nav: Nav, from: Option<Url>) {
+        let Some(u) = Url::parse(&nav.url).filter(|u| u.is_http() || nav.url == "about:blank") else { return };
+        let Some(t) = self.get_mut(id) else { return };
+        let (url, from) = (nav.url.clone(), from.or_else(|| Url::parse("about:blank")));
+        let (way, c) = (if nav.replace { Way::Replace } else { Way::Push }, |nav| Cmd::Open(Box::new(Open { nav, from: from.clone().unwrap(), text: None })));
+        match &t.live {
+            Some(Page::Process(p)) if p.site().is_some_and(|s| *s != *outside::site(&u)) => {
+                self.swap(id, &url, way, c(nav));
+                self.get_mut(id).and_then(|t| t.coming.as_mut()).into_iter().for_each(|c| c.pushed = true);
+            }
+            Some(_) => {
+                self.stay(id);
+                self.get(id).and_then(|t| t.live.as_ref()).into_iter().for_each(|h| h.send(c(nav.clone())));
+            }
+            None => {
+                (t.url, t.from, t.post, t.rest) = (url, from, nav.post.and_then(|(t, b)| b.whole().ok().map(|v| (t, v.as_ref().clone()))), None);
+                self.wake(id, self.visible && id == self.active);
+                self.changed();
+            }
+        }
+    }
+
     fn move_tab(&mut self, id: u32, cat: &str, before: Option<u32>) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         let mut t = self.tabs.remove(i);
@@ -1478,9 +1639,13 @@ impl Browser {
     /// Ends the page of a background tab; its address, title and icon stay.
     /// The page describes itself first, and says no if it is needed unless somebody insists.
     fn suspend(&mut self, id: u32, insist: bool) -> bool {
-        let Some(t) = self.get_mut(id).filter(|t| t.coming.is_none()) else { return false };
-        let Some(h) = &t.live else { return false };
-        h.send(Cmd::Sleep(insist));
+        let Some(t) = self.get(id).filter(|t| t.coming.is_none()) else { return false };
+        if t.live.is_none() || !insist && self.asking(id) {
+            return false;
+        }
+        self.unask(id);
+        let Some(t) = self.get_mut(id) else { return false };
+        t.live.iter().for_each(|h| h.send(Cmd::Sleep(insist)));
         t.asleep = Some((Instant::now(), insist));
         true
     }
@@ -1496,6 +1661,8 @@ impl Browser {
         if !insist && id != self.active {
             self.slept += 1;
         }
+        let l = self.links.slept(id);
+        self.acts(l);
         self.changed();
     }
 
@@ -1518,8 +1685,17 @@ impl Browser {
         let id = self.active;
         let Some(t) = self.get_mut(id) else { return };
         let to = Url::parse(url).map(|u| outside::site(&u));
+        // Somebody who goes somewhere else has done with what the page before was there for.
+        if Url::parse(&t.url).map(|u| outside::site(&u)) != to {
+            let l = self.links.gone(id);
+            self.acts(l);
+        }
+        let Some(t) = self.get_mut(id) else { return };
         let other = matches!(&t.live, Some(Page::Process(p)) if p.site().is_some_and(|s| to.as_deref().is_some_and(|t| t != s)));
         if other && !t.crashed {
+            if self.guard(id, Then::Go(url.into())) {
+                return;
+            }
             return self.swap(id, url, Way::Push, Cmd::Navigate(url.into()));
         }
         t.coming = None;
@@ -1528,6 +1704,8 @@ impl Browser {
             t.icon.clear();
         }
         t.url = url.into();
+        self.unask(id);
+        let t = self.get_mut(id).unwrap();
         match &t.live {
             Some(h) if !t.crashed => h.send(Cmd::Navigate(url.into())),
             _ => {
@@ -1548,9 +1726,11 @@ impl Browser {
                     let u = self.tab().unwrap().url.clone();
                     return self.goto(&u);
                 }
+                self.unask(id);
                 self.send(Cmd::Reload(a == "reloadHard"))
             }
             "stop" => {
+                self.unask(id);
                 self.stay(id);
                 self.send(Cmd::Stop)
             }
@@ -1607,6 +1787,7 @@ impl Browser {
     // ---------------------------------------------------------------- events
 
     fn event(&mut self, e: Ev) {
+        self.give_look();
         match e {
             Ev::Page(UI, o) => self.ui_out(o),
             Ev::Page(i, o) => {
@@ -1617,7 +1798,8 @@ impl Browser {
                 } else {
                     // Downloads may outlive their tab.
                     match o {
-                        Out::Download { url, name, body } => self.download(url, name, body),
+                        Out::Download { url, name, body } => self.download(0, url, name, body),
+                        Out::Load(l) => self.saving(0, l),
                         Out::Notify(s) => self.toast("toast", &s),
                         _ => {}
                     }
@@ -1639,9 +1821,11 @@ impl Browser {
                     self.load_lists(false, None);
                 }
             }
-            Ev::Toast(k, m) => self.toast(k, &m),
             Ev::Pass(n) => self.pass_note(n),
             Ev::Update(r) => self.updated(r),
+            Ev::Login(l) => self.some_server_asks(l),
+            Ev::Load => self.loads.news(),
+            Ev::Give(no, n) => self.give_note(no, n),
         }
     }
 
@@ -1733,12 +1917,15 @@ impl Browser {
                 self.full.wait.push(id);
             }
             Out::Committed => {
-                t.by.iter_mut().for_each(|b| b.1 = false);
+                t.by.iter_mut().for_each(|b| b.1 &= t.url == "about:blank");
                 t.title.clear();
+                let inst = t.inst;
                 if self.full.tab == Some(id) {
                     self.full.tab = None;
                 }
+                self.new_page(id);
                 self.unsaved = true;
+                self.give_left(inst);
                 if active {
                     self.emit("ui:newPage", Json::Null);
                 }
@@ -1782,6 +1969,7 @@ impl Browser {
                 self.tabs_dirty |= heard;
             }
             // The page goes somewhere else after all, or has made way for the next one.
+            Out::Loading(true) if t.coming.as_ref().is_some_and(|c| c.pushed) => {}
             Out::Loading(true) if t.coming.is_some() => {
                 self.stay(id);
                 self.page_out(id, Out::Loading(true));
@@ -1811,23 +1999,29 @@ impl Browser {
                 self.show_cursor();
             }
             Out::OpenTab { url, background, from } => {
-                // Pages may open web pages, nothing else, and not without end: the count of clicks that they
-                // keep themselves may be a lie.
-                if (Url::parse(&url).is_some_and(|u| u.is_http()) || url == "about:blank") && self.opened < 8 {
-                    self.opened += 1;
+                if self.may_open(&url) {
                     let new = self.add(&url, &cat, Some(id));
                     let t = self.get_mut(new).unwrap();
                     (t.from, t.by) = (from, Some((id, true)));
                     self.show_new(new, !background);
                 }
             }
+            Out::OpenWin { .. } | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } => {
+                let l = self.links.said(id, o);
+                self.acts(l);
+            }
+            Out::Here { url, coop, new } => {
+                let l = self.links.page(id, url, coop, new);
+                self.acts(l);
+            }
             Out::Download { url, name, body } => {
                 // A tab that is only there for this has nothing to show.
                 if t.by.is_some_and(|b| b.1) {
                     self.close_for(id);
                 }
-                self.download(url, name, body)
+                self.download(id, url, name, body)
             }
+            Out::Load(l) => self.saving(id, l),
             Out::Copy(s) => self.win.copy(&s),
             Out::Notify(s) => self.toast("toast", &s),
             Out::Advise(s) => self.toast("advice", &s),
@@ -1854,6 +2048,8 @@ impl Browser {
                 let inst = t.inst;
                 self.pass_pick(pass::Field { inst, ticket, url, code, asked: false }, key);
             }
+            Out::Dragged(ok) if active => self.give_ok(ok),
+            Out::Choose { ticket, many, folder, accept } => self.choose(id, ticket, many, folder, &accept),
             // Pages may only close what a page has opened, or what holds nothing else.
             Out::Closed if t.by.is_some() || !t.back && !t.forward => self.close_for(id),
             Out::Console(l, t) if quiet && l == "eval" => println!("{t}"),
@@ -1861,12 +2057,18 @@ impl Browser {
                 (t.live, t.media) = (None, 0);
                 hand_on(&t.sessions, &t.coming.as_ref().unwrap().page);
             }
+            o @ Out::Ask { .. } => self.page_asks(id, o),
+            Out::Object(yes) => self.objects(id, yes),
+            Out::Login(l) => self.server_asks(id, *l),
             Out::Crashed(e) => {
                 eprintln!("graviton: tab crashed: {e}");
                 (t.crashed, t.loading, t.live, t.media) = (true, false, None, 0);
+                let l = self.links.gone(id);
+                self.acts(l);
                 if active {
                     self.no_page();
                 }
+                self.new_page(id);
                 self.toast("toast", "This tab stopped working. Reload to try again.");
                 self.changed();
             }
@@ -1878,64 +2080,6 @@ impl Browser {
         self.report = None;
         self.win.copy(&s);
         self.toast("folder", "Report copied. Paste it wherever you want to send it.");
-    }
-
-    fn download(&mut self, url: String, name: String, body: Option<Arc<Vec<u8>>>) {
-        use std::{collections::VecDeque, sync::Mutex};
-        /// Those that wait, how many are under way, and whether somebody has heard that there are too many.
-        type Loads = (VecDeque<(String, String, Option<Arc<Vec<u8>>>)>, u32, bool);
-        static LOADS: Mutex<Loads> = Mutex::new((VecDeque::new(), 0, false));
-        // A page can ask for thousands of them at once.
-        let mut l = LOADS.lock().unwrap();
-        let size = |b: &Option<Arc<Vec<u8>>>| b.as_ref().map_or(0, |b| b.len());
-        let waits = l.0.iter().map(|w| size(&w.2)).sum::<usize>() + size(&body);
-        if l.0.len() >= 1000 || waits > 1 << 30 {
-            if !std::mem::replace(&mut l.2, true) {
-                self.toast("download", "Download failed: too many at once");
-            }
-            return;
-        }
-        l.0.push_back((url, name, body));
-        if l.1 >= 8 {
-            return;
-        }
-        l.1 += 1;
-        drop(l);
-        let tx = self.tx.clone();
-        let next = || {
-            let mut l = LOADS.lock().unwrap();
-            let n = l.0.pop_front();
-            if n.is_none() {
-                (l.1, l.2) = (l.1 - 1, false);
-            }
-            n
-        };
-        let work = move || while let Some((url, name, body)) = next() {
-            let (t, n) = (tx.clone(), name.clone());
-            let begun = move |p: Piece| {
-                if let Piece::Head(r) = &p {
-                    let _ = r.takes_long() && t.send(Ev::Toast("toast", format!("Downloading {}…", r.file_name(&n)))).is_ok();
-                }
-                false
-            };
-            let got = match body {
-                Some(b) => Ok((crate::net::file_name(&name), b)),
-                None => Url::parse(&url).ok_or("bad address".to_string()).and_then(|u| net().fetch_blocking(Request { pieces: Some(Pieces::new(begun)), ..Request::get(u, Kind::Document, None) })).and_then(|r| if r.status < 400 { Ok((r.file_name(&name), r.body)) } else { Err(format!("HTTP {}", r.status)) }),
-            };
-            let (kind, msg) = match got.and_then(|(n, b)| helper::save(&n, &b).map_err(|e| e.to_string())) {
-                Ok(n) => ("download", format!("Saved {n}")),
-                Err(e) => ("toast", format!("Download failed: {e}")),
-            };
-            let _ = tx.send(Ev::Toast(kind, msg));
-        };
-        if std::thread::Builder::new().name("download".into()).spawn(work).is_err() {
-            let mut l = LOADS.lock().unwrap();
-            l.1 -= 1;
-            if l.1 == 0 {
-                l.0.clear();
-                self.toast("download", "Download failed: too much is going on");
-            }
-        }
     }
 
     fn focus_side(&mut self, s: Side) {
@@ -1951,7 +2095,7 @@ impl Browser {
 
     /// The interface does not need the keyboard any more. On the new-tab page people type an address.
     fn give_back(&mut self) {
-        if self.lent == Some(self.active) || self.tab().is_some_and(|t| t.url != NEW_TAB) {
+        if !self.asking(self.active) && !self.asking(0) && (self.lent == Some(self.active) || self.tab().is_some_and(|t| t.url != NEW_TAB)) {
             self.focus_side(Side::Page);
         }
     }
@@ -2009,15 +2153,24 @@ impl Browser {
     fn to(&self, s: Side, c: Cmd) {
         match s {
             Side::Ui => self.ui.send(c),
-            Side::Page => self.send(c),
+            Side::Page => {
+                if matches!(&c, Cmd::Key(Key { down: true, .. }) | Cmd::Mouse(Mouse { kind: MouseKind::Down | MouseKind::Up, .. })) {
+                    self.give.used.set(self.tab().map(|t| (t.inst, Instant::now())));
+                }
+                self.send(c)
+            }
         }
     }
 
     fn window(&mut self, e: WinEv) {
         if matches!(e, WinEv::Key(_) | WinEv::Mouse { kind: MouseKind::Down, .. }) {
             self.opened = 0;
+            let side = if let WinEv::Mouse { x, y, .. } = &e { self.side_at(*x, *y) } else { self.focus };
+            if side == Side::Page {
+                self.touched(self.active);
+            }
         }
-        if matches!(e, WinEv::Mouse { .. } | WinEv::Wheel { .. } | WinEv::Key(_) | WinEv::Paste(_) | WinEv::Focus(true) | WinEv::Size(..)) && self.touch() {
+        if matches!(e, WinEv::Mouse { .. } | WinEv::Wheel { .. } | WinEv::Key(_) | WinEv::Paste(_) | WinEv::Clip { .. } | WinEv::Focus(true) | WinEv::Size(..)) && self.touch() {
             // The page is not there yet, so it cannot be meant.
             match &e {
                 WinEv::Key(k) => {
@@ -2031,7 +2184,7 @@ impl Browser {
             }
         }
         match e {
-            WinEv::Close => self.quit = true,
+            WinEv::Close => self.want_quit(),
             WinEv::Expose => self.damage_all(),
             WinEv::Size(w, h) => {
                 if (w, h) != self.size {
@@ -2073,6 +2226,8 @@ impl Browser {
                 self.focus_side(self.focus);
             }
             WinEv::Paste(t) => self.to(self.focus, Cmd::Paste(t)),
+            WinEv::Clip { text, uris, png } => self.paste_files(text, uris, png),
+            WinEv::Drag(g) => self.drag(g),
             WinEv::Wheel { x, y, dx, dy, mods } => {
                 if mods.ctrl && dy != 0. {
                     return self.action(if dy < 0. { "zoomIn" } else { "zoomOut" });
@@ -2162,7 +2317,7 @@ impl Browser {
             (true, false, false, "t") => {
                 self.create(NEW_TAB, None, None, true);
             }
-            (true, false, false, "w") => self.close(self.active),
+            (true, false, false, "w") => self.close_asking(self.active),
             (true, true, false, "t") => self.duplicate(self.active),
             (true, false, false, "l") => ask(self, "ui:omniboxFocus", Json::Null),
             (true, false, false, "k" | "j") => ask(self, "ui:openPalette", Json::Null),
@@ -2178,7 +2333,7 @@ impl Browser {
             (true, _, false, "0") => self.action("zoomReset"),
             (true, _, false, "+" | "=") => self.action("zoomIn"),
             (true, _, false, "-" | "_") => self.action("zoomOut"),
-            (true, false, false, "q") => self.quit = true,
+            (true, false, false, "q") => self.want_quit(),
             (false, false, false, "escape") if self.full.tab.is_some() => self.full.tab = None,
             (false, false, false, "f11") => {
                 self.full.all = !(self.full.all || self.full.tab.is_some());
@@ -2266,6 +2421,7 @@ impl Browser {
         // Who starts Graviton now waits for the end of this one, see `run`.
         let _ = std::fs::remove_file(self.dir.join("socket"));
         self.save_session();
+        self.loads_end();
         let on = |k: &str| self.set.group("clearOnExit", k);
         let (a, b, c) = (on("cache"), on("cookies"), on("history"));
         self.tabs.iter_mut().for_each(|t| (t.live, t.coming) = (None, None));
@@ -2277,6 +2433,7 @@ impl Browser {
         self.set.save();
         self.hist.save();
         crate::page::storage::save();
+        crate::idb::quit();
     }
 }
 
@@ -2299,6 +2456,7 @@ pub struct Start {
 fn close_in<T>(s: &Start, listen: bool, write: Vec<PathBuf>, open: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let t = helper::Setup { dir: s.dir.clone(), urls: s.urls.clone(), folders: s.allow.clone(), listen };
     helper::start(t, s.locked).map_err(|e| format!("cannot start the helper: {e}"))?;
+    crate::util::many_files();
     let r = open()?;
     if s.locked {
         crate::lock::lock(&crate::lock::Rooms { write: [vec![s.dir.clone()], write, crate::net::tape::dir().into_iter().collect()].concat(), read: s.allow.clone() });

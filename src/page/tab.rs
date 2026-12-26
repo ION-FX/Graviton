@@ -1,25 +1,31 @@
 //! One thread per tab: navigation, history and the event loop around a document.
+use super::ask::{self, Kind as Asked};
 use super::doc::{env_for, Doc, Painted, Want};
+use super::drag;
 use super::early::Early;
+use super::files;
 use super::frames::{self, Open, Within};
 use super::host::{Due, Host, Nav, Sessions};
 use super::input;
 use super::js::{self, call, fire, Js};
-use super::{local, Cmd, Frame, Look, Msg, Out, Sink};
+use super::{local, windows, Cmd, Frame, Look, Msg, Out, Sink};
 use crate::gfx::font::Fonts;
 use crate::gfx::{Canvas, Rect};
 use crate::dom::escape;
+use crate::given::Body;
 use crate::html::Parser;
 use crate::net::url::Url;
 use crate::apart::{inside, ELSEWHERE, SAVED};
+use crate::shell::downloads::{self, Saver, Source};
 use crate::util::timed;
+use crate::net::pieces::Took;
 use crate::net::{net, Kept, Kind, Request, Response, BLOCKED};
 use rquickjs::Ctx;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -55,7 +61,12 @@ fn leaves(c: &Cmd) -> bool {
 impl Handle {
     pub fn send(&self, c: Cmd) {
         let now = clock().as_nanos() as u64 | 1;
-        let first = leaves(&c) && self.away.compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+        // 1 only says that the next page is there.
+        let first = leaves(&c) && [0, 1].iter().any(|a| self.away.compare_exchange(*a, now, Ordering::SeqCst, Ordering::SeqCst).is_ok());
+        // Its thread may be waiting for the user.
+        if ask::hear(&self.stop, &c) {
+            return;
+        }
         let _ = self.tx.send(Msg::Cmd(c));
         if first {
             // A script that does not end must not hold anybody.
@@ -74,7 +85,7 @@ impl Handle {
 }
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
         self.send(Cmd::Close);
     }
 }
@@ -113,7 +124,7 @@ pub struct Entry {
     pub state: String,
     pub doc: u32,
     pub scroll: (f32, f32),
-    pub post: Option<(String, Vec<u8>)>,
+    pub post: Option<(String, Body)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum How {
@@ -126,7 +137,7 @@ pub struct Load {
     id: u32,
     how: How,
     kept: Kept,
-    post: Option<(String, Vec<u8>)>,
+    post: Option<(String, Body)>,
     referrer: String,
     /// Address that was requested, before redirects.
     asked: String,
@@ -151,6 +162,8 @@ pub struct Page {
     loaded: Option<Instant>,
     /// It has heard `beforeunload`, and nobody has done anything with it since then.
     warned: std::cell::Cell<bool>,
+    /// What it has answered then: it would rather be kept.
+    objects: std::cell::Cell<bool>,
     /// Belongs to another site than the page around it.
     foreign: bool,
     swept: Instant,
@@ -208,6 +221,8 @@ pub struct Tab {
     next: u32,
     focused: bool,
     pub sessions: Sessions,
+    /// The windows in other tabs that its pages have to do with.
+    far: Rc<windows::Far>,
     last_frame: Instant,
     /// When the page itself put a new picture into a video.
     last_film: Instant,
@@ -309,7 +324,7 @@ impl Tab {
         let (win, sessions) = cfg.within.as_ref().map_or_else(|| (frames::new_window(&tx), cfg.sessions.clone()), |w| (w.win, w.sessions.clone()));
         let focused = cfg.within.is_none();
         let calm = Calm { since: Instant::now(), ran: (0, 0), hold: Instant::now(), pause: Instant::now(), spent: Duration::ZERO, packed: 0 };
-        Tab { win, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![] }
+        Tab { win, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![] }
     }
 
     fn run(mut self) {
@@ -371,6 +386,9 @@ impl Tab {
             if p.host.doc.borrow().need_film && p.painted {
                 w = w.min(FILM.saturating_sub(self.last_film.elapsed()));
             }
+            if let Some(t) = p.host.doc.borrow().imgs.next_move().filter(|_| p.painted && self.seen && !self.cfg.privileged) {
+                w = w.min(t.saturating_duration_since(Instant::now()));
+            }
             if self.blinking(p) {
                 w = w.min(BLINK.saturating_sub(self.blink.elapsed()));
             }
@@ -394,9 +412,9 @@ impl Tab {
         !self.seen && p.foreign && p.loaded.is_some_and(|t| t.max(self.calm.since).elapsed() > Duration::from_secs(5))
     }
     /// Whether most timers run only once a minute. Not if somebody listens, or is connected to
-    /// a server that wants to hear from the page.
+    /// a server that wants to hear from the page, or if it looks out for a window that it has opened.
     fn slower(&self, p: &Page) -> bool {
-        !self.cfg.visible && self.calm.since.elapsed() > LONG && !self.needed(p)
+        !self.cfg.visible && self.calm.since.elapsed() > LONG && !self.needed(p) && !self.far.waits()
     }
     /// Whether somebody listens to the page, or a server wants to hear from it.
     fn needed(&self, p: &Page) -> bool {
@@ -560,6 +578,12 @@ impl Tab {
         }
         timed("tidy", || self.tidy());
         if self.cfg.visible {
+            if let Some(p) = self.page.as_ref().filter(|p| p.painted && self.seen && !self.cfg.privileged) {
+                let mut d = p.host.doc.borrow_mut();
+                if d.imgs.next_move().is_some_and(|t| t <= Instant::now()) {
+                    d.move_pictures();
+                }
+            }
             let (t, before) = (Instant::now(), self.last_frame);
             self.frame();
             if self.last_frame != before {
@@ -575,7 +599,7 @@ impl Tab {
         if look {
             self.looked = Instant::now();
         }
-        let media = self.page.as_ref().map_or(0, |p| super::media::kinds(&p.host) | if look { super::rest::typed(&p.host) } else { self.media & super::rest::TYPED });
+        let media = self.page.as_ref().map_or(0, |p| super::media::kinds(&p.host) | if look { super::rest::typed(&p.host) } else { self.media & super::rest::TYPED } | super::rest::guards(&p.host));
         if media != std::mem::replace(&mut self.media, media) {
             (self.out)(Out::Media(media));
         }
@@ -613,6 +637,7 @@ impl Tab {
                 self.hist.truncate(self.at + 1);
                 self.push(Entry { url: url.clone(), title: String::new(), state, doc, scroll: (0., 0.), post: None });
             }
+            self.moved(&url);
             (self.out)(Out::Url(url));
             self.nav_state();
         }
@@ -631,8 +656,11 @@ impl Tab {
                 self.navigate(n, How::Push, true);
             } else if !to.is_empty() && !to.starts_with('_') && self.page.as_ref().is_some_and(|p| frames::kin(&p.host)) {
                 (self.out)(Out::Leave { nav: Box::new(n), top: false });
-            } else if !matches!(to.as_str(), "" | "_self" | "_top" | "_parent") && n.post.is_none() {
-                self.page.iter().for_each(|p| p.host.popup(n.url.clone(), false));
+            } else if !matches!(to.as_str(), "" | "_self" | "_top" | "_parent") {
+                let way = windows::Way { link: !to.starts_with('_'), quiet: false, asked: false };
+                if let Some(p) = &self.page {
+                    windows::open(&p.host, n, way);
+                }
             } else {
                 // Redirects during load do not leave an entry behind.
                 let how = if n.replace || self.page.as_ref().is_some_and(|p| p.host.hasty()) { How::Replace } else { How::Push };
@@ -680,6 +708,10 @@ impl Tab {
             eprintln!("{} frames, median/95% ms: interval {}, events {}, layout {}, diff {}, draw {}; {} kpx each", n, col(0), col(1), col(2), col(3), col(4), self.costs.iter().map(|c| c.1).sum::<usize>() / n / 1000);
         }
         self.costs.clear();
+        let moves = self.page.as_ref().map(|p| std::mem::take(&mut p.host.doc.borrow().stage.lock().moves));
+        if let Some((n, t)) = moves.filter(|f| f.0 > 0) {
+            eprintln!("{n} changes of moving pictures, {:.2} ms each", t.as_secs_f32() * 1e3 / n as f32);
+        }
         let films = self.page.as_ref().map(|p| std::mem::take(&mut p.host.doc.borrow().stage.lock().count));
         if let Some((n, t)) = films.filter(|f| f.0 > 0) {
             eprintln!("{n} pictures of videos, {:.2} ms each", t.as_secs_f32() * 1e3 / n as f32);
@@ -965,6 +997,7 @@ impl Tab {
         match m {
             Msg::Cmd(c) => self.command(c),
             Msg::Net { gen: 0, id, res } => {
+                let _ = self.away.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst);
                 if self.load.as_ref().is_some_and(|l| l.id == id) {
                     let l = self.load.take().unwrap();
                     if let Some(saved) = res.as_ref().err().filter(|e| *e == ELSEWHERE || *e == SAVED).map(|e| e == SAVED) {
@@ -977,7 +1010,7 @@ impl Tab {
                     timed("new page", || self.commit(l, res));
                 }
             }
-            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } => self.arrived(gen, m),
+            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Files { gen, .. } => self.arrived(gen, m),
             Msg::Net { gen, id, .. } if self.page.as_ref().is_some_and(|p| matches!(p.host.doc.borrow().wants.get(&id), Some((Want::Js(_), _)))) => self.arrived(gen, m),
             Msg::Net { gen, id, res } => {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
@@ -1030,10 +1063,8 @@ impl Tab {
                         if frames::go_named(&p.host, &nav) {
                         } else if frames::kin(&p.host) {
                             (self.out)(Out::Leave { nav, top: false });
-                        } else if nav.post.is_some() {
-                            frames::send(&p.host, node, *nav);
                         } else {
-                            p.host.open_tab(nav.url, false, false);
+                            windows::open(&p.host, *nav, windows::Way { link: true, quiet: false, asked: false });
                         }
                     }
                     Out::Leave { nav, .. } => self.navigate(Nav { target: String::new(), ..*nav }, How::Push, true),
@@ -1067,6 +1098,13 @@ impl Tab {
                     d.need_paint = true;
                 }
             }
+            Msg::Moved { gen, done } => {
+                if let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) {
+                    let mut d = p.host.doc.borrow_mut();
+                    d.need_paint |= d.imgs.came(done);
+                    d.need_paint |= d.visible && d.imgs.look_ahead();
+                }
+            }
         }
     }
 
@@ -1087,6 +1125,12 @@ impl Tab {
     }
 
     fn command(&mut self, c: Cmd) {
+        if let Cmd::Kin { win, .. } | Cmd::Said { win, .. } = c {
+            if win != 0 && win != self.win {
+                return frames::tell_window(win, c);
+            }
+            return windows::told(self.page.as_ref(), &self.far, &self.out, c);
+        }
         self.still = 0;
         if let Cmd::Mouse(m) = &c {
             self.pointer = if m.kind == input::MouseKind::Leave { (-1., -1.) } else { (m.x, m.y) };
@@ -1162,6 +1206,15 @@ impl Tab {
                 return self.shed();
             }
             Cmd::Restore(r) => return self.restore(*r),
+            Cmd::Leaving => return (self.out)(Out::Object(self.warn())),
+            Cmd::Redraw => {
+                if let Some(p) = &self.page {
+                    let mut d = p.host.doc.borrow_mut();
+                    d.stage.clear();
+                    d.need_paint = true;
+                }
+                return;
+            }
             Cmd::Look(l) => {
                 self.cfg.look = l;
                 let env = self.env();
@@ -1240,7 +1293,7 @@ impl Tab {
         }
         let Some(p) = &self.page else { return };
         let h = &p.host;
-        if matches!(c, Cmd::Key(_) | Cmd::Paste(_)) || matches!(c, Cmd::Mouse(m) if m.kind == input::MouseKind::Down) {
+        if matches!(c, Cmd::Key(_) | Cmd::Paste(_) | Cmd::PasteFiles { .. }) || matches!(c, Cmd::Mouse(m) if m.kind == input::MouseKind::Down) {
             h.ui.borrow_mut().last_input = Some(Instant::now());
             p.warned.set(false);
         }
@@ -1266,7 +1319,7 @@ impl Tab {
             Cmd::Mouse(m) => input::mouse(&cx, h, m),
             Cmd::Wheel { x, y, dx, dy, mods, smooth } => input::wheel(&cx, h, x, y, dx, dy, mods, smooth),
             Cmd::Key(k) => input::key(&cx, h, k),
-            Cmd::Paste(_) | Cmd::Copy | Cmd::Cut | Cmd::SelectAll | Cmd::AskLogins if frames::focused(h, c.clone()) => {}
+            Cmd::Paste(_) | Cmd::PasteFiles { .. } | Cmd::Copy | Cmd::Cut | Cmd::SelectAll | Cmd::AskLogins if frames::focused(h, c.clone()) => {}
             Cmd::Logins { ticket, .. } if frames::asked(h, ticket, c.clone()) => {}
             Cmd::Fill(ref f) if frames::asked(h, f.ticket, c.clone()) => {}
             Cmd::TabIn(back) => {
@@ -1274,13 +1327,17 @@ impl Tab {
                 h.ui.borrow_mut().start = 0;
                 input::tab(&cx, h, back);
             }
-            Cmd::Paste(t) => input::paste(&cx, h, &t),
+            Cmd::Paste(t) => input::paste(&cx, h, &t, &[]),
             Cmd::Copy => input::copy(&cx, h, false),
             Cmd::Cut => input::copy(&cx, h, true),
             Cmd::SelectAll => input::select_all(h),
             Cmd::AskLogins => input::ask_logins(h, true),
             Cmd::Logins { ticket, head, rows } => input::show_logins(h, ticket, head, rows),
             Cmd::Fill(f) => input::fill(&cx, h, &f),
+            Cmd::Chosen { ticket, .. } if frames::chose(h, ticket, c.clone()) => {}
+            Cmd::Drag(m) => drag::drag(&cx, h, m),
+            Cmd::PasteFiles { text, files } => input::paste(&cx, h, &text, &files),
+            Cmd::Chosen { ticket, files } => files::chosen(&cx, h, ticket, files.as_ref().map(|l| &l[..])),
             Cmd::Find { text, step } => {
                 let (n, at) = h.doc.borrow_mut().find(&text, step);
                 h.send(Out::Found { count: n, at });
@@ -1404,12 +1461,18 @@ impl Tab {
         }
     }
 
-    pub fn start(&mut self, u: Url, how: How, post: Option<(String, Vec<u8>)>, referrer: String, from: Option<Url>, kept: Kept) {
+    pub fn start(&mut self, u: Url, how: How, post: Option<(String, Body)>, referrer: String, from: Option<Url>, kept: Kept) {
         if let Some(l) = self.load.take() {
             l.stop.store(true, Ordering::Relaxed);
         }
         (self.ahead, self.spare) = (None, None);
-        self.warn();
+        if self.stays() {
+            if let Some(e) = self.hist.get(self.at).filter(|_| self.cfg.within.is_none()) {
+                (self.out)(Out::Url(e.url.clone()));
+                (self.out)(Out::Loading(false));
+            }
+            return;
+        }
         let id = self.next;
         self.next += 1;
         let stop = Arc::new(AtomicBool::new(false));
@@ -1419,8 +1482,11 @@ impl Tab {
         (self.out)(Out::Loading(true));
         (self.out)(Out::Url(u.to_string()));
         self.load = Some(Load { id, how, kept, post: post.clone(), referrer, asked: u.to_string(), from: from.clone(), base: None, stop: stop.clone(), early: None });
-        let tx = self.tx.clone();
+        let (tx, halt, away) = (self.tx.clone(), self.stop.clone(), self.away.clone());
         let send = move |res| {
+            // The page that is there may have asked something. It is over, and must not hold the next one.
+            let _ = away.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+            ask::end(&halt);
             let _ = tx.send(Msg::Net { gen: 0, id, res });
         };
         let framed = self.cfg.within.as_ref();
@@ -1429,7 +1495,7 @@ impl Tab {
             let b = l.lock().unwrap().get(&u.to_string()).cloned();
             // A page around a picture would not find it.
             let save = |m: &str| framed.is_none() && ["image/", "video/", "audio/"].iter().any(|t| m.starts_with(t));
-            return send(b.map(|(body, mime)| Response { url: u, status: 200, status_text: "OK".into(), headers: [save(&mime).then(|| ("content-disposition".into(), "attachment".into())), Some(("content-type".into(), mime))].into_iter().flatten().collect(), body, redirected: false }).ok_or("The address does not exist any more.".into()));
+            return send(b.and_then(|(b, mime)| Some((b.whole().ok()?, mime))).map(|(body, mime)| Response { url: u, status: 200, status_text: "OK".into(), headers: [save(&mime).then(|| ("content-disposition".into(), "attachment".into())), Some(("content-type".into(), mime))].into_iter().flatten().collect(), body, redirected: false }).ok_or("The address does not exist any more.".into()));
         }
         if !u.is_http() && u.scheme != "data" {
             // Web pages must not open local files.
@@ -1450,9 +1516,26 @@ impl Tab {
         r.cancel = Some(stop);
         if let Some(l) = &mut self.load {
             let (begin, within) = (send.clone(), self.cfg.within.clone());
-            let e = Early::follow(&mut r, self.cfg.within.clone(), move |r| begin(Ok(r)));
+            let (away, out, from, saved) = (send.clone(), self.out.clone(), Source { url: r.url.to_string(), page: r.initiator.clone(), again: r.method == "GET" }, Arc::new(Mutex::new(None)));
+            let saver: Arc<Mutex<Option<Saver>>> = saved.clone();
+            // In a process of its own, the other side does this.
+            let save = move |r: &Response| {
+                if !downloads::on() || !r.for_saving() {
+                    return None;
+                }
+                let l = downloads::Load::new(from.clone(), "");
+                let s = l.sink();
+                *saved.lock().unwrap() = Some(s.clone());
+                away(Err(SAVED.into()));
+                out(Out::Load(l));
+                Some(Took::File(Box::new(s)))
+            };
+            let e = Early::follow(&mut r, self.cfg.within.clone(), save, move |r| begin(Ok(r)));
             l.early = Some(e.clone());
             net().fetch(r, move |res| {
+                if let Some(s) = saver.lock().unwrap().take() {
+                    return s.end(res);
+                }
                 // Some of the page is better than none.
                 if !e.finish() {
                     if let Ok(r) = &res {
@@ -1471,7 +1554,7 @@ impl Tab {
     /// A script engine for a page of this tab.
     fn engine(&self, d: Doc) -> Result<Js, String> {
         let mut host = Host::new(d, None, self.out.clone(), self.sessions.clone(), self.cfg.privileged, self.cfg.headless, self.cfg.screen, self.stop.clone());
-        (host.win, host.within) = (self.win, self.cfg.within.clone());
+        (host.win, host.within, host.asks.away, host.far) = (self.win, self.cfg.within.clone(), self.away.clone(), self.far.clone());
         timed("script engine", || Js::new(Rc::new(host)))
     }
 
@@ -1519,8 +1602,16 @@ impl Tab {
                 js::checkpoint(&cx, &h);
             }
         });
+        self.moved(&new);
         (self.out)(Out::Url(new));
         self.nav_state();
+    }
+
+    /// Tells other windows that the page has another address.
+    fn moved(&self, url: &str) {
+        if self.cfg.within.is_none() {
+            self.far.moved(url, &self.out);
+        }
     }
 
     /// Whatever is on its way does not come any more: the page that is there stays.
@@ -1591,23 +1682,41 @@ impl Tab {
             p.js.cx.with(|cx| call::<_, ()>(&cx, &p.host, "refresh", (-1., "")));
         }
     }
-    /// Tells the page that somebody wants to leave it. Many save what has been written then.
-    pub fn warn(&self) {
+    /// Tells the page that somebody wants to leave it. Many save what has been written then. Returns whether it
+    /// would rather be kept, which counts only if somebody has used it.
+    pub fn warn(&self) -> bool {
         self.no_refresh();
-        let Some(p) = self.page.as_ref().filter(|p| !p.warned.replace(true)) else { return };
+        let Some(p) = self.page.as_ref() else { return false };
+        if p.warned.replace(true) {
+            return p.objects.get();
+        }
         // Whoever closes the tab has stopped what was running, but this may still run for a while.
         self.stop.store(false, Ordering::Relaxed);
         p.host.deadline.set(Some(Instant::now() + FAREWELL));
-        p.js.cx.with(|cx| fire(&cx, &p.host, -1, "BeforeUnloadEvent", "beforeunload", false, true, None));
+        p.host.asks.mute.set(true);
+        let fine = p.js.cx.with(|cx| fire(&cx, &p.host, -1, "BeforeUnloadEvent", "beforeunload", false, true, None));
+        p.host.asks.mute.set(false);
+        p.objects.set(!fine && !p.host.asks.hushed.get() && p.host.ui.borrow().last_input.is_some());
         // It cannot go somewhere else instead.
         let mut s = p.host.s.borrow_mut();
         (s.nav, s.go, s.reload) = (None, vec![], false);
+        p.objects.get()
+    }
+    /// The same, and lets the user decide. Returns whether the page stays.
+    fn stays(&self) -> bool {
+        let Some(p) = self.page.as_ref().filter(|_| self.warn()) else { return false };
+        // Without an answer somebody wants to go elsewhere by now, and is asked again.
+        let stay = !ask::ask(&p.host, Asked::Leave, "", "").is_some_and(|a| a.0);
+        p.warned.set(!stay);
+        p.objects.set(false);
+        stay
     }
     /// Tells the current page that it is going away and drops it.
     fn leave(&mut self) {
         self.save_scroll();
         let Some(p) = self.page.take() else { return };
         self.stop.store(false, Ordering::Relaxed);
+        p.host.asks.mute.set(true);
         p.host.deadline.set(Some(Instant::now() + FAREWELL));
         p.js.cx.with(|cx| {
             fire(&cx, &p.host, -1, "PageTransitionEvent", "pagehide", false, false, None);
@@ -1766,6 +1875,13 @@ impl Tab {
             d.imgs.base = b.clone();
             d.base = b;
         }
+        if within.is_none() {
+            let policy = if failed { Default::default() } else { windows::Policy::of(&r, own) };
+            if self.far.turn(policy, if failed { "about:error" } else { &shown }, &self.out) {
+                // It has been told the name of the window.
+                self.spare = None;
+            }
+        }
         d.referrer = l.referrer.clone();
         d.opened = match l.kept {
             Kept::Fresh => 0,
@@ -1829,7 +1945,7 @@ impl Tab {
         }
         let foreign = !host.part().is_empty();
         self.calm.packed = 0;
-        self.page = Some(Page { js, host, doc, since: Instant::now(), painted: false, title: "\0".into(), icon: None, restore, media: false, resized: false, loaded: None, warned: false.into(), foreign, swept: Instant::now(), kept: 0, nodes: 0, sweeping: Duration::ZERO, tidy: false, packing: false, unpacked: (0, Instant::now()) });
+        self.page = Some(Page { js, host, doc, since: Instant::now(), painted: false, title: "\0".into(), icon: None, restore, media: false, resized: false, loaded: None, warned: false.into(), objects: false.into(), foreign, swept: Instant::now(), kept: 0, nodes: 0, sweeping: Duration::ZERO, tidy: false, packing: false, unpacked: (0, Instant::now()) });
         if self.cfg.within.is_none() {
             crate::util::mark(|| "committed".into());
         }

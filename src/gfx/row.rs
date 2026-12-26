@@ -152,6 +152,34 @@ rows! {
             *ag += p >> 8 & 0xff00ff;
         }
     }
+    /// The channels of pixels that are sums of others: where those begin, and how much each counts.
+    fn gather(out: &mut [[f32; 4]], src: &[u32], from: &[(i32, Vec<f32>)]) {
+        let ch = |p: u32| [(p & 255) as i32 as f32, (p >> 8 & 255) as i32 as f32, (p >> 16 & 255) as i32 as f32, (p >> 24) as i32 as f32];
+        for (o, (at, v)) in out.iter_mut().zip(from) {
+            let mut s = [0f32; 4];
+            for (p, f) in src[*at as usize..].iter().zip(v) {
+                let c = ch(*p);
+                for i in 0..4 {
+                    s[i] += c[i] * f;
+                }
+            }
+            *o = s;
+        }
+    }
+    fn add_times(sums: &mut [[f32; 4]], row: &[[f32; 4]], f: f32) {
+        for (s, r) in sums.iter_mut().zip(row) {
+            for i in 0..4 {
+                s[i] += r[i] * f;
+            }
+        }
+    }
+    /// Pixels from channels between 0 and 255.
+    fn pack(out: &mut [u32], sums: &[[f32; 4]]) {
+        for (o, s) in out.iter_mut().zip(sums) {
+            let c = |i: usize| s[i] as i32 as u32;
+            *o = c(3) << 24 | c(2) << 16 | c(1) << 8 | c(0);
+        }
+    }
     /// Mixes two rows; `t` of 256 parts come from the second one.
     fn mix(out: &mut [u32], a: &[u32], b: &[u32], t: u32) {
         for ((o, a), b) in out.iter_mut().zip(a).zip(b) {

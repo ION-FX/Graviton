@@ -13,10 +13,41 @@ pub enum Piece {
     Head(Response),
     Body(Vec<u8>),
 }
-type Taker = Box<dyn FnMut(Piece) -> bool + Send>;
+type Taker = Box<dyn FnMut(Piece) -> Took + Send>;
+
+/// What somebody wants to do with a body.
+pub enum Took {
+    No,
+    Pieces,
+    /// It can have any size then, and nobody keeps it here.
+    File(Box<dyn Sink>),
+}
+impl From<bool> for Took {
+    fn from(yes: bool) -> Took {
+        if yes { Took::Pieces } else { Took::No }
+    }
+}
+/// Where a body goes that is saved. Whoever says no does not get the rest.
+pub trait Sink: Send {
+    /// The headers as the server has sent them.
+    fn head(&mut self, r: &Response) -> bool;
+    /// `raw`: how much had to be sent for it.
+    fn body(&mut self, b: &[u8], raw: usize) -> bool;
+    /// Is set when nobody wants the rest any more. What the request was for does not matter from here on.
+    fn stop(&self) -> Arc<AtomicBool>;
+}
+struct Saving {
+    to: Box<dyn Sink>,
+    un: Unpacker,
+    raw: u64,
+    /// So many bytes were promised.
+    of: Option<u64>,
+}
 
 enum State {
-    Waiting(Taker),
+    /// The second is for parts of a file, too.
+    Waiting(Taker, bool),
+    Saving(Saving),
     /// With the size so far.
     Taking(Taker, Unpacker, usize),
     /// It comes as a whole.
@@ -35,20 +66,33 @@ impl std::fmt::Debug for Pieces {
 
 impl Pieces {
     /// `f` runs on threads of the network and has to be quick. It gets the head first.
-    pub fn new(f: impl FnMut(Piece) -> bool + Send + 'static) -> Arc<Pieces> {
-        Arc::new(Pieces(Mutex::new(State::Waiting(Box::new(f))), AtomicBool::new(false)))
+    pub fn new<R: Into<Took>>(mut f: impl FnMut(Piece) -> R + Send + 'static) -> Arc<Pieces> {
+        Arc::new(Pieces(Mutex::new(State::Waiting(Box::new(move |p| f(p).into()), false)), AtomicBool::new(false)))
+    }
+    /// For a request that is there for a file, or a part of one.
+    pub fn file(to: impl Sink + 'static) -> Arc<Pieces> {
+        let mut to = Some(Box::new(to));
+        Arc::new(Pieces(Mutex::new(State::Waiting(Box::new(move |_| to.take().map_or(Took::No, |t| Took::File(t))), true)), AtomicBool::new(false)))
+    }
+    /// What says that nobody wants the rest of a file that is being saved. `None` if it is something else.
+    pub(super) fn stop(&self) -> Option<Arc<AtomicBool>> {
+        match &*self.0.lock().unwrap() {
+            State::Saving(s) => Some(s.to.stop()),
+            State::Bad(_) if self.endless() => Some(Arc::new(AtomicBool::new(true))),
+            _ => None,
+        }
     }
     /// Whether somebody has taken the beginning. It cannot be asked for again then.
     pub fn begun(&self) -> bool {
-        matches!(*self.0.lock().unwrap(), State::Taking(..) | State::Bad(_))
+        matches!(*self.0.lock().unwrap(), State::Taking(..) | State::Saving(_) | State::Bad(_))
     }
     pub(super) fn head(&self, net: &Net, req: &Request, status: u16, text: &str, headers: &[(String, String)]) {
         let mut s = self.0.lock().unwrap();
         // Redirects and errors come as a whole.
-        if status != 200 || !matches!(*s, State::Waiting(_)) {
+        if !matches!(*s, State::Waiting(_, parts) if status == 200 || parts && status == 206) {
             return;
         }
-        let State::Waiting(mut f) = std::mem::replace(&mut *s, State::Off) else { return };
+        let State::Waiting(mut f, _) = std::mem::replace(&mut *s, State::Off) else { return };
         let enc = headers.iter().find(|h| h.0 == "content-encoding").map_or("", |h| &h.1);
         let Some(un) = Unpacker::new(enc) else { return };
         let mut resp = Response { url: req.url.clone(), status, status_text: text.into(), headers: headers.to_vec(), body: Default::default(), redirected: false };
@@ -58,13 +102,37 @@ impl Pieces {
         // What the page asks for next needs them.
         net.take_cookies(req, headers);
         let endless = resp.mime() == "text/event-stream";
-        if f(Piece::Head(resp)) {
-            self.1.store(endless, Ordering::Relaxed);
-            *s = State::Taking(f, un, 0);
+        match f(Piece::Head(resp)) {
+            Took::No => {}
+            Took::Pieces => {
+                self.1.store(endless, Ordering::Relaxed);
+                *s = State::Taking(f, un, 0);
+            }
+            Took::File(mut to) => {
+                let resp = Response { url: req.url.clone(), status, status_text: text.into(), headers: headers.to_vec(), body: Default::default(), redirected: false };
+                let of = resp.header("content-length").and_then(|n| n.trim().parse().ok()).filter(|_| resp.header("transfer-encoding").is_none());
+                self.1.store(true, Ordering::Relaxed);
+                *s = if !to.head(&resp) { State::Bad("not wanted".into()) } else { State::Saving(Saving { to, un: if resp.stays_packed() { Unpacker::Plain } else { un }, raw: 0, of }) };
+            }
         }
     }
     pub(super) fn body(&self, b: &[u8]) {
         let mut s = self.0.lock().unwrap();
+        if let State::Saving(f) = &mut *s {
+            f.raw += b.len() as u64;
+            let r = match &mut f.un {
+                Unpacker::Plain => Ok(f.to.body(b, b.len())),
+                un => un.add(b).map(|v| f.to.body(&v, b.len())),
+            };
+            if let Unpacker::Brotli(w) = &mut f.un {
+                // Only what it has in memory is limited here.
+                w.get_mut().before = 0;
+            }
+            if r != Ok(true) {
+                *s = State::Bad(r.err().unwrap_or("not wanted".into()));
+            }
+            return;
+        }
         let State::Taking(f, un, n) = &mut *s else { return };
         let r = un.add(b).and_then(|v| {
             *n += v.len();
@@ -79,8 +147,8 @@ impl Pieces {
     /// The same for an answer out of another process, where it has been unpacked already.
     pub fn offer(&self, r: Response) -> bool {
         let mut s = self.0.lock().unwrap();
-        let State::Waiting(mut f) = std::mem::replace(&mut *s, State::Off) else { return false };
-        let yes = f(Piece::Head(r));
+        let State::Waiting(mut f, _) = std::mem::replace(&mut *s, State::Off) else { return false };
+        let yes = matches!(f(Piece::Head(r)), Took::Pieces);
         if yes {
             *s = State::Taking(f, Unpacker::Plain, 0);
         }
@@ -98,6 +166,7 @@ impl Pieces {
     pub(super) fn end(&self) -> Option<Result<(), String>> {
         match &*self.0.lock().unwrap() {
             State::Taking(..) => Some(Ok(())),
+            State::Saving(s) => Some(if s.of.is_none_or(|n| n == s.raw) { Ok(()) } else { Err("closed too early".into()) }),
             State::Bad(e) => Some(Err(e.clone())),
             _ => None,
         }

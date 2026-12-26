@@ -437,38 +437,38 @@ impl List {
     }
 
     /// Puts new pictures in the place of others of the same size. The list has to be flattened
-    /// again afterwards.
-    pub fn swap(&mut self, new: &[(Arc<Bitmap>, Arc<Bitmap>)]) {
-        fn go(ops: &mut [Op], new: &[(Arc<Bitmap>, Arc<Bitmap>)]) -> bool {
-            let mut any = false;
+    /// again afterwards. Returns how many places there were.
+    pub fn swap(&mut self, new: &[(Arc<Bitmap>, Arc<Bitmap>)]) -> usize {
+        fn go(ops: &mut [Op], new: &[(Arc<Bitmap>, Arc<Bitmap>)]) -> usize {
+            let mut all = 0;
             for o in ops {
                 let hit = match &mut o.k {
-                    Kind::Fill(Paint::Image { bm, .. }) | Kind::Round(_, Paint::Image { bm, .. }) => match new.iter().find(|n| Arc::ptr_eq(&n.0, bm)) {
+                    Kind::Fill(Paint::Image { bm, .. }) | Kind::Round(_, Paint::Image { bm, .. }) | Kind::Polys(_, Paint::Image { bm, .. }) => match new.iter().find(|n| Arc::ptr_eq(&n.0, bm)) {
                         Some(n) => {
                             *bm = n.1.clone();
-                            true
+                            1
                         }
-                        None => false,
+                        None => 0,
                     },
                     Kind::Group(g) => {
                         let hit = go(&mut g.ops, new);
-                        if hit && g.key != 0 {
+                        if hit > 0 && g.key != 0 {
                             g.key = content(&g.ops, (g.inner.x0, g.inner.y0)).max(1);
                         }
                         hit
                     }
                     Kind::Mask(v, _) => go(v, new),
-                    _ => false,
+                    _ => 0,
                 };
-                if hit {
+                if hit > 0 {
                     let at = (o.full.x0, o.full.y0);
                     o.h = mix(o.k.hash(at), o.clip.hash(&o.r, at));
                 }
-                any |= hit;
+                all += hit;
             }
-            any
+            all
         }
-        go(&mut self.ops, new);
+        go(&mut self.ops, new)
     }
     /// Lists everything once more, with the pictures that are there now.
     pub fn again(&mut self, kept: &Kept) {

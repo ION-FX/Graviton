@@ -38,6 +38,13 @@ pub const PLAYS: u8 = 2;
 pub const FILM: u8 = 4;
 /// Something was typed that would be missed.
 pub const TYPED: u8 = 8;
+/// The page may object when somebody wants to leave it.
+pub const GUARDS: u8 = 16;
+
+/// `GUARDS` or nothing. Nobody asks frames, or pages that have not been used.
+pub fn guards(h: &Host) -> u8 {
+    if h.within.is_none() && h.ui.borrow().last_input.is_some() && h.s.borrow().listens.contains("beforeunload") { GUARDS } else { 0 }
+}
 
 /// Whether text in this control, or in what can be edited, would be missed. What people search for has been used already.
 fn missed(d: &Dom, n: NodeId, old: &str) -> bool {
@@ -58,10 +65,12 @@ impl Tab {
     pub fn rest(&mut self, force: bool) -> Option<Rest> {
         self.save_scroll();
         let p = self.page.as_ref()?;
-        if !force && (self.load.is_some() || (super::media::kinds(&p.host) | typed(&p.host)) & (HEARD | TYPED) != 0) {
+        if !force && (self.load.is_some() || p.host.idb.is_busy() || (super::media::kinds(&p.host) | typed(&p.host)) & (HEARD | TYPED) != 0) {
             return None;
         }
-        self.warn();
+        if self.warn() && !force {
+            return None;
+        }
         let p = self.page.as_ref()?;
         let film = p.js.cx.with(|cx| super::js::call::<_, String>(&cx, &p.host, "rest", ())).unwrap_or_default();
         // Only which places belong together matters later, and these are not numbers of new documents.

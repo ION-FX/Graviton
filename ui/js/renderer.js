@@ -121,6 +121,7 @@
 
   function badgesHTML(tab) {
     if (tab.crashed) return icon('alert', 'badge-alert');
+    if (tab.asks) return icon('ask', 'badge-ask');
     if (tab.audible) return icon('volume', 'badge-audio');
     if (tab.parked || !tab.live) return icon('moon', 'badge-moon');
     return '';
@@ -176,7 +177,7 @@
       });
       fill(sec.querySelector('.cat-body'), ids.map(tabById).filter(Boolean).map(t => {
         const cls = 'tab' + (t.id === S.activeId ? ' active' : '') + (t.parked ? ' parked' : '');
-        const title = (t.title || t.url) + (t.parked ? ' — parked (won’t reopen on restart)' : (!t.live ? ' — asleep' : ''));
+        const title = (t.title || t.url) + (t.parked ? ' — parked (won’t reopen on restart)' : !t.live ? ' — asleep' : t.asks ? ' — asks something' : '');
         const html = (t) => `
           <span class="fav">${favHTML(t)}</span>
           <span class="t-title">${escapeHtml(nameOf(t))}</span>
@@ -577,8 +578,9 @@
   /** Lets the page have the keyboard again, unless something here needs it. */
   function giveBack() {
     const a = document.activeElement;
+    if (window.NTASK.isOpen() && !a?.matches('#ask *, input:not([type=checkbox])')) return window.NTASK.focus();
     if (a?.matches('input:not([type=checkbox]), select') && !a.closest('[hidden]')) return;
-    if (!$('#ctx-menu').hidden || !$('#shortcuts-overlay').hidden || window.NTPALETTE.isOpen() || window.NTSETTINGS.isOpen()) return;
+    if (!$('#ctx-menu').hidden || !$('#shortcuts-overlay').hidden || window.NTPALETTE.isOpen() || window.NTSETTINGS.isOpen() || window.NTLOADS.isOpen() || window.NTFILES.isOpen()) return;
     invoke('page:focus');
   }
 
@@ -642,8 +644,10 @@
     giveBack();
   });
   function escape() {
+    if (window.NTFILES.isOpen()) return window.NTFILES.escape();
     if (!$('#shortcuts-overlay').hidden) return closeShortcuts();
     if (!$('#ctx-menu').hidden) return hideMenu();
+    if (window.NTLOADS.isOpen()) return window.NTLOADS.close();
     if (window.NTPALETTE.isOpen()) return window.NTPALETTE.close();
     if (S.findMode) return exitFindMode();
     if (window.NTSETTINGS?.isOpen()) return window.NTSETTINGS.close();
@@ -699,6 +703,7 @@
   sub('ui:notice', (n) => {
     if (n.kind === 'suspend') toast('zap', `${n.count} background tab${n.count > 1 ? 's' : ''} put to sleep — memory released`);
     else if (n.kind === 'download') toast('check', n.msg);
+    else if (n.kind === 'failed') toast('alert', n.msg);
     else toast('sparkle', n.msg || '', n.kind === 'advice');
   });
   sub('ui:pass', (p) => window.NTSETTINGS?.pass(p));
@@ -707,6 +712,7 @@
     if (u.state === 'ready') toast('sparkle', `Graviton ${u.text} is ready`, true, ['Restart', () => invoke('update:restart')]);
     if (u.state === 'elsewhere') toast('sparkle', `Graviton ${u.text} is out`, true, ['Show', () => openSettings('updates')]);
   });
+  sub('ui:files', (d) => window.NTFILES.show(d));
   sub('ui:omniboxFocus', (opts) => {
     if (opts?.palette) window.NTPALETTE.open();
     else if (opts?.find) enterFindMode();

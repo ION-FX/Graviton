@@ -283,11 +283,20 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
             fetch::part(cx, h, id, part);
         }
         Msg::Script { id, res, .. } => super::tab::script_came(h, id, res),
+        Msg::Files { ev, .. } => {
+            h.arm();
+            super::files::news(cx, h, ev);
+        }
         Msg::Socket { id, ev, .. } => {
             h.arm();
             fetch::socket(cx, h, id, ev);
         }
         Msg::Port { id, .. } => super::ports::came(cx, h, id),
+        Msg::Crypto { id, res, .. } => {
+            h.arm();
+            let r = js::Nul(res.map(|r| r.into_iter().map(js::Buf).collect::<Vec<_>>()));
+            call::<_, ()>(cx, h, "crypted", (id, r));
+        }
         Msg::Stored { session, key, old, new, url, .. } => {
             h.arm();
             call::<_, ()>(cx, h, "stored", (session, js::Nul(key), js::Nul(old), js::Nul(new), url));
@@ -298,6 +307,7 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
                 call::<_, ()>(cx, h, "cast", (name, v));
             }
         }
+        Msg::Idb { data, .. } => super::idb::came(cx, h, data),
         Msg::Worker { id, ev, .. } => {
             h.arm();
             news(cx, h, id, ev);

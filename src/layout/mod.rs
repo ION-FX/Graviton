@@ -707,10 +707,39 @@ impl<'a> Lx<'a> {
         out.push(b);
     }
 
+    /// The button for choosing files, and what has been chosen.
+    fn file(&mut self, n: NodeId, b: BoxId, st: &Rc<Style>) {
+        let line = Style { display: Display::Flex, align_items: Align::Baseline, ws_pre: true, ..Style::anon(st) };
+        let inner = self.mk(0, Rc::new(line), Kind::Flex, b);
+        let mut kids = vec![];
+        self.pseudo(n, inner, Pseudo::FileButton, &mut kids);
+        if let Some(&k) = kids.first() {
+            let s = self.b[k as usize].style.clone();
+            let many = self.d.attr(n, "multiple").is_some() && self.d.attr(n, "webkitdirectory").is_none();
+            let t = self.mk(0, Rc::new(Style { ws_pre: true, ..Style::anon(&s) }), Kind::Text(if many { "Choose Files" } else { "Choose File" }.into()), k);
+            self.b[k as usize].style = Rc::new(Style { shrink: 0., ..(*s).clone() });
+            self.adopt(k, vec![t]);
+        }
+        let val = crate::css::select::control_value(self.d, n);
+        let s = Rc::new(Style { ws_pre: true, text_overflow: true, overflow_x: Overflow::Hidden, overflow_y: Overflow::Hidden, min_w: Len::Px(0.), grow: 1., ..Style::anon(st) });
+        let name = self.mk(0, s.clone(), Kind::Block, inner);
+        let t = self.mk(0, s, Kind::Text(if val.is_empty() { "No file chosen".into() } else { val.into() }), name);
+        self.adopt(name, vec![t]);
+        kids.push(name);
+        self.adopt(inner, kids);
+        self.b[b as usize].kids = vec![inner];
+        let set = self.fonts.set(&st.font_family, st.font_weight, st.italic);
+        let w = (34. * self.fonts.shape(&set, st.font_size, "0").first().map_or(8., |g| g.adv)).ceil();
+        self.b[inner as usize].intr = Some((w, w, -1.));
+    }
+
     /// Text-like form controls hold one generated text child.
     fn control(&mut self, n: NodeId, b: BoxId, tag: &str, st: &Rc<Style>) {
         let val = crate::css::select::control_value(self.d, n);
         let ty = self.d.attr(n, "type").unwrap_or("").to_ascii_lowercase();
+        if tag == "input" && ty == "file" {
+            return self.file(n, b, st);
+        }
         let mut s = Style::anon(st);
         s.ws_pre = true;
         s.ws_lines = tag == "textarea";
@@ -730,13 +759,12 @@ impl<'a> Lx<'a> {
                 "password" => "•".repeat(val.chars().count()),
                 "submit" if self.d.attr(n, "value").is_none() => "Submit".into(),
                 "reset" if self.d.attr(n, "value").is_none() => "Reset".into(),
-                "file" => "Choose File  No file chosen".into(),
                 _ => val.replace(['\n', '\r'], ""),
             },
             _ => val,
         };
         let mut text: Rc<str> = text.into();
-        let button = matches!(ty.as_str(), "button" | "submit" | "reset" | "file") && tag == "input";
+        let button = matches!(ty.as_str(), "button" | "submit" | "reset") && tag == "input";
         if !button && tag != "select" {
             s.user_select = true;
             if text.is_empty() {

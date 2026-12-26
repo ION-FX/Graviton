@@ -1,4 +1,5 @@
 //! Pictures of one document: source selection, loading state and size-matched decoding.
+use super::moving::Motion;
 use super::Msg;
 use crate::css::cascade::{media_matches, Env};
 use crate::css::parse::{split_comma, tokenize, trim};
@@ -17,6 +18,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Decoded pixels one document may hold on to beyond what is on screen.
 const BUDGET: usize = 24 << 20;
@@ -41,6 +43,9 @@ pub struct Img {
     decoding: Vec<(i32, i32)>,
     /// Script may read its pixels: it is from the same site, or from one that allows it.
     pub open: bool,
+    /// Its frames, if it moves, and whether it is known that it does not.
+    pub(super) motion: Option<Rc<RefCell<Motion>>>,
+    pub(super) still: bool,
 }
 /// Follows the address of a picture that has to be asked for with the rules of `crossorigin`, as
 /// the answer can be another one: 'a' without cookies, 'c' with them.
@@ -69,7 +74,10 @@ pub struct Images {
     /// Decode on the calling thread; used for one-off renders.
     pub sync: bool,
     pub decoding: usize,
-    tick: u64,
+    /// Those that move and have been drawn, and when one of them last did.
+    pub(super) moving: Vec<Rc<RefCell<Motion>>>,
+    pub(super) moved: Option<Instant>,
+    pub(super) tick: u64,
     fonts: Fonts,
 }
 
@@ -80,7 +88,7 @@ fn decode_sized(b: &[u8], w: i32, h: i32) -> Option<Bitmap> {
 
 impl Images {
     pub fn new(base: Url, tx: Sender<Msg>, gen: u32) -> Images {
-        Images { map: HashMap::new(), of: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), drawn: RefCell::default(), shut: vec![], film: HashMap::new(), base, asked: RefCell::default(), tx, gen, sync: false, decoding: 0, tick: 0, fonts: Fonts::default() }
+        Images { map: HashMap::new(), of: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), drawn: RefCell::default(), shut: vec![], film: HashMap::new(), base, asked: RefCell::default(), tx, gen, sync: false, decoding: 0, moving: vec![], moved: None, tick: 0, fonts: Fonts::default() }
     }
 
     pub fn resolve(&self, u: &str) -> Rc<str> {
@@ -107,13 +115,14 @@ impl Images {
         if self.map.contains_key(&u) {
             return false;
         }
-        self.map.insert(u, Img { state: State::Loading, off: false, sizes: vec![], decoding: vec![], open: false });
+        self.map.insert(u, Img { state: State::Loading, off: false, sizes: vec![], decoding: vec![], open: false, motion: None, still: false });
         true
     }
 
     /// Stores a finished download. Returns whether it is a usable image.
     pub fn loaded(&mut self, u: &str, body: Option<Arc<Vec<u8>>>) -> bool {
         let Some(i) = self.map.get_mut(u) else { return false };
+        (i.motion, i.still) = (None, false);
         i.state = match body {
             Some(b) if image::is_svg(&b) => SvgImage::parse(&b).map_or(State::Failed, |s| State::Svg(Box::new(s))),
             Some(b) => match image::dimensions(&b) {
@@ -168,10 +177,18 @@ impl Images {
         }
     }
 
-    /// Call once per painted frame: evicts pixels that have not been drawn recently.
-    pub fn end_frame(&mut self) {
+    /// Call once per painted frame: evicts pixels that have not been drawn recently. Returns whether
+    /// there are new ones to paint.
+    pub fn end_frame(&mut self) -> bool {
         self.tick += 1;
-        let mut all: Vec<(u64, usize)> = self.map.values().flat_map(|i| i.sizes.iter().map(|s| (s.used, s.bm.px.len() * 4))).collect();
+        // Some have gone from the page.
+        self.moving.retain(|m| Rc::strong_count(m) > 1);
+        self.trim();
+        !self.moving.is_empty() && self.look_ahead()
+    }
+    fn trim(&mut self) {
+        let motions = self.moving.iter().map(|m| m.borrow()).map(|m| (m.used, m.bytes()));
+        let mut all: Vec<(u64, usize)> = self.map.values().flat_map(|i| i.sizes.iter().map(|s| (s.used, s.bm.px.len() * 4))).chain(motions).collect();
         let mut total: usize = all.iter().map(|a| a.1).sum();
         if total <= BUDGET {
             return;
@@ -188,21 +205,29 @@ impl Images {
         for i in self.map.values_mut() {
             i.sizes.retain(|s| s.used >= cut);
         }
+        self.moving.iter().map(|m| m.borrow_mut()).filter(|m| m.used < cut).for_each(|mut m| m.drop_pixels());
     }
 
-    /// Drops every decoded picture (background tabs).
     /// Encoded and decoded bytes held.
     pub fn bytes(&self) -> (usize, usize) {
         let enc = self.map.values().map(|i| if let State::Ready(b, _) = &i.state { b.len() } else { 0 }).sum();
-        (enc, self.map.values().flat_map(|i| &i.sizes).map(|s| s.bm.px.len() * 4).sum())
+        let still: usize = self.map.values().flat_map(|i| &i.sizes).map(|s| s.bm.px.len() * 4).sum();
+        (enc, still + self.moving.iter().map(|m| m.borrow().bytes()).sum::<usize>())
     }
+    /// Drops every decoded picture (background tabs).
     pub fn drop_pixels(&mut self) {
         self.map.values_mut().for_each(|i| i.sizes.clear());
+        self.moving.iter().for_each(|m| m.borrow_mut().drop_pixels());
     }
 
     fn get(&mut self, u: &Rc<str>, w: i32, h: i32) -> Option<Arc<Bitmap>> {
         let (w, h) = (w.clamp(1, 8192), h.clamp(1, 8192));
         let i = self.map.get_mut(u)?;
+        if !self.sync {
+            if let Some(b) = i.frame((w, h), self.tick, &mut self.moving) {
+                return b;
+            }
+        }
         if let Some(s) = i.sizes.iter_mut().find(|s| (s.w, s.h) == (w, h)) {
             s.used = self.tick;
             return Some(s.bm.clone());
@@ -248,7 +273,7 @@ impl Images {
         f.read = Some(std::time::Instant::now());
         Some((f.newest()?.bm, f.size)).filter(|_| f.size.0 >= 1. && f.size.1 >= 1.)
     }
-    /// Full-resolution pixels, for canvas drawing.
+    /// Full-resolution pixels, for canvas drawing. Of pictures that move, the one that stands for them.
     pub fn full(&mut self, n: NodeId) -> Option<Arc<Bitmap>> {
         if let Some((b, _)) = self.canvas.get(&n) {
             return Some(b.clone());

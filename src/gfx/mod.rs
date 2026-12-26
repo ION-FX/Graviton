@@ -5,6 +5,7 @@ pub mod filter;
 pub mod font;
 pub mod image;
 pub mod list;
+pub mod moving;
 pub mod path;
 pub mod px;
 pub mod row;

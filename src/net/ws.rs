@@ -249,6 +249,9 @@ fn link(net: &'static Net, url: &Url, page: Option<&Url>, protocols: &[String], 
         // A socket has the same origin as the page at the same host.
         let own = (&p.host, p.port) == (&url.host, url.port) && (p.scheme == "https") == (url.scheme == "wss");
         head += &format!("Origin: {}\r\nSec-Fetch-Site: {}\r\n", if p.is_http() { p.origin() } else { "null".into() }, if own { "same-origin" } else if !third { "same-site" } else { "cross-site" });
+        if let Some(a) = net.logins.at(&p.origin()).filter(|_| own && p.around.origin.is_none() && bound.is_none_or(|b| b == url.site())) {
+            head += &format!("Authorization: {a}\r\n");
+        }
     }
     if !protocols.is_empty() {
         head += &format!("Sec-WebSocket-Protocol: {}\r\n", protocols.join(", "));

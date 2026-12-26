@@ -8,6 +8,7 @@ use super::early::Found;
 use super::{modules, Msg, Out, Sink};
 use crate::dom::*;
 use crate::html::{Parser, Step};
+use crate::given::Body;
 use crate::net::url::Url;
 use crate::util::timed;
 use crate::net::{Kind, Request};
@@ -26,7 +27,7 @@ pub struct Nav {
     pub url: String,
     pub replace: bool,
     /// Content type and body of a POST.
-    pub post: Option<(String, Vec<u8>)>,
+    pub post: Option<(String, Body)>,
     pub target: String,
 }
 
@@ -168,13 +169,18 @@ pub struct Host {
     observed: RefCell<crate::util::HashMap<NodeId, u8>>,
     pub fetches: RefCell<HashMap<u32, super::fetch::Info>>,
     pub sockets: RefCell<HashMap<u32, crate::net::ws::Ws>>,
+    pub idb: super::idb::Idb,
     pub workers: RefCell<HashMap<u32, super::worker::Worker>>,
+    /// Files that the user has given and script still has, and how often.
+    pub given: RefCell<HashMap<u32, (Arc<crate::given::Given>, u32)>>,
     /// Set if this is no page but a worker.
     pub worker: Option<super::worker::Inside>,
     pub wasm: super::wasm::Wasm,
     /// The number of this window, and its place if it is a frame.
     pub win: u32,
     pub within: Option<Arc<super::frames::Within>>,
+    /// Those in other tabs that it has to do with.
+    pub far: Rc<super::windows::Far>,
     pub frames: RefCell<super::frames::Frames>,
     pub ports: super::ports::Mine,
     pub ears: super::ports::Ears,
@@ -191,11 +197,14 @@ pub struct Host {
     /// The page has had the chance to be shown.
     shown: Cell<bool>,
     /// The click or key that already opened a tab, and whether the user was told about a blocked one.
-    popped: Cell<(Option<Instant>, bool)>,
+    pub popped: Cell<(Option<Instant>, bool)>,
     pub stop: Arc<AtomicBool>,
+    /// Goes with the page; work on other threads looks whether it is still there.
+    pub alive: Arc<()>,
     pub deadline: Cell<Option<Instant>>,
     /// How long a script may run.
     pub limit: Cell<Duration>,
+    pub asks: super::ask::Asks,
     /// The selection that scripts were last told about.
     chosen: Cell<(super::caret::Place, super::caret::Place)>,
 }
@@ -278,7 +287,9 @@ impl Host {
             observed: Default::default(),
             fetches: Default::default(),
             sockets: Default::default(),
+            idb: Default::default(),
             workers: Default::default(),
+            given: Default::default(),
             worker: None,
             scripts: Default::default(),
             sessions,
@@ -291,42 +302,23 @@ impl Host {
             wasm: Default::default(),
             win: 0,
             within: None,
+            far: Default::default(),
             frames: Default::default(),
             ports: Default::default(),
             ears: Default::default(),
             allow: Cell::new(None),
             nested: Cell::new(false),
             stop,
+            alive: Default::default(),
             deadline: Cell::new(None),
             limit: Cell::new(Duration::from_secs(60)),
+            asks: Default::default(),
             chosen: Default::default(),
         }
     }
 
     pub fn now(&self) -> f64 {
         (self.start.elapsed().as_micros() as f64) / 1000.
-    }
-    /// Script wants a new tab. It gets one for each click or key, and not for ads.
-    pub fn popup(&self, url: String, quiet: bool) {
-        let input = self.ui.borrow().last_input.filter(|t| t.elapsed() < Duration::from_secs(5));
-        let (used, told) = self.popped.get();
-        if !self.allowed(|a| a.popups) {
-            return self.log("warn", format!("A frame without permission tried to open a tab: {url}"));
-        }
-        if !self.privileged {
-            let page = self.doc.borrow().url.to_string();
-            let ad = super::POPUP.lock().unwrap().is_some_and(|f| f(&url, &page));
-            if ad || input.is_none() || input == used {
-                self.log("warn", format!("Blocked a pop-up: {url}"));
-                if !ad && !told {
-                    self.popped.set((used, true));
-                    self.send(Out::Notify("This page tried to open a new tab by itself. Graviton blocked it.".into()));
-                }
-                return;
-            }
-            self.popped.set((input, told));
-        }
-        self.open_tab(url, false, quiet);
     }
     /// `quiet`: the page there must not learn where it has been opened (`noreferrer`).
     pub fn open_tab(&self, url: String, background: bool, quiet: bool) {
@@ -335,17 +327,21 @@ impl Host {
             let r = Url::parse(&url).and_then(|u| self.doc.borrow().blob(&u));
             return r.map_or((), |r| self.send(Out::Download { name: r.file_name(""), url, body: Some(r.body) }));
         }
+        let from = self.sender(&url, quiet);
+        self.send(Out::OpenTab { url, background, from });
+    }
+    /// Who a page in another tab hears has sent the user there.
+    pub fn sender(&self, url: &str, quiet: bool) -> Option<Url> {
         let me = self.site();
         // For pages of the same site it is then as if the user had typed the address.
-        let same = Url::parse(&url).is_some_and(|u| u.site() == me.site());
-        let from = if !quiet { Some(me) } else if same { None } else { Url::parse("about:blank") };
-        self.send(Out::OpenTab { url, background, from });
+        let same = Url::parse(url).is_some_and(|u| u.site() == me.site());
+        if !quiet { Some(me) } else if same { None } else { Url::parse("about:blank") }
     }
     /// Lets people save what is at an address, which may be a file that the page has made.
     pub fn save(&self, url: String, name: String) {
         let blob = self.doc.borrow().blobs.lock().unwrap().get(&url).cloned();
         let name = if let (Some(b), "") = (&blob, name.trim()) { format!("download{}", crate::net::ending(&b.1)) } else { name };
-        self.send(Out::Download { url, name, body: blob.map(|b| b.0) })
+        self.send(Out::Download { url, name, body: blob.and_then(|b| b.0.whole().ok()) })
     }
     pub fn send(&self, o: Out) {
         match o {
@@ -1022,6 +1018,7 @@ impl Host {
     pub fn close(&self) {
         self.workers.borrow_mut().clear();
         self.sockets.borrow_mut().clear();
+        self.idb.close();
         self.frames.borrow_mut().kids.clear();
         self.s.borrow_mut().players.clear();
     }

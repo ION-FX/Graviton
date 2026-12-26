@@ -1,11 +1,12 @@
 //! The X11 window: a frameless toplevel that shows a shared-memory buffer. On Wayland it runs
 //! through XWayland. A thread of its own waits for events and translates them.
+use super::give::{names, Guest};
 use super::{Edge, Ev, WinEv, Window};
 use crate::css::style::Cursor;
 use crate::gfx::IRect;
 use crate::page::input::{Key, Mods, MouseKind};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +24,8 @@ x11rb::atom_manager! {
     Atoms: AtomsCookie {
         WM_PROTOCOLS, WM_DELETE_WINDOW, WM_CHANGE_STATE, WM_STATE, _NET_WM_PING, _NET_WM_NAME, _NET_WM_PID, _NET_WM_ICON, _NET_WM_STATE,
         _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ, _NET_WM_STATE_HIDDEN, _NET_WM_STATE_FULLSCREEN, _NET_WM_MOVERESIZE, _NET_WM_WINDOW_TYPE,
-        _NET_WM_WINDOW_TYPE_NORMAL, _NET_ACTIVE_WINDOW, _MOTIF_WM_HINTS, UTF8_STRING, CLIPBOARD, TARGETS, INCR, GRAVITON_CLIP,
+        _NET_WM_WINDOW_TYPE_NORMAL, _NET_ACTIVE_WINDOW, _MOTIF_WM_HINTS, UTF8_STRING, CLIPBOARD, TARGETS, INCR, GRAVITON_CLIP, URIS: b"text/uri-list", PNG: b"image/png",
+        XdndAware, XdndEnter, XdndPosition, XdndStatus, XdndLeave, XdndDrop, XdndFinished, XdndSelection, XdndTypeList, XdndActionCopy, GRAVITON_DRAG,
     }
 }
 
@@ -40,6 +42,10 @@ struct Shared {
     clip: Mutex<String>,
     /// When the last piece of a large text from another program came, until all are there.
     piece: Mutex<Option<Instant>>,
+    /// Whether the clipboard has been asked for since the event thread looked last.
+    anew: AtomicBool,
+    /// The window that files are dragged from.
+    guest: AtomicU32,
 }
 
 pub struct X11 {
@@ -103,6 +109,8 @@ pub fn open(Display(conn, n, db): Display, tx: Sender<Ev>) -> Result<(X11, (i32,
         conn.change_property32(PropMode::REPLACE, win, a.WM_PROTOCOLS, AtomEnum::ATOM, &[a.WM_DELETE_WINDOW, a._NET_WM_PING])?;
         conn.change_property32(PropMode::REPLACE, win, a._NET_WM_WINDOW_TYPE, AtomEnum::ATOM, &[a._NET_WM_WINDOW_TYPE_NORMAL])?;
         conn.change_property32(PropMode::REPLACE, win, a._NET_WM_PID, AtomEnum::CARDINAL, &[std::process::id()])?;
+        // Files can be dropped here, by the fifth version of the rules for that.
+        conn.change_property32(PropMode::REPLACE, win, a.XdndAware, AtomEnum::ATOM, &[5])?;
         // No title bar: the interface draws its own window controls.
         conn.change_property32(PropMode::REPLACE, win, a._MOTIF_WM_HINTS, a._MOTIF_WM_HINTS, &[2, 0, 0, 0, 0])?;
         conn.change_property8(PropMode::REPLACE, win, AtomEnum::WM_CLASS, AtomEnum::STRING, b"graviton\0Graviton\0")?;
@@ -117,7 +125,7 @@ pub fn open(Display(conn, n, db): Display, tx: Sender<Ev>) -> Result<(X11, (i32,
     let (win, gc) = run().map_err(|x| e(&x))?;
     let cursors = db.and_then(|d| Cursors::new(&conn, n, &d).ok()?.reply().ok());
     let shm = conn.shm_query_version().ok().and_then(|c| c.reply().ok()).is_some_and(|v| (v.major_version, v.minor_version) >= (1, 2));
-    let s = Arc::new(Shared { root: screen.root, conn, win, a, time: AtomicU32::new(CURRENT_TIME), at: Mutex::new((0, 0)), clip: Mutex::default(), piece: Mutex::default() });
+    let s = Arc::new(Shared { root: screen.root, conn, win, a, time: AtomicU32::new(CURRENT_TIME), at: Mutex::new((0, 0)), clip: Mutex::default(), piece: Mutex::default(), anew: AtomicBool::new(false), guest: AtomicU32::new(0) });
     let t = s.clone();
     std::thread::Builder::new().name("x11".into()).stack_size(512 << 10).spawn(move || Reader::new(t, tx).run()).map_err(|x| e(&x))?;
     Ok((X11 { s, gc, depth, shm, buf: Buffer::None, cursors, loaded: HashMap::new(), shown: None }, (w, h), scale, main))
@@ -241,6 +249,9 @@ impl Drop for X11 {
 }
 
 impl Window for X11 {
+    fn name(&self) -> String {
+        format!("x11:{:x}", self.s.win)
+    }
     fn buffer(&mut self, nw: i32, nh: i32) -> &mut [u32] {
         let (nw, nh) = (nw.max(1), nh.max(1));
         let same = matches!(&self.buf, Buffer::Shared { w, h, .. } | Buffer::Own { w, h, .. } if (*w, *h) == (nw, nh));
@@ -365,13 +376,56 @@ impl Window for X11 {
         if p.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return;
         }
-        *p = None;
-        let _ = self.s.conn.convert_selection(self.s.win, a.CLIPBOARD, a.UTF8_STRING, a.GRAVITON_CLIP, self.s.time.load(Ordering::Relaxed));
+        *p = Some(Instant::now());
+        self.s.anew.store(true, Ordering::Relaxed);
+        // First comes what there is.
+        let _ = self.s.conn.convert_selection(self.s.win, a.CLIPBOARD, a.TARGETS, a.GRAVITON_CLIP, self.s.time.load(Ordering::Relaxed));
         let _ = self.s.conn.flush();
+    }
+    fn dragged(&mut self, ok: bool) {
+        // 2 asks for every movement.
+        self.s.tell_guest(self.s.a.XdndStatus, [self.s.win, 2 | ok as u32, 0, 0, if ok { self.s.a.XdndActionCopy } else { 0 }]);
+    }
+    fn dropped(&mut self, ok: bool) {
+        self.s.tell_guest(self.s.a.XdndFinished, [self.s.win, ok as u32, if ok { self.s.a.XdndActionCopy } else { 0 }, 0, 0]);
     }
 }
 
 // ---------------------------------------------------------------- events
+
+impl Shared {
+    fn tell_guest(&self, ty: u32, data: [u32; 5]) {
+        let to = self.guest.load(Ordering::Relaxed);
+        if to != 0 {
+            let _ = self.conn.send_event(false, to, EventMask::NO_EVENT, ClientMessageEvent::new(32, to, ty, data));
+            let _ = self.conn.flush();
+        }
+    }
+}
+
+/// What the clipboard has, while it is fetched one form after the other.
+#[derive(Default)]
+struct Clip {
+    todo: Vec<u32>,
+    now: u32,
+    text: String,
+    uris: Vec<String>,
+    png: Option<Vec<u8>>,
+}
+/// Files that another program drags across the window.
+#[derive(Default)]
+struct Dragging {
+    /// Whether the list of them has been asked for, and the list.
+    asked: bool,
+    uris: Option<Vec<String>>,
+    /// Where the pointer is on the screen.
+    at: Option<(i16, i16)>,
+    drop: bool,
+}
+/// The files of a `text/uri-list`.
+fn files_in(b: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(b).lines().map(|l| l.trim_end_matches(['\r', '\0'])).filter(|l| l.starts_with("file://")).map(String::from).collect()
+}
 
 struct Reader {
     s: Arc<Shared>,
@@ -383,11 +437,13 @@ struct Reader {
     dead: Option<char>,
     held: Option<u8>,
     incoming: Option<Vec<u8>>,
+    clip: Clip,
+    drag: Option<Dragging>,
 }
 
 impl Reader {
     fn new(s: Arc<Shared>, tx: Sender<Ev>) -> Reader {
-        let mut r = Reader { s, tx, syms: vec![], per: 1, first: 8, dead: None, held: None, incoming: None };
+        let mut r = Reader { s, tx, syms: vec![], per: 1, first: 8, dead: None, held: None, incoming: None, clip: Clip::default(), drag: None };
         r.layout();
         r
     }
@@ -428,8 +484,19 @@ impl Reader {
     }
 
     fn event(&mut self, e: Event) {
-        let a = &self.s.a;
+        let a = self.s.a;
+        if matches!(&e, Event::PropertyNotify(_) | Event::SelectionNotify(_)) && self.s.anew.swap(false, Ordering::Relaxed) {
+            (self.incoming, self.clip) = (None, Clip { now: a.TARGETS, ..Default::default() });
+        }
         match e {
+            Event::ClientMessage(e) if [a.XdndEnter, a.XdndPosition, a.XdndLeave, a.XdndDrop].contains(&e.type_) => self.dragged(e.type_, e.data.as_data32()),
+            Event::SelectionNotify(e) if e.selection == a.XdndSelection => {
+                let r = self.s.conn.get_property(true, self.s.win, a.GRAVITON_DRAG, AtomEnum::ANY, 0, 1 << 22).ok().and_then(|c| c.reply().ok());
+                if let Some(d) = &mut self.drag {
+                    d.uris = Some(r.filter(|r| e.property != 0 && r.type_ != a.INCR).map_or(vec![], |r| files_in(&r.value)));
+                    self.drag_on();
+                }
+            }
             Event::Expose(e) if e.count == 0 => self.send(WinEv::Expose),
             Event::ConfigureNotify(e) => self.send(WinEv::Size(e.width as i32, e.height as i32)),
             Event::MapNotify(_) => self.send(WinEv::Hidden(false)),
@@ -496,7 +563,7 @@ impl Reader {
                 }
                 // A large selection arrives in pieces; an empty one ends it.
                 let (_, d) = self.take();
-                *self.s.piece.lock().unwrap() = Some(Instant::now()).filter(|_| !d.is_empty());
+                *self.s.piece.lock().unwrap() = Some(Instant::now());
                 if d.is_empty() {
                     let v = self.incoming.take().unwrap();
                     self.pasted(v);
@@ -504,6 +571,7 @@ impl Reader {
                     self.incoming.as_mut().unwrap().extend(d);
                 }
             }
+            Event::SelectionNotify(e) if e.property == 0 => self.pasted(vec![]),
             Event::SelectionNotify(e) if e.property == a.GRAVITON_CLIP => {
                 let (ty, d) = self.take();
                 if ty == a.INCR {
@@ -523,9 +591,80 @@ impl Reader {
         let _ = self.s.conn.flush();
         r.map_or((0, vec![]), |r| (r.type_, r.value))
     }
-    fn pasted(&self, d: Vec<u8>) {
-        if !d.is_empty() {
-            self.send(WinEv::Paste(String::from_utf8_lossy(&d).into_owned()));
+    /// One form of what is on the clipboard has come, or could not. Asks for the next, and hands over all in the end.
+    fn pasted(&mut self, d: Vec<u8>) {
+        let (a, c) = (self.s.a, &mut self.clip);
+        match c.now {
+            n if n == a.TARGETS => {
+                let l: Vec<u32> = d.chunks_exact(4).map(|b| u32::from_ne_bytes(b.try_into().unwrap())).collect();
+                // Not everybody has a list. Text is worth a try then.
+                c.todo = [a.UTF8_STRING, a.PNG, a.URIS].into_iter().filter(|t| l.contains(t) || l.is_empty() && *t == a.UTF8_STRING).collect();
+            }
+            n if n == a.PNG => c.png = Some(d).filter(|d| d.starts_with(b"\x89PNG")),
+            n if n == a.URIS => c.uris = files_in(&d),
+            n if n == a.UTF8_STRING => c.text = String::from_utf8_lossy(&d).into_owned(),
+            _ => return,
+        }
+        c.now = c.todo.pop().unwrap_or(0);
+        if c.now != 0 {
+            let _ = self.s.conn.convert_selection(self.s.win, a.CLIPBOARD, c.now, a.GRAVITON_CLIP, self.s.time.load(Ordering::Relaxed));
+            let _ = self.s.conn.flush();
+            return;
+        }
+        *self.s.piece.lock().unwrap() = None;
+        let Clip { text, uris, png, .. } = std::mem::take(c);
+        if !uris.is_empty() || png.is_some() {
+            self.send(WinEv::Clip { text, uris, png });
+        } else if !text.is_empty() {
+            self.send(WinEv::Paste(text));
+        }
+    }
+
+    // ---------------------------------------------------------------- files that others drag
+
+    fn dragged(&mut self, ty: u32, d: [u32; 5]) {
+        let a = self.s.a;
+        if ty == a.XdndEnter {
+            // There is only room for three types in here.
+            let more = || self.s.conn.get_property(false, d[0], a.XdndTypeList, AtomEnum::ATOM, 0, 1024).ok()?.reply().ok()?.value32().map(|v| v.collect::<Vec<_>>());
+            let l = if d[1] & 1 != 0 { more().unwrap_or_default() } else { d[2..].to_vec() };
+            self.s.guest.store(d[0], Ordering::Relaxed);
+            self.drag = Some(Dragging { asked: !l.contains(&a.URIS), uris: (!l.contains(&a.URIS)).then(Vec::new), ..Default::default() });
+            return;
+        }
+        let Some(g) = self.drag.as_mut().filter(|_| self.s.guest.load(Ordering::Relaxed) == d[0]) else { return };
+        if ty == a.XdndLeave {
+            self.drag = None;
+            return self.send(WinEv::Drag(Guest::Leave));
+        }
+        let time = if ty == a.XdndPosition { d[3] } else { d[2] };
+        if ty == a.XdndPosition {
+            g.at = Some(((d[2] >> 16) as i16, d[2] as i16));
+        } else {
+            g.drop = true;
+        }
+        if !std::mem::replace(&mut g.asked, true) {
+            let _ = self.s.conn.convert_selection(self.s.win, a.XdndSelection, a.URIS, a.GRAVITON_DRAG, time);
+            let _ = self.s.conn.flush();
+        }
+        self.drag_on();
+    }
+    /// Passes on what is known, once the list of files is there.
+    fn drag_on(&mut self) {
+        let Some(g) = self.drag.as_mut() else { return };
+        let Some(uris) = &g.uris else { return };
+        if let Some((x, y)) = g.at.take() {
+            let p = self.s.conn.translate_coordinates(self.s.root, self.s.win, x, y).ok().and_then(|c| c.reply().ok());
+            let (x, y) = p.map_or((-1., -1.), |p| (p.dst_x as f32, p.dst_y as f32));
+            if uris.is_empty() {
+                self.s.tell_guest(self.s.a.XdndStatus, [self.s.win, 0, 0, 0, 0]);
+            } else {
+                let _ = self.tx.send(Ev::Win(WinEv::Drag(Guest::Over { x, y, names: names(uris) })));
+            }
+        }
+        if g.drop {
+            let uris = self.drag.take().and_then(|g| g.uris).unwrap_or_default();
+            self.send(WinEv::Drag(Guest::Drop { uris }));
         }
     }
     /// Answers another program that wants the clipboard.

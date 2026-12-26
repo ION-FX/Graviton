@@ -93,7 +93,7 @@ impl Tape {
         if self.files.is_some() {
             return;
         }
-        let (url, body) = (job.req.url.to_string(), hash(&job.req.body));
+        let (url, body) = (job.req.url.to_string(), hash(&job.req.body.whole().unwrap_or_default()));
         let mut b = format!("{} {} {body:x}\n{} {}\n", job.req.method, url.split('#').next().unwrap(), raw.status, raw.text).into_bytes();
         raw.headers.iter().for_each(|(k, v)| b.extend(format!("{k}: {v}\n").bytes()));
         b.push(b'\n');
@@ -111,7 +111,7 @@ impl Tape {
     /// The recorded answer. What was never asked for before is not found.
     fn find(&self, job: &Job) -> Option<Raw> {
         let files = self.files.as_ref()?;
-        let k = keys(&job.req.method, &job.req.url.to_string(), hash(&job.req.body));
+        let k = keys(&job.req.method, &job.req.url.to_string(), hash(&job.req.body.whole().unwrap_or_default()));
         let b = (0..3).find_map(|i| files[i].get(&k[i])).and_then(|p| std::fs::read(p).ok()).unwrap_or_else(|| b"\n404 Not on tape\n\n".to_vec());
         let at = b.windows(2).position(|w| w == b"\n\n")?;
         let head = String::from_utf8_lossy(&b[..at]).into_owned();

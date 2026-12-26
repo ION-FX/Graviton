@@ -356,7 +356,7 @@ struct Shared {
 type Tree = (NodeId, NodeId);
 
 /// Pseudo-elements that get styles of their own.
-const STYLED: [Pseudo; 6] = [Pseudo::Before, Pseudo::After, Pseudo::Placeholder, Pseudo::Marker, Pseudo::Scrollbar, Pseudo::ScrollbarThumb];
+const STYLED: [Pseudo; 7] = [Pseudo::Before, Pseudo::After, Pseudo::Placeholder, Pseudo::Marker, Pseudo::Scrollbar, Pseudo::ScrollbarThumb, Pseudo::FileButton];
 
 /// Levels of `Stylist::visit`.
 const INHERIT: u8 = 1;
@@ -1647,6 +1647,7 @@ impl Stylist {
                 Pseudo::Before | Pseudo::After => true,
                 Pseudo::Placeholder => matches!(d.tag(id), "input" | "textarea"),
                 Pseudo::Marker => st.display == Display::ListItem,
+                Pseudo::FileButton => is_file(d, id),
                 _ => st.scrolls(),
             };
             let old = self.pseudos.get(&(id, p)).cloned();
@@ -1925,7 +1926,7 @@ impl Stylist {
 /// What a change of a pseudo-element's style means for the element that has it.
 fn pseudo_change(p: Pseudo, bits: u8) -> u8 {
     match p {
-        Pseudo::Before | Pseudo::After | Pseudo::Placeholder if bits & (BUILD | SIZE | MOVE) != 0 => KIDS,
+        Pseudo::Before | Pseudo::After | Pseudo::Placeholder | Pseudo::FileButton if bits & (BUILD | SIZE | MOVE) != 0 => KIDS,
         _ if bits != 0 => PAINT,
         _ => 0,
     }

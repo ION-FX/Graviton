@@ -6,6 +6,7 @@ use super::host::{Host, Nav};
 use super::js::{checkpoint, call, eval, fire};
 use super::media;
 use super::popup::Popup;
+use super::windows::{self, Way};
 use super::{Cmd, Out};
 use crate::css::select::State;
 use crate::css::select::{control_value, is_checked, is_disabled, is_mixed, is_text_input, MIXED};
@@ -77,6 +78,7 @@ pub struct Ui {
     pub stale: bool,
     pub looked: Option<Instant>,
     carry: Option<Carry>,
+    pub guest: Option<super::drag::Guest>,
     status: String,
     undo: Vec<(NodeId, String, (usize, usize))>,
     /// Where something was typed, with what was there before; nothing for editors that show it elsewhere.
@@ -526,8 +528,14 @@ pub fn click(cx: &Ctx, h: &Host, n: NodeId, at: Option<(Mods, u32, u8)>) {
                 }) else {
                     continue;
                 };
-                let quiet = h.doc.borrow().rel(a, "noreferrer");
-                return follow(cx, h, &href, &target, dl, mods, button, at.is_none(), quiet);
+                let way = {
+                    let d = h.doc.borrow();
+                    let quiet = d.rel(a, "noreferrer");
+                    // A window without a name does not get to know this page unless that is said.
+                    let named = !target.is_empty() && !target.starts_with('_');
+                    Way { link: !quiet && !d.rel(a, "noopener") && (named || d.rel(a, "opener")), quiet, asked: at.is_some() }
+                };
+                return follow(cx, h, &href, &target, dl, mods, button, way);
             }
             "input" | "button" if is_disabled(&h.doc.borrow().d, a) => return,
             "input" | "button" if button == 0 => {
@@ -538,6 +546,9 @@ pub fn click(cx: &Ctx, h: &Host, n: NodeId, at: Option<(Mods, u32, u8)>) {
                         let r = h.doc.borrow().bounding(a);
                         let (x, y) = if at.is_some() { h.ui.borrow().at } else { (r.x, r.y) };
                         call::<_, ()>(cx, h, "submit", (f, a, (x - r.x).round(), (y - r.y).round()));
+                    }
+                    "file" if tag == "input" => {
+                        call::<_, ()>(cx, h, "choose", (a,));
                     }
                     "reset" if f != 0 => {
                         call::<_, ()>(cx, h, "reset", (f,));
@@ -580,7 +591,7 @@ pub fn click(cx: &Ctx, h: &Host, n: NodeId, at: Option<(Mods, u32, u8)>) {
     }
 }
 
-fn follow(cx: &Ctx, h: &Host, href: &str, target: &str, dl: Option<String>, mods: Mods, button: u8, by_script: bool, quiet: bool) {
+fn follow(cx: &Ctx, h: &Host, href: &str, target: &str, dl: Option<String>, mods: Mods, button: u8, way: Way) {
     let Some(u) = h.doc.borrow().resolve(href) else { return };
     if u.scheme == "javascript" {
         if !h.allowed(|a| a.scripts) {
@@ -600,13 +611,15 @@ fn follow(cx: &Ctx, h: &Host, href: &str, target: &str, dl: Option<String>, mods
         return h.log("warn", format!("A frame without permission tried to open a tab: {url}"));
     }
     if button == 1 || mods.ctrl || mods.meta {
-        return h.open_tab(url, !mods.shift, quiet);
+        return h.open_tab(url, !mods.shift, way.quiet);
     }
     // It may be the name of a frame beside this one.
     let other = !named && !target.starts_with('_') && frames::kin(h);
     if mods.shift || !named && !other && !matches!(target.to_ascii_lowercase().as_str(), "" | "_self" | "_top" | "_parent") {
         // A script may click on a link too, but not for a tab that nobody has asked for.
-        return if by_script { h.popup(url, quiet) } else { h.open_tab(url, false, quiet) };
+        let target = if mods.shift { "" } else { target };
+        windows::open(h, Nav { url, target: target.into(), ..Default::default() }, Way { link: way.link && !mods.shift, ..way });
+        return;
     }
     h.go_to(cx, Nav { url, target: target.into(), ..Default::default() });
 }
@@ -1879,7 +1892,7 @@ pub fn key(cx: &Ctx, h: &Host, k: Key) {
             let d = h.doc.borrow();
             (d.d.tag(t), d.d.focus == t)
         };
-        let press = tag == "button" || tag == "summary" || tag == "input" && matches!(ty(&h.doc.borrow().d, t).as_str(), "checkbox" | "radio" | "button" | "submit" | "reset");
+        let press = tag == "button" || tag == "summary" || tag == "input" && matches!(ty(&h.doc.borrow().d, t).as_str(), "checkbox" | "radio" | "button" | "submit" | "reset" | "file");
         if ok && focused && k.key == " " && press {
             click(cx, h, t, None);
         }
@@ -2265,13 +2278,14 @@ pub fn copy(cx: &Ctx, h: &Host, cut: bool) {
         edit(cx, h, t, None, "", "deleteByCut");
     }
 }
-pub fn paste(cx: &Ctx, h: &Host, text: &str) {
+pub fn paste(cx: &Ctx, h: &Host, text: &str, files: &[crate::given::Picked]) {
     h.arm();
     let t = {
         let d = h.doc.borrow();
         if d.d.focus != 0 { d.d.focus } else { d.d.body() }
     };
-    if t == 0 || call::<_, Option<String>>(cx, h, "clip", (t, "paste", text)).flatten().is_some() {
+    let files = super::files::values(cx, h, files).unwrap_or_default();
+    if t == 0 || call::<_, Option<String>>(cx, h, "clip", (t, "paste", text, files)).flatten().is_some() || text.is_empty() {
         return;
     }
     if h.host() != 0 {

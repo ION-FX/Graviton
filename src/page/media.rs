@@ -117,7 +117,20 @@ pub fn micros(t: f64) -> Us {
 /// How the player gets the bytes at an address.
 fn fetcher(d: &Doc, url: &Url, cors: bool, stop: &Arc<AtomicBool>, foreign: &Arc<AtomicBool>) -> Result<Fetch, String> {
     match url.scheme.as_str() {
-        "blob" => Ok(player::whole(d.blob(url).ok_or("The address does not exist any more.")?.body)),
+        "blob" => {
+            let b = d.held(url).ok_or("The address does not exist any more.")?.0;
+            if !b.on_disk() {
+                return Ok(player::whole(b.whole().map_err(|e| e.to_string())?));
+            }
+            let n = b.len();
+            Ok(Box::new(move |from, to, answer| {
+                let b = b.clone();
+                crate::pool::run(move || {
+                    let mut v = vec![];
+                    answer(b.read(from, to.min(n).saturating_sub(from) as usize, &mut v).map(|()| Got { at: from, data: Arc::new(v), total: Some(n) }).map_err(|e| e.to_string()));
+                });
+            }))
+        }
         "data" => {
             let r = net::net().fetch_blocking(Request::get(url.clone(), Kind::Media, None))?;
             Ok(player::whole(r.body))

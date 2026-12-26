@@ -1,20 +1,25 @@
 //! Pages: documents, scripting, input and the per-tab event loop.
+pub mod ask;
 mod bind;
 pub mod canvas2d;
 pub mod compile;
 pub mod caret;
 pub mod doc;
+pub mod drag;
 mod early;
 pub mod fetch;
+pub mod files;
 pub mod forms;
 pub mod frames;
 pub mod host;
+pub mod idb;
 pub mod images;
 mod importmap;
 pub mod input;
 pub mod js;
 pub mod media;
 pub mod modules;
+pub mod moving;
 mod nodes;
 pub mod popup;
 pub mod ports;
@@ -24,6 +29,7 @@ pub mod report;
 mod wasm;
 pub mod storage;
 pub mod tab;
+pub mod windows;
 pub mod worker;
 
 use crate::css::style::Cursor;
@@ -38,6 +44,8 @@ pub enum Msg {
     Net { gen: u32, id: u32, res: Result<Response, String> },
     /// The beginning or more of an answer that script reads while it arrives.
     Part { gen: u32, id: u32, part: fetch::Part },
+    /// News about files that the user has given, and what is sent of them.
+    Files { gen: u32, ev: files::Ev },
     /// More of the text of the page has arrived.
     More { gen: u32 },
     /// A script file that was asked for.
@@ -47,16 +55,22 @@ pub enum Msg {
     /// To a worker, from its owner.
     Post(Vec<u8>),
     Decoded { gen: u32, url: String, w: i32, h: i32, bm: Option<Bitmap> },
+    /// Frames of pictures that move.
+    Moved { gen: u32, done: Vec<moving::Done> },
     /// News from the player with the number `no` of an element.
     Media { gen: u32, node: crate::dom::NodeId, no: u32, ev: crate::media::player::Ev },
     /// News from the frame of an element.
     Kid { gen: u32, node: crate::dom::NodeId, win: u32, ev: Out },
+    /// What `crypto.subtle` was asked for.
+    Crypto { gen: u32, id: u32, res: crate::crypto::Answer },
     /// Something came through a channel.
     Port { gen: u32, id: u32 },
     /// Another document has changed what is stored. Without a key everything is gone.
     Stored { gen: u32, session: bool, key: Option<String>, old: Option<String>, new: Option<String>, url: String },
     /// Another document has said something in a `BroadcastChannel`.
     Cast { gen: u32, name: String, data: std::sync::Arc<Vec<u8>> },
+    /// Something from the databases of a document (`idb.rs`).
+    Idb { gen: u32, data: Vec<u8> },
     /// `postMessage()` from the window `from`, for a page of the origin `to`.
     Mail { from: u32, origin: String, to: String, data: Vec<u8> },
     Cmd(Cmd),
@@ -132,15 +146,32 @@ pub enum Cmd {
     /// without a key are only for reading.
     Logins { ticket: u64, head: String, rows: Vec<(String, String)> },
     Fill(Arc<Filled>),
+    /// The files that the user has chosen for `Out::Choose` with this ticket; `None` if they do not want to.
+    Chosen { ticket: u32, files: Option<Arc<Vec<crate::given::Picked>>> },
+    /// Files from another program are dragged over the page; `Out::Dragged` answers.
+    Drag(drag::Drag),
+    /// Like `Paste`, with files that are on the clipboard.
+    PasteFiles { text: String, files: Arc<Vec<crate::given::Picked>> },
     /// Asks for a description of what the page is missing.
     Report,
     /// Prints what the page's memory is spent on.
     Mem,
     /// The page fills the window, or no longer; the interface only shows what lies above it.
     Bare(bool),
+    /// What there is to know about a window in another tab, for the page or its frame `win`; and what the
+    /// tab has been so far, for one that does not know that yet.
+    Kin { win: u32, no: u32, name: String, role: windows::Role, at: windows::At, was: Option<windows::Policy> },
+    /// `postMessage()` from such a window, for a page of the origin `to`.
+    Said { win: u32, no: u32, origin: String, to: String, text: String, data: Vec<u8> },
     /// Prints how styles and layout differ from computing everything anew.
     Verify,
     Close,
+    /// To a question of the page or of one of its frames, `Out::Ask`. `hush`: it must not ask more.
+    Answer { ticket: u32, ok: bool, text: String, hush: bool },
+    /// Asks whether the page would rather be kept, `Out::Object`, because somebody wants to leave it.
+    Leaving,
+    /// Nobody has the picture any more.
+    Redraw,
 }
 
 /// A login, or a one-time code, for the field with this ticket. Overwritten when it is no longer needed.
@@ -339,6 +370,20 @@ pub enum Out {
     Field { ticket: u64, url: String, code: bool, asked: bool },
     /// One of `Cmd::Logins` was chosen.
     Pick { ticket: u64, url: String, code: bool, key: String },
+    /// The user has clicked on something that takes files.
+    Choose { ticket: u32, many: bool, folder: bool, accept: String },
+    /// Whether what is dragged over the page can be dropped where it is.
+    Dragged(bool),
+    /// Script, or a link or form for a window with a name, opens one that the page in `win`, if not 0, will call
+    /// `no`; without a number the two have nothing to do with each other.
+    OpenWin { no: u32, win: u32, name: String, nav: Box<host::Nav>, from: Option<Url>, policy: windows::Policy },
+    /// `postMessage()` to another window. The browser looks at who says that.
+    WinSay { no: u32, origin: String, to: String, text: String, data: Vec<u8> },
+    WinDo { no: u32, what: windows::Do },
+    /// The page has dealt with a message of this size.
+    Heard { no: u32, n: usize },
+    /// Where the page is, for windows that have to do with it. It comes before the first script of a `new` one.
+    Here { url: String, coop: windows::Coop, new: bool },
     /// The user drags the window by a `-webkit-app-region: drag` area.
     DragWindow,
     /// Call from a browser page through the `graviton` bridge.
@@ -355,6 +400,13 @@ pub enum Out {
     Rolled { dx: f32, dy: f32, smooth: bool },
     /// From a frame: the Tab key has left it, backwards or not.
     Tabbed(bool),
+    /// The page waits for `Cmd::Answer`. `from`: the host that asks, unless it is `framed`, a stranger in the page.
+    Ask { ticket: u32, kind: ask::Kind, from: String, framed: bool, text: String, default: String },
+    Object(bool),
+    /// A server wants a login for something that the page has asked for. This comes from the browser itself.
+    Login(Box<crate::net::login::Login>),
+    /// A file has begun to arrive, or the page has made one. This does not come from a page itself either.
+    Load(Arc<crate::shell::downloads::Load>),
     Closed,
     Crashed(String),
 }
@@ -439,7 +491,7 @@ fn builtin(host: &str, path: &str) -> Option<(Vec<u8>, String)> {
         ($($f:literal),*) => { &[$(($f, include_str!(concat!("../../ui/", $f)))),*] };
     }
     const FILES: &[(&str, &str)] = files!(
-        "index.html", "css/theme-vars.css", "css/chrome.css", "css/ntp.css", "js/icons.js", "js/galaxy-bg.js", "js/palette.js", "js/settings-ui.js", "js/renderer.js", "ntp/index.html"
+        "index.html", "css/theme-vars.css", "css/chrome.css", "css/ntp.css", "js/icons.js", "js/galaxy-bg.js", "js/palette.js", "js/files.js", "js/settings-ui.js", "js/ask.js", "js/renderer.js", "js/loads.js", "ntp/index.html"
     );
     let name = match (host, path) {
         ("newtab", "") => "ntp/index.html",

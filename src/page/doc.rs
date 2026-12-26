@@ -13,6 +13,7 @@ use crate::gfx::font::{Fonts, WebFont, WebState};
 use crate::gfx::damage::{compare, compare_moved};
 use crate::gfx::list::List;
 use crate::gfx::*;
+use crate::given::Body;
 use crate::layout::{BoxId, LBox, Layout, Res};
 use crate::net::url::Url;
 use crate::net::{self, Kind, Request, Response};
@@ -198,7 +199,7 @@ fn refresh(v: &str) -> Option<(f64, String)> {
 }
 
 /// Bytes and type behind `blob:` addresses. A page shares them with its workers.
-pub type Blobs = Arc<std::sync::Mutex<std::collections::HashMap<String, (Arc<Vec<u8>>, String)>>>;
+pub type Blobs = Arc<std::sync::Mutex<std::collections::HashMap<String, (Body, String)>>>;
 /// The blobs a frame has put among those of the page around it: they go when it goes.
 #[derive(Default)]
 pub struct Lent {
@@ -209,6 +210,11 @@ impl Drop for Lent {
     fn drop(&mut self) {
         self.to.lock().unwrap().retain(|k, _| !self.names.contains(k));
     }
+}
+
+fn unblob(u: &Url, (body, mime): (Body, String)) -> Option<Response> {
+    let body = body.whole().ok()?;
+    Some(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-length".into(), body.len().to_string()), ("content-type".into(), mime)], body, redirected: false })
 }
 
 pub fn env_for(w: f32, h: f32, dpr: f32, dark: bool) -> Env {
@@ -306,10 +312,13 @@ impl Doc {
         self.base.join(u.trim())
     }
 
-    /// What a `blob:` address stands for, as an answer to a request.
+    /// What is behind a `blob:` address, and its type.
+    pub fn held(&self, u: &Url) -> Option<(Body, String)> {
+        self.blobs.lock().unwrap().get(&u.without_fragment().to_string()).cloned()
+    }
+    /// The same as an answer to a request.
     pub fn blob(&self, u: &Url) -> Option<Response> {
-        let (body, mime) = self.blobs.lock().unwrap().get(&u.without_fragment().to_string())?.clone();
-        Some(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-length".into(), body.len().to_string()), ("content-type".into(), mime)], body, redirected: false })
+        unblob(u, self.held(u)?)
     }
 
     /// Registers something to wait for; the result must arrive as `Msg::Net` with this id.
@@ -330,7 +339,12 @@ impl Doc {
         let (tx, gen) = (self.tx.clone(), self.gen);
         let done = move |res| drop(tx.send(msg(gen, id, res)));
         match req.url.scheme.as_str() {
-            "blob" => done(self.blob(&req.url).ok_or("blob not found".into())),
+            "blob" => {
+                let (b, u) = (self.held(&req.url), req.url);
+                let slow = b.as_ref().is_some_and(|b| b.0.on_disk());
+                let go = move || done(b.and_then(|b| unblob(&u, b)).ok_or("blob not found".into()));
+                if slow { crate::pool::run(go) } else { go() }
+            }
             "file" | "graviton" => done(if self.url.scheme == req.url.scheme { super::local(&req.url) } else { Err("not allowed to load local resource".into()) }),
             _ => {
                 if let Some(stop) = self.early.as_ref().and_then(|e| e.claim(&req, &self.tx, gen, id)) {
@@ -498,6 +512,7 @@ impl Doc {
                 if now.is_none() && self.d.attr(n, k).is_some() {
                     self.img_events.push((n, false));
                 } else if now.is_some_and(|u| Some(u) == was.as_ref()) && self.imgs.natural(n).is_some() {
+                    self.need_paint |= was.is_some_and(|u| self.imgs.start_over(n, &u.0));
                     self.img_events.push((n, true));
                 }
             }
@@ -539,6 +554,7 @@ impl Doc {
         self.start_image(n, u, k);
     }
     fn start_image(&mut self, n: NodeId, u: Rc<str>, k: f32) {
+        self.imgs.start_over(n, &u);
         self.imgs.of.insert(n, (u.clone(), k));
         if self.imgs.begin(u.clone()) {
             if !self.get_image(&u) {
@@ -1120,7 +1136,7 @@ impl Doc {
         let areas = open.map_or_else(|| areas.clone(), |o| o.limit(areas.clone()));
         let parts = set.draw(&mut list, &areas);
         let (items, scrolls) = (std::mem::take(&mut list.items), std::mem::take(&mut list.scrolls));
-        set.drawn = Some(Drawn { view, blank, items, scrolls, list: (!films.is_empty()).then_some(list) });
+        set.drawn = Some(Drawn { view, blank, items, scrolls, list: (!films.is_empty() || self.imgs.moves()).then_some(list) });
         set.films = films;
         send(Painted { size: (view.x1, view.y1), film, full, moved, parts });
         drop(set);
@@ -1129,10 +1145,21 @@ impl Doc {
         self.shadows.retain(|_, s| std::mem::take(&mut s.1));
         self.tiles.retain(|_, t| std::mem::take(&mut t.1));
         self.icons.retain(|_, t| std::mem::take(&mut t.2));
-        self.imgs.end_frame();
+        self.need_paint |= self.imgs.end_frame();
         self.fonts.trim();
         self.load_asked();
         self.load_fonts();
+    }
+
+    /// Shows the next frames of pictures whose time has come. If nothing else is new, the rest of the
+    /// page is not looked at again.
+    pub fn move_pictures(&mut self) {
+        let (new, places) = self.imgs.advance();
+        if !new.is_empty() {
+            self.need_paint |= self.wants_frame() || Some(self.stage.swap(&new)) != places;
+        }
+        drop(new);
+        self.need_paint |= self.imgs.look_ahead();
     }
 
     /// Drops pictures that only make the next frame faster, once the page has come to rest. While
