@@ -3,10 +3,11 @@
 //! A thread per connection reads; whoever has something to say queues frames and writes them if
 //! nobody else is writing. Finished responses go back to `Net`, so no thread waits for one.
 use super::hpack::{Decoder, Encoder};
+use super::sock::Sock;
 use super::{Job, Net, Raw, MAX_BODY};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::sync::{Arc, Condvar, Mutex};
 use crate::given::PIECE;
 use crate::util::Moment;
@@ -49,7 +50,7 @@ pub enum End {
 
 pub struct H2 {
     key: String,
-    sock: TcpStream,
+    sock: Sock,
     /// `None` only in tests.
     tls: Option<Mutex<rustls::ClientConnection>>,
     writer: Mutex<()>,
@@ -97,7 +98,7 @@ fn u32_at(b: &[u8], i: usize) -> Option<u32> {
 
 impl H2 {
     /// Takes over a connection on which the server has agreed to speak HTTP/2.
-    pub fn start(net: &'static Net, key: &str, sock: TcpStream, tls: Option<rustls::ClientConnection>) -> io::Result<Arc<H2>> {
+    pub fn start(net: &'static Net, key: &str, sock: Sock, tls: Option<rustls::ClientConnection>) -> io::Result<Arc<H2>> {
         sock.set_read_timeout(Some(Duration::from_secs(5)))?;
         sock.set_nodelay(true)?;
         let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
@@ -541,7 +542,8 @@ fn unpad(b: &[u8], flags: u8) -> Result<&[u8], String> {
 mod tests {
     use super::super::{Host, Kind, Request, Response, Way};
     use super::*;
-    use std::net::TcpListener;
+    use super::super::sock::sock;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{channel, Receiver};
 
@@ -599,7 +601,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let net: &'static Net = Box::leak(Box::new(Net::new()));
         let key = format!("http://{}", l.local_addr().unwrap());
-        let c = H2::start(net, &key, TcpStream::connect(l.local_addr().unwrap()).unwrap(), None).unwrap();
+        let c = H2::start(net, &key, sock(TcpStream::connect(l.local_addr().unwrap()).unwrap()).unwrap(), None).unwrap();
         net.queue.lock().unwrap().hosts.insert(key.clone(), Host { way: Way::Two(c.clone()), active: 0 });
         let p = Peer::new(&l);
         (l, p, move |path: &str, body: &[u8]| {
@@ -708,7 +710,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let net: &'static Net = Box::leak(Box::new(Net::new()));
         let key = format!("http://{}", l.local_addr().unwrap());
-        let c = H2::start(net, &key, TcpStream::connect(l.local_addr().unwrap()).unwrap(), None).unwrap();
+        let c = H2::start(net, &key, sock(TcpStream::connect(l.local_addr().unwrap()).unwrap()).unwrap(), None).unwrap();
         net.queue.lock().unwrap().hosts.insert(key.clone(), Host { way: Way::Two(c), active: 0 });
         let mut p = Peer::new(&l);
         let bytes: Vec<u8> = (0..500_000u32).map(|i| (i % 249) as u8).collect();

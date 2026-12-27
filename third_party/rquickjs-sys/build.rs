@@ -10,6 +10,8 @@ fn main() {
     }
     let mut b = cc::Build::new();
     b.warnings(false).define("_GNU_SOURCE", None);
+    // Windows 10. Headers without this know the functions of Windows 7.
+    b.define("_WIN32_WINNT", "0x0A00");
     // Nobody replaces functions of the engine when the program starts, so it may inline its own.
     // Marks for the targets of indirect jumps cost time at every opcode, and protect nothing in a
     // program whose Rust parts have none.

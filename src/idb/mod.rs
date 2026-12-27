@@ -11,6 +11,7 @@ pub mod talk;
 mod tree;
 pub mod value;
 
+use crate::system;
 use crate::apart::wire::Wire;
 use base::{Base, Tx};
 use file::{Disk, Fail, Piece, Sum};
@@ -47,58 +48,6 @@ const CACHE: usize = 4 << 20;
 
 static FILES: AtomicUsize = AtomicUsize::new(0);
 
-/// How much room on the disk a file takes.
-#[cfg(unix)]
-fn disk_bytes(m: &std::fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    m.blocks() * 512
-}
-#[cfg(windows)]
-fn disk_bytes(m: &std::fs::Metadata) -> u64 {
-    m.len()
-}
-
-/// A temporary database file that disappears when it is closed. `None` never sees a file name on disk.
-#[cfg(unix)]
-fn mem_file() -> std::io::Result<std::fs::File> {
-    use std::os::fd::FromRawFd;
-    // SAFETY: a plain system call, and the file is ours.
-    Ok(match unsafe { memfd_create(c"database".as_ptr(), 1) } {
-        -1 => return Err(std::io::Error::last_os_error()),
-        fd => unsafe { std::fs::File::from_raw_fd(fd) },
-    })
-}
-#[cfg(windows)]
-fn mem_file() -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    static NO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    // FILE_FLAG_DELETE_ON_CLOSE: Windows removes the file when the last handle closes.
-    const DELETE_ON_CLOSE: u32 = 0x0400_0000;
-    let n = NO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-    let p = std::env::temp_dir().join(format!("graviton-idb-{}-{t}-{n}.tmp", std::process::id()));
-    std::fs::OpenOptions::new().read(true).write(true).create_new(true).custom_flags(DELETE_ON_CLOSE).open(p)
-}
-
-#[cfg(unix)]
-extern "C" {
-    fn statvfs(path: *const std::ffi::c_char, to: *mut u64) -> i32;
-    fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
-}
-#[cfg(windows)]
-fn free_space(_dir: &Path) -> Option<u64> {
-    None
-}
-/// Bytes that are free where this folder is.
-#[cfg(unix)]
-fn free_space(dir: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let p = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
-    let mut b = [0u64; 32];
-    // SAFETY: the structure is smaller than that. It has the size of blocks at 1, and at 4 how many are free.
-    (unsafe { statvfs(p.as_ptr(), b.as_mut_ptr()) } == 0).then(|| b[1].saturating_mul(b[4]))
-}
-
 /// What a site and everything that it embeds have stored.
 pub struct Group {
     dir: Option<PathBuf>,
@@ -111,7 +60,7 @@ impl Group {
     fn new(dir: Option<PathBuf>) -> Group {
         let mut files = HashMap::new();
         for d in dir.iter().flat_map(|d| list(d)) {
-            files.extend(list(&d).into_iter().filter_map(|f| Some((f.clone(), disk_bytes(&f.metadata().ok()?)))));
+            files.extend(list(&d).into_iter().filter_map(|f| Some((f.clone(), system::room(&std::fs::File::open(&f).ok()?)))));
         }
         let g = Group { dir, used: files.values().sum::<u64>().into(), most: 0.into(), files: files.into() };
         g.measure();
@@ -122,7 +71,7 @@ impl Group {
         let most = match &self.dir {
             None => MOST_IN_MEMORY,
             Some(d) => {
-                let free = d.ancestors().find_map(free_space).unwrap_or(0);
+                let free = d.ancestors().find_map(system::free_space).unwrap_or(0);
                 ((free + self.used.load(Relaxed)) / SHARE).min(MOST)
             }
         };
@@ -927,7 +876,7 @@ impl Entry {
         room_for_file(cache, if self.path.is_some() { OPEN.0 } else { OPEN.1 })?;
         let f = match &self.path {
             Some(p) => std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(p)),
-            None => mem_file(),
+            None => system::unnamed_file(),
         };
         match f {
             Ok(f) => self.base = Some(Base::new(Disk::new(f), cache.clone(), g.clone(), self.name.clone())),

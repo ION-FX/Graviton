@@ -678,8 +678,8 @@ static void *js_block_resize(JSHeap *h, void *p, size_t size)
         n = (size + JS_PAGE_SIZE - 1) / JS_PAGE_SIZE;
         if (n * JS_PAGE_SIZE == old && size > JS_SLAB_MAX)
             return p;
-        /* Windows cannot remap a range in place, so it uses alloc and copy below. */
-#ifndef _WIN32
+        /* Only Linux can move a range in memory. The others allocate and copy below. */
+#ifdef __linux__
         if (seg->single) {
             if (n > JS_RUN_MAX && size <= SIZE_MAX / 2) {
                 /* moves the pages instead of copying them */
@@ -703,9 +703,10 @@ static void *js_block_resize(JSHeap *h, void *p, size_t size)
                 js_heap_count(h, (ptrdiff_t)n - (ptrdiff_t)(old / JS_PAGE_SIZE), 0);
                 return (uint8_t *)seg + JS_SEG_FIRST * JS_PAGE_SIZE;
             }
-        } else
+        }
 #endif
-        if (size > JS_SLAB_MAX && n <= JS_RUN_MAX) {
+        /* A segment of its own is not divided: a smaller block goes elsewhere. */
+        if (!seg->single && size > JS_SLAB_MAX && n <= JS_RUN_MAX) {
             int i, first = pg - seg->pages, have = pg->pages;
             if ((int)n < have) {
                 pg->pages = n;
@@ -849,8 +850,8 @@ static void js_heap_trim(JSHeap *h)
             while (j < JS_SEG_PAGES && js_page_is_free(seg, j) && seg->pages[j].resident)
                 j++;
             js_heap_count(h, 0, i - j);
-#ifndef _WIN32
-            /* On Windows free pages stay committed for reuse until the segment goes. */
+#ifdef __linux__
+            /* Elsewhere free pages stay for reuse until the segment goes. */
             if (seg->n_free < JS_SEG_PAGES - JS_SEG_FIRST)
                 madvise((uint8_t *)seg + i * JS_PAGE_SIZE, (j - i) * JS_PAGE_SIZE, MADV_DONTNEED);
 #endif

@@ -484,7 +484,13 @@ impl Layout {
     }
     pub fn rect(&self, d: &Dom, b: BoxId) -> Rect {
         let x = &self.b[b as usize];
-        self.to_view(d, b).map_rect(&Rect::new(0., 0., x.w, x.h))
+        Self::place(&self.to_view(d, b), Rect::new(0., 0., x.w, x.h))
+    }
+    /// Far down on a page, the difference between two edges is no longer exactly the size of a box. Where it only
+    /// moves, it keeps the one that it has.
+    fn place(m: &Mat, r: Rect) -> Rect {
+        let to = m.map_rect(&r);
+        if m.0[..4] == Mat::ID.0[..4] { Rect { w: r.w, h: r.h, ..to } } else { to }
     }
 
     /// Client rects of a node: one per line for inline boxes and text.
@@ -498,7 +504,7 @@ impl Layout {
         if matches!(x.kind, Kind::Inline | Kind::Text(_)) {
             let c = x.cp;
             let m = self.to_view(d, c);
-            let mut v: Vec<Rect> = self.b[c as usize].inl.iter().flat_map(|i| &i.lines).flat_map(|l| &l.frags).filter(|f| f.b == b).map(|f| m.map_rect(&Rect::new(f.x, f.y, f.w, f.h))).collect();
+            let mut v: Vec<Rect> = self.b[c as usize].inl.iter().flat_map(|i| &i.lines).flat_map(|l| &l.frags).filter(|f| f.b == b).map(|f| Self::place(&m, Rect::new(f.x, f.y, f.w, f.h))).collect();
             if v.is_empty() && x.kind == Kind::Inline {
                 // Without anything in it, it still has a place.
                 v.push(m.map_rect(&Rect::new(x.x, x.y, 0., 0.)));

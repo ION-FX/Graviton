@@ -579,9 +579,9 @@ impl Base {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use super::super::file::Done;
+    use super::super::file::{Done, FileAt};
     use super::super::key::tests::{num, txt};
     use super::super::value::tests::{int, list, obj, whole, word};
     use super::super::MOST;
@@ -594,9 +594,7 @@ mod tests {
         Arc::new(g)
     }
     fn file() -> std::fs::File {
-        use std::os::fd::FromRawFd;
-        // SAFETY: a plain system call, and the file is ours.
-        unsafe { std::fs::File::from_raw_fd(super::super::memfd_create(c"test".as_ptr(), 1)) }
+        crate::system::unnamed_file().unwrap()
     }
     fn cache() -> Rc<Cell<usize>> {
         Rc::new(Cell::new(100_000))
@@ -735,8 +733,7 @@ mod tests {
         b.clear(&mut t, 1).unwrap().unwrap();
         b.commit(&mut t).unwrap();
         tight(&mut b);
-        use std::os::unix::fs::MetadataExt;
-        let there = f.metadata().unwrap().blocks() * 512;
+        let there = crate::system::room(&f);
         assert!(b.file.used() < 50 << 10 && there < 600 << 10, "{} {there}", b.file.used());
     }
     #[test]
@@ -818,7 +815,6 @@ mod tests {
         assert!((0..100).any(|i| matches!(b.put(&mut t, 1, false, Some(num(i as f64)), value(1, 1000), &[]), Err(Fail::Full))));
         b.abort(&mut t);
         // A bit that has turned.
-        use std::os::unix::fs::FileExt;
         let at = l[0].at as u64 * 1024 + 200_000;
         f.write_all_at(&[data[200_000] ^ 4], at).unwrap();
         assert!(matches!(b.file.read(l[0]), Err(Fail::Damaged)));
@@ -826,7 +822,6 @@ mod tests {
     }
     /// Everything that was done to the file, up to some moment. If the power goes, what was not sent to the disk may be there or not.
     fn accident(log: &[Done], power: Option<&mut Dice>) -> std::fs::File {
-        use std::os::unix::fs::FileExt;
         let f = file();
         let safe = log.iter().rposition(|d| matches!(d, Done::Sync)).unwrap_or(0);
         let mut dice = power;
@@ -888,7 +883,6 @@ mod tests {
     }
     #[test]
     fn damaged_files() {
-        use std::os::unix::fs::FileExt;
         let mut d = Dice(99);
         let f = file();
         let (mut b, mut m) = (base(f.try_clone().unwrap(), None), Model::new());
@@ -937,7 +931,6 @@ mod tests {
     #[test]
     fn old_values_stay_readable() {
         let f = file();
-        use std::os::unix::fs::FileExt;
         f.write_all_at(include_bytes!("old.db"), 0).unwrap();
         let mut b = Base::open(Disk::new(f), cache(), group(), 0, true).unwrap();
         assert_eq!((b.defs.name.clone(), b.version(), b.defs.stores.len()), (txt("test"), 1, 2));

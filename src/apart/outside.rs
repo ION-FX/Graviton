@@ -179,15 +179,15 @@ pub fn site(u: &Url) -> String {
 /// Starts a tab that shows nothing yet. One with a new-tab page is only for that.
 /// Without `sessions` those will follow.
 pub fn spawn(start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     return adopt(helper::tab()?, start, sessions, out);
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (start, sessions, out);
         Err(std::io::Error::other("process tabs are not used on Windows"))
     }
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn adopt(fd: OwnedFd, start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
     let line = Line::new(fd, false);
     let k = Arc::new(Kid { line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), bound: OnceLock::new(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default() });
@@ -269,7 +269,7 @@ impl Peer {
         self.0.told.notify_all();
     }
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for Peer {
     fn drop(&mut self) {
         self.0.over.store(true, Ordering::Relaxed);
@@ -809,7 +809,7 @@ impl Kid {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::super::line::Reader;
     use super::*;

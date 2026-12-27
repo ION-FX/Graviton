@@ -239,6 +239,7 @@ pub fn mime(name: &str) -> &'static str {
     KINDS.iter().find(|m| m.1.split(' ').any(|e| e == end)).map_or("", |m| m.0)
 }
 /// The ends of the names of such files: `kind` is like `image/png` or `image/*`.
+#[cfg(any(target_os = "linux", test))]
 pub fn endings(kind: &str) -> Vec<&'static str> {
     let k = kind.to_ascii_lowercase();
     KINDS.iter().filter(|m| k.strip_suffix('*').map_or(m.0 == k || k == "image/jpg" && m.0 == "image/jpeg", |k| m.0.starts_with(k))).flat_map(|m| m.1.split(' ')).collect()
@@ -291,10 +292,10 @@ impl std::fmt::Debug for Gone {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::os::unix::fs::FileExt;
+    use std::io::{Seek, Write};
     /// A file that has no name any more.
     pub fn file(b: &[u8]) -> File {
         static NO: AtomicU32 = AtomicU32::new(0);
@@ -307,7 +308,7 @@ pub mod tests {
     #[test]
     fn parts_of_a_body() {
         let f = file(b"0123456789");
-        let w = f.try_clone().unwrap();
+        let mut w = f.try_clone().unwrap();
         let g = Given::new(f, None).unwrap();
         let part = |at, n| Part::File { file: g.clone(), at, n };
         let bytes = |s: &str| Part::Bytes(Arc::new(s.into()));
@@ -329,8 +330,9 @@ pub mod tests {
         assert!(Body::new(vec![Part::Sent { no: 1, at: 0, n: 1 }]).unwrap().filled(|_| None).is_none());
         assert!(Body::new(vec![]).unwrap().is_empty() && Body::from(vec![]).is_empty());
         // Another file by the same name would do no harm, but this one is not what it was.
-        w.write_all_at(b"x", 10).unwrap();
+        w.seek(io::SeekFrom::End(0)).unwrap();
+        w.write_all(b"x").unwrap();
         assert!(b.whole().is_err());
-        assert!(Given::new(File::open("/").unwrap(), None).is_err());
+        assert!(File::open("/").and_then(|f| Given::new(f, None)).is_err());
     }
 }

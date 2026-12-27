@@ -207,6 +207,13 @@ pub fn local_zone() -> String {
             return z;
         }
     }
+    #[cfg(windows)]
+    return crate::system::zone_of_user().filter(|z| zone_offset(z, 0.).is_some()).unwrap_or_else(|| "UTC".into());
+    #[cfg(not(windows))]
+    zone_of_files()
+}
+#[cfg(not(windows))]
+fn zone_of_files() -> String {
     let link = std::fs::read_link("/etc/localtime").ok().and_then(|p| p.to_string_lossy().split("zoneinfo/").nth(1).map(str::to_string));
     link.or_else(|| std::fs::read_to_string("/etc/timezone").ok().map(|s| s.trim().to_string())).filter(|z| zone_offset(z, 0.).is_some()).unwrap_or_else(|| "UTC".into())
 }
@@ -219,6 +226,13 @@ pub fn zone_offset(zone: &str, ms: f64) -> Option<f64> {
     if zone.is_empty() || zone.contains("..") || zone.starts_with('/') || !zone.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c)) {
         return None;
     }
+    #[cfg(windows)]
+    return crate::system::zone_offset(zone, ms);
+    #[cfg(not(windows))]
+    offset_of_files(zone, ms)
+}
+#[cfg(not(windows))]
+fn offset_of_files(zone: &str, ms: f64) -> Option<f64> {
     thread_local!(static CACHE: std::cell::RefCell<HashMap<String, Option<Vec<(i64, i32)>>>> = Default::default());
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
@@ -230,6 +244,7 @@ pub fn zone_offset(zone: &str, ms: f64) -> Option<f64> {
 }
 
 /// Transitions of a TZif file as (start, offset seconds); the footer rule is expanded to 2060.
+#[cfg(not(windows))]
 fn tzif(b: &[u8]) -> Option<Vec<(i64, i32)>> {
     let be = |i: usize, n: usize| -> Option<i64> { Some(b.get(i..i + n)?.iter().fold(if b[i] & 128 != 0 { -1i64 } else { 0 }, |a, x| a << 8 | *x as i64)) };
     let head = |o: usize| -> Option<[usize; 6]> {
@@ -258,6 +273,7 @@ fn tzif(b: &[u8]) -> Option<Vec<(i64, i32)>> {
 }
 
 /// Expands a POSIX rule such as `CET-1CEST,M3.5.0,M10.5.0/3`.
+#[cfg(not(windows))]
 fn posix(s: &str, out: &mut Vec<(i64, i32)>) {
     fn name(s: &str) -> &str {
         match s.strip_prefix('<') {
@@ -304,8 +320,13 @@ fn posix(s: &str, out: &mut Vec<(i64, i32)>) {
 }
 
 pub fn zones() -> Vec<String> {
+    #[cfg(windows)]
+    let all = crate::system::zones();
+    #[cfg(not(windows))]
     let t = std::fs::read_to_string("/usr/share/zoneinfo/tzdata.zi").unwrap_or_default();
-    let mut v: Vec<String> = t.lines().filter_map(|l| l.strip_prefix("Z ")?.split(' ').next().map(str::to_string)).filter(|z| z.contains('/')).collect();
+    #[cfg(not(windows))]
+    let all = t.lines().filter_map(|l| l.strip_prefix("Z ")?.split(' ').next().map(str::to_string));
+    let mut v: Vec<String> = all.into_iter().filter(|z| z.contains('/')).collect();
     v.sort();
     v
 }
@@ -318,7 +339,9 @@ mod tests {
         assert_eq!(zone_offset("UTC", 0.), Some(0.));
         assert_eq!(zone_offset("../x", 0.), None);
         // 2026-07-01 and 2026-12-01, past and present rules.
-        if std::path::Path::new("/usr/share/zoneinfo/Europe/Stockholm").exists() {
+        if cfg!(windows) || std::path::Path::new("/usr/share/zoneinfo/Europe/Stockholm").exists() {
+            assert_eq!(zone_offset("Europe/Nowhere", 0.), None);
+            assert!(zones().iter().any(|z| z == "Europe/Stockholm"));
             assert_eq!((zone_offset("Europe/Stockholm", 1782864000e3), zone_offset("Europe/Stockholm", 1796083200e3)), (Some(120.), Some(60.)));
             assert_eq!((zone_offset("America/New_York", 1782864000e3), zone_offset("Asia/Kolkata", 1796083200e3)), (Some(-240.), Some(330.)));
         }

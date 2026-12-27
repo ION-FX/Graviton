@@ -1,30 +1,26 @@
-#![cfg_attr(windows, allow(dead_code))]
 //! Logins from Proton Pass, through `pass-cli`, Proton's own program for the command line. The
 //! vault stays there: only names, user names and addresses of the entries are kept here, and a
 //! password is fetched when its entry is picked.
 use super::*;
 use crate::net::url::site_of;
 use crate::page::Filled;
-#[cfg(unix)]
+use super::helper::HelperStream;
 use std::fs::File;
-use std::io::Read;
-#[cfg(unix)]
-use std::io::Write;
-#[cfg(unix)]
+use std::io::{Read, Write};
 use std::net::Shutdown;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
-use std::os::unix::net::UnixStream;
-#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 #[cfg(unix)]
-use std::process::{Child, Command, Stdio};
-#[cfg(unix)]
+use std::process::Child;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
+#[cfg(windows)]
+use console::Term;
 
 const HOME: &str = "https://proton.me/download/pass-cli/";
 /// Where people sign in, and the only site that is opened with another browser.
@@ -83,7 +79,8 @@ impl Trouble {
     fn text(&self) -> String {
         match self {
             Trouble::SignedOut => "Proton Pass has signed you out. Sign in again in the settings.".into(),
-            Trouble::Keyring => "Your desktop's password store (KWallet or GNOME Keyring) is locked or not running. Unlock it, then try again.".into(),
+            Trouble::Keyring if cfg!(target_os = "linux") => "Your desktop's password store (KWallet or GNOME Keyring) is locked or not running. Unlock it, then try again.".into(),
+            Trouble::Keyring => "The password store of this computer is locked. Unlock it, then try again.".into(),
             Trouble::Other(s) => format!("Proton Pass: {s}"),
         }
     }
@@ -98,12 +95,7 @@ struct Cli {
 }
 
 impl Cli {
-    #[cfg(unix)]
-    fn ask(&self, words: &[&str]) -> std::io::Result<UnixStream> {
-        helper::ask(&[&["pass", if self.dbus { "dbus" } else { "kernel" }], words].concat())
-    }
-    #[cfg(windows)]
-    fn ask(&self, words: &[&str]) -> std::io::Result<impl Read> {
+    fn ask(&self, words: &[&str]) -> std::io::Result<HelperStream> {
         helper::ask(&[&["pass", if self.dbus { "dbus" } else { "kernel" }], words].concat())
     }
     /// One of the requests in `serve`; what it printed comes after a `y`.
@@ -198,16 +190,17 @@ impl Login {
 // ---------------------------------------------------------------- in the helper
 
 /// How to start `pass-cli`. Graviton has a session of its own, apart from the one in a terminal.
-#[cfg(unix)]
 struct Program {
     exe: PathBuf,
     session: PathBuf,
     dbus: bool,
 }
-#[cfg(unix)]
 impl Program {
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(&self.exe);
+        // It is made for terminals, and would open one.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
         c.args(args).env("PROTON_PASS_SESSION_DIR", &self.session).env("PROTON_PASS_KEY_PROVIDER", "keyring");
         c.env("PROTON_PASS_LINUX_KEYRING", if self.dbus { "dbus" } else { "kernel" }).env("PASS_LOG_LEVEL", "off").env("NO_COLOR", "1");
         c
@@ -265,8 +258,7 @@ fn exec_bit(m: &std::fs::Metadata) -> bool {
 }
 
 /// Does what the browser asks for: one of these commands, and nothing else.
-#[cfg(unix)]
-pub fn serve(dir: &Path, words: &[&str], mut s: UnixStream) {
+pub fn serve(dir: &Path, words: &[&str], mut s: HelperStream) {
     let mut say = |r: std::io::Result<(bool, Secret)>| {
         let (ok, t) = r.unwrap_or_else(|e| (false, Secret(format!("Error: {e}").into())));
         let _ = s.write_all(if ok { b"y" } else { b"n" }).and_then(|_| s.write_all(&t.0));
@@ -299,8 +291,7 @@ pub fn serve(dir: &Path, words: &[&str], mut s: UnixStream) {
 
 /// Passes on what `pass-cli` prints, and the answers of the user. In the end comes a zero, and `y` or `n`.
 /// The sign-in is stopped when the browser hangs up.
-#[cfg(unix)]
-fn sign_in((t, mut out): (Term, File), mut s: UnixStream) {
+fn sign_in((t, mut out): (Term, File), mut s: HelperStream) {
     let t = Arc::new(t);
     if let Ok(answers) = s.try_clone() {
         let t = t.clone();
@@ -310,8 +301,9 @@ fn sign_in((t, mut out): (Term, File), mut s: UnixStream) {
         });
     }
     let mut b = [0; 4096];
+    let mut plain = Plain::default();
     while let Some(n) = out.read(&mut b).ok().filter(|n| *n > 0) {
-        if s.write_all(&b[..n]).is_err() {
+        if s.write_all(&plain.text(&b[..n])).is_err() {
             break;
         }
     }
@@ -321,9 +313,8 @@ fn sign_in((t, mut out): (Term, File), mut s: UnixStream) {
 
 /// Runs this program once more, for `install`: it may write to the folder, and it takes the memory for
 /// the download with it.
-#[cfg(unix)]
 fn fetch(to: &Path) -> std::io::Result<(bool, Secret)> {
-    let o = Command::new("/proc/self/exe").arg("--fetch-pass-cli").arg(to).stdin(Stdio::null()).stdout(Stdio::null()).output()?;
+    let o = Command::new(if cfg!(target_os = "linux") { "/proc/self/exe".into() } else { std::env::current_exe()? }).arg("--fetch-pass-cli").arg(to).stdin(Stdio::null()).stdout(Stdio::null()).output()?;
     Ok((o.status.success(), Secret(o.stderr)))
 }
 pub fn install_and_exit(to: &str) -> ! {
@@ -357,9 +348,10 @@ impl Term {
     fn start(mut c: Command) -> std::io::Result<(Term, File)> {
         /// Without it, the terminal becomes that of Graviton itself if a desktop started it, and takes it
         /// along when it is closed.
-        const O_NOCTTY: i32 = 0o400;
-        const FLAGS: i32 = 0o2 | O_NOCTTY | 0o2000000; // read and write, closed on exec
-        const TIOCSCTTY: std::ffi::c_ulong = 0x540E;
+        const O_NOCTTY: i32 = if cfg!(target_os = "linux") { 0o400 } else { 0x20000 };
+        const O_CLOEXEC: i32 = if cfg!(target_os = "linux") { 0o2000000 } else { 0x100_0000 };
+        const FLAGS: i32 = 0o2 | O_NOCTTY | O_CLOEXEC; // 2 is for reading and writing
+        const TIOCSCTTY: std::ffi::c_ulong = if cfg!(target_os = "linux") { 0x540E } else { 0x2000_7461 };
         // SAFETY: plain C calls on a descriptor that is owned by `tty` from the start; `pre_exec` only
         // makes system calls.
         unsafe {
@@ -377,7 +369,7 @@ impl Term {
             c.stdin(end.try_clone()?).stdout(end.try_clone()?).stderr(end);
             c.pre_exec(|| {
                 setsid();
-                ioctl(0, TIOCSCTTY, 0);
+                ioctl(0, TIOCSCTTY, 0i32);
                 Ok(())
             });
             let child = c.spawn()?;
@@ -407,6 +399,205 @@ impl Term {
     }
 }
 
+/// Takes the commands for a terminal out of what a program prints there: colours, or where to write next.
+#[derive(Default)]
+struct Plain {
+    /// The command that is not complete yet.
+    esc: Vec<u8>,
+}
+impl Plain {
+    fn text(&mut self, b: &[u8]) -> Vec<u8> {
+        let mut out = vec![];
+        for &c in b {
+            match self.esc[..] {
+                [] if c != 27 => {
+                    out.push(c);
+                    continue;
+                }
+                [] => {}
+                // Titles and links: up to a bell, or an escape and a backslash.
+                [_, b']', ..] if c != 7 && !(c == b'\\' && self.esc.last() == Some(&27)) => {}
+                [_, b'[', ..] if !(0x40..0x7f).contains(&c) => {}
+                [_] if matches!(c, b'[' | b']') => {}
+                [_, b'[', ..] => {
+                    // Windows leaves out empty space by going on somewhere else.
+                    match c {
+                        b'C' => out.push(b' '),
+                        b'H' | b'f' | b'B' | b'E' => out.push(b'\n'),
+                        _ => {}
+                    }
+                    self.esc.clear();
+                    continue;
+                }
+                _ => {
+                    self.esc.clear();
+                    continue;
+                }
+            }
+            self.esc.push(c);
+            // Nothing sensible is this long.
+            if self.esc.len() > 8192 {
+                self.esc.clear();
+            }
+        }
+        out
+    }
+}
+
+/// The same for Windows, where a terminal is called a console.
+#[cfg(windows)]
+mod console {
+    use super::*;
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+
+    type Handle = *mut c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(read: *mut Handle, write: *mut Handle, how: *const c_void, size: u32) -> i32;
+        fn CreatePseudoConsole(size: u32, input: Handle, output: Handle, flags: u32, to: *mut Handle) -> i32;
+        fn ClosePseudoConsole(c: Handle);
+        fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> i32;
+        fn UpdateProcThreadAttribute(list: *mut c_void, flags: u32, what: usize, value: *const c_void, size: usize, old: *mut c_void, len: *mut usize) -> i32;
+        fn DeleteProcThreadAttributeList(list: *mut c_void);
+        fn CreateProcessW(app: *const u16, line: *mut u16, p: *const c_void, t: *const c_void, inherit: i32, flags: u32, env: *const u16, dir: *const u16, start: *const Startup, out: *mut Made) -> i32;
+        fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+        fn GetExitCodeProcess(h: Handle, code: *mut u32) -> i32;
+        fn TerminateProcess(h: Handle, code: u32) -> i32;
+        fn CloseHandle(h: Handle) -> i32;
+    }
+    /// STARTUPINFOEXW.
+    #[repr(C)]
+    struct Startup {
+        size: u32,
+        texts: [*mut u16; 3],
+        numbers: [u32; 8],
+        words: [u16; 2],
+        reserved: *mut u8,
+        handles: [Handle; 3],
+        list: *mut c_void,
+    }
+    /// PROCESS_INFORMATION.
+    #[repr(C)]
+    struct Made {
+        process: Handle,
+        thread: Handle,
+        ids: [u32; 2],
+    }
+
+    /// What has become of the program; its handle is only good before that.
+    enum State {
+        Runs(usize),
+        Ended(bool),
+    }
+    pub struct Term {
+        keys: Mutex<File>,
+        state: Arc<Mutex<State>>,
+    }
+
+    /// Puts a word between quotation marks if that is needed.
+    fn quoted(w: &OsStr) -> String {
+        let w = w.to_string_lossy();
+        if !w.is_empty() && !w.contains([' ', '\t', '"']) { w.into_owned() } else { format!("\"{}\"", w.replace('"', "\\\"")) }
+    }
+    fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+        s.as_ref().encode_wide().chain([0]).collect()
+    }
+
+    impl Term {
+        pub fn start(c: Command) -> std::io::Result<(Term, File)> {
+            let line = std::iter::once(c.get_program()).chain(c.get_args()).map(quoted).collect::<Vec<_>>().join(" ");
+            let mut env: Vec<(OsString, OsString)> = std::env::vars_os().filter(|(k, _)| !c.get_envs().any(|(o, _)| o.eq_ignore_ascii_case(k))).collect();
+            env.extend(c.get_envs().filter_map(|(k, v)| Some((k.into(), v?.into()))));
+            let mut block: Vec<u16> = env.iter().flat_map(|(k, v)| k.encode_wide().chain([b'=' as u16]).chain(v.encode_wide()).chain([0])).collect();
+            block.push(0);
+            let last = std::io::Error::last_os_error;
+            // SAFETY: plain Windows calls. Every handle has one owner: the files below, or it is closed here. The
+            // list of attributes is as large as Windows says, and it, the texts and the block outlive the call.
+            unsafe {
+                let (mut from, mut keys, mut out, mut to) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+                if CreatePipe(&mut from, &mut keys, std::ptr::null(), 0) == 0 {
+                    return Err(last());
+                }
+                // The console's own ends are closed when these go.
+                let (from_file, keys) = (File::from_raw_handle(from), File::from_raw_handle(keys));
+                if CreatePipe(&mut out, &mut to, std::ptr::null(), 0) == 0 {
+                    return Err(last());
+                }
+                let (out, to_file) = (File::from_raw_handle(out), File::from_raw_handle(to));
+                // So wide that no address is broken into lines: 4000 letters, and 60 lines.
+                let mut console = std::ptr::null_mut();
+                let r = CreatePseudoConsole(60 << 16 | 4000, from, to, 0, &mut console);
+                if r != 0 {
+                    return Err(std::io::Error::from_raw_os_error(r));
+                }
+                let mut size = 0;
+                InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+                let mut list = vec![0usize; size.div_ceil(8)];
+                let list = list.as_mut_ptr().cast::<c_void>();
+                const PSEUDOCONSOLE: usize = 0x0002_0016;
+                let mut made = Made { process: std::ptr::null_mut(), thread: std::ptr::null_mut(), ids: [0; 2] };
+                let mut ok = InitializeProcThreadAttributeList(list, 1, 0, &mut size) != 0;
+                if ok {
+                    let mut s = Startup { size: size_of::<Startup>() as u32, texts: [std::ptr::null_mut(); 3], numbers: [0; 8], words: [0; 2], reserved: std::ptr::null_mut(), handles: [std::ptr::null_mut(); 3], list };
+                    // STARTF_USESTDHANDLES without any: it must not get those of this process.
+                    s.numbers[7] = 0x100;
+                    // EXTENDED_STARTUPINFO_PRESENT and CREATE_UNICODE_ENVIRONMENT.
+                    ok = UpdateProcThreadAttribute(list, 0, PSEUDOCONSOLE, console, size_of::<Handle>(), std::ptr::null_mut(), std::ptr::null_mut()) != 0
+                        && CreateProcessW(std::ptr::null(), wide(&line).as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, 0x0008_0400, block.as_ptr(), std::ptr::null(), &s, &mut made) != 0;
+                    let e = last();
+                    DeleteProcThreadAttributeList(list);
+                    if !ok {
+                        ClosePseudoConsole(console);
+                        return Err(e);
+                    }
+                }
+                if !ok {
+                    let e = last();
+                    ClosePseudoConsole(console);
+                    return Err(e);
+                }
+                drop((from_file, to_file));
+                CloseHandle(made.thread);
+                let state = Arc::new(Mutex::new(State::Runs(made.process as usize)));
+                let (told, h, console) = (state.clone(), made.process as usize, console as usize);
+                std::thread::spawn(move || {
+                    let h = h as Handle;
+                    let mut code = 1;
+                    WaitForSingleObject(h, u32::MAX);
+                    GetExitCodeProcess(h, &mut code);
+                    {
+                        let mut s = told.lock().unwrap();
+                        *s = State::Ended(code == 0);
+                        CloseHandle(h);
+                    }
+                    // Whoever reads what it has printed gets the rest of it, and then the end.
+                    ClosePseudoConsole(console as Handle);
+                });
+                Ok((Term { keys: Mutex::new(keys), state }, out))
+            }
+        }
+        pub fn answer(&self, s: &str) {
+            let _ = self.keys.lock().unwrap().write_all(format!("{}\r", s.replace(['\n', '\r'], "")).as_bytes());
+        }
+        pub fn stop(&self) {
+            if let State::Runs(h) = *self.state.lock().unwrap() {
+                // SAFETY: only a call; the handle is not closed as long as this is locked.
+                unsafe { TerminateProcess(h as Handle, 1) };
+            }
+        }
+        pub fn wait(&self) -> bool {
+            loop {
+                if let State::Ended(ok) = *self.state.lock().unwrap() {
+                    return ok;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 /// The address for signing in, once all of it has been printed.
 fn link(text: &str) -> Option<String> {
     let at = text.find(SIGN_IN)?;
@@ -421,14 +612,17 @@ fn install(to: &Path) -> Result<(), String> {
         if r.status == 200 { Ok(r) } else { Err(format!("Proton's server answered with an error (HTTP {})", r.status)) }
     };
     let list = json::parse(&get(&format!("{HOME}versions.json"))?.text()).unwrap_or(Json::Null);
-    let it = list.get("passCliVersions").and_then(|v| v.get("urls")?.get("linux")?.get(std::env::consts::ARCH)).ok_or("Proton has no version for this computer")?;
+    // Windows runs programs for the other kind of processor, too.
+    let arch = if cfg!(windows) { "x86_64" } else { std::env::consts::ARCH };
+    let it = list.get("passCliVersions").and_then(|v| v.get("urls")?.get(std::env::consts::OS)?.get(arch)).ok_or("Proton has no version for this computer")?;
     let r = get(it.s("url"))?;
     let sum: String = ring::digest::digest(&ring::digest::SHA256, &r.body).as_ref().iter().map(|b| format!("{b:02x}")).collect();
     if it.s("hash") != sum {
         return Err("the download is damaged, please try again".into());
     }
+    let packed = it.s("url").ends_with(".zip").then(|| crate::net::out_of_zip(&r.body, "pass-cli.exe").ok_or("the download cannot be unpacked")).transpose()?;
     let tmp = to.with_extension("tmp");
-    let done = std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(&tmp, &r.body[..]));
+    let done = std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(&tmp, packed.as_ref().unwrap_or(&r.body)));
     #[cfg(unix)]
     let done = done.and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)));
     done.and_then(|_| std::fs::rename(&tmp, to)).map_err(|e| e.to_string())
@@ -475,15 +669,13 @@ pub struct Pass {
     loading: bool,
     waiting: Vec<Field>,
     /// The line to a sign-in that is under way.
-    #[cfg(unix)]
-    term: Option<UnixStream>,
+    term: Option<HelperStream>,
     link: String,
     ask: bool,
     error: String,
 }
 impl Drop for Pass {
     fn drop(&mut self) {
-        #[cfg(unix)]
         self.term.iter().for_each(|t| drop(t.shutdown(Shutdown::Both)));
     }
 }
@@ -530,7 +722,6 @@ impl Browser {
     }
 
     /// What the settings page asks for.
-#[cfg(unix)]
     pub(super) fn pass_do(&mut self, what: &str, p: &Json) {
         let (tx, cli) = (self.tx.clone(), self.cli());
         let note = move |n: Note| drop(tx.send(Ev::Pass(n)));
@@ -548,7 +739,7 @@ impl Browser {
                 let round = self.pass.round;
                 std::thread::spawn(move || {
                     // Only the desktop's store remembers the sign-in when the computer restarts.
-                    c.dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
+                    c.dbus = !cfg!(target_os = "linux") || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some();
                     c.dbus = c.dbus && !matches!(c.run(&["info"]), Err(Trouble::Keyring));
                     let _ = c.run(&["forget"]);
                     note(Note::Ready(round, c.dbus));
@@ -583,7 +774,6 @@ impl Browser {
         self.pass_tell();
     }
 
-#[cfg(unix)]
     fn pass_sign_in(&mut self, dbus: bool) {
         let (t, mut out) = match (Cli { dbus }).ask(&["login"]).and_then(|s| Ok((s.try_clone()?, s))) {
             Ok(t) => t,
@@ -651,10 +841,7 @@ impl Browser {
                 self.pass.link.clear();
                 self.pass.ask = true;
             }
-            #[cfg(unix)]
             Note::Ready(r, dbus) if r == round => self.pass_sign_in(dbus),
-            #[cfg(windows)]
-            Note::Ready(r, _) if r == round => {}
             Note::SignedIn(r, Ok(dbus)) if r == round => {
                 self.set.set(&obj! {"pass": obj! {"dbus": dbus}});
                 self.pass_reset(State::In);
@@ -743,35 +930,6 @@ impl Browser {
     }
 }
 
-
-#[cfg(windows)]
-impl Browser {
-    /// `pass-cli.exe` works through the helper for vaults and passwords. Signing in from the browser
-    /// needs a terminal on Windows too, so the user signs in with `pass-cli` in one themselves.
-    pub(super) fn pass_do(&mut self, what: &str, p: &Json) {
-        let (tx, cli) = (self.tx.clone(), self.cli());
-        match (what, cli) {
-            ("copy", _) => return self.win.copy(&self.pass.link),
-            ("refresh", _) => return self.pass_load(),
-            ("logout", Some(c)) => {
-                self.pass_reset(State::Out);
-                std::thread::spawn(move || {
-                    if c.run(&["logout"]).is_err() {
-                        let _ = c.run(&["forget"]);
-                    }
-                });
-            }
-            _ => {
-                self.pass_reset(State::Out);
-                self.pass.error = if what == "install" { "Proton's pass-cli for Windows is not downloaded by Graviton yet.".into() } else { "Sign in with Proton's pass-cli.exe in a terminal first.".into() };
-                let _ = tx;
-            }
-        }
-        self.pass_tell();
-        let _ = p;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -816,23 +974,32 @@ mod tests {
         let s = c.status().unwrap();
         assert!(s.success(), "{s}");
     }
+    #[test]
+    fn plain_text() {
+        let mut p = Plain::default();
+        assert_eq!(p.text(b"a\x1b[1;31mb\x1b[0m c\x1b]0;title\x07d\x1b]8;;x\x1b\\e\x1b[5Cf\x1b[2;1Hg\x1bMh"), b"ab cde f\ngh");
+        // In pieces, too.
+        let all: Vec<u8> = b"a\x1b[?25lb\x1b]0;t\x07c".iter().flat_map(|b| p.text(&[*b])).collect();
+        assert_eq!(all, b"abc");
+    }
     /// All the way through both halves, with a program that acts like Proton's.
-    #[cfg(unix)]
     #[test]
     fn sign_in_and_stop() {
         let run = |script: &str| {
-            let mut c = Command::new("sh");
-            c.args(["-c", script]);
-            let ((mine, yours), t) = (UnixStream::pair().unwrap(), Term::start(c).unwrap());
+            let mut c = Command::new(if cfg!(windows) { "cmd" } else { "sh" });
+            c.args([if cfg!(windows) { "/c" } else { "-c" }, script]);
+            let ((mine, yours), t) = (helper::lines().unwrap(), Term::start(c).unwrap());
             (mine, std::thread::spawn(move || sign_in(t, yours)))
         };
-        let (mut s, h) = run("read a < /dev/tty; echo \"got $a\"; exit 0");
+        let read = if cfg!(windows) { "set /p a=what?& call echo https://account.proton.me/x#payload=0 got %^a%& exit 0" } else { "read a < /dev/tty; echo \"https://account.proton.me/x#payload=0 got $a\"; exit 0" };
+        let (mut s, h) = run(read);
         s.write_all(b"two words\n").unwrap();
         let mut t = String::new();
         s.read_to_string(&mut t).unwrap();
         assert!(t.contains("got two words") && t.ends_with("\0y"), "{t:?}");
+        assert_eq!(link(&t).as_deref(), Some("https://account.proton.me/x#payload=0"));
         h.join().unwrap();
-        let (s, h) = run("sleep 30");
+        let (s, h) = run(if cfg!(windows) { "ping -n 30 127.0.0.1 >nul" } else { "sleep 30" });
         let t = Instant::now();
         s.shutdown(Shutdown::Both).unwrap();
         h.join().unwrap();

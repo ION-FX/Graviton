@@ -1,0 +1,2 @@
+# The same on Windows: scripts and tests need the ends of lines as they are.
+* text=auto eol=lf

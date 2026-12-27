@@ -63,8 +63,41 @@ fn encode(s: &str, keep: impl Fn(u8) -> bool) -> String {
 
 /// The address of a file, whose name may have marks in it that mean something in addresses.
 pub fn of_file(path: &str) -> String {
+    if cfg!(windows) {
+        return of_windows_file(path);
+    }
     let odd = |c: char| matches!(c, '%' | '?' | '#' | '\\') || c.is_ascii_control();
     path.chars().fold(String::from("file://"), |o, c| if odd(c) { format!("{o}%{:02X}", c as u32) } else { o + &*c.encode_utf8(&mut [0; 4]) })
+}
+/// `file:///C:/...` for a drive path, `file://server/share` for a network share, escaped for URLs.
+pub fn of_windows_file(path: &str) -> String {
+    let raw = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let norm = if let Some(rest) = raw.strip_prefix(r"UNC\") { format!(r"\\{rest}") } else { raw.to_string() };
+    let body: String = norm.replace('\\', "/").chars().fold(String::new(), |mut s, c| {
+        if c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '-' | '_' | '.' | '~' | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | '@') {
+            s.push(c);
+        } else {
+            let mut b = [0u8; 4];
+            for byte in c.encode_utf8(&mut b).as_bytes() {
+                s.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        s
+    });
+    if body.starts_with("//") {
+        format!("file:{body}")
+    } else if body.starts_with('/') {
+        format!("file://{body}")
+    } else {
+        format!("file:///{body}")
+    }
+}
+/// The path on Windows that a decoded `/C:/...` of an address stands for. `None` if it is not on a drive of
+/// this computer: a page must not make Windows sign in to a server just by naming a file there.
+pub fn windows_path(p: &str) -> Option<String> {
+    let p = p.strip_prefix('/').unwrap_or(p);
+    let b = p.as_bytes();
+    (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')).then(|| p.replace('/', "\\"))
 }
 pub fn percent_decode(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
@@ -568,5 +601,20 @@ mod tests {
         assert_eq!(percent_decode("%"), b"%");
         let odd = "/tmp/50% #1 what?.html";
         assert_eq!(percent_decode(&Url::parse(&of_file(odd)).unwrap().path), odd.as_bytes());
+    }
+    #[test]
+    fn windows_files() {
+        assert_eq!(of_windows_file(r"C:\Users\Alice\my file.html"), "file:///C:/Users/Alice/my%20file.html");
+        assert_eq!(of_windows_file(r"\\NAS\share\файл.txt"), "file://NAS/share/%D1%84%D0%B0%D0%B9%D0%BB.txt");
+        assert_eq!(of_windows_file(r"\\?\C:\a.txt"), "file:///C:/a.txt");
+        assert_eq!(of_windows_file(r"\\?\UNC\NAS\share"), "file://NAS/share");
+        assert_eq!(of_windows_file("/tmp/a b"), "file:///tmp/a%20b");
+        // And back again.
+        let odd = r"C:\Åsa & Bo\50% #1 (2).html";
+        let u = Url::parse(&of_windows_file(odd)).unwrap();
+        assert_eq!(windows_path(&String::from_utf8(percent_decode(&u.path)).unwrap()).as_deref(), Some(odd));
+        for p in ["/NAS/share/a", "//NAS/share/a", "/C:", "C:a", "/tmp/a", "", "/", r"\\.\pipe\x", "/?/C:/a"] {
+            assert_eq!(windows_path(p), None, "{p}");
+        }
     }
 }

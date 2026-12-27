@@ -6,9 +6,9 @@
 //! Supported is the standard as of version 2 together with WebAssembly SIMD.
 
 mod compile;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 mod jit;
-#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "linux", windows))))]
 mod jit {
     //! Other computers use the interpreter.
     pub struct Native;

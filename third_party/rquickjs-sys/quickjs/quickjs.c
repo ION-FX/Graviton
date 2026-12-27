@@ -52224,14 +52224,30 @@ static const JSCFunctionListEntry js_math_obj[] = {
    between UTC time and local time 'd' in minutes */
 static int getTimezoneOffset(int64_t time) {
 #if defined(_WIN32)
-    DWORD r;
-    TIME_ZONE_INFORMATION t;
-    r = GetTimeZoneInformation(&t);
-    if (r == TIME_ZONE_ID_INVALID)
+    /* graviton: by the rules for that time, not by those of today. Windows looks into the registry for
+       them, so the last quarter of an hour is remembered. */
+    static _Thread_local int64_t last = INT64_MIN;
+    static _Thread_local int offset;
+    /* 1601 and 30827 */
+    const int64_t first = -11644473600000, end = 910670515199999;
+    ULARGE_INTEGER a, b;
+    FILETIME f;
+    SYSTEMTIME utc, local;
+
+    time = time < first ? first : time > end ? end : time;
+    if (time / 900000 == last)
+        return offset;
+    a.QuadPart = (uint64_t)(time - first) * 10000;
+    f.dwLowDateTime = a.LowPart;
+    f.dwHighDateTime = a.HighPart;
+    if (!FileTimeToSystemTime(&f, &utc) || !SystemTimeToTzSpecificLocalTimeEx(NULL, &utc, &local) ||
+        !SystemTimeToFileTime(&local, &f))
         return 0;
-    if (r == TIME_ZONE_ID_DAYLIGHT)
-         return (int)(t.Bias + t.DaylightBias);
-    return (int)t.Bias;
+    b.LowPart = f.dwLowDateTime;
+    b.HighPart = f.dwHighDateTime;
+    offset = (int)((int64_t)(a.QuadPart - b.QuadPart) / 600000000);
+    last = time / 900000;
+    return offset;
 #else
     time_t ti;
     struct tm tm;

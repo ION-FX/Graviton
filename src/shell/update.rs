@@ -16,7 +16,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Where the releases are. Only `tools/release.sh` sets it: who builds Graviton from the source gets new versions
+/// Where the releases are. Only the scripts that make them set it: who builds Graviton from the source gets new versions
 /// from there, too, and would not want to have the program replaced.
 const FROM: Option<&str> = option_env!("GRAVITON_UPDATES");
 /// The public half of the key for releases, as hexadecimal digits.
@@ -178,6 +178,11 @@ mod win {
         fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
         fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(root: isize, key: *const u16, name: *const u16, kinds: u32, kind: *mut u32, to: *mut std::ffi::c_void, size: *mut u32) -> i32;
+        fn RegSetKeyValueW(root: isize, key: *const u16, name: *const u16, kind: u32, from: *const std::ffi::c_void, size: u32) -> i32;
+    }
 
     pub fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(Some(0)).collect()
@@ -188,6 +193,27 @@ mod win {
         // SAFETY: both strings are null-terminated and outlive the call; flags 0 never overwrites a file.
         let ok = unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), if replace { 1 } else { 0 }) };
         if ok != 0 { Ok(()) } else { Err(Error::last_os_error()) }
+    }
+
+    /// The list of programs in the settings of Windows still has the version that was installed. `key` is where the
+    /// installer has put that, see `tools/windows/setup.iss`. It is left alone if it is about another folder.
+    pub fn tell_version(key: &str, exe: &Path, version: &str) -> bool {
+        const USER: isize = 0x8000_0001u32 as i32 as isize;
+        const TEXT: u32 = 1;
+        const ONLY_TEXT: u32 = 2;
+        let (key, mut b, mut n) = (wide(OsStr::new(key)), [0u16; 1024], 2048u32);
+        // SAFETY: the names end with a zero, and the sizes are those of the buffers in bytes.
+        unsafe {
+            if RegGetValueW(USER, key.as_ptr(), wide(OsStr::new("InstallLocation")).as_ptr(), ONLY_TEXT, std::ptr::null_mut(), b.as_mut_ptr().cast(), &mut n) != 0 {
+                return false;
+            }
+            let dir = String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)]).to_lowercase();
+            if exe.parent().is_none_or(|p| Path::new(&p.to_string_lossy().to_lowercase()) != Path::new(&dir)) {
+                return false;
+            }
+            let v = wide(OsStr::new(version));
+            RegSetKeyValueW(USER, key.as_ptr(), wide(OsStr::new("DisplayVersion")).as_ptr(), TEXT, v.as_ptr().cast(), v.len() as u32 * 2) == 0
+        }
     }
 
     pub fn wait_for_exit(pid: u32) {
@@ -204,6 +230,10 @@ mod win {
         }
     }
 }
+
+/// Where the installer leaves what Windows shows about the program. The number is its `AppId`.
+#[cfg(windows)]
+const INSTALLED: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{6D1B6E0C-3C1F-4B52-9E0E-7C1C5A3B9F42}_is1";
 
 /// Where the new program is kept until the running one has ended.
 #[cfg(windows)]
@@ -326,6 +356,8 @@ fn swap_and_exit(exe: &Path) -> ! {
     if !moved {
         fail("could not put the new version in place".into());
     }
+    // This is a copy of the new program.
+    win::tell_version(INSTALLED, exe, env!("CARGO_PKG_VERSION"));
     let restart = swap_restart_path(exe).exists();
     let _ = std::fs::remove_file(swap_info_path(exe));
     let _ = std::fs::remove_file(swap_restart_path(exe));
@@ -398,6 +430,7 @@ pub fn serve(exe: &Path, what: &str) -> std::io::Result<String> {
     if o.status.success() { Ok(text(o.stdout)) } else { Err(Error::other(text(o.stderr))) }
 }
 /// Starts the program anew, as it was started, but without the addresses.
+#[cfg(unix)]
 pub fn start_again(exe: &Path) {
     let a: Vec<_> = std::env::args_os().skip(1).collect();
     let mut keep = vec![];
@@ -462,7 +495,9 @@ impl Browser {
                 if let Ok(exe) = std::env::current_exe() {
                     mark_restart(&exe);
                 }
-                #[cfg(unix)]
+                #[cfg(target_os = "macos")]
+                helper::restart();
+                #[cfg(target_os = "linux")]
                 let _ = helper::ask(&["update", "restart"]);
                 self.quit = true;
             }
@@ -547,15 +582,51 @@ mod tests {
         assert!(!is_program_member("graviton.exe", false) && !is_program_member("other/graviton.exe", false));
 
         // The swap state survives a round trip and refuses anything incomplete or odd.
-        let new = PathBuf::from("/opt/graviton-new");
+        let at = if cfg!(windows) { "C:\\a" } else { "/a" };
+        let new = PathBuf::from(at).join("graviton-new");
         let s = format_swap_info(4242, &new, true).unwrap();
         assert_eq!(parse_swap_info(&s), Some((4242, new, true)));
         assert_eq!(format_swap_info(0, Path::new("/a"), false), None);
         assert_eq!(format_swap_info(1, Path::new("/a\nb"), false), None);
         assert_eq!(parse_swap_info("4242\nrel\n0\n"), None);
-        assert_eq!(parse_swap_info("4242\n/a\n2\n"), None);
-        assert_eq!(parse_swap_info("4242\n/a\n0\nextra\n"), None);
+        assert_eq!(parse_swap_info(&format!("4242\n{at}\n2\n")), None);
+        assert_eq!(parse_swap_info(&format!("4242\n{at}\n0\nextra\n")), None);
         assert_eq!(swap_info_path(Path::new("/x/graviton")).to_str(), Some("/x/graviton.swap-info"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_list_of_programs() {
+        let key = format!(r"Software\graviton-test-{}", std::process::id());
+        let reg = |a: &[&str]| Command::new("reg").args(a).stdin(Stdio::null()).output().unwrap();
+        let (full, dir) = (format!(r"HKCU\{key}"), std::env::temp_dir().join("Graviton Å"));
+        assert!(!win::tell_version(&key, &dir.join("graviton.exe"), "9.9.9"));
+        assert!(reg(&["add", &full, "/v", "InstallLocation", "/d", &format!("{}/", dir.display()), "/f"]).status.success());
+        assert!(!win::tell_version(&key, &dir.join("other").join("graviton.exe"), "9.9.8"));
+        assert!(win::tell_version(&key, &dir.join("GRAVITON.exe"), "9.9.9"));
+        let o = reg(&["query", &full, "/v", "DisplayVersion"]);
+        assert!(reg(&["delete", &full, "/f"]).status.success());
+        let t = String::from_utf8_lossy(&o.stdout).to_string();
+        assert!(t.contains("REG_SZ") && t.contains("9.9.9"), "{t}");
+    }
+
+    #[test]
+    fn data_next_to_the_program() {
+        let d = std::env::temp_dir().join(format!("graviton-beside-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(beside_program(&d.join("graviton")), None);
+        std::fs::write(d.join("Graviton-Data"), "not a folder").unwrap();
+        assert_eq!(beside_program(&d.join("graviton")), None);
+        std::fs::remove_file(d.join("Graviton-Data")).unwrap();
+        std::fs::create_dir(d.join("Graviton-Data")).unwrap();
+        assert_eq!(beside_program(&d.join("graviton")), Some(d.join("Graviton-Data")));
+        let var = |k: &str| Some(PathBuf::from(if k == "APPDIR" { "/tmp/.mount_x" } else { "/home/a/graviton.AppImage" }));
+        let inside = PathBuf::from("/tmp/.mount_x/usr/bin/graviton");
+        assert_eq!(as_file(inside.clone(), var), if cfg!(target_os = "linux") { "/home/a/graviton.AppImage".into() } else { inside.clone() });
+        // The variables are about another program.
+        assert_eq!(as_file("/usr/bin/graviton".into(), var), PathBuf::from("/usr/bin/graviton"));
+        assert_eq!(as_file(inside.clone(), |_| None), inside);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[cfg(unix)]

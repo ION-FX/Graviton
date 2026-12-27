@@ -1,8 +1,10 @@
 //! WebSocket (RFC 6455). Each connection has a thread that reads and writes in turns; the page
 //! queues what it has to say and is told what happens through a callback.
 use super::cookies::Reach;
+use super::sock::{poll, Poll, Sock, READ, WRITE};
 use super::{log_enabled, url::Url, Kind, Net, MAX_BODY, USER_AGENT};
 use std::io::{self, Read, Write};
+#[cfg(windows)]
 use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -68,8 +70,8 @@ type Wake = UnixStream;
 #[cfg(windows)]
 type Wake = TcpStream;
 
-/// A local pair that wakes the socket's thread from another thread: a Unix socket pair there, or loopback
-/// sockets on Windows where `poll` (`WSAPoll`) works on sockets.
+/// A local pair that wakes the socket's thread from another thread. Windows can only wait for real sockets
+/// together with others.
 #[cfg(unix)]
 fn bell_pair() -> io::Result<(Wake, Wake)> {
     UnixStream::pair()
@@ -78,7 +80,14 @@ fn bell_pair() -> io::Result<(Wake, Wake)> {
 fn bell_pair() -> io::Result<(Wake, Wake)> {
     let l = std::net::TcpListener::bind("127.0.0.1:0")?;
     let a = TcpStream::connect(l.local_addr()?)?;
-    let (b, _) = l.accept()?;
+    let me = a.local_addr()?;
+    // Another program could be faster.
+    let b = loop {
+        let (b, from) = l.accept()?;
+        if from == me {
+            break b;
+        }
+    };
     a.set_nodelay(true)?;
     b.set_nodelay(true)?;
     Ok((a, b))
@@ -178,7 +187,7 @@ impl Drop for Here {
 }
 
 struct Link {
-    s: TcpStream,
+    s: Sock,
     tls: Option<Box<rustls::ClientConnection>>,
     /// Bytes for a connection without TLS.
     out: Vec<u8>,
@@ -376,25 +385,6 @@ fn parse(b: &[u8]) -> Result<Option<(bool, u8, std::ops::Range<usize>)>, u16> {
     }
 }
 
-#[repr(C)]
-struct PollFd {
-    #[cfg(unix)]
-    fd: i32,
-    #[cfg(windows)]
-    fd: usize,
-    events: i16,
-    revents: i16,
-}
-#[cfg(unix)]
-extern "C" {
-    fn poll(fds: *mut PollFd, n: std::ffi::c_ulong, ms: i32) -> i32;
-}
-#[cfg(windows)]
-#[link(name = "ws2_32")]
-extern "C" {
-    fn WSAPoll(fds: *mut PollFd, n: u32, ms: i32) -> i32;
-}
-
 struct Talk<'a> {
     link: Link,
     sh: &'a Shared,
@@ -535,27 +525,19 @@ impl Talk<'_> {
             #[cfg(unix)]
             let (sfd, bfd) = (self.link.s.as_raw_fd(), self.bell.as_raw_fd());
             #[cfg(windows)]
-            let (sfd, bfd) = (self.link.s.as_raw_socket() as usize, self.bell.as_raw_socket() as usize);
+            let (sfd, bfd) = (self.link.s.as_raw_socket(), self.bell.as_raw_socket());
             let mut f = [
-                PollFd { fd: sfd, events: if full { 0 } else { 1 } | if self.link.waits() { 4 } else { 0 }, revents: 0 },
-                PollFd { fd: bfd, events: 1, revents: 0 },
+                Poll { fd: sfd, events: if full { 0 } else { READ } | if self.link.waits() { WRITE } else { 0 }, revents: 0 },
+                Poll { fd: bfd, events: READ, revents: 0 },
             ];
             let ms = self.left.map_or(-1, |t| (FAREWELL.saturating_sub(t.elapsed()).as_millis() as i32) + 1);
-            // SAFETY: `f` holds two entries and both descriptors stay open meanwhile.
-            #[cfg(unix)]
-            unsafe {
-                poll(f.as_mut_ptr(), 2, ms);
-            }
-            #[cfg(windows)]
-            unsafe {
-                WSAPoll(f.as_mut_ptr(), 2, ms);
-            }
+            poll(&mut f, ms);
             if f[1].revents != 0 {
                 let mut b = [0; 64];
                 let mut bell = self.bell;
                 while matches!(bell.read(&mut b), Ok(1..)) {}
             }
-            if f[0].revents & !4 != 0 {
+            if f[0].revents & !WRITE != 0 {
                 open = self.link.read(&mut self.inp).map_err(e)?;
             }
         }
@@ -565,7 +547,7 @@ impl Talk<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::mpsc::{channel, Receiver};
 
     /// The server's side: shakes hands, then sends and reads frames.

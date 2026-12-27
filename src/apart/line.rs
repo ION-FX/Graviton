@@ -1,6 +1,6 @@
 //! A line between two processes. A packet is a message, perhaps with a long tail of plain bytes that
 //! is not copied together with it, and perhaps with an open file.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod imp {
     use std::collections::VecDeque;
     use std::ffi::{c_int, c_void};
@@ -443,14 +443,14 @@ mod imp {
     }
 
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub use imp::*;
 
-/// On Windows tabs run on threads and no lines pass open files between processes. These types keep the
+/// Elsewhere tabs run on threads and no lines pass open files between processes. These types keep the
 /// same shape for code that also builds in process mode, and never carry anything.
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 mod imp {
-    use std::os::windows::io::OwnedHandle;
+    use crate::apart::OwnedFd;
     use std::sync::Arc;
 
     pub fn wipe(b: &mut [u8]) {
@@ -459,16 +459,16 @@ mod imp {
 
     pub struct Line;
     impl Line {
-        pub fn new(_fd: OwnedHandle, _patient: bool) -> Arc<Line> {
+        pub fn new(_fd: OwnedFd, _patient: bool) -> Arc<Line> {
             Arc::new(Line)
         }
         pub fn message() -> Vec<u8> {
             vec![0; 9]
         }
-        pub fn send(&self, _b: Vec<u8>, _tail: Option<Arc<Vec<u8>>>, _fd: Option<OwnedHandle>, _secret: bool) -> bool {
+        pub fn send(&self, _b: Vec<u8>, _tail: Option<Arc<Vec<u8>>>, _fd: Option<OwnedFd>, _secret: bool) -> bool {
             false
         }
-        pub fn send_long(&self, b: Vec<u8>, tail: Option<Arc<Vec<u8>>>, fd: Option<OwnedHandle>, secret: bool) -> bool {
+        pub fn send_long(&self, b: Vec<u8>, tail: Option<Arc<Vec<u8>>>, fd: Option<OwnedFd>, secret: bool) -> bool {
             self.send(b, tail, fd, secret)
         }
         pub fn close(&self) {}
@@ -480,13 +480,13 @@ mod imp {
 
     pub struct Reader;
     impl Reader {
-        pub fn next(&mut self) -> Option<(Vec<u8>, Vec<u8>, Option<OwnedHandle>)> {
+        pub fn next(&mut self) -> Option<(Vec<u8>, Vec<u8>, Option<OwnedFd>)> {
             None
         }
-        pub fn next_or(&mut self, _f: impl FnOnce(&[u8], usize) -> Option<Box<dyn FnMut(&[u8])>>) -> Option<(Vec<u8>, Vec<u8>, Option<OwnedHandle>)> {
+        pub fn next_or(&mut self, _f: impl FnOnce(&[u8], usize) -> Option<Box<dyn FnMut(&[u8])>>) -> Option<(Vec<u8>, Vec<u8>, Option<OwnedFd>)> {
             None
         }
     }
 }
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 pub use imp::*;

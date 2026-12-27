@@ -901,6 +901,7 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     let o = Object::new(cx.clone())?;
     o.set("doc", h.doc.borrow().d.root)?;
     o.set("ua", crate::net::USER_AGENT)?;
+    o.set("system", crate::net::PLATFORM)?;
     o.set("cores", std::thread::available_parallelism().map_or(2, |n| n.get()))?;
     o.set("headless", h.headless)?;
     o.set("priv", h.privileged)?;
