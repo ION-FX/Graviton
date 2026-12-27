@@ -450,7 +450,7 @@ impl Lx<'_> {
         let node = x.node;
         // Inline boxes with blocks inside were turned into blocks.
         let turned = matches!(x.kind, Kind::Block) && matches!(st.display, Display::Inline | Display::Ruby);
-        let new = if turned { Rc::new(Style { display: Display::Block, ..(*st).clone() }) } else { st.clone() };
+        let new = if turned { split_style(&st) } else { st.clone() };
         let old = std::mem::replace(&mut x.style, new);
         x.special |= !matches!(x.kind, Kind::Br) && (st.stacking() || st.z.is_some());
         if let Some(i) = &mut x.inl {

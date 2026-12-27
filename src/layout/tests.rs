@@ -40,6 +40,16 @@ fn margins_collapse() {
     assert_eq!(r(&p, "e"), [8, 97, 784, 3]);
 }
 #[test]
+fn blocks_in_inline_elements() {
+    // Heights in percent look through the element, which has no size of its own.
+    let css = "#h{height:100px;padding:5px}span{width:50px;height:30px}#b{height:50%;position:relative}#c{position:absolute;top:0;left:0;right:0;bottom:10px}#d{height:100%}";
+    let p = page(css, "<div id=h><span id=s><span><div id=b><div id=c></div></div></span></span></div>");
+    assert_eq!((r(&p, "s"), r(&p, "b"), r(&p, "c")), ([5, 5, 790, 50], [5, 5, 790, 50], [5, 5, 790, 40]));
+    // Without a height around them there is nothing to take a part of. Margins still get out.
+    let p = page("#d{height:100%;margin-bottom:20px}", "<div id=h><span><div id=d>x</div></span></div><div id=e>y</div>");
+    assert_eq!((r(&p, "d"), r(&p, "e")), ([0, 0, 800, 20], [0, 40, 800, 20]));
+}
+#[test]
 fn floats_and_clear() {
     let p = page("#l{float:left;width:100px;height:50px}#r{float:right;width:60px;height:30px}#bfc{overflow:hidden;height:10px}#c{clear:both;height:5px}#w{display:flow-root}", "<div id=w><div id=l></div><div id=r></div><div id=t>text</div><div id=bfc></div><div id=c></div></div>");
     assert_eq!(r(&p, "l"), [0, 0, 100, 50]);
