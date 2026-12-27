@@ -2515,7 +2515,15 @@ impl Browser {
 /// Where settings, tabs, cookies and the cache are. If there is a folder `Graviton-Data` next to the program, that is
 /// the place, so that everything can be carried around together.
 pub fn profile_dir() -> PathBuf {
-    std::env::current_exe().ok().and_then(|e| beside_program(&e)).unwrap_or_else(usual_dir)
+    std::env::current_exe().ok().and_then(|e| beside_program(&as_file(e, |k| std::env::var_os(k).map(PathBuf::from)))).unwrap_or_else(usual_dir)
+}
+/// What the user has started. An AppImage is one file for them, but the program runs from a folder that is made of it, and
+/// variables say where both are. Other programs that come as an AppImage and start this one leave theirs, too.
+fn as_file(exe: PathBuf, var: impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+    match (var("APPDIR"), var("APPIMAGE")) {
+        (Some(dir), Some(file)) if cfg!(target_os = "linux") && file.is_absolute() && exe.starts_with(&dir) => file,
+        _ => exe,
+    }
 }
 fn beside_program(exe: &std::path::Path) -> Option<PathBuf> {
     Some(exe.with_file_name("Graviton-Data")).filter(|d| d.is_dir())

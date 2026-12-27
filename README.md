@@ -45,16 +45,19 @@ From the [releases](https://github.com/ION-FX/Graviton/releases/latest):
   administrator rights, and has Windows offer it as a browser. `graviton-…-windows-x86_64-portable.zip` only needs to be
   unpacked. Neither is signed with a certificate that Windows knows, so that it warns: "More info", then "Run anyway".
   Most videos need FFmpeg: `winget install Gyan.FFmpeg.Shared`.
-- **Linux**, 64-bit with X11 or XWayland: `graviton-…-linux-x86_64.tar.gz`. Unpack it into a folder of your own and start
-  `graviton`. Most videos need FFmpeg from your system.
+- **Linux**, 64-bit with X11 or XWayland. Most videos need FFmpeg from your system.
+  - Debian, Ubuntu, Mint: `sudo apt install ./graviton-…-linux-x86_64.deb`
+  - Fedora, openSUSE: `sudo dnf install ./graviton-…-linux-x86_64.rpm` or `sudo zypper install ./graviton-…-linux-x86_64.rpm`
+  - Any other, or without installing: `graviton-…-linux-x86_64.AppImage` is one file that runs as it is, once it is allowed
+    to (`chmod +x`). `graviton-…-linux-x86_64.tar.gz` is for a folder of your own.
 
 If there is a folder `Graviton-Data` next to the program, everything that it saves is in there, and you can take both along.
 The portable version for Windows comes with that folder; make one yourself anywhere else.
 
 From then on it updates itself: twice a day it asks GitHub for the newest release, puts that in the place of the old
 program, and tells you to start it again when you like. GitHub sees your address and nothing else. The switch is in
-Settings → Updates. A Graviton that you have built yourself does not do that, and one in a folder that you may not
-write to only tells you.
+Settings → Updates. A Graviton that you have built yourself does not do that, and one that it may not write to, such as from
+a `.deb`, an `.rpm` or an AppImage, only tells you.
 
 ## Build and run
 
@@ -274,7 +277,9 @@ with changes), `ttf-parser` (font outlines),
 | `third_party` | the JavaScript engine with our changes, see its README  |
 | `tests/pages`, `tests/train` | pages that check the engine, and one that makes it work |
 
-`tools/build-windows.sh` and `tools/package-windows.sh` make the installer and the portable version for Windows.
+`tools/build-windows.sh` and `tools/package-windows.sh` make the installer and the portable version for Windows,
+`tools/release.sh` and `tools/package-linux.sh` the packages for Linux. On GitHub, a workflow does all of that for every
+change, and a tag like `v0.2.4` makes a release of it. `tools/sign-release.sh` then lets every Graviton update to that.
 
 Tests:
 

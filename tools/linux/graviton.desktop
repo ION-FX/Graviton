@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Graviton
+GenericName=Web Browser
+GenericName[sv]=Webbläsare
+Comment=A small web browser with its own engine
+Comment[sv]=En liten webbläsare med egen motor
+Exec=graviton %U
+Icon=graviton
+Terminal=false
+StartupNotify=false
+StartupWMClass=Graviton
+Categories=Network;WebBrowser;
+Keywords=web;browser;internet;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;

@@ -620,6 +620,12 @@ mod tests {
         std::fs::remove_file(d.join("Graviton-Data")).unwrap();
         std::fs::create_dir(d.join("Graviton-Data")).unwrap();
         assert_eq!(beside_program(&d.join("graviton")), Some(d.join("Graviton-Data")));
+        let var = |k: &str| Some(PathBuf::from(if k == "APPDIR" { "/tmp/.mount_x" } else { "/home/a/graviton.AppImage" }));
+        let inside = PathBuf::from("/tmp/.mount_x/usr/bin/graviton");
+        assert_eq!(as_file(inside.clone(), var), if cfg!(target_os = "linux") { "/home/a/graviton.AppImage".into() } else { inside.clone() });
+        // The variables are about another program.
+        assert_eq!(as_file("/usr/bin/graviton".into(), var), PathBuf::from("/usr/bin/graviton"));
+        assert_eq!(as_file(inside.clone(), |_| None), inside);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
