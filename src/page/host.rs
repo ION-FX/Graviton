@@ -97,6 +97,8 @@ pub struct State {
     next_timer: u32,
     nest: u8,
     pub raf: bool,
+    /// Something three-dimensional has been drawn that the next frame shows.
+    pub show: bool,
     pub nav: Option<Nav>,
     pub go: Vec<i32>,
     pub reload: bool,
@@ -258,6 +260,7 @@ impl Host {
                 next_timer: 1,
                 nest: 0,
                 raf: false,
+                show: false,
                 nav: None,
                 go: vec![],
                 reload: false,

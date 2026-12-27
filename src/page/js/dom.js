@@ -2942,6 +2942,7 @@ return {
     return outside(() => deliver(id === -1 ? G : wrap(id), ev)) && !(cls === 'BeforeUnloadEvent' && ev.returnValue);
   },
   timer(id) { const t = timers.get(id); if (!t) return; if (!t.rep) timers.delete(id); try { t.f.apply(G, t.a); } catch (e) { report(e); } },
+  glShow,
   raf(ts) { rafNow = rafs; rafs = []; while (rafNow.length) try { rafNow.shift()[1](ts); } catch (e) { report(e); } return rafs.length > 0; },
   observe,
   socket(id, what, a, b, c) {

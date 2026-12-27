@@ -1006,6 +1006,9 @@ impl Tab {
             }
             js::checkpoint(cx, h);
         }
+        if std::mem::take(&mut h.s.borrow_mut().show) {
+            call::<_, ()>(cx, h, "glShow", ());
+        }
         for _ in 0..4 {
             // Boxes only move when something needs painting: frames without that have nothing to observe.
             let same = {

@@ -93,8 +93,8 @@ const glPutErr = (gl, code) => { if (gl._errs.length < 64 && !gl._errs.includes(
 const glInt = v => { const n = Number(v); return Number.isFinite(n) ? (n < 0 ? Math.ceil(n) : Math.floor(n)) : 0; };
 const glNums = v => Array.isArray(v) ? v.map(Number) : ArrayBuffer.isView(v) ? Array.from(v, Number) : (v == null || typeof v.length !== 'number') ? null : Array.from(v, Number);
 const glEnumIn = (v, list) => list.includes(v >>> 0);
-const glBpe = type => type === GLC.FLOAT ? 4 : (type === GLC.BYTE || type === GLC.UNSIGNED_BYTE) ? 1 : 2;
-const glTexChannels = fmt => fmt === GLC.RGBA ? 4 : fmt === GLC.RGB ? 3 : fmt === GLC.LUMINANCE_ALPHA ? 2 : 1;
+const glBpe = type => type === GLC.FLOAT || type === 0x1404 || type === 0x1405 || type === 0x8368 || type === 0x8D9F ? 4 : (type === GLC.BYTE || type === GLC.UNSIGNED_BYTE) ? 1 : 2;
+const glTexChannels = fmt => fmt === GLC.RGBA || fmt === 0x8C42 || fmt === 0x8D99 ? 4 : fmt === GLC.RGB || fmt === 0x8C40 || fmt === 0x8D98 ? 3 : fmt === GLC.LUMINANCE_ALPHA || fmt === 0x8227 || fmt === 0x8228 ? 2 : 1;
 const glHalfType = 0x8D61;
 const glPixelBPP = (fmt, type) => {
   if (type === GLC.UNSIGNED_SHORT_4_4_4_4 || type === GLC.UNSIGNED_SHORT_5_5_5_1 || type === GLC.UNSIGNED_SHORT_5_6_5) return 2;
@@ -135,17 +135,16 @@ const GL_PARAM_EXACT = new Set([
 const GL_BOOL_EXACT = new Set([GLC.BLEND, GLC.CULL_FACE, GLC.DEPTH_TEST, GLC.DEPTH_WRITEMASK, GLC.DITHER, GLC.POLYGON_OFFSET_FILL, GLC.SAMPLE_ALPHA_TO_COVERAGE, GLC.SAMPLE_COVERAGE, GLC.SCISSOR_TEST, GLC.STENCIL_TEST, GLC.SAMPLE_COVERAGE_INVERT]);
 const GL_INT_MAT_TYPES = [0x1404, 0x1405, 0x8B53, 0x8B54, 0x8B55, 0x8B56, 0x8B57, 0x8B58, 0x8B59, 0x8B5E, 0x8B60];
 
+const glWait = new Set(), glShow = () => { const l = [...glWait]; glWait.clear(); for (const g of l) if (!g._lost) g._present(false); };
 class WebGLRenderingContext {
   constructor() { throw new TypeError('Illegal constructor'); }
   get canvas() { return this._c; }
   get drawingBufferWidth() { return this._dw; }
   get drawingBufferHeight() { return this._dh; }
   _dirty() {
+    // It is shown with the next frame, and can be drawn in several goes until then.
     this._need = true;
-    if (!this._q) {
-      this._q = true;
-      Promise.resolve().then(() => { this._q = false; if (!this._lost) this._present(false); });
-    }
+    if (!glWait.has(this)) { glWait.add(this); N.needShow(); }
   }
   _present(force) {
     if (this._lost || (!force && !this._need)) return;
@@ -208,9 +207,9 @@ class WebGLRenderingContext {
     this._bnd[target] = b || null;
     N.wCall(this._id, 'bindBuffer', [target, b ? b._h : 0]);
   }
-  bufferData(target, data, usage) {
+  bufferData(target, data, usage, from = 0, n = 0) {
     if (!this._bufTargetOk(target)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
-    if (!glEnumIn(usage, [0x88E0, 0x88E4, 0x88E8])) { glPutErr(this, GL_ERR.INV_ENUM); return; }
+    if (!glEnumIn(usage, this._is2 ? [0x88E0, 0x88E1, 0x88E2, 0x88E4, 0x88E5, 0x88E6, 0x88E8, 0x88E9, 0x88EA] : [0x88E0, 0x88E4, 0x88E8])) { glPutErr(this, GL_ERR.INV_ENUM); return; }
     const b = this._bnd[target];
     if (typeof data === 'number') {
       const sz = Number(data);
@@ -221,15 +220,15 @@ class WebGLRenderingContext {
       N.wBufferAlloc(this._id, target, 0, usage);
       if (b) { b._sz = 0; b._u8 = null; }
     } else {
-      const u8 = glU8(data);
+      let u8 = glU8(data); if (u8 && this._is2) u8 = glCut(data, u8, glInt(from), glInt(n));
       if (!u8) throw new TypeError("Failed to execute 'bufferData': parameter 2 is not of type '(ArrayBufferView or long)'");
       N.wBufferData(this._id, target, usage, u8);
       if (b) { b._sz = u8.byteLength; b._u8 = target === GLC.ELEMENT_ARRAY_BUFFER ? new Uint8Array(u8) : null; }
     }
   }
-  bufferSubData(target, offset, data) {
+  bufferSubData(target, offset, data, from = 0, n = 0) {
     if (!this._bufTargetOk(target)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
-    const off = glInt(offset), u8 = glU8(data);
+    const off = glInt(offset); let u8 = glU8(data); if (u8 && this._is2) u8 = glCut(data, u8, glInt(from), glInt(n));
     if (!u8) throw new TypeError("Failed to execute 'bufferSubData': parameter 3 is not of type 'ArrayBufferView'");
     if (off < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; }
     const b = this._bnd[target];
@@ -239,7 +238,7 @@ class WebGLRenderingContext {
     if (b._u8) b._u8.set(u8, off);
   }
   getBufferParameter(target, pname) {
-    if (!glEnumIn(target, [GLC.ARRAY_BUFFER, GLC.ELEMENT_ARRAY_BUFFER])) { glPutErr(this, GL_ERR.INV_ENUM); return null; }
+    if (!this._bufTargetOk(target)) { glPutErr(this, GL_ERR.INV_ENUM); return null; }
     if (!glEnumIn(pname, [GLC.BUFFER_SIZE, GLC.BUFFER_USAGE])) { glPutErr(this, GL_ERR.INV_ENUM); return null; }
     return N.wCall(this._id, 'getBufferParameter', [target, pname])[0] | 0;
   }
@@ -297,7 +296,7 @@ class WebGLRenderingContext {
     glBrand(program, WebGLProgram);
     if (!glObjOk(program, WebGLProgram, this)) { glPutErr(this, GL_ERR.INV_OP); return null; }
     if (glEnumIn(pname, [GLC.DELETE_STATUS, GLC.LINK_STATUS, GLC.VALIDATE_STATUS])) return N.wCall(this._id, 'getProgramParameter', [program._h, pname])[0] !== 0;
-    if (glEnumIn(pname, [GLC.ATTACHED_SHADERS, GLC.ACTIVE_UNIFORMS, GLC.ACTIVE_ATTRIBUTES])) return N.wCall(this._id, 'getProgramParameter', [program._h, pname])[0] | 0;
+    if (glEnumIn(pname, [GLC.ATTACHED_SHADERS, GLC.ACTIVE_UNIFORMS, GLC.ACTIVE_ATTRIBUTES, ...this._is2 ? [0x8A36, 0x8C83, 0x8C7F] : []])) return N.wCall(this._id, 'getProgramParameter', [program._h, pname])[0] | 0;
     glPutErr(this, GL_ERR.INV_ENUM); return null;
   }
   getProgramInfoLog(program) { glBrand(program, WebGLProgram); if (!glObjOk(program, WebGLProgram, this)) { glPutErr(this, GL_ERR.INV_OP); return null; } return N.wProgramInfoLog(this._id, program._h); }
@@ -378,7 +377,7 @@ class WebGLRenderingContext {
     const i = index >>> 0;
     if (i >= this._maxAttribs) { glPutErr(this, GL_ERR.INV_VALUE); return; }
     if (![1, 2, 3, 4].includes(size)) { glPutErr(this, GL_ERR.INV_VALUE); return; }
-    if (![0x1400, 0x1401, 0x1402, 0x1403, 0x1406, glHalfType, 0x140B].includes(type) || (type === 0x140B && !this._is2)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
+    if (![0x1400, 0x1401, 0x1402, 0x1403, 0x1406, glHalfType, ...this._is2 ? [0x140B, 0x1404, 0x1405, 0x8368, 0x8D9F] : []].includes(type)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
     const bpe = glBpe(type), st = glInt(stride), off = glInt(offset);
     if (st < 0 || st > 255 || off < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; }
     if (st % bpe !== 0 || off % bpe !== 0) { glPutErr(this, GL_ERR.INV_OP); return; }
@@ -479,6 +478,9 @@ class WebGLRenderingContext {
       if (pname === GLC.UNPACK_ALIGNMENT) this._align = p;
       N.wCall(this._id, 'pixelStorei', [pname, p]); return;
     }
+    if (this._is2 && [0x0CF2, 0x0CF3, 0x0CF4, 0x806D, 0x806E].includes(pname)) { if (p < 0) glPutErr(this, GL_ERR.INV_VALUE); else N.wCall(this._id, 'pixelStorei', [pname, p]); return; }
+    // Rows of what is read are always next to each other here.
+    if (this._is2 && [0x0D02, 0x0D03, 0x0D04].includes(pname) && p === 0) return;
     glPutErr(this, GL_ERR.INV_ENUM);
   }
   getTexParameter(target, pname) {
@@ -490,7 +492,7 @@ class WebGLRenderingContext {
   texParameteri(target, pname, param) { this._texParam(target, pname, glInt(param), false); }
   _texParam(target, pname, val, isF) {
     if (!this._texTarget(target)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
-    if (!glEnumIn(pname, [GLC.TEXTURE_MAG_FILTER, GLC.TEXTURE_MIN_FILTER, GLC.TEXTURE_WRAP_S, GLC.TEXTURE_WRAP_T, 0x84FE])) { glPutErr(this, GL_ERR.INV_ENUM); return; }
+    if (!glEnumIn(pname, [GLC.TEXTURE_MAG_FILTER, GLC.TEXTURE_MIN_FILTER, GLC.TEXTURE_WRAP_S, GLC.TEXTURE_WRAP_T, 0x84FE, ...this._is2 ? [0x8072, 0x884C, 0x884D, 0x813A, 0x813B, 0x813C, 0x813D] : []])) { glPutErr(this, GL_ERR.INV_ENUM); return; }
     N.wTexParam(this._id, target, pname, val, isF);
   }
   generateMipmap(target) { if (!this._texTarget(target)) { glPutErr(this, GL_ERR.INV_ENUM); return; } N.wCall(this._id, 'generateMipmap', [target]); }
@@ -511,29 +513,35 @@ class WebGLRenderingContext {
     return true;
   }
   _typeMatchesView(type, v) {
+    if (this._is2) return type === 0x8DAD ? v instanceof Float32Array : [0x1405, 0x8368, 0x8C3B, 0x8C3E, 0x84FA].includes(type) ? v instanceof Uint32Array : type === 0x1404 ? v instanceof Int32Array : [0x140B, GLC.UNSIGNED_SHORT, GLC.UNSIGNED_SHORT_4_4_4_4, GLC.UNSIGNED_SHORT_5_5_5_1, GLC.UNSIGNED_SHORT_5_6_5].includes(type) ? v instanceof Uint16Array : type === GLC.UNSIGNED_BYTE ? v instanceof Uint8Array || v instanceof Uint8ClampedArray : type === GLC.SHORT ? v instanceof Int16Array : type === GLC.BYTE ? v instanceof Int8Array : type === GLC.FLOAT && v instanceof Float32Array;
     return (type === GLC.FLOAT && v instanceof Float32Array) || (type === GLC.BYTE && v instanceof Int8Array) ||
       (type === GLC.UNSIGNED_BYTE && (v instanceof Uint8Array || v instanceof Uint8ClampedArray)) ||
       (type === GLC.SHORT && v instanceof Int16Array) || (type === glHalfType && v instanceof Uint16Array) ||
       ((type === GLC.UNSIGNED_SHORT || type === GLC.UNSIGNED_SHORT_4_4_4_4 || type === GLC.UNSIGNED_SHORT_5_5_5_1 || type === GLC.UNSIGNED_SHORT_5_6_5) && v instanceof Uint16Array);
   }
+  // What came of handing pictures over, see `upload_len` in webgl.rs.
+  _sent(code) { if (code) glPutErr(this, code); }
+  // A picture, canvas or video in place of numbers, with its size; WebGL 2 only.
+  _isPic(v) { return this._is2 && typeof v === 'object' && v !== null && !ArrayBuffer.isView(v) && !(v instanceof ArrayBuffer); }
   texImage2D(target, level, internalformat, ...rest) {
     if (!this._texImgTarget(target)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
     if (level < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; }
     const fmtOk = f => glEnumIn(f, [GLC.ALPHA, GLC.LUMINANCE, GLC.LUMINANCE_ALPHA, GLC.RGB, GLC.RGBA]);
-    if (rest.length === 6) {
+    if (rest.length === 6 || this._is2 && rest.length === 7) {
       const w = glInt(rest[0]), h = glInt(rest[1]), border = glInt(rest[2]), format = rest[3] >>> 0, type = rest[4] >>> 0, pixels = rest[5];
       if (w < 0 || h < 0 || border !== 0) { glPutErr(this, GL_ERR.INV_VALUE); return; }
       if (!this._is2 && (!fmtOk(format) || internalformat !== format)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
       if (!this._texTypeOk(type)) return;
       if (pixels == null) {
-        N.wTexImage2D(this._id, target, level, internalformat, w, h, border, format, type, new Uint8Array(0));
+        this._sent(N.wTexImage2D(this._id, target, level, internalformat, w, h, border, format, type, new Uint8Array(0)));
         return;
       }
+      if (this._isPic(pixels)) { const d = this._domTexData(pixels, format, type, w, h); this._sent(N.wTexImage2D(this._id, target, level, internalformat, w, h, 0, format, type, d.bytes)); return; }
       if (!this._typeMatchesView(type, pixels)) { glPutErr(this, GL_ERR.INV_OP); return; }
-      const u8 = glU8(pixels);
+      let u8 = glU8(pixels); if (u8 && rest.length === 7) u8 = glCut(pixels, u8, glInt(rest[6]), 0);
       if (!u8) throw new TypeError("Failed to execute 'texImage2D': parameter 9 is not an ArrayBufferView or null");
       if (!this._is2 && !this._texPixelsOk(u8, w, h, format, type)) return;
-      N.wTexImage2D(this._id, target, level, internalformat, w, h, border, format, type, u8);
+      this._sent(N.wTexImage2D(this._id, target, level, internalformat, w, h, border, format, type, u8));
       return;
     }
     if (rest.length === 3) {
@@ -541,7 +549,7 @@ class WebGLRenderingContext {
       if (!this._is2 && (!fmtOk(format) || internalformat !== format)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
       if (!this._texTypeOk(type)) return;
       const d = this._domTexData(src, format, type);
-      N.wTexImage2D(this._id, target, level, internalformat, d.w, d.h, 0, format, type, d.bytes);
+      this._sent(N.wTexImage2D(this._id, target, level, internalformat, d.w, d.h, 0, format, type, d.bytes));
       return;
     }
     throw new TypeError("Failed to execute 'texImage2D': 6 or 9 arguments required");
@@ -551,30 +559,31 @@ class WebGLRenderingContext {
     if (level < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; }
     const fmtOk = f => glEnumIn(f, [GLC.ALPHA, GLC.LUMINANCE, GLC.LUMINANCE_ALPHA, GLC.RGB, GLC.RGBA]);
     xoff = glInt(xoff); yoff = glInt(yoff);
-    if (rest.length === 5) {
+    if (rest.length === 5 || this._is2 && rest.length === 6) {
       const w = glInt(rest[0]), h = glInt(rest[1]), format = rest[2] >>> 0, type = rest[3] >>> 0, pixels = rest[4];
       if (w < 0 || h < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; }
-      if (!fmtOk(format)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
+      if (!this._is2 && !fmtOk(format)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
       if (!this._texTypeOk(type)) return;
-      if (pixels == null) { N.wTexSubImage2D(this._id, target, level, xoff, yoff, w, h, format, type, new Uint8Array(Math.max(0, w * h * glPixelBPP(format, type)))); return; }
+      if (pixels == null) { glPutErr(this, GL_ERR.INV_VALUE); return; }
+      if (this._isPic(pixels)) { const d = this._domTexData(pixels, format, type, w, h); this._sent(N.wTexSubImage2D(this._id, target, level, xoff, yoff, w, h, format, type, d.bytes)); return; }
       if (!this._typeMatchesView(type, pixels)) { glPutErr(this, GL_ERR.INV_OP); return; }
-      const u8 = glU8(pixels);
+      let u8 = glU8(pixels); if (u8 && rest.length === 6) u8 = glCut(pixels, u8, glInt(rest[5]), 0);
       if (!u8) throw new TypeError('parameter 9 is not an ArrayBufferView');
       if (!this._is2 && !this._texPixelsOk(u8, w, h, format, type)) return;
-      N.wTexSubImage2D(this._id, target, level, xoff, yoff, w, h, format, type, u8);
+      this._sent(N.wTexSubImage2D(this._id, target, level, xoff, yoff, w, h, format, type, u8));
       return;
     }
     if (rest.length === 3) {
       const format = rest[0] >>> 0, type = rest[1] >>> 0, src = rest[2];
-      if (!fmtOk(format)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
+      if (!this._is2 && !fmtOk(format)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
       if (!this._texTypeOk(type)) return;
       const d = this._domTexData(src, format, type);
-      N.wTexSubImage2D(this._id, target, level, xoff, yoff, d.w, d.h, format, type, d.bytes);
+      this._sent(N.wTexSubImage2D(this._id, target, level, xoff, yoff, d.w, d.h, format, type, d.bytes));
       return;
     }
     throw new TypeError("Failed to execute 'texSubImage2D': 9 or 7 arguments required");
   }
-  _domTexData(src, format, type) {
+  _domTexData(src, format, type, wantW, wantH) {
     let rgba, w, h;
     if (src instanceof ImageData) {
       w = src.width; h = src.height; rgba = src.data;
@@ -588,10 +597,22 @@ class WebGLRenderingContext {
       const g = c.getContext('2d'); g.drawImage(s, 0, 0, w, h);
       rgba = g.getImageData(0, 0, w, h).data;
     }
-    const outC = glTexChannels(format), bytes = new Uint8Array(w * h * outC * (type === GLC.FLOAT ? 4 : type === glHalfType ? 2 : 1));
-    const f32 = type === GLC.FLOAT ? new Float32Array(bytes.buffer) : null;
-    const u16 = type === glHalfType ? new Uint16Array(bytes.buffer) : null;
-    const toH = u16 ? glF2H() : null, flip = this._px.flip, prem = this._px.premul;
+    if (wantW !== undefined && (wantW !== w || wantH !== h)) {
+      // The upper left part of it, and nothing beyond its edge.
+      const cut = new Uint8ClampedArray(wantW * wantH * 4); for (let y = 0; y < Math.min(h, wantH); y++) cut.set(rgba.subarray(y * w * 4, y * w * 4 + Math.min(w, wantW) * 4), y * wantW * 4);
+      rgba = cut; w = wantW; h = wantH;
+    }
+    const half = type === glHalfType || type === 0x140B, flip = this._px.flip, prem = this._px.premul;
+    if (glTexChannels(format) === 4 && type === GLC.UNSIGNED_BYTE && !prem) {
+      if (!flip) return { w, h, bytes: new Uint8Array(rgba.buffer, rgba.byteOffset, w * h * 4) };
+      const bytes = new Uint8Array(w * h * 4); for (let y = 0; y < h; y++) bytes.set(rgba.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4); return { w, h, bytes };
+    }
+    // Several channels in one number: how many bits each has, from the top.
+    const bits = { 0x8033: [4, 4, 4, 4], 0x8034: [5, 5, 5, 1], 0x8363: [5, 6, 5] }[type];
+    const outC = bits ? 1 : glTexChannels(format), bytes = new Uint8Array(w * h * outC * (type === GLC.FLOAT ? 4 : half || bits ? 2 : 1));
+    const f32 = type === GLC.FLOAT ? new Float32Array(bytes.buffer) : null, packed = bits ? new Uint16Array(bytes.buffer) : null;
+    const u16 = half ? new Uint16Array(bytes.buffer) : null;
+    const toH = u16 ? glF2H() : null;
     for (let y = 0; y < h; y++) {
       const sy = flip ? h - 1 - y : y;
       for (let x = 0; x < w; x++) {
@@ -600,7 +621,8 @@ class WebGLRenderingContext {
         if (prem && a < 255) { r = (r * a + 127) / 255 | 0; g = (g * a + 127) / 255 | 0; b = (b * a + 127) / 255 | 0; }
         const lum = (r * 77 + g * 150 + b * 29) >> 8;
         let v;
-        if (format === GLC.RGBA) v = [r, g, b, a]; else if (format === GLC.RGB) v = [r, g, b]; else if (format === GLC.LUMINANCE_ALPHA) v = [lum, a]; else if (format === GLC.ALPHA) v = [a]; else v = [lum];
+        if (packed) { let x = 0; const q = [r, g, b, a]; bits.forEach((n, k) => { x = x << n | q[k] >> 8 - n; }); packed[di] = x; continue; }
+        if (glTexChannels(format) === 4) v = [r, g, b, a]; else if (glTexChannels(format) === 3) v = [r, g, b]; else if (format === 0x8227 || format === 0x8228) v = [r, g]; else if (format === 0x1903 || format === 0x8D94) v = [r]; else if (format === GLC.LUMINANCE_ALPHA) v = [lum, a]; else if (format === GLC.ALPHA) v = [a]; else v = [lum];
         if (f32) for (let k = 0; k < outC; k++) f32[di + k] = v[k] / 255;
         else if (u16) for (let k = 0; k < outC; k++) u16[di + k] = toH(v[k] / 255);
         else for (let k = 0; k < outC; k++) bytes[di + k] = v[k];
@@ -631,24 +653,27 @@ class WebGLRenderingContext {
 
   // ---- framebuffers / renderbuffers
   bindFramebuffer(target, fb) {
-    if (target !== GLC.FRAMEBUFFER) { glPutErr(this, GL_ERR.INV_ENUM); return; }
+    if (!this._fbTarget(target)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
     if (fb != null) { glBrand(fb, WebGLFramebuffer); if (!glObjOk(fb, WebGLFramebuffer, this)) { glPutErr(this, GL_ERR.INV_OP); return; } }
-    this._fb = fb || null;
+    if (target !== 0x8CA8) this._fb = fb || null; if (target !== 0x8CA9) this._rfb = fb || null;
     N.wCall(this._id, 'bindFramebuffer', [target, fb ? fb._h : 0]); this._dirty();
   }
-  checkFramebufferStatus(target) { if (target !== GLC.FRAMEBUFFER) { glPutErr(this, GL_ERR.INV_ENUM); return 0; } return N.wCall(this._id, 'checkFramebufferStatus', [target])[0] >>> 0; }
+  // Drawing and reading can go to different ones in WebGL 2, and to more than one picture.
+  _fbTarget(t) { return t === GLC.FRAMEBUFFER || this._is2 && (t === 0x8CA8 || t === 0x8CA9); }
+  _fbPart(a) { return glEnumIn(a, [GLC.COLOR_ATTACHMENT0, GLC.DEPTH_ATTACHMENT, GLC.STENCIL_ATTACHMENT, GLC.DEPTH_STENCIL_ATTACHMENT]) || this._is2 && a > GLC.COLOR_ATTACHMENT0 && a < GLC.COLOR_ATTACHMENT0 + 16; }
+  checkFramebufferStatus(target) { if (!this._fbTarget(target)) { glPutErr(this, GL_ERR.INV_ENUM); return 0; } return N.wCall(this._id, 'checkFramebufferStatus', [target])[0] >>> 0; }
   framebufferRenderbuffer(target, attachment, rbTarget, rb) {
-    if (target !== GLC.FRAMEBUFFER || rbTarget !== GLC.RENDERBUFFER || !glEnumIn(attachment, [GLC.COLOR_ATTACHMENT0, GLC.DEPTH_ATTACHMENT, GLC.STENCIL_ATTACHMENT, GLC.DEPTH_STENCIL_ATTACHMENT])) { glPutErr(this, GL_ERR.INV_ENUM); return; }
+    if (!this._fbTarget(target) || rbTarget !== GLC.RENDERBUFFER || !this._fbPart(attachment)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
     if (rb != null) { glBrand(rb, WebGLRenderbuffer); if (!glObjOk(rb, WebGLRenderbuffer, this)) { glPutErr(this, GL_ERR.INV_OP); return; } }
     N.wCall(this._id, 'framebufferRenderbuffer', [target, attachment, rbTarget, rb ? rb._h : 0]);
   }
   framebufferTexture2D(target, attachment, textarget, tex, level) {
-    if (target !== GLC.FRAMEBUFFER || !this._texImgTarget(textarget) || !glEnumIn(attachment, [GLC.COLOR_ATTACHMENT0, GLC.DEPTH_ATTACHMENT, GLC.STENCIL_ATTACHMENT, GLC.DEPTH_STENCIL_ATTACHMENT])) { glPutErr(this, GL_ERR.INV_ENUM); return; }
+    if (!this._fbTarget(target) || !this._texImgTarget(textarget) || !this._fbPart(attachment)) { glPutErr(this, GL_ERR.INV_ENUM); return; }
     if (tex != null) { glBrand(tex, WebGLTexture); if (!glObjOk(tex, WebGLTexture, this)) { glPutErr(this, GL_ERR.INV_OP); return; } }
     N.wCall(this._id, 'framebufferTexture2D', [target, attachment, textarget, tex ? tex._h : 0, glInt(level)]);
   }
   getFramebufferAttachmentParameter(target, attachment, pname) {
-    if (target !== GLC.FRAMEBUFFER || !glEnumIn(attachment, [GLC.COLOR_ATTACHMENT0, GLC.DEPTH_ATTACHMENT, GLC.STENCIL_ATTACHMENT, GLC.DEPTH_STENCIL_ATTACHMENT]) || !glEnumIn(pname, [GLC.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, GLC.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, GLC.FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, GLC.FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE])) { glPutErr(this, GL_ERR.INV_ENUM); return null; }
+    if (!this._fbTarget(target) || !this._fbPart(attachment) && !(this._is2 && [0x0405, 0x1801, 0x1802].includes(attachment)) || !(this._is2 && pname >= 0x8210 && pname <= 0x8217) && !(this._is2 && pname === 0x8CD4) && !glEnumIn(pname, [GLC.FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, GLC.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, GLC.FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL, GLC.FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE])) { glPutErr(this, GL_ERR.INV_ENUM); return null; }
     const v = N.wCall(this._id, 'getFramebufferAttachmentParameter', [target, attachment, pname])[0] | 0;
     if (pname === GLC.FRAMEBUFFER_ATTACHMENT_OBJECT_NAME) return v === 0 ? null : (this._maps.t.get(v) || this._maps.r.get(v) || null);
     return v;
@@ -662,12 +687,13 @@ class WebGLRenderingContext {
   renderbufferStorage(target, internalformat, width, height) {
     width = glInt(width); height = glInt(height);
     if (target !== GLC.RENDERBUFFER) { glPutErr(this, GL_ERR.INV_ENUM); return; }
+    if (this._is2) { N.wCall(this._id, 'renderbufferStorage', [target, internalformat === GLC.DEPTH_STENCIL ? 0x88F0 : internalformat >>> 0, width, height]); return; }
     if (!glEnumIn(internalformat, [GLC.RGBA4, GLC.RGB5_A1, GLC.RGB565, GLC.DEPTH_COMPONENT16, GLC.STENCIL_INDEX8, GLC.DEPTH_STENCIL])) { glPutErr(this, GL_ERR.INV_ENUM); return; }
     if (width < 0 || height < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; }
     N.wCall(this._id, 'renderbufferStorage', [target, internalformat, width, height]);
   }
   getRenderbufferParameter(target, pname) {
-    const ok = [GLC.RENDERBUFFER_WIDTH, GLC.RENDERBUFFER_HEIGHT, GLC.RENDERBUFFER_INTERNAL_FORMAT, GLC.RENDERBUFFER_RED_SIZE, GLC.RENDERBUFFER_GREEN_SIZE, GLC.RENDERBUFFER_BLUE_SIZE, GLC.RENDERBUFFER_ALPHA_SIZE, GLC.RENDERBUFFER_DEPTH_SIZE, GLC.RENDERBUFFER_STENCIL_SIZE];
+    const ok = [GLC.RENDERBUFFER_WIDTH, GLC.RENDERBUFFER_HEIGHT, GLC.RENDERBUFFER_INTERNAL_FORMAT, GLC.RENDERBUFFER_RED_SIZE, GLC.RENDERBUFFER_GREEN_SIZE, GLC.RENDERBUFFER_BLUE_SIZE, GLC.RENDERBUFFER_ALPHA_SIZE, GLC.RENDERBUFFER_DEPTH_SIZE, GLC.RENDERBUFFER_STENCIL_SIZE, ...this._is2 ? [0x8CAB] : []];
     if (target !== GLC.RENDERBUFFER || !glEnumIn(pname, ok)) { glPutErr(this, GL_ERR.INV_ENUM); return null; }
     return N.wCall(this._id, 'getRenderbufferParameter', [target, pname])[0] | 0;
   }
@@ -706,16 +732,21 @@ class WebGLRenderingContext {
   finish() { N.wCall(this._id, 'finish', []); }
   flush() { N.wCall(this._id, 'flush', []); }
 
-  readPixels(x, y, w, h, format, type, pixels) {
+  readPixels(x, y, w, h, format, type, pixels, from = 0) {
     w = glInt(w); h = glInt(h);
     if (w < 0 || h < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; }
+    if (this._is2) {
+      if (typeof pixels === 'number' || this._bnd[0x88EB]) { if (typeof pixels !== 'number' || !this._bnd[0x88EB]) glPutErr(this, GL_ERR.INV_OP); else N.wReadPixelsTo(this._id, glInt(x), glInt(y), w, h, format >>> 0, type >>> 0, glInt(pixels)); return; }
+      if (!ArrayBuffer.isView(pixels)) throw new TypeError("Failed to execute 'readPixels': parameter 7 is not a typed array");
+      const out = glCut(pixels, glU8(pixels), glInt(from), 0); this._sent(N.wReadPixels(this._id, glInt(x), glInt(y), w, h, format >>> 0, type >>> 0, out)); return;
+    }
     const u8ok = format === GLC.RGBA && type === GLC.UNSIGNED_BYTE;
     if (!u8ok && !(format === GLC.RGBA && type === GLC.FLOAT)) { glPutErr(this, GL_ERR.INV_OP); return; }
     if (!ArrayBuffer.isView(pixels)) throw new TypeError("Failed to execute 'readPixels': parameter 7 is not a typed array");
     const bpp = u8ok ? 4 : 16;
     if (pixels.byteLength < w * h * bpp) { glPutErr(this, GL_ERR.INV_OP); return; }
     const view = pixels instanceof DataView ? new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength) : pixels;
-    N.wReadPixels(this._id, glInt(x), glInt(y), w, h, format, type, view);
+    this._sent(N.wReadPixels(this._id, glInt(x), glInt(y), w, h, format, type, view));
   }
 
   getParameter(pname) {
@@ -771,6 +802,14 @@ class WebGLRenderingContext {
     };
     switch (key) {
       case 'oes_element_index_uint': return mk('OES_element_index_uint');
+      case 'ext_color_buffer_float': return mk('EXT_color_buffer_float');
+      case 'ext_color_buffer_half_float': return mk('EXT_color_buffer_half_float', { RGBA16F_EXT: 0x881A, RGB16F_EXT: 0x881B, FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE_EXT: 0x8211, UNSIGNED_NORMALIZED_EXT: 0x8C17 });
+      case 'ext_float_blend': return mk('EXT_float_blend');
+      case 'webgl_compressed_texture_s3tc': return mk('WEBGL_compressed_texture_s3tc', { COMPRESSED_RGB_S3TC_DXT1_EXT: 0x83F0, COMPRESSED_RGBA_S3TC_DXT1_EXT: 0x83F1, COMPRESSED_RGBA_S3TC_DXT3_EXT: 0x83F2, COMPRESSED_RGBA_S3TC_DXT5_EXT: 0x83F3 });
+      case 'webgl_compressed_texture_s3tc_srgb': return mk('WEBGL_compressed_texture_s3tc_srgb', { COMPRESSED_SRGB_S3TC_DXT1_EXT: 0x8C4C, COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: 0x8C4D, COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: 0x8C4E, COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: 0x8C4F });
+      case 'ext_texture_compression_bptc': return mk('EXT_texture_compression_bptc', { COMPRESSED_RGBA_BPTC_UNORM_EXT: 0x8E8C, COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT: 0x8E8D, COMPRESSED_RGB_BPTC_SIGNED_FLOAT_EXT: 0x8E8E, COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT: 0x8E8F });
+      case 'ext_texture_compression_rgtc': return mk('EXT_texture_compression_rgtc', { COMPRESSED_RED_RGTC1_EXT: 0x8DBB, COMPRESSED_SIGNED_RED_RGTC1_EXT: 0x8DBC, COMPRESSED_RED_GREEN_RGTC2_EXT: 0x8DBD, COMPRESSED_SIGNED_RED_GREEN_RGTC2_EXT: 0x8DBE });
+      case 'webgl_compressed_texture_astc': return mk('WEBGL_compressed_texture_astc', Object.fromEntries(['4x4', '5x4', '5x5', '6x5', '6x6', '8x5', '8x6', '8x8', '10x5', '10x6', '10x8', '10x10', '12x10', '12x12'].flatMap((n, i) => [[`COMPRESSED_RGBA_ASTC_${n}_KHR`, 0x93B0 + i], [`COMPRESSED_SRGB8_ALPHA8_ASTC_${n}_KHR`, 0x93D0 + i]])), { getSupportedProfiles: () => ['ldr'] });
       case 'oes_standard_derivatives': return mk('OES_standard_derivatives');
       case 'oes_texture_float': return mk('OES_texture_float');
       case 'oes_texture_half_float': return mk('OES_texture_half_float');
@@ -988,6 +1027,9 @@ const GL2C = {
   MAX_CLIENT_WAIT_TIMEOUT_WEBGL: 37447,
 };
 const WebGLVertexArrayObject = glInterface('WebGLVertexArrayObject');
+const [WebGLSampler, WebGLQuery, WebGLSync, WebGLTransformFeedback] = ['WebGLSampler', 'WebGLQuery', 'WebGLSync', 'WebGLTransformFeedback'].map(n => glInterface(n, WebGLObject));
+// A part of the data, counted in its own elements.
+const glCut = (v, u8, from, n) => { const k = v.BYTES_PER_ELEMENT || 1; return from || n ? u8.subarray(from * k, n ? (from + n) * k : undefined) : u8; };
 const WebGL2RenderingContext = { WebGL2RenderingContext: class { constructor() { throw new TypeError('Illegal constructor'); } } }.WebGL2RenderingContext;
 for (const k of Reflect.ownKeys(WebGLRenderingContext.prototype)) {
   if (k === 'constructor' || k === 'toStringTag') continue;
@@ -1007,9 +1049,9 @@ const gl2Methods = {
   isVertexArray(v) { return glObjOk(v, WebGLVertexArrayObject, this); },
   bindVertexArray(v) {
     if (v != null) { glBrand(v, WebGLVertexArrayObject); if (!glObjOk(v, WebGLVertexArrayObject, this)) { glPutErr(this, GL_ERR.INV_OP); return; } }
-    if (this._vao && this._vao !== v) this._vao._ebo = this._bnd[GLC.ELEMENT_ARRAY_BUFFER] || null;
+    if (this._vao) this._vao._ebo = this._bnd[GLC.ELEMENT_ARRAY_BUFFER] || null; else this._ebo0 = this._bnd[GLC.ELEMENT_ARRAY_BUFFER] || null;
     this._vao = v || null;
-    this._bnd[GLC.ELEMENT_ARRAY_BUFFER] = v ? (v._ebo || null) : null;
+    this._bnd[GLC.ELEMENT_ARRAY_BUFFER] = (v ? v._ebo : this._ebo0) || null;
     N.wCall(this._id, 'bindVertexArrayOES', [v ? v._h : 0]);
   },
   drawArraysInstanced(mode, first, count, primcount) { if (count < 0 || primcount < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; } N.wCall(this._id, 'drawArraysInstanced', [mode, glInt(first), glInt(count), glInt(primcount)]); this._dirty(); },
@@ -1024,16 +1066,17 @@ const gl2Methods = {
     if (w < 0 || h < 0 || depth < 0 || border !== 0) { glPutErr(this, GL_ERR.INV_VALUE); return; }
     const u8 = pixels == null ? new Uint8Array(0) : glU8(pixels);
     if (!u8) throw new TypeError('parameter 10 is not an ArrayBufferView or null');
-    N.wTexImage3D(this._id, target, level, internalformat, w, h, depth, border, format, type, u8);
+    this._sent(N.wTexImage3D(this._id, target, level, internalformat, w, h, depth, border, format, type, u8));
   },
   texSubImage3D(target, level, xoff, yoff, zoff, ...rest) {
     if (target !== 0x806F && target !== 0x8C1A) { glPutErr(this, GL_ERR.INV_ENUM); return; }
     if (rest.length < 6) throw new TypeError("Failed to execute 'texSubImage3D': too few arguments");
     const [w, h, d] = [glInt(rest[0]), glInt(rest[1]), glInt(rest[2])];
     const format = rest[3] >>> 0, type = rest[4] >>> 0, pixels = rest[5];
-    const u8 = pixels == null ? new Uint8Array(0) : glU8(pixels);
+    if (pixels == null) { glPutErr(this, GL_ERR.INV_VALUE); return; }
+    const u8 = this._isPic(pixels) && d === 1 ? this._domTexData(pixels, format, type, w, h).bytes : glU8(pixels);
     if (!u8) throw new TypeError('pixels must be an ArrayBufferView');
-    N.wTexSubImage3D(this._id, target, level, glInt(xoff), glInt(yoff), glInt(zoff), w, h, d, format, type, u8);
+    this._sent(N.wTexSubImage3D(this._id, target, level, glInt(xoff), glInt(yoff), glInt(zoff), w, h, d, format, type, u8));
   },
   copyTexSubImage3D(target, level, xoff, yoff, x, y, z, w, h) { N.wCall(this._id, 'copyTexSubImage3D', [target, level, xoff, yoff, x, y, z, w, h]); },
   texStorage2D(target, levels, internalformat, width, height) { N.wCall(this._id, 'texStorage2D', [target, glInt(levels), internalformat >>> 0, glInt(width), glInt(height)]); },
@@ -1043,8 +1086,8 @@ const gl2Methods = {
   renderbufferStorageMultisample(target, samples, internalformat, width, height) { N.wCall(this._id, 'renderbufferStorageMultisample', [target, glInt(samples), internalformat >>> 0, glInt(width), glInt(height)]); },
   blitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter) { N.wCall(this._id, 'blitFramebuffer', [sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask >>> 0, filter >>> 0]); },
   framebufferTextureLayer(target, attachment, tex, level, layer) { N.wCall(this._id, 'framebufferTextureLayer', [target, attachment, tex ? tex._h : 0, glInt(level), glInt(layer)]); },
-  bindBufferBase(target, index, b) { N.wCall(this._id, 'bindBufferBase', [target >>> 0, index >>> 0, b ? b._h : 0]); },
-  bindBufferRange(target, index, b, offset, size) { N.wCall(this._id, 'bindBufferRange', [target >>> 0, index >>> 0, b ? b._h : 0, glInt(offset), glInt(size)]); },
+  bindBufferBase(target, index, b) { if (!this._mine(b, WebGLBuffer)) return; this._bnd[target] = b || null; this._ranges.set((target === GL2C.UNIFORM_BUFFER ? 'u' : 't') + index, b ? [b, 0, 0] : null); N.wCall(this._id, 'bindBufferBase', [target >>> 0, index >>> 0, b ? b._h : 0]); },
+  bindBufferRange(target, index, b, offset, size) { if (!this._mine(b, WebGLBuffer)) return; this._bnd[target] = b || null; this._ranges.set((target === GL2C.UNIFORM_BUFFER ? 'u' : 't') + index, b ? [b, glInt(offset), glInt(size)] : null); N.wCall(this._id, 'bindBufferRange', [target >>> 0, index >>> 0, b ? b._h : 0, glInt(offset), glInt(size)]); },
   drawRangeElements(mode, start, end, count, type, offset) { N.wCall(this._id, 'drawRangeElements', [mode, start >>> 0, end >>> 0, glInt(count), type >>> 0, glInt(offset)]); this._dirty(); },
   getBufferSubData(target, srcByteOffset, dstBuffer, dstByteOffset = 0) {
     if (!ArrayBuffer.isView(dstBuffer)) throw new TypeError('dstBuffer is not an ArrayBufferView');
@@ -1065,8 +1108,103 @@ const gl2Methods = {
   uniformMatrix3x4fv(l, tr, v) { if (tr) { glPutErr(this, GL_ERR.INV_VALUE); return; } const h = this._uloc(l); if (h >= 0) N.wUniformUB(this._id, 'm3x4', h, glU8(new Float32Array(glNums(v) || []))); },
   uniformMatrix4x2fv(l, tr, v) { if (tr) { glPutErr(this, GL_ERR.INV_VALUE); return; } const h = this._uloc(l); if (h >= 0) N.wUniformUB(this._id, 'm4x2', h, glU8(new Float32Array(glNums(v) || []))); },
   uniformMatrix4x3fv(l, tr, v) { if (tr) { glPutErr(this, GL_ERR.INV_VALUE); return; } const h = this._uloc(l); if (h >= 0) N.wUniformUB(this._id, 'm4x3', h, glU8(new Float32Array(glNums(v) || []))); },
-  getUniformBlockIndex() { return 0xFFFFFFFF; },
-  uniformBlockBinding() {},
+  getUniformBlockIndex(p, name) { glBrand(p, WebGLProgram); return N.wNamed(this._id, 'block', p._h, [String(name)], 0)[0] ?? 0xFFFFFFFF; },
+  uniformBlockBinding(p, index, binding) { glBrand(p, WebGLProgram); N.wCall(this._id, 'uniformBlockBinding', [p._h, index >>> 0, binding >>> 0]); },
+  getActiveUniformBlockName(p, index) { glBrand(p, WebGLProgram); return N.wNameOf(this._id, 'block', p._h, index >>> 0)[0] ?? null; },
+  getActiveUniformBlockParameter(p, index, pname) {
+    glBrand(p, WebGLProgram); const v = N.wCall(this._id, 'getActiveUniformBlockParameter', [p._h, index >>> 0, pname >>> 0]);
+    return pname === GL2C.UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES ? new Uint32Array(v) : pname === GL2C.UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER || pname === GL2C.UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER ? !!v[0] : v[0] ?? null;
+  },
+  getUniformIndices(p, names) { glBrand(p, WebGLProgram); return N.wNamed(this._id, 'indices', p._h, Array.from(names, String), 0); },
+  getActiveUniforms(p, indices, pname) { glBrand(p, WebGLProgram); const v = N.wCall(this._id, 'getActiveUniforms', [p._h, pname >>> 0, ...Array.from(indices, i => i >>> 0)]); return pname === GL2C.UNIFORM_IS_ROW_MAJOR ? v.map(Boolean) : v; },
+  getFragDataLocation(p, name) { glBrand(p, WebGLProgram); return N.wNamed(this._id, 'output', p._h, [String(name)], 0)[0] ?? -1; },
+  clearBufferfv(buffer, i, v, from = 0) { this._clearBuf('clearBufferfv', buffer, i, v, from); },
+  clearBufferiv(buffer, i, v, from = 0) { this._clearBuf('clearBufferiv', buffer, i, v, from); },
+  clearBufferuiv(buffer, i, v, from = 0) { this._clearBuf('clearBufferuiv', buffer, i, v, from); },
+  clearBufferfi(buffer, i, depth, stencil) { N.wCall(this._id, 'clearBufferfi', [buffer >>> 0, glInt(i), +depth, glInt(stencil)]); this._dirty(); },
+  _clearBuf(op, buffer, i, v, from) {
+    const l = glNums(v), n = buffer === GL2C.COLOR ? 4 : 1; from = glInt(from);
+    if (!l || l.length - from < n) { glPutErr(this, GL_ERR.INV_VALUE); return; }
+    N.wCall(this._id, op, [buffer >>> 0, glInt(i), ...l.slice(from, from + n)]); this._dirty();
+  },
+  copyBufferSubData(read, write, from, to, size) { if (from < 0 || to < 0 || size < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; } N.wCall(this._id, 'copyBufferSubData', [read >>> 0, write >>> 0, glInt(from), glInt(to), glInt(size)]); },
+  invalidateFramebuffer(target, l) { N.wCall(this._id, 'invalidateFramebuffer', [target >>> 0, ...Array.from(l, x => x >>> 0)]); },
+  invalidateSubFramebuffer(target, l, x, y, w, h) { N.wCall(this._id, 'invalidateSubFramebuffer', [target >>> 0, glInt(x), glInt(y), glInt(w), glInt(h), ...Array.from(l, x => x >>> 0)]); },
+  getInternalformatParameter(target, format, pname) { if (pname !== GL2C.SAMPLES) { glPutErr(this, GL_ERR.INV_ENUM); return null; } return new Int32Array(N.wCall(this._id, 'getInternalformatSamples', [target >>> 0, format >>> 0])); },
+  vertexAttribI4i(i, x, y, z, w) { N.wCall(this._id, 'vertexAttribI4i', [i >>> 0, x | 0, y | 0, z | 0, w | 0]); },
+  vertexAttribI4ui(i, x, y, z, w) { N.wCall(this._id, 'vertexAttribI4ui', [i >>> 0, x >>> 0, y >>> 0, z >>> 0, w >>> 0]); },
+  vertexAttribI4iv(i, v) { const l = glNums(v); if (!l || l.length < 4) { glPutErr(this, GL_ERR.INV_VALUE); return; } this.vertexAttribI4i(i, ...l); },
+  vertexAttribI4uiv(i, v) { const l = glNums(v); if (!l || l.length < 4) { glPutErr(this, GL_ERR.INV_VALUE); return; } this.vertexAttribI4ui(i, ...l); },
+  compressedTexImage3D(target, level, internalformat, w, h, depth, border, data, from = 0, n = 0) {
+    const u8 = glU8(data); if (!u8) { glPutErr(this, GL_ERR.INV_VALUE); return; }
+    N.wCompressedTex3D(this._id, [target >>> 0, glInt(level), internalformat >>> 0, glInt(w), glInt(h), glInt(depth), glInt(border)], glCut(data, u8, from, n));
+  },
+  compressedTexSubImage3D(target, level, x, y, z, w, h, depth, format, data, from = 0, n = 0) {
+    const u8 = glU8(data); if (!u8) { glPutErr(this, GL_ERR.INV_VALUE); return; }
+    N.wCompressedTex3D(this._id, [target >>> 0, glInt(level), glInt(x), glInt(y), glInt(z), glInt(w), glInt(h), glInt(depth), format >>> 0], glCut(data, u8, from, n));
+  },
+  // Settings for reading textures, apart from the textures.
+  createSampler() { const h = N.wGen(this._id, 5); return h ? glWrapOfType(WebGLSampler, this, h) : null; },
+  deleteSampler(s) { if (this._gone(s, WebGLSampler)) N.wCall(this._id, 'deleteSampler', [s._h]); },
+  isSampler(s) { return glObjOk(s, WebGLSampler, this); },
+  bindSampler(unit, s) { if (this._mine(s, WebGLSampler)) { this._smp[unit >>> 0] = s || null; N.wCall(this._id, 'bindSampler', [unit >>> 0, s ? s._h : 0]); } },
+  samplerParameteri(s, pname, v) { if (s && this._mine(s, WebGLSampler)) N.wCall(this._id, 'samplerParameteri', [s._h, pname >>> 0, glInt(v)]); },
+  samplerParameterf(s, pname, v) { if (s && this._mine(s, WebGLSampler)) N.wCall(this._id, 'samplerParameterf', [s._h, pname >>> 0, +v]); },
+  getSamplerParameter(s, pname) { return s && this._mine(s, WebGLSampler) ? N.wCall(this._id, 'getSamplerParameter', [s._h, pname >>> 0])[0] ?? null : null; },
+  createQuery() { const h = N.wGen(this._id, 6); return h ? glWrapOfType(WebGLQuery, this, h) : null; },
+  deleteQuery(q) { if (this._gone(q, WebGLQuery)) { for (const [t, x] of this._qs) if (x === q) this.endQuery(t); N.wCall(this._id, 'deleteQuery', [q._h]); } },
+  isQuery(q) { return glObjOk(q, WebGLQuery, this) && !!q._used; },
+  beginQuery(target, q) {
+    glBrand(q, WebGLQuery); if (!this._mine(q, WebGLQuery)) return;
+    if (this._qs.has(target) || q._used && q._used !== target) { glPutErr(this, GL_ERR.INV_OP); return; }
+    hide(q, '_used', target); this._qs.set(target, q); N.wCall(this._id, 'beginQuery', [target >>> 0, q._h]);
+  },
+  endQuery(target) { const q = this._qs.get(target); if (!q) { glPutErr(this, GL_ERR.INV_OP); return; } this._qs.delete(target); this._later(q); N.wCall(this._id, 'endQuery', [target >>> 0]); },
+  getQuery(target, pname) { return pname === GL2C.CURRENT_QUERY ? this._qs.get(target) || null : null; },
+  getQueryParameter(q, pname) {
+    glBrand(q, WebGLQuery); if (!this._mine(q, WebGLQuery)) return null;
+    if (!q._used || this._qs.get(q._used) === q) { glPutErr(this, GL_ERR.INV_OP); return null; }
+    // Never within the script that has asked: pages may not wait in a circle.
+    const ready = !q._soon && !!N.wCall(this._id, 'getQueryParameter', [q._h, GL2C.QUERY_RESULT_AVAILABLE])[0];
+    if (pname === GL2C.QUERY_RESULT_AVAILABLE) return ready; if (pname !== GL2C.QUERY_RESULT) { glPutErr(this, GL_ERR.INV_ENUM); return null; }
+    return N.wCall(this._id, 'getQueryParameter', [q._h, GL2C.QUERY_RESULT])[0];
+  },
+  fenceSync(condition, flags) {
+    if (condition !== GL2C.SYNC_GPU_COMMANDS_COMPLETE) { glPutErr(this, GL_ERR.INV_ENUM); return null; } if (flags !== 0) { glPutErr(this, GL_ERR.INV_VALUE); return null; }
+    const h = N.wFence(this._id); return h ? glWrapOfType(WebGLSync, this, h, s => this._later(s)) : null;
+  },
+  deleteSync(s) { if (this._gone(s, WebGLSync)) N.wFenceEnd(this._id, s._h); },
+  isSync(s) { return glObjOk(s, WebGLSync, this); },
+  clientWaitSync(s, flags, timeout) { glBrand(s, WebGLSync); if (!this._mine(s, WebGLSync)) return GL2C.WAIT_FAILED; if (timeout < 0 || timeout > 1e6) { glPutErr(this, GL_ERR.INV_OP); return GL2C.WAIT_FAILED; } return s._soon ? (N.wCall(this._id, 'flush', []), GL2C.TIMEOUT_EXPIRED) : N.wFenceWait(this._id, s._h, flags >>> 0, +timeout); },
+  waitSync(s) { glBrand(s, WebGLSync); this._mine(s, WebGLSync); },
+  getSyncParameter(s, pname) {
+    glBrand(s, WebGLSync); if (!this._mine(s, WebGLSync)) return null;
+    switch (pname) {
+      case GL2C.OBJECT_TYPE: return GL2C.SYNC_FENCE; case GL2C.SYNC_CONDITION: return GL2C.SYNC_GPU_COMMANDS_COMPLETE; case GL2C.SYNC_FLAGS: return 0;
+      case GL2C.SYNC_STATUS: return !s._soon && [GL2C.ALREADY_SIGNALED, GL2C.CONDITION_SATISFIED].includes(N.wFenceWait(this._id, s._h, 0, 0)) ? GL2C.SIGNALED : GL2C.UNSIGNALED;
+    }
+    glPutErr(this, GL_ERR.INV_ENUM); return null;
+  },
+  createTransformFeedback() { const h = N.wGen(this._id, 7); return h ? glWrapOfType(WebGLTransformFeedback, this, h) : null; },
+  deleteTransformFeedback(t) { if (this._gone(t, WebGLTransformFeedback)) { if (this._tf === t) this._tf = null; N.wCall(this._id, 'deleteTransformFeedback', [t._h]); } },
+  isTransformFeedback(t) { return glObjOk(t, WebGLTransformFeedback, this); },
+  bindTransformFeedback(target, t) { if (this._mine(t, WebGLTransformFeedback)) { this._tf = t || null; N.wCall(this._id, 'bindTransformFeedback', [t ? t._h : 0]); } },
+  beginTransformFeedback(mode) { N.wCall(this._id, 'beginTransformFeedback', [mode >>> 0]); }, endTransformFeedback() { N.wCall(this._id, 'endTransformFeedback', []); },
+  pauseTransformFeedback() { N.wCall(this._id, 'pauseTransformFeedback', []); }, resumeTransformFeedback() { N.wCall(this._id, 'resumeTransformFeedback', []); },
+  transformFeedbackVaryings(p, names, mode) { glBrand(p, WebGLProgram); N.wNamed(this._id, 'varyings', p._h, Array.from(names, String), mode >>> 0); },
+  getTransformFeedbackVarying(p, i) { glBrand(p, WebGLProgram); const [name, size, type] = N.wNameOf(this._id, 'varying', p._h, i >>> 0); return name === undefined ? null : Object.assign(Object.create(WebGLActiveInfo.prototype), { _a: { name, size: +size, type: +type } }); },
+  getIndexedParameter(target, i) {
+    const b = this._ranges.get(target === GL2C.UNIFORM_BUFFER_BINDING || target === GL2C.UNIFORM_BUFFER_START || target === GL2C.UNIFORM_BUFFER_SIZE ? 'u' + i : 't' + i);
+    switch (target) {
+      case GL2C.UNIFORM_BUFFER_BINDING: case GL2C.TRANSFORM_FEEDBACK_BUFFER_BINDING: return b ? b[0] : null;
+      case GL2C.UNIFORM_BUFFER_START: case GL2C.TRANSFORM_FEEDBACK_BUFFER_START: return b ? b[1] : 0; case GL2C.UNIFORM_BUFFER_SIZE: case GL2C.TRANSFORM_FEEDBACK_BUFFER_SIZE: return b ? b[2] : 0;
+    }
+    glPutErr(this, GL_ERR.INV_ENUM); return null;
+  },
+  // Whether an object may be used here (none is fine), and whether it can be deleted now.
+  _mine(o, C) { if (o == null) return true; glBrand(o, C); if (glObjOk(o, C, this)) return true; glPutErr(this, GL_ERR.INV_OP); return false; },
+  _gone(o, C) { if (o == null) return false; glBrand(o, C); if (!glObjOk(o, C, this)) return false; o._del = true; return true; },
+  _later(o) { hide(o, '_soon', true); setTimeout(() => { o._soon = false; }, 0); },
 };
 def(WebGL2RenderingContext.prototype, gl2Methods);
 // Non-enumerable like all other prototype methods.
@@ -1079,6 +1217,9 @@ Object.defineProperty(WebGL2RenderingContext.prototype, 'getParameter', {
     if (p === GLC.VERSION) return 'WebGL 2.0 (' + N.wStr(this._id, GLC.VERSION) + ')';
     if (p === GLC.SHADING_LANGUAGE_VERSION) return 'WebGL GLSL ES 3.00 (' + N.wStr(this._id, 0x8B8C) + ')';
     if (p === GL2C.VERTEX_ARRAY_BINDING) return this._vao || null;
+    if (p === GL2C.READ_FRAMEBUFFER_BINDING) return this._rfb || null; if (p === GL2C.SAMPLER_BINDING) return this._smp[this._at] || null; if (p === GL2C.TRANSFORM_FEEDBACK_BINDING) return this._tf || null;
+    if (p === GL2C.MAX_CLIENT_WAIT_TIMEOUT_WEBGL) return 1e6; if (p === GL2C.MAX_SERVER_WAIT_TIMEOUT) return 0;
+    { const t = { [GL2C.COPY_READ_BUFFER_BINDING]: 0x8F36, [GL2C.COPY_WRITE_BUFFER_BINDING]: 0x8F37, [GL2C.PIXEL_PACK_BUFFER_BINDING]: 0x88EB, [GL2C.PIXEL_UNPACK_BUFFER_BINDING]: 0x88EC, [GL2C.TRANSFORM_FEEDBACK_BUFFER_BINDING]: 0x8C8E }[p]; if (t) return this._bnd[t] || null; }
     if (p === GL2C.UNIFORM_BUFFER_BINDING) return this._bnd[GL2C.UNIFORM_BUFFER] || null;
     if (p === GL2C.TEXTURE_BINDING_3D) return this._t3d[this._at] || null;
     if (p === GL2C.TEXTURE_BINDING_2D_ARRAY) return this._t3d[this._at] || null;
@@ -1094,11 +1235,17 @@ function createWebGL2Context(el, id, attrsIn, w, h) {
   const gl = createWebGLContext(el, id, attrsIn, w, h);
   Object.setPrototypeOf(gl, WebGL2RenderingContext.prototype);
   gl._is2 = true;
+  hide(gl, '_rfb', null); hide(gl, '_ebo0', null); hide(gl, '_ranges', new Map()); hide(gl, '_qs', new Map()); hide(gl, '_smp', []); hide(gl, '_tf', null);
+  // Much of what WebGL 1 has as an extension is part of this one.
+  const glExts = N.wExtensions(id), has = l => l.some(s => glExts.includes('GL_' + s)), list = gl._extList.filter(k => /^(WEBGL_|EXT_texture_filter|OES_texture_float_linear)/.test(k));
+  for (const [k, ...l] of [['EXT_color_buffer_float', 'EXT_color_buffer_float'], ['EXT_color_buffer_half_float', 'EXT_color_buffer_half_float', 'EXT_color_buffer_float'], ['EXT_float_blend', 'EXT_float_blend'], ['WEBGL_compressed_texture_s3tc', 'EXT_texture_compression_s3tc', 'ANGLE_texture_compression_dxt5'], ['WEBGL_compressed_texture_s3tc_srgb', 'EXT_texture_compression_s3tc_srgb'], ['EXT_texture_compression_bptc', 'EXT_texture_compression_bptc'], ['EXT_texture_compression_rgtc', 'EXT_texture_compression_rgtc'], ['WEBGL_compressed_texture_astc', 'KHR_texture_compression_astc_ldr']]) if (has(l)) list.push(k);
+  gl._extList = list; gl._extNamesLower = new Set(list.map(s => s.toLowerCase()));
   // Allow WebGL2 getParameter pnames from the Khronos WebGL2 parameter set.
   for (const k of ['MAX_3D_TEXTURE_SIZE', 'MAX_ARRAY_TEXTURE_LAYERS', 'MAX_DRAW_BUFFERS', 'MAX_COLOR_ATTACHMENTS', 'MAX_SAMPLES', 'MAX_ELEMENT_INDEX', 'MAX_SERVER_WAIT_TIMEOUT', 'MAX_TEXTURE_MAX_ANISOTROPY_EXT', 'MAX_UNIFORM_BLOCK_SIZE', 'MAX_UNIFORM_BLOCK_SIZE', 'MAX_VERTEX_UNIFORM_BLOCKS', 'MAX_FRAGMENT_UNIFORM_BLOCKS', 'MAX_COMBINED_UNIFORM_BLOCKS', 'MAX_UNIFORM_BUFFER_BINDINGS', 'UNIFORM_BUFFER_BINDING', 'VERTEX_ARRAY_BINDING', 'TEXTURE_BINDING_3D', 'TEXTURE_BINDING_2D_ARRAY']) {
     if (GL2C[k] !== undefined) gl._paramSet.add(GL2C[k]);
   }
+  for (const k in GL2C) if (/^(MAX_|MIN_PROGRAM|UNPACK_|PACK_A|DRAW_BUFFER\d|READ_BUFFER$|UNIFORM_BUFFER_OFFSET_ALIGNMENT$)/.test(k)) gl._paramSet.add(GL2C[k]);
   return gl;
 }
 
-def(G, { WebGL2RenderingContext, WebGLVertexArrayObject });
+def(G, { WebGL2RenderingContext, WebGLVertexArrayObject, WebGLSampler, WebGLQuery, WebGLSync, WebGLTransformFeedback });

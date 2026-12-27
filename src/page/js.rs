@@ -1337,6 +1337,7 @@ fn geometry<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         media |q: T| media_matches(&tokenize(&q.0), &h.doc.borrow().st.env);
         pathLen |p: S, at: f64| path_len(&p.0, at);
         needFrame | | h.s.borrow_mut().raf = true;
+        needShow | | { let mut s = h.s.borrow_mut(); (s.raf, s.show) = (true, true) };
         watch | | { let mut s = h.s.borrow_mut(); (s.raf, s.watch) = (true, true) };
     }
     Ok(())

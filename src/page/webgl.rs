@@ -97,6 +97,48 @@ macro_rules! gl_fns {
 
 gl_fns! {
     glGetError: fn() -> u32;
+    glClearBufferfv: fn(u32, i32, *const f32);
+    glClearBufferiv: fn(u32, i32, *const i32);
+    glClearBufferuiv: fn(u32, i32, *const u32);
+    glClearBufferfi: fn(u32, i32, f32, i32);
+    glGenSamplers: fn(i32, *mut u32);
+    glDeleteSamplers: fn(i32, *const u32);
+    glBindSampler: fn(u32, u32);
+    glSamplerParameteri: fn(u32, u32, i32);
+    glSamplerParameterf: fn(u32, u32, f32);
+    glGetSamplerParameterfv: fn(u32, u32, *mut f32);
+    glGenQueries: fn(i32, *mut u32);
+    glDeleteQueries: fn(i32, *const u32);
+    glBeginQuery: fn(u32, u32);
+    glEndQuery: fn(u32);
+    glGetQueryObjectuiv: fn(u32, u32, *mut u32);
+    glFenceSync: fn(u32, u32) -> *mut c_void;
+    glDeleteSync: fn(*mut c_void);
+    glClientWaitSync: fn(*mut c_void, u32, u64) -> u32;
+    glGenTransformFeedbacks: fn(i32, *mut u32);
+    glDeleteTransformFeedbacks: fn(i32, *const u32);
+    glBindTransformFeedback: fn(u32, u32);
+    glBeginTransformFeedback: fn(u32);
+    glEndTransformFeedback: fn();
+    glPauseTransformFeedback: fn();
+    glResumeTransformFeedback: fn();
+    glTransformFeedbackVaryings: fn(u32, i32, *const *const c_char, u32);
+    glGetTransformFeedbackVarying: fn(u32, u32, i32, *mut i32, *mut i32, *mut u32, *mut u8);
+    glGetUniformBlockIndex: fn(u32, *const c_char) -> u32;
+    glUniformBlockBinding: fn(u32, u32, u32);
+    glGetActiveUniformBlockiv: fn(u32, u32, u32, *mut i32);
+    glGetActiveUniformBlockName: fn(u32, u32, i32, *mut i32, *mut u8);
+    glGetUniformIndices: fn(u32, i32, *const *const c_char, *mut u32);
+    glGetActiveUniformsiv: fn(u32, i32, *const u32, u32, *mut i32);
+    glCopyBufferSubData: fn(u32, u32, isize, isize, isize);
+    glInvalidateFramebuffer: fn(u32, i32, *const u32);
+    glInvalidateSubFramebuffer: fn(u32, i32, *const u32, i32, i32, i32, i32);
+    glVertexAttribI4i: fn(u32, i32, i32, i32, i32);
+    glVertexAttribI4ui: fn(u32, u32, u32, u32, u32);
+    glGetFragDataLocation: fn(u32, *const c_char) -> i32;
+    glGetInternalformativ: fn(u32, u32, u32, i32, *mut i32);
+    glCompressedTexImage3D: fn(u32, i32, u32, i32, i32, i32, i32, i32, *const c_void);
+    glCompressedTexSubImage3D: fn(u32, i32, i32, i32, i32, i32, i32, i32, u32, i32, *const c_void);
     glGetIntegerv: fn(u32, *mut i32);
     glGetFloatv: fn(u32, *mut f32);
     glGetBooleanv: fn(u32, *mut u8);
@@ -419,14 +461,25 @@ impl WebGl {
         unsafe {
             let mut cc = [0f32; 4];
             (b.gl.glGetFloatv)(GL_COLOR_CLEAR_VALUE, cc.as_mut_ptr());
-            let sc = (b.gl.glIsEnabled)(GL_SCISSOR_TEST);
-            (b.gl.glDisable)(GL_SCISSOR_TEST);
+            // All that a page can set to keep something from being cleared.
+            let (mut color, mut depth, mut front, mut back) = ([1u8; 4], 1u8, 0i32, 0i32);
+            (b.gl.glGetBooleanv)(0x0C23, color.as_mut_ptr());
+            (b.gl.glGetBooleanv)(0x0B72, &mut depth);
+            (b.gl.glGetIntegerv)(0x0B98, &mut front);
+            (b.gl.glGetIntegerv)(0x8CA5, &mut back);
+            let on: Vec<u32> = [GL_SCISSOR_TEST, 0x8C89].into_iter().filter(|&t| (b.gl.glIsEnabled)(t) != 0).collect();
+            on.iter().for_each(|&t| (b.gl.glDisable)(t));
+            (b.gl.glColorMask)(1, 1, 1, 1);
+            (b.gl.glDepthMask)(1);
+            (b.gl.glStencilMask)(u32::MAX);
             (b.gl.glClearColor)(0., 0., 0., 0.);
             (b.gl.glClear)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
             (b.gl.glClearColor)(cc[0], cc[1], cc[2], cc[3]);
-            if sc != 0 {
-                (b.gl.glEnable)(GL_SCISSOR_TEST);
-            }
+            (b.gl.glColorMask)(color[0], color[1], color[2], color[3]);
+            (b.gl.glDepthMask)(depth);
+            (b.gl.glStencilMaskSeparate)(0x0404, front as u32);
+            (b.gl.glStencilMaskSeparate)(0x0405, back as u32);
+            on.iter().for_each(|&t| (b.gl.glEnable)(t));
         }
     }
 }
@@ -487,7 +540,14 @@ fn create_native(node: u32, w: i32, h: i32, attrs: &[f64], es3only: bool) -> Opt
             if surf.is_null() {
                 continue;
             }
-            let mut ctx = (b.egl.create_context)(b.dpy, cfg, null_mut(), [0x3098, 3, 0x3038].as_ptr());
+            // First those that never read beyond a buffer, whatever a page draws (EXT_create_context_robustness, EGL 1.5).
+            let mut ctx = (b.egl.create_context)(b.dpy, cfg, null_mut(), [0x3098, 3, 0x30BF, 1, 0x3038].as_ptr());
+            if ctx.is_null() {
+                ctx = (b.egl.create_context)(b.dpy, cfg, null_mut(), [0x3098, 3, 0x31B2, 1, 0x3038].as_ptr());
+            }
+            if ctx.is_null() {
+                ctx = (b.egl.create_context)(b.dpy, cfg, null_mut(), [0x3098, 3, 0x3038].as_ptr());
+            }
             if ctx.is_null() && !es3only {
                 ctx = (b.egl.create_context)(b.dpy, cfg, null_mut(), [0x3098, 2, 0x3038].as_ptr());
             }
@@ -535,6 +595,67 @@ fn create_native(node: u32, w: i32, h: i32, attrs: &[f64], es3only: bool) -> Opt
         }
     }
     None
+}
+
+/// Bytes of a pixel, for the formats and kinds of numbers that pages may hand over or ask for.
+fn pixel_size(format: u32, kind: u32) -> Option<usize> {
+    let channels = match format {
+        0x1903 | 0x8D94 | 0x1906 | 0x1909 | 0x1902 => 1,
+        0x8227 | 0x8228 | 0x190A | 0x84F9 => 2,
+        0x1907 | 0x8D98 | 0x8C40 => 3,
+        0x1908 | 0x8D99 | 0x8C42 => 4,
+        _ => return None,
+    };
+    Some(match kind {
+        0x1400 | 0x1401 => channels,
+        0x1402 | 0x1403 | 0x140B | 0x8D61 => 2 * channels,
+        0x1404..=0x1406 => 4 * channels,
+        // Several channels in one number.
+        0x8033 | 0x8034 | 0x8363 => 2,
+        0x8368 | 0x8C3B | 0x8C3E | 0x84FA => 4,
+        0x8DAD => 8,
+        _ => return None,
+    })
+}
+/// How much the driver reads for a picture. It takes the page's word for the size, so this has to be there.
+unsafe fn upload_len(gl: &GlFns, (w, h, d): (i32, i32, i32), format: u32, kind: u32) -> Option<usize> {
+    let px = pixel_size(format, kind)?;
+    let get = |p: u32| { let mut v = 0i32; (gl.glGetIntegerv)(p, &mut v); v.max(0) as usize };
+    let or = |a: usize, b: usize| if a > 0 { a } else { b };
+    let (w, h, d) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?, usize::try_from(d).ok()?);
+    if w == 0 || h == 0 || d == 0 {
+        return Some(0);
+    }
+    let row = or(get(0x0CF2), w).checked_mul(px)?.checked_next_multiple_of(get(0x0CF5).max(1))?;
+    let mut rows = get(0x0CF3).checked_add(h - 1)?;
+    if d > 1 || get(0x806D) > 0 {
+        rows = rows.checked_add(get(0x806D).checked_add(d - 1)?.checked_mul(or(get(0x806E), h))?)?;
+    }
+    rows.checked_mul(row)?.checked_add(get(0x0CF4).checked_add(w)?.checked_mul(px)?)
+}
+/// Calls `f` with the pixels of a new picture (`new`) or of a part of one, or returns what is wrong with them.
+unsafe fn upload(gl: &GlFns, size: (i32, i32, i32), format: u32, kind: u32, data: Rest<Bytes>, new: bool, f: impl FnOnce(*const c_void)) -> u32 {
+    let data = data.0.into_iter().next().unwrap_or(Bytes(Vec::new())).0;
+    let mut from = 0i32;
+    (gl.glGetIntegerv)(0x88EF, &mut from);
+    let Some(need) = upload_len(gl, size, format, kind) else { return 0x0500 };
+    // The address would count as a place in that buffer.
+    if from != 0 || data.len() < need && !(new && data.is_empty()) {
+        return 0x0502;
+    }
+    if data.is_empty() && need > 0 {
+        // Without numbers it would show what was in the memory before.
+        let zeros = if need <= 128 << 20 { vec![0u8; need] } else { vec![] };
+        f(if zeros.is_empty() { null() } else { zeros.as_ptr() as *const c_void });
+    } else {
+        f(if data.is_empty() { null() } else { data.as_ptr() as *const c_void });
+    }
+    0
+}
+
+thread_local! {
+    /// Markers in the stream of commands, by the number of their context and their own.
+    static FENCES: std::cell::RefCell<(u32, std::collections::HashMap<(u32, u32), usize>)> = Default::default();
 }
 
 fn cstr_clean(s: &str) -> CString {
@@ -656,16 +777,24 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::R
                     if w <= 0 || k <= 0 {
                         return;
                     }
-                    let mut prev_fb = 0i32;
-                    (gl.glGetIntegerv)(GL_FRAMEBUFFER_BINDING, &mut prev_fb);
+                    let (mut draw, mut read, mut into, mut from) = (0i32, 0i32, 0i32, 0i32);
+                    (gl.glGetIntegerv)(GL_FRAMEBUFFER_BINDING, &mut draw);
+                    (gl.glGetIntegerv)(0x8CAA, &mut read);
+                    (gl.glGetIntegerv)(0x88ED, &mut into);
                     (gl.glBindFramebuffer)(GL_FRAMEBUFFER, 0);
-                    let mut rgba = vec![0u8; w as usize * k as usize * 4];
+                    (gl.glBindBuffer)(0x88EB, 0);
+                    (gl.glGetIntegerv)(0x0C02, &mut from);
+                    (gl.glReadBuffer)(0x0405);
+                    let mut rgba = vec![0u8; w as usize * k as usize * 4 + 16];
                     (gl.glReadPixels)(0, 0, w, k, GL_RGBA, GL_UNSIGNED_BYTE, rgba.as_mut_ptr() as *mut c_void);
-                    (gl.glBindFramebuffer)(GL_FRAMEBUFFER, prev_fb as u32);
-                    let packed = pack_argb(&rgba, w, k, g.alpha, premul);
+                    (gl.glReadBuffer)(from as u32);
+                    (gl.glBindBuffer)(0x88EB, into as u32);
                     if !preserve {
                         g.clear_after_present(b);
                     }
+                    (gl.glBindFramebuffer)(0x8CA9, draw as u32);
+                    (gl.glBindFramebuffer)(0x8CA8, read as u32);
+                    let packed = pack_argb(&rgba, w, k, g.alpha, premul);
                     let node = g.node;
                     if let Some(c) = h.s.borrow_mut().canvases.get_mut(&node) {
                         if c.c.bm.w == w && c.c.bm.h == k {
@@ -717,6 +846,9 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::R
                 1 => gen1(gl.glGenFramebuffers),
                 2 => gen1(gl.glGenRenderbuffers),
                 3 => gen1(gl.glGenTextures),
+                5 => gen1(gl.glGenSamplers),
+                6 => gen1(gl.glGenQueries),
+                7 => gen1(gl.glGenTransformFeedbacks),
                 _ => gen1(gl.glGenVertexArrays),
             }
         });
@@ -796,15 +928,11 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::R
             (gl.glGetShaderPrecisionFormat)(st, pt, r.as_mut_ptr(), &mut p);
             vec![r[0], r[1], p]
         });
-        wTexImage3D |id: u32, target: u32, level: i32, internal: i32, w: i32, h: i32, depth: i32, border: i32, format: u32, kind: u32, data: Rest<Bytes>| with_ctx(id, (), |_, gl, _| unsafe {
-            let data = data.0.into_iter().next().unwrap_or(Bytes(Vec::new()));
-            let p = if data.0.is_empty() { null() } else { data.0.as_ptr() as *const c_void };
-            (gl.glTexImage3D)(target, level, internal, w, h, depth, border, format, kind, p);
+        wTexImage3D |id: u32, target: u32, level: i32, internal: i32, w: i32, h: i32, depth: i32, border: i32, format: u32, kind: u32, data: Rest<Bytes>| with_ctx(id, 0u32, |_, gl, _| unsafe {
+            upload(gl, (w, h, depth), format, kind, data, true, |p| (gl.glTexImage3D)(target, level, internal, w, h, depth, border, format, kind, p))
         });
-        wTexSubImage3D |id: u32, target: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, format: u32, kind: u32, data: Rest<Bytes>| with_ctx(id, (), |_, gl, _| unsafe {
-            let data = data.0.into_iter().next().unwrap_or(Bytes(Vec::new()));
-            let p = if data.0.is_empty() { null() } else { data.0.as_ptr() as *const c_void };
-            (gl.glTexSubImage3D)(target, level, x, y, z, w, h, d, format, kind, p);
+        wTexSubImage3D |id: u32, target: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, format: u32, kind: u32, data: Rest<Bytes>| with_ctx(id, 0u32, |_, gl, _| unsafe {
+            upload(gl, (w, h, d), format, kind, data, false, |p| (gl.glTexSubImage3D)(target, level, x, y, z, w, h, d, format, kind, p))
         });
         wDrawBuffers |id: u32, bufs: Vec<u32>| with_ctx(id, (), |_, gl, _| unsafe {
             if bufs.is_empty() { (gl.glDrawBuffers)(0, null()) } else { (gl.glDrawBuffers)(bufs.len() as i32, bufs.as_ptr()); }
@@ -889,7 +1017,9 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::R
             (gl.glBufferData)(target, data.0.len() as isize, p, usage);
         });
         wBufferAlloc |id: u32, target: u32, size: i32, usage: u32| with_ctx(id, (), |_, gl, _| unsafe {
-            (gl.glBufferData)(target, size.max(0) as isize, null(), usage);
+            // Not what the memory held before.
+            let zeros = if size <= 128 << 20 { vec![0u8; size.max(0) as usize] } else { vec![] };
+            (gl.glBufferData)(target, size.max(0) as isize, if zeros.is_empty() { null() } else { zeros.as_ptr() as *const c_void }, usage);
         });
         wBufferSubData |id: u32, target: u32, offset: i32, data: Rest<Bytes>| with_ctx(id, (), |_, gl, _| unsafe {
             let data = data.0.into_iter().next().unwrap_or(Bytes(Vec::new()));
@@ -899,15 +1029,11 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::R
         wTexParam |id: u32, target: u32, pname: u32, val: f64, is_f: bool| with_ctx(id, (), |_, gl, _| unsafe {
             if is_f { (gl.glTexParameterf)(target, pname, val as f32) } else { (gl.glTexParameteri)(target, pname, val as i32) }
         });
-        wTexImage2D |id: u32, target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, data: Rest<Bytes>| with_ctx(id, (), |_, gl, _| unsafe {
-            let data = data.0.into_iter().next().unwrap_or(Bytes(Vec::new()));
-            let p = if data.0.is_empty() { null() } else { data.0.as_ptr() as *const c_void };
-            (gl.glTexImage2D)(target, level, internal, w, h, border, format, kind, p);
+        wTexImage2D |id: u32, target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, data: Rest<Bytes>| with_ctx(id, 0u32, |_, gl, _| unsafe {
+            upload(gl, (w, h, 1), format, kind, data, true, |p| (gl.glTexImage2D)(target, level, internal, w, h, border, format, kind, p))
         });
-        wTexSubImage2D |id: u32, target: u32, level: i32, x: i32, y: i32, w: i32, k: i32, format: u32, kind: u32, data: Rest<Bytes>| with_ctx(id, (), |_, gl, _| unsafe {
-            let data = data.0.into_iter().next().unwrap_or(Bytes(Vec::new()));
-            let p = if data.0.is_empty() { null() } else { data.0.as_ptr() as *const c_void };
-            (gl.glTexSubImage2D)(target, level, x, y, w, k, format, kind, p);
+        wTexSubImage2D |id: u32, target: u32, level: i32, x: i32, y: i32, w: i32, k: i32, format: u32, kind: u32, data: Rest<Bytes>| with_ctx(id, 0u32, |_, gl, _| unsafe {
+            upload(gl, (w, k, 1), format, kind, data, false, |p| (gl.glTexSubImage2D)(target, level, x, y, w, k, format, kind, p))
         });
         wCompressedTexImage2D |id: u32, target: u32, level: i32, internal: u32, w: i32, k: i32, border: i32, data: Rest<Bytes>| with_ctx(id, (), |_, gl, _| unsafe {
             let data = data.0.into_iter().next().unwrap_or(Bytes(Vec::new()));
@@ -919,10 +1045,8 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::R
             let p = if data.0.is_empty() { null() } else { data.0.as_ptr() as *const c_void };
             (gl.glCompressedTexSubImage2D)(target, level, x, y, w, k, format, data.0.len() as i32, p);
         });
-        wReadPixels |c: Ctx<'js>, id: u32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, out: Value<'js>| (|| -> rquickjs::Result<bool> {
-            if w < 0 || h < 0 {
-                return Ok(false);
-            }
+        wReadPixels |c: Ctx<'js>, id: u32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, out: Value<'js>| (|| -> rquickjs::Result<u32> {
+            let Some(px) = pixel_size(format, kind).filter(|_| w >= 0 && h >= 0) else { return Ok(0x0500) };
             let cr = c.as_raw().as_ptr();
             unsafe {
                 let (mut off, mut len, mut bpe): (qjs::size_t, qjs::size_t, qjs::size_t) = (0, 0, 0);
@@ -934,40 +1058,79 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::R
                 let mut blen: qjs::size_t = 0;
                 let base = qjs::JS_GetArrayBuffer(cr, &mut blen, bval);
                 if base.is_null() {
-                    return Ok(false);
+                    return Ok(0x0502);
                 }
                 let avail = (len as usize).min((blen as usize).saturating_sub(off as usize));
-                let channels = match format { 0x1908 => 4, 0x1907 => 3, 0x190A => 2, _ => 1 };
-                let packed2 = matches!(kind, 0x8033 | 0x8034 | 0x8363);
-                let bpp = if packed2 { 2 } else { let cb = match kind { 0x1406 | 0x1404 | 0x1405 => 4, 0x1402 | 0x1403 | 0x140B | 0x8D61 => 2, _ => 1 }; channels * cb };
-                let row_bytes = (w as usize) * bpp;
                 let mut pack = 4i32;
-                if let Some(b) = backend() {
-                    let g = CONTEXTS.with(|m| m.borrow().get(&id).cloned());
-                    if let Some(g) = g {
-                        (b.gl.glGetIntegerv)(0x0D05, &mut pack);
-                    }
+                with_ctx(id, (), |_, gl, _| (gl.glGetIntegerv)(0x0D05, &mut pack));
+                let (w1, h1) = (w as usize, h as usize);
+                let (Some(row), Some(all)) = (w1.checked_mul(px), w1.checked_mul(px).and_then(|r| r.checked_next_multiple_of(pack.clamp(1, 8) as usize)).and_then(|r| r.checked_mul(h1))) else { return Ok(0x0502) };
+                if w1 == 0 || h1 == 0 {
+                    return Ok(0);
                 }
-                let pa = pack.clamp(1, 8) as usize;
-                let stride = if pa <= 1 { row_bytes } else { (row_bytes + pa - 1) / pa * pa };
-                let mut tmp = vec![0u8; stride * h as usize + 16];
-                with_ctx(id, (), |_, gl, _| unsafe {
+                let stride = all / h1;
+                if avail < stride * (h1 - 1) + row {
+                    return Ok(0x0502);
+                }
+                // Into memory of our own: what the driver writes is not for it to say.
+                let mut tmp = vec![0u8; all + 16];
+                let err = with_ctx(id, 0u32, |_, gl, _| {
                     (gl.glReadPixels)(x, y, w, h, format, kind, tmp.as_mut_ptr() as *mut c_void);
+                    0
                 });
-                if row_bytes > 0 && avail > 0 {
-                    let dst = (base as *mut u8).add(off as usize);
-                    let full = (avail / row_bytes).min(h as usize);
-                    for j in 0..full {
-                        std::ptr::copy_nonoverlapping(tmp.as_ptr().add(j * stride), dst.add(j * row_bytes), row_bytes);
-                    }
-                    let rem = (avail % row_bytes).min(row_bytes);
-                    if rem > 0 && full < h as usize {
-                        std::ptr::copy_nonoverlapping(tmp.as_ptr().add(full * stride), dst.add(full * row_bytes), rem);
-                    }
+                let dst = (base as *mut u8).add(off as usize);
+                for j in 0..h1 {
+                    std::ptr::copy_nonoverlapping(tmp.as_ptr().add(j * stride), dst.add(j * stride), row);
                 }
-                Ok(true)
+                Ok(err)
             }
         })();
+        // The same into a buffer of the graphics card, which knows how large that is.
+        wReadPixelsTo |id: u32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, at: f64| with_ctx(id, (), |_, gl, _| unsafe {
+            let mut to = 0i32;
+            (gl.glGetIntegerv)(0x88ED, &mut to);
+            if to != 0 && at >= 0. {
+                (gl.glReadPixels)(x, y, w, h, format, kind, at as usize as *mut c_void);
+            }
+        });
+        // A marker for how far the graphics card has come. Pages get a number for it and never the address itself.
+        wFence |id: u32| with_ctx(id, 0u32, |_, gl, _| unsafe {
+            let p = (gl.glFenceSync)(0x9117, 0) as usize;
+            if p == 0 { return 0; }
+            FENCES.with(|f| { let mut f = f.borrow_mut(); f.0 += 1; let k = f.0; f.1.insert((id, k), p); k })
+        });
+        wFenceWait |id: u32, k: u32, flags: u32, ns: f64| {
+            let p = FENCES.with(|f| f.borrow().1.get(&(id, k)).copied());
+            with_ctx(id, 0x911Du32, |_, gl, _| p.map_or(0x911D, |p| unsafe { (gl.glClientWaitSync)(p as *mut c_void, flags & 1, ns.clamp(0., 1e9) as u64) }))
+        };
+        wFenceEnd |id: u32, k: u32| {
+            let p = FENCES.with(|f| f.borrow_mut().1.remove(&(id, k)));
+            with_ctx(id, (), |_, gl, _| if let Some(p) = p { unsafe { (gl.glDeleteSync)(p as *mut c_void) } })
+        };
+        // What goes by name in a program.
+        wNamed |id: u32, op: T, p: u32, names: Vec<String>, x: u32| with_ctx(id, vec![], |_, gl, _| unsafe {
+            let l: Vec<CString> = names.iter().map(|s| cstr_clean(s)).collect();
+            let ptrs: Vec<*const c_char> = l.iter().map(|s| s.as_ptr()).collect();
+            match op.0 {
+                "block" if !l.is_empty() => vec![(gl.glGetUniformBlockIndex)(p, ptrs[0]) as f64],
+                "output" if !l.is_empty() => vec![(gl.glGetFragDataLocation)(p, ptrs[0]) as f64],
+                "indices" => { let mut v = vec![u32::MAX; l.len()]; (gl.glGetUniformIndices)(p, l.len() as i32, ptrs.as_ptr(), v.as_mut_ptr()); v.into_iter().map(f64::from).collect() }
+                "varyings" => { (gl.glTransformFeedbackVaryings)(p, l.len() as i32, ptrs.as_ptr(), x); vec![] }
+                _ => vec![],
+            }
+        });
+        wNameOf |id: u32, op: T, p: u32, index: u32| with_ctx(id, vec![], |_, gl, _| unsafe {
+            let (mut name, mut len, mut size, mut ty) = (vec![0u8; 1024], 0i32, 0i32, 0u32);
+            if op.0 == "block" { (gl.glGetActiveUniformBlockName)(p, index, 1024, &mut len, name.as_mut_ptr()); } else { (gl.glGetTransformFeedbackVarying)(p, index, 1024, &mut len, &mut size, &mut ty, name.as_mut_ptr()); }
+            if len <= 0 { return vec![]; }
+            name.truncate(len.min(1024) as usize);
+            vec![String::from_utf8_lossy(&name).into_owned(), size.to_string(), ty.to_string()]
+        });
+        wCompressedTex3D |id: u32, a: Vec<f64>, data: Rest<Bytes>| with_ctx(id, (), |_, gl, _| unsafe {
+            let p = data.0.as_ptr() as *const c_void;
+            if a.len() == 7 { (gl.glCompressedTexImage3D)(u(&a, 0), it(&a, 1), u(&a, 2), it(&a, 3), it(&a, 4), it(&a, 5), it(&a, 6), data.0.len() as i32, p) }
+            else { (gl.glCompressedTexSubImage3D)(u(&a, 0), it(&a, 1), it(&a, 2), it(&a, 3), it(&a, 4), it(&a, 5), it(&a, 6), it(&a, 7), u(&a, 8), data.0.len() as i32, p) }
+        });
         // Generic numeric GL state, draw, bind, delete and scalar query dispatcher.
         wCall |id: u32, op: T, a: Vec<f64>| with_ctx(id, vec![], |_, gl, _| {
             unsafe {
@@ -1059,6 +1222,53 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::R
                     "uniform2ui" => (gl.glUniform2ui)(it(&a, 0), u(&a, 1), u(&a, 2)),
                     "uniform3ui" => (gl.glUniform3ui)(it(&a, 0), u(&a, 1), u(&a, 2), u(&a, 3)),
                     "uniform4ui" => (gl.glUniform4ui)(it(&a, 0), u(&a, 1), u(&a, 2), u(&a, 3), u(&a, 4)),
+                    "clearBufferfv" => { let v = [fl(&a, 2), fl(&a, 3), fl(&a, 4), fl(&a, 5)]; (gl.glClearBufferfv)(u(&a, 0), it(&a, 1), v.as_ptr()) }
+                    "clearBufferiv" => { let v = [it(&a, 2), it(&a, 3), it(&a, 4), it(&a, 5)]; (gl.glClearBufferiv)(u(&a, 0), it(&a, 1), v.as_ptr()) }
+                    "clearBufferuiv" => { let v = [u(&a, 2), u(&a, 3), u(&a, 4), u(&a, 5)]; (gl.glClearBufferuiv)(u(&a, 0), it(&a, 1), v.as_ptr()) }
+                    "clearBufferfi" => (gl.glClearBufferfi)(u(&a, 0), it(&a, 1), fl(&a, 2), it(&a, 3)),
+                    "deleteSampler" => (gl.glDeleteSamplers)(1, &u(&a, 0)),
+                    "bindSampler" => (gl.glBindSampler)(u(&a, 0), u(&a, 1)),
+                    "samplerParameteri" => (gl.glSamplerParameteri)(u(&a, 0), u(&a, 1), it(&a, 2)),
+                    "samplerParameterf" => (gl.glSamplerParameterf)(u(&a, 0), u(&a, 1), fl(&a, 2)),
+                    "getSamplerParameter" => { let mut v = [0f32; 4]; (gl.glGetSamplerParameterfv)(u(&a, 0), u(&a, 1), v.as_mut_ptr()); return vec![v[0] as f64]; }
+                    "deleteQuery" => (gl.glDeleteQueries)(1, &u(&a, 0)),
+                    "beginQuery" => (gl.glBeginQuery)(u(&a, 0), u(&a, 1)),
+                    "endQuery" => (gl.glEndQuery)(u(&a, 0)),
+                    "getQueryParameter" => { let mut v = 0u32; (gl.glGetQueryObjectuiv)(u(&a, 0), u(&a, 1), &mut v); return vec![v as f64]; }
+                    "deleteTransformFeedback" => (gl.glDeleteTransformFeedbacks)(1, &u(&a, 0)),
+                    "bindTransformFeedback" => (gl.glBindTransformFeedback)(0x8E22, u(&a, 0)),
+                    "beginTransformFeedback" => (gl.glBeginTransformFeedback)(u(&a, 0)),
+                    "endTransformFeedback" => (gl.glEndTransformFeedback)(),
+                    "pauseTransformFeedback" => (gl.glPauseTransformFeedback)(),
+                    "resumeTransformFeedback" => (gl.glResumeTransformFeedback)(),
+                    "uniformBlockBinding" => (gl.glUniformBlockBinding)(u(&a, 0), u(&a, 1), u(&a, 2)),
+                    "getActiveUniformBlockParameter" => {
+                        let (what, mut n) = (u(&a, 2), 1i32);
+                        // That many answers come for the numbers of its parts.
+                        if what == 0x8A43 { n = 0; (gl.glGetActiveUniformBlockiv)(u(&a, 0), u(&a, 1), 0x8A42, &mut n); }
+                        let mut v = vec![0i32; n.clamp(0, 1 << 16) as usize + 1];
+                        (gl.glGetActiveUniformBlockiv)(u(&a, 0), u(&a, 1), what, v.as_mut_ptr());
+                        v.pop();
+                        return v.into_iter().map(f64::from).collect();
+                    }
+                    "getActiveUniforms" => {
+                        let l: Vec<u32> = (2..a.len()).map(|i| u(&a, i)).collect();
+                        let mut v = vec![0i32; l.len()];
+                        (gl.glGetActiveUniformsiv)(u(&a, 0), l.len() as i32, l.as_ptr(), u(&a, 1), v.as_mut_ptr());
+                        return v.into_iter().map(f64::from).collect();
+                    }
+                    "copyBufferSubData" => (gl.glCopyBufferSubData)(u(&a, 0), u(&a, 1), n(&a, 2) as isize, n(&a, 3) as isize, n(&a, 4) as isize),
+                    "invalidateFramebuffer" => { let l: Vec<u32> = (1..a.len()).map(|i| u(&a, i)).collect(); (gl.glInvalidateFramebuffer)(u(&a, 0), l.len() as i32, l.as_ptr()) }
+                    "invalidateSubFramebuffer" => { let l: Vec<u32> = (5..a.len()).map(|i| u(&a, i)).collect(); (gl.glInvalidateSubFramebuffer)(u(&a, 0), l.len() as i32, l.as_ptr(), it(&a, 1), it(&a, 2), it(&a, 3), it(&a, 4)) }
+                    "vertexAttribI4i" => (gl.glVertexAttribI4i)(u(&a, 0), it(&a, 1), it(&a, 2), it(&a, 3), it(&a, 4)),
+                    "vertexAttribI4ui" => (gl.glVertexAttribI4ui)(u(&a, 0), u(&a, 1), u(&a, 2), u(&a, 3), u(&a, 4)),
+                    "getInternalformatSamples" => {
+                        let mut n = 0i32;
+                        (gl.glGetInternalformativ)(u(&a, 0), u(&a, 1), 0x9380, 1, &mut n);
+                        let mut v = vec![0i32; n.clamp(0, 64) as usize];
+                        if !v.is_empty() { (gl.glGetInternalformativ)(u(&a, 0), u(&a, 1), 0x80A9, v.len() as i32, v.as_mut_ptr()); }
+                        return v.into_iter().map(f64::from).collect();
+                    }
                     "isEnabled" => return vec![(gl.glIsEnabled)(u(&a, 0)) as f64],
                     "checkFramebufferStatus" => return vec![(gl.glCheckFramebufferStatus)(u(&a, 0)) as f64],
                     "getBufferParameter" => { let mut v = 0i32; (gl.glGetBufferParameteriv)(u(&a, 0), u(&a, 1), &mut v); return vec![v as f64]; }
