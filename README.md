@@ -44,13 +44,17 @@ From the [releases](https://github.com/ION-FX/Graviton/releases/latest):
 - **Windows**, 10 (1903) or newer, 64-bit: `graviton-…-windows-x86_64-setup.exe` installs it for you alone, without
   administrator rights, and has Windows offer it as a browser. `graviton-…-windows-x86_64-portable.zip` only needs to be
   unpacked. Neither is signed with a certificate that Windows knows, so that it warns: "More info", then "Run anyway".
-  Most videos need FFmpeg: `winget install Gyan.FFmpeg.Shared`.
-- **Linux**, 64-bit with X11 or XWayland, from about 2022 on (glibc 2.35: Ubuntu 22.04, Debian 12, Fedora 36). Most videos
-  need FFmpeg from your system.
+- **Linux**, 64-bit with X11 or XWayland, from about 2022 on (glibc 2.35: Ubuntu 22.04, Debian 12, Fedora 36).
   - Debian, Ubuntu, Mint: `sudo apt install ./graviton-…-linux-x86_64.deb`
   - Fedora, openSUSE: `sudo dnf install ./graviton-…-linux-x86_64.rpm` or `sudo zypper install ./graviton-…-linux-x86_64.rpm`
   - Any other, or without installing: `graviton-…-linux-x86_64.AppImage` is one file that runs as it is, once it is allowed
     to (`chmod +x`). `graviton-…-linux-x86_64.tar.gz` is for a folder of your own.
+
+Videos play without anything else. Free decoders for VP8, VP9, AV1, Opus, Vorbis, FLAC and MP3 come with Graviton. H.264 and
+AAC have patents, so that nobody may just give decoders for them away: those of Windows are used there, and on Linux those
+of the FFmpeg that most systems have, or that the packages for Debian, Ubuntu, Fedora and openSUSE bring along. Only the
+AppImage and the `tar.gz` on a system without FFmpeg, and Windows "N" without Microsoft's Media Feature Pack, cannot play
+videos that there are in H.264 only. YouTube has nearly all of its videos in free formats as well.
 
 If there is a folder `Graviton-Data` next to the program, everything that it saves is in there, and you can take both along.
 The portable version for Windows comes with that folder; make one yourself anywhere else.
@@ -80,9 +84,8 @@ $env:RUSTFLAGS = "-Ctarget-feature=+crt-static"
 cargo +stable-x86_64-pc-windows-gnullvm build --release
 ```
 
-That is a single `graviton.exe` that needs nothing else. Videos need FFmpeg's libraries:
-`winget install Gyan.FFmpeg.Shared`. On Windows, WebGL is missing, and so is the lock described under
-[Security](#security).
+That is a single `graviton.exe` that needs nothing else; videos are decoded by Windows. On Windows, WebGL is missing, and so
+is the lock described under [Security](#security).
 
 It opens an X11 window; on Wayland it runs through XWayland. Settings, tabs,
 cookies, history and the cache are kept in `~/.local/share/graviton`.
@@ -93,6 +96,9 @@ cookies, history and the cache are kept in `~/.local/share/graviton`.
 while it works through the small site in `tests/train`, and builds again with these counts. The result
 needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup component add llvm-tools`.
 `tools/publish.sh NOTES.md` signs that program and puts it on GitHub as a release.
+
+`tools/build-media.sh` builds the free decoders that come with the packages, on Linux and for Windows as well. A Graviton
+that you have built yourself finds them if `graviton-media.so` or `graviton-media.dll` is next to the program.
 
 ## What is there
 
@@ -125,8 +131,8 @@ needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup
 - WebGL 1 and WebGL 2 on the system's OpenGL ES libraries (`libEGL` and `libGLESv2`, loaded at
   runtime, so a machine without them still runs pages): shaders, textures, framebuffers, vertex
   array objects and instancing. Not inside Web Workers yet
-- Web Audio (`AudioContext`) for page and game sounds: `decodeAudioData` (WAV built in, MP3 and AAC
-  through FFmpeg), buffers, sources with loops and playback rate, gain and stereo-pan automation
+- Web Audio (`AudioContext`) for page and game sounds: `decodeAudioData` (WAV built in, the rest like
+  videos), buffers, sources with loops and playback rate, gain and stereo-pan automation
   and biquad filters, mixed into the click-free sound output
 - Pointer Lock for games: pages can capture the mouse after a user click (relative `movementX` and
   `movementY`, hidden cursor) and Escape always releases it
@@ -155,10 +161,10 @@ needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup
   last seconds. A site gets a quarter of the free disk and at most 4 GB; "Clear cookies and site
   data" in the settings deletes it
 - Video and sound in MP4 and WebM, from files and in pieces (Media Source
-  Extensions). They are decoded by the FFmpeg libraries of the system (package
-  `ffmpeg`, versions 4 to 9) and played through ALSA (`libasound`). Both are loaded when a page
-  first has a video or asks what can be played; everything else works without
-  them.
+  Extensions). They are decoded by the FFmpeg libraries of the system (versions 4 to 9) if there are
+  any, on Windows by its Media Foundation, and by the free decoders that come with the packages. Sound
+  is played through ALSA (`libasound`) or WASAPI. All of that is loaded when a page first has a video
+  or asks what can be played.
 - Sites that stream are asked for VP9 or H.264, as they compress AV1 the most. Settings → Videos
   allows AV1 too, which saves data.
 - Sound has a thread of its own that does nothing else, and it always fades in and out within 8 ms:
@@ -266,7 +272,7 @@ with changes), `ttf-parser` (font outlines),
 | `src/css`    | parser, selectors, cascade, invalidation                 |
 | `src/layout` | block, inline, flex, grid, table, positioned layout      |
 | `src/gfx`, `src/paint.rs`, `src/svg.rs` | rasteriser, fonts, images, painting; `gfx/tone.rs` darkens pages |
-| `src/media`  | MP4 and WebM files, buffers, player, FFmpeg and ALSA bindings |
+| `src/media`  | MP4 and WebM files, buffers, player, bindings to FFmpeg, Media Foundation, ALSA and WASAPI |
 | `src/wasm`   | WebAssembly: checker, interpreter, machine code for x86-64 |
 | `src/crypto` | what `crypto.subtle` needs beyond `ring`: AES modes, RSA, curves |
 | `src/idb`    | IndexedDB: files, trees, transactions                    |

@@ -138,8 +138,8 @@ fn resample(d: Decoded, out_rate: u32) -> Decoded {
 
 /// Decoding through Graviton's existing demuxers and FFmpeg decoders (MP3, MP4/AAC, WebM, ...).
 /// Returns planar channels at their natural decoded sample rate.
-fn via_ffmpeg(b: &[u8]) -> Result<Decoded, ()> {
-    if b.is_empty() || av::lib().is_none() {
+fn via_decoder(b: &[u8]) -> Result<Decoded, ()> {
+    if b.is_empty() || !av::any() {
         return Err(());
     }
     let (mut file, mut video, mut audio, mut tracks, mut dur) = (File::default(), Buffer::default(), Buffer::default(), vec![], None);
@@ -230,7 +230,7 @@ fn decode_to_rate(b: &[u8], want_rate: u32) -> Result<Decoded, ()> {
     if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WAVE") {
         return Ok(resample(parse_wav(b).ok_or(())?, want));
     }
-    Ok(resample(via_ffmpeg(b)?, want))
+    Ok(resample(via_decoder(b)?, want))
 }
 
 /// Packs decode output as `[status, channels, length, rate]` (u32 LE) + planar f32 samples.

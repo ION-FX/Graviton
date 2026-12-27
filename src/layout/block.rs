@@ -390,7 +390,7 @@ impl Lx<'_> {
     fn as_high(&self, b: BoxId) -> bool {
         let x = &self.b[b as usize];
         let p = &self.b[x.parent as usize];
-        x.node == 0 || p.kind == Kind::Flex && matches!(self.flex_axes(&p.style), (true, _, Wrap::No)) && self.self_align(b, &p.style) == Align::Stretch
+        self.seen_through(b) || p.kind == Kind::Flex && matches!(self.flex_axes(&p.style), (true, _, Wrap::No)) && self.self_align(b, &p.style) == Align::Stretch
     }
     /// The same as `intrinsic` for a box whose border-box height may be known.
     pub(super) fn intrinsic_h(&mut self, b: BoxId, h: Option<f32>) -> (f32, f32) {
@@ -543,11 +543,11 @@ impl Lx<'_> {
                 };
                 let (had, past, asked) = (bfc.fl.len(), bfc.past(oy - top), bfc.asked.replace(f32::INFINITY));
                 // Percentages in an anonymous block refer to the box around it.
-                let ph = if self.b[b as usize].node == 0 { ih.or(cb_h) } else { ih };
+                let ph = if self.seen_through(b) { ih.or(cb_h) } else { ih };
                 let c = if self.b[b as usize].inl.is_some() {
                     self.layout_inline(b, iw, ph, bfc, ox, oy)
                 } else {
-                    let c = self.layout_blocks(b, iw, ih, bfc, ox, oy);
+                    let c = self.layout_blocks(b, iw, if self.b[b as usize].split { ph } else { ih }, bfc, ox, oy);
                     if lines > 0 && self.count_lines(b) > lines { self.cut_lines(b, &mut lines.clone()).map_or(c, |e| e - top) } else { c }
                 };
                 if indep {
@@ -620,7 +620,7 @@ impl Lx<'_> {
         let x = &self.b[b as usize];
         let s = &x.style;
         let edge = (0..4).map(|i| x.pad[i] * [1., 2.13, 4.57, 9.31][i] + x.bw[i] * [17.9, 37.1, 71.3, 149.7][i]).sum();
-        Key { w, h, cb_h: cb_h.filter(|_| s.height.has_pct() || s.min_h.has_pct() || s.max_h.has_pct() || x.node == 0 && x.pct), edge, indep }
+        Key { w, h, cb_h: cb_h.filter(|_| s.height.has_pct() || s.min_h.has_pct() || s.max_h.has_pct() || self.seen_through(b) && x.pct), edge, indep }
     }
     /// Keeps only the sizes that the parent used in its last pass.
     fn ask(&mut self, b: BoxId) {
@@ -784,7 +784,7 @@ impl Lx<'_> {
         let (left, top) = (x.bw[3] + x.pad[3], x.bw[0] + x.pad[0]);
         let bfc_root = self.is_bfc(b);
         let mut at_top = !bfc_root && top == 0.;
-        let open_bottom = !bfc_root && x.bw[2] + x.pad[2] == 0. && x.style.height.is_auto() && ih.is_none();
+        let open_bottom = !bfc_root && x.bw[2] + x.pad[2] == 0. && x.style.height.is_auto() && (ih.is_none() || x.split);
         let kids = x.kids.clone();
         if let (Some(n), true) = (self.col_count(b, iw), kids.len() > 1) {
             return self.layout_columns(b, iw, n);

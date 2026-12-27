@@ -149,6 +149,8 @@ pub struct LBox {
     /// `<fieldset>`, whose `<legend>` sits on the border, and that one.
     fieldset: bool,
     is_legend: bool,
+    /// An inline element with blocks inside, see `adopt`.
+    split: bool,
     trail: Mg,
     /// Min- and max-content widths without padding and border, and the height inside that
     /// they are for (see `Lx::ph`), or -1.
@@ -352,6 +354,7 @@ impl<'a> Lx<'a> {
             vcenter: false,
             fieldset: false,
             is_legend: false,
+            split: false,
             trail: Mg::default(),
             intr: None,
             cache: None,
@@ -811,6 +814,13 @@ impl<'a> Lx<'a> {
         }
     }
 
+    /// Whether percentages of a height refer to the box around `b` instead: anonymous blocks and
+    /// those that inline elements are split into do not count.
+    fn seen_through(&self, b: BoxId) -> bool {
+        let x = &self.b[b as usize];
+        x.node == 0 || x.split
+    }
+
     /// Installs children, creating the anonymous boxes the parent's formatting context needs.
     fn adopt(&mut self, b: BoxId, kids: Vec<BoxId>) {
         let kids = self.fix_tables(b, kids);
@@ -821,10 +831,8 @@ impl<'a> Lx<'a> {
                 self.b[b as usize].kids = kids.clone();
                 if block {
                     // An inline around a block behaves like a block here instead of being split.
-                    let mut s = (*self.b[b as usize].style).clone();
-                    s.display = Display::Block;
-                    self.b[b as usize].style = Rc::new(s);
-                    self.b[b as usize].kind = Kind::Block;
+                    let x = &mut self.b[b as usize];
+                    (x.style, x.kind, x.split) = (split_style(&x.style), Kind::Block, true);
                     self.adopt(b, kids);
                 }
             }
@@ -971,6 +979,13 @@ impl<'a> Lx<'a> {
         close(self, &mut run, &mut out);
         out
     }
+}
+
+/// The style of an inline element that is laid out as a block, as there are blocks inside. It still has
+/// no size of its own.
+fn split_style(s: &Style) -> Rc<Style> {
+    let no = Len::Auto;
+    Rc::new(Style { display: Display::Block, width: no.clone(), height: no.clone(), min_w: no.clone(), min_h: no.clone(), max_w: no.clone(), max_h: no, ..s.clone() })
 }
 
 pub fn transform(t: &Rc<str>, st: &Style) -> Rc<str> {

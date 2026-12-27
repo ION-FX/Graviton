@@ -1,8 +1,11 @@
 //! Video and sound: containers, buffers, decoding and playback. The decoders are those of the
-//! system's FFmpeg, loaded when a page first plays something; nothing here runs before that.
+//! system's FFmpeg or of Windows itself, loaded when a page first plays something; nothing here
+//! runs before that.
 pub mod av;
 pub mod buffer;
 pub mod file;
+#[cfg(windows)]
+mod mf;
 pub mod mp4;
 pub mod player;
 pub mod sound;
@@ -97,6 +100,8 @@ pub struct Mime {
     pub codecs: Vec<Result<Codec, ()>>,
     pub size: (u32, u32),
     pub fps: f32,
+    /// H.264 with ten bits per sample, which only FFmpeg decodes.
+    pub high10: bool,
 }
 
 pub fn mime(s: &str) -> Option<Mime> {
@@ -111,13 +116,16 @@ pub fn mime(s: &str) -> Option<Mime> {
         "audio/wav" | "audio/wave" | "audio/x-wav" => (Container::Wav, true),
         _ => return None,
     };
-    let mut m = Mime { of, audio_only, codecs: vec![], size: (0, 0), fps: 0. };
+    let mut m = Mime { of, audio_only, codecs: vec![], size: (0, 0), fps: 0., high10: false };
     let mut channels = 0;
     for p in parts {
         let Some((k, v)) = p.split_once('=') else { continue };
         let v = v.trim().trim_matches(['"', '\'']);
         match k.trim().to_ascii_lowercase().as_str() {
-            "codecs" => m.codecs = v.split(',').map(|c| codec(c.trim(), of).ok_or(())).collect(),
+            "codecs" => {
+                m.codecs = v.split(',').map(|c| codec(c.trim(), of).ok_or(())).collect();
+                m.high10 = v.split(',').any(|c| c.trim().to_ascii_lowercase().get(..7).is_some_and(|c| matches!(c, "avc1.6e" | "avc3.6e")));
+            }
             "width" => m.size.0 = v.parse().unwrap_or(0),
             "height" => m.size.1 = v.parse().unwrap_or(0),
             "framerate" => m.fps = v.split('/').next().and_then(|v| v.parse().ok()).unwrap_or(0.),

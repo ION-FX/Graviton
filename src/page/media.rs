@@ -242,7 +242,7 @@ fn with<T>(h: &Host, n: NodeId, f: impl FnOnce(&mut Elem) -> T) -> Option<T> {
 
 /// Says in the element's box what is missing, if nothing can be decoded here.
 pub fn complain(h: &Host, n: NodeId) {
-    if av::lib().is_none() {
+    if !av::any() {
         let mut d = h.doc.borrow_mut();
         d.imgs.film.entry(n).or_default().msg = Some(av::MISSING);
         d.need_paint = true;
@@ -430,7 +430,7 @@ pub fn append(h: &Host, n: NodeId, id: u32, data: &[u8], a: &Append) -> Result<(
             match f {
                 Found::Init(t, d) => {
                     if let Some(t) = t.iter().find(|t| !av::plays(t.codec)) {
-                        return Err(if av::lib().is_none() { av::MISSING.to_string() } else { format!("There is no decoder for {:?}.", t.codec) });
+                        return Err(av::why_not(t.codec));
                     }
                     (b.video, b.audio) = (t.iter().any(|t| t.codec.video()), t.iter().any(|t| !t.codec.video()));
                     (b.tracks, b.dur, new) = (t, d, true);
@@ -594,7 +594,7 @@ pub fn avoid(ty: &str) -> bool {
 }
 /// Whether only a missing library keeps this from being played.
 pub fn lack(ty: &str) -> bool {
-    av::lib().is_none() && mime(ty).is_some_and(|m| m.codecs.iter().all(|c| c.is_ok()))
+    !av::any() && mime(ty).is_some_and(|m| m.codecs.iter().all(|c| c.is_ok()))
 }
 /// Tells the user once what to install. Players of pages only say that there is no format for them.
 pub fn note(h: &Host) {

@@ -2056,7 +2056,7 @@ impl Tab {
 fn films(e: &Early) {
     if e.film() {
         crate::pool::run(|| {
-            crate::media::av::lib();
+            crate::media::av::plays(crate::media::Codec::Vp9);
         });
     }
 }

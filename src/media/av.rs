@@ -1,10 +1,17 @@
 //! Decoding with the FFmpeg libraries of the system (versions 4 to 9), which are loaded when they
 //! are first needed. Only the parts of their structures that all of these versions agree on are
 //! touched; everything else goes through functions and named options.
+//!
+//! What they cannot do, or all of it if they are missing, is left to others. On Windows these are its
+//! own decoders, see `mf`. After that comes a small FFmpeg that Graviton's packages have with them,
+//! with nothing but what may be given away without paying for patents: see tools/build-media.sh.
+#[cfg(windows)]
+use super::mf;
 use super::*;
 use std::ffi::{c_char, c_int, c_void, CStr};
 #[cfg(unix)]
 use std::ffi::CString;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
@@ -19,8 +26,15 @@ pub struct Dl(*mut c_void);
 #[cfg(unix)]
 impl Dl {
     pub fn open(name: &str) -> Option<Dl> {
+        Dl::load(CString::new(name).ok()?)
+    }
+    /// The one in this file, and no other.
+    fn file(at: &Path) -> Option<Dl> {
+        use std::os::unix::ffi::OsStrExt;
+        Dl::load(CString::new(at.as_os_str().as_bytes()).ok().filter(|_| at.is_absolute())?)
+    }
+    fn load(n: CString) -> Option<Dl> {
         const NOW: c_int = 2;
-        let n = CString::new(name).ok()?;
         // SAFETY: loading runs the initialisers of a library that the system's owner installed.
         let p = unsafe { dlopen(n.as_ptr(), NOW) };
         (!p.is_null()).then_some(Dl(p))
@@ -60,6 +74,23 @@ impl Dl {
         let p = unsafe { LoadLibraryW(w.as_ptr()) };
         (!p.is_null()).then_some(Dl(p))
     }
+    /// The one in this file, and no other. What it needs itself comes from Windows.
+    fn file(at: &Path) -> Option<Dl> {
+        use std::os::windows::ffi::OsStrExt;
+        let w: Vec<u16> = at.as_os_str().encode_wide().chain(Some(0)).collect();
+        const SYSTEM_ONLY: u32 = 0x800;
+        // SAFETY: NUL-terminated wide path; Windows owns the loaded module from then on.
+        let p = if at.is_absolute() { unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), SYSTEM_ONLY) } } else { null_mut() };
+        (!p.is_null()).then_some(Dl(p))
+    }
+    /// A library that is a part of Windows, looked for nowhere else.
+    pub fn system(name: &str) -> Option<Dl> {
+        let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        const SYSTEM_ONLY: u32 = 0x800;
+        // SAFETY: NUL-terminated wide name; Windows owns the loaded module from then on.
+        let p = unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), SYSTEM_ONLY) };
+        (!p.is_null()).then_some(Dl(p))
+    }
     pub fn get(&self, name: &CStr) -> *mut c_void {
         // SAFETY: the handle is valid for good; the symbol name ends in NUL.
         unsafe { GetProcAddress(self.0, name.as_ptr() as *const u8) }
@@ -83,7 +114,6 @@ macro_rules! functions {
         }
     };
 }
-#[cfg(unix)]
 pub(super) use functions;
 
 type P = *mut c_void;
@@ -200,15 +230,21 @@ fn too_new() -> Option<u32> {
 }
 
 /// The same with the command for this system, as far as it is known.
+#[cfg(windows)]
+pub fn missing() -> String {
+    MISSING.into()
+}
+/// The same with the command for this system, as far as it is known.
+#[cfg(unix)]
 pub fn missing() -> String {
     if let Some(n) = too_new() {
-        return format!("Videos cannot be played: the FFmpeg on this computer (libavcodec {n}) is newer than this version of Graviton knows. A newer Graviton is needed.");
+        return format!("This video cannot be played: the FFmpeg on this computer (libavcodec {n}) is newer than this version of Graviton knows. A newer Graviton is needed.");
     }
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    // The package without "Shared" has only programs and no libraries.
-    let how = if cfg!(windows) { "winget install Gyan.FFmpeg.Shared" } else { install(&os) };
-    if how.is_empty() { MISSING.into() } else { format!("To play videos, Graviton needs FFmpeg. Install it with: {how} \u{2013} then start Graviton again.") }
+    let how = install(&os);
+    if how.is_empty() { MISSING.into() } else { format!("To play this, Graviton needs FFmpeg. Install it with: {how} \u{2013} then start Graviton again.") }
 }
+#[cfg(any(unix, test))]
 fn install(os: &str) -> &'static str {
     let ids: Vec<&str> = os.lines().filter_map(|l| l.strip_prefix("ID=").or(l.strip_prefix("ID_LIKE="))).flat_map(|l| l.trim_matches('"').split(' ')).collect();
     let is = |n: &str| ids.iter().any(|i| i.starts_with(n));
@@ -228,9 +264,11 @@ fn install(os: &str) -> &'static str {
 /// Which FFmpeg is used, or why there is none.
 #[cfg(unix)]
 pub fn state() -> String {
+    let own = if ours().is_some() { "Graviton's own free decoders" } else { "" };
+    let and = |t: String| if own.is_empty() { t } else { format!("{own}; {t}") };
     if lib().is_some() {
         // The first one that opens is the one in use.
-        return NAMES.iter().find(|n| Dl::open(n.0).is_some()).map_or("FFmpeg".into(), |n| format!("FFmpeg {} ({})", n.2, n.0));
+        return and(NAMES.iter().find(|n| Dl::open(n.0).is_some()).map_or("FFmpeg".into(), |n| format!("FFmpeg {} ({})", n.2, n.0)));
     }
     let mut why = vec![];
     for (c, u, version) in NAMES {
@@ -250,13 +288,14 @@ pub fn state() -> String {
     if let Some(n) = too_new() {
         why.push(format!("libavcodec.so.{n} is newer than this version of Graviton knows"));
     }
-    if why.is_empty() { "no FFmpeg libraries (libavcodec.so.58 to 63) are installed".into() } else { format!("FFmpeg cannot be used: {}", why.join("; ")) }
+    and(if why.is_empty() { "no FFmpeg libraries (libavcodec.so.58 to 63) are installed".into() } else { format!("FFmpeg cannot be used: {}", why.join("; ")) })
 }
 
 #[cfg(windows)]
 pub fn state() -> String {
+    let own = format!("{}{}", if mf::any() { "the decoders of Windows" } else { "no decoders in Windows" }, if ours().is_some() { ", Graviton's own free decoders" } else { "" });
     if lib().is_some() {
-        return NAMES.iter().find(|n| Dl::open(n.0).is_some()).map_or("FFmpeg".into(), |n| format!("FFmpeg {} ({})", n.2, n.0));
+        return NAMES.iter().find(|n| Dl::open(n.0).is_some()).map_or("FFmpeg".into(), |n| format!("FFmpeg {} ({}), {own}", n.2, n.0));
     }
     let mut why = vec![];
     for (c, u, version) in NAMES {
@@ -268,47 +307,73 @@ pub fn state() -> String {
     if let Some(n) = too_new() {
         why.push(format!("avcodec-{n}.dll is newer than this version of Graviton knows"));
     }
-    if why.is_empty() { "no FFmpeg DLLs (avcodec-58.dll to avcodec-63.dll with their avutil DLLs) were found next to graviton.exe or on PATH".into() } else { format!("FFmpeg cannot be used: {}", why.join("; ")) }
+    if why.is_empty() { own } else { format!("{own}; FFmpeg cannot be used: {}", why.join("; ")) }
 }
 
+/// The FFmpeg of the system.
 pub fn lib() -> Option<&'static Lib> {
     static LIB: OnceLock<Option<Lib>> = OnceLock::new();
-    LIB.get_or_init(|| {
-        crate::util::timed("loading FFmpeg", || {
-            NAMES.iter().find_map(|(c, u, version)| {
-                let f = Api::load(&[Dl::open(c)?, Dl::open(u)?])?;
-                let mut formats = vec![];
-                for (name, sub, bits, mixed, full) in [
-                    (c"yuv420p", (1, 1), 8, false, false),
-                    (c"yuvj420p", (1, 1), 8, false, true),
-                    (c"yuv422p", (1, 0), 8, false, false),
-                    (c"yuvj422p", (1, 0), 8, false, true),
-                    (c"yuv444p", (0, 0), 8, false, false),
-                    (c"yuvj444p", (0, 0), 8, false, true),
-                    (c"nv12", (1, 1), 8, true, false),
-                    (c"yuv420p10le", (1, 1), 10, false, false),
-                    (c"yuv422p10le", (1, 0), 10, false, false),
-                    (c"yuv444p10le", (0, 0), 10, false, false),
-                ] {
-                    // SAFETY: only reads the name.
-                    let n = unsafe { (f.av_get_pix_fmt)(name.as_ptr()) };
-                    if n >= 0 {
-                        formats.push((n, Layout { sub, bits, mixed, full }));
-                    }
-                }
-                // Damaged streams are common and nobody reads the messages.
-                unsafe { (f.av_log_set_level)(-8) };
-                if crate::util::logs("media") {
-                    eprintln!("media: using {c} of FFmpeg {version}");
-                }
-                Some(Lib { f, formats })
-            })
-        })
-    })
-    .as_ref()
+    LIB.get_or_init(|| crate::util::timed("loading FFmpeg", || NAMES.iter().find_map(|(c, u, version)| Lib::load(&[Dl::open(c)?, Dl::open(u)?], &format!("{c} of FFmpeg {version}"))))).as_ref()
+}
+
+/// Where the file with the free decoders is, if Graviton came with it: next to the program, or in the
+/// folder for libraries that belongs to the one with the program. Asked before the lock closes, as
+/// that has to leave it open.
+pub fn ours_at() -> Option<&'static Path> {
+    static AT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    AT.get_or_init(|| ours_of(std::env::current_exe().ok()?.parent()?)).as_deref()
+}
+pub fn ours_of(dir: &Path) -> Option<PathBuf> {
+    // Windows has no such folder, and what is in one of that name there has nothing to do with Graviton.
+    let far = dir.parent().filter(|_| cfg!(unix)).map(|d| d.join("lib/graviton").join(OURS));
+    [Some(dir.join(OURS)), far].into_iter().flatten().find(|p| p.is_file())
+}
+pub const OURS: &str = if cfg!(windows) { "graviton-media.dll" } else { "graviton-media.so" };
+fn ours() -> Option<&'static Lib> {
+    static LIB: OnceLock<Option<Lib>> = OnceLock::new();
+    LIB.get_or_init(|| crate::util::timed("loading the free decoders", || Lib::load(&[Dl::file(ours_at()?)?], "Graviton's own free decoders"))).as_ref()
+}
+
+/// The library for this. The system's comes first: its owner may have a better one, and takes care of
+/// it. The same goes for Windows, whose decoders are meant if there is none here.
+fn with(c: Codec) -> Option<&'static Lib> {
+    let l = lib().filter(|l| l.plays(c));
+    #[cfg(windows)]
+    if l.is_none() && mf::plays(c) {
+        return None;
+    }
+    l.or_else(|| ours().filter(|l| l.plays(c)))
 }
 
 impl Lib {
+    fn load(from: &[Dl], what: &str) -> Option<Lib> {
+        let f = Api::load(from)?;
+        let mut formats = vec![];
+        for (name, sub, bits, mixed, full) in [
+            (c"yuv420p", (1, 1), 8, false, false),
+            (c"yuvj420p", (1, 1), 8, false, true),
+            (c"yuv422p", (1, 0), 8, false, false),
+            (c"yuvj422p", (1, 0), 8, false, true),
+            (c"yuv444p", (0, 0), 8, false, false),
+            (c"yuvj444p", (0, 0), 8, false, true),
+            (c"nv12", (1, 1), 8, true, false),
+            (c"yuv420p10le", (1, 1), 10, false, false),
+            (c"yuv422p10le", (1, 0), 10, false, false),
+            (c"yuv444p10le", (0, 0), 10, false, false),
+        ] {
+            // SAFETY: only reads the name.
+            let n = unsafe { (f.av_get_pix_fmt)(name.as_ptr()) };
+            if n >= 0 {
+                formats.push((n, Layout { sub, bits, mixed, full }));
+            }
+        }
+        // Damaged streams are common and nobody reads the messages.
+        unsafe { (f.av_log_set_level)(-8) };
+        if crate::util::logs("media") {
+            eprintln!("media: using {what}");
+        }
+        Some(Lib { f, formats })
+    }
     fn decoder(&self, c: Codec) -> Option<(P, c_int)> {
         let name = match c {
             Codec::H264 => c"h264",
@@ -338,56 +403,109 @@ impl Lib {
 
 /// Whether this can be decoded here.
 pub fn plays(c: Codec) -> bool {
-    matches!(c, Codec::Pcm(_) | Codec::Float) || lib().is_some_and(|l| l.plays(c))
+    #[cfg(windows)]
+    if mf::plays(c) {
+        return true;
+    }
+    matches!(c, Codec::Pcm(_) | Codec::Float) || with(c).is_some()
+}
+/// Whether there are any decoders.
+pub fn any() -> bool {
+    #[cfg(windows)]
+    if mf::any() {
+        return true;
+    }
+    ours_at().is_some() || lib().is_some()
+}
+/// Why this cannot be played, for people.
+pub fn why_not(c: Codec) -> String {
+    if !any() {
+        return MISSING.into();
+    }
+    let name = match c {
+        Codec::H264 => "H.264",
+        Codec::Aac => "AAC",
+        _ => return format!("There is no decoder for {c:?} on this system."),
+    };
+    #[cfg(windows)]
+    return format!("This edition of Windows has no decoder for {name}. The \u{201c}Media Feature Pack\u{201d} from Microsoft brings one: add it in the settings of Windows under Apps \u{2192} Optional features, and restart the computer.");
+    #[cfg(unix)]
+    return format!("Decoders for {name} need a licence and do not come with Graviton. {}", missing());
 }
 
 /// Tells people what is missing.
 #[cfg(unix)]
-pub const MISSING: &str = "Playing videos needs the FFmpeg libraries, which are not installed. Install the package \u{201c}ffmpeg\u{201d} (or \u{201c}libavcodec\u{201d}) and start Graviton again.";
+pub const MISSING: &str = "Graviton needs the FFmpeg libraries for this, which are not installed. Install the package \u{201c}ffmpeg\u{201d} (or \u{201c}libavcodec\u{201d}) and start Graviton again.";
 #[cfg(windows)]
-pub const MISSING: &str = "Playing videos needs the FFmpeg shared libraries, which were not found. Put the FFmpeg DLLs (avcodec-58.dll to avcodec-63.dll and their avutil DLLs) in the same folder as graviton.exe or on PATH, and start Graviton again.";
+pub const MISSING: &str = "To play videos, this edition of Windows needs the \u{201c}Media Feature Pack\u{201d} from Microsoft. Add it in the settings of Windows under Apps \u{2192} Optional features, and restart the computer.";
 
 pub struct Decoder {
-    lib: &'static Lib,
-    cx: P,
-    pkt: *mut PacketHead,
+    by: By,
     pub track: Arc<Track>,
     /// What the options say about colours, once the first frame is there.
     colours: Option<(bool, bool)>,
 }
+enum By {
+    Lib(Context),
+    #[cfg(windows)]
+    Windows(mf::Decoder),
+}
+/// An open decoder of the library.
+struct Context {
+    lib: &'static Lib,
+    cx: P,
+    pkt: *mut PacketHead,
+}
 // SAFETY: a context may be used by one thread at a time, which `&mut` sees to.
-unsafe impl Send for Decoder {}
+unsafe impl Send for Context {}
 
-/// A decoded frame, which belongs to the library.
-pub struct Raw {
+/// A decoded frame.
+pub enum Raw {
+    Lib(Counted),
+    #[cfg(windows)]
+    Windows(mf::Frame),
+}
+impl Raw {
+    pub fn pts(&self) -> Us {
+        match self {
+            Raw::Lib(f) => f.head().pts,
+            #[cfg(windows)]
+            Raw::Windows(f) => f.pts(),
+        }
+    }
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Raw::Lib(f) => (f.head().w.max(0) as u32, f.head().h.max(0) as u32),
+            #[cfg(windows)]
+            Raw::Windows(f) => f.size(),
+        }
+    }
+}
+
+/// A frame that belongs to the library.
+pub struct Counted {
     lib: &'static Lib,
     p: *mut FrameHead,
 }
 // SAFETY: frames are counted references to buffers that nobody writes to any more.
-unsafe impl Send for Raw {}
+unsafe impl Send for Counted {}
 // SAFETY: a shared one can only be read.
-unsafe impl Sync for Raw {}
-impl Drop for Raw {
+unsafe impl Sync for Counted {}
+impl Drop for Counted {
     fn drop(&mut self) {
         // SAFETY: allocated by `av_frame_alloc` and freed once.
         unsafe { (self.lib.f.av_frame_free)(&mut self.p) }
     }
 }
-impl Raw {
-    fn new(lib: &'static Lib) -> Option<Raw> {
+impl Counted {
+    fn new(lib: &'static Lib) -> Option<Counted> {
         // SAFETY: no conditions.
         let p = unsafe { (lib.f.av_frame_alloc)() };
-        (!p.is_null()).then_some(Raw { lib, p })
+        (!p.is_null()).then_some(Counted { lib, p })
     }
     fn head(&self) -> &FrameHead {
         // SAFETY: not null, and the structure starts like this in every supported version.
         unsafe { &*self.p }
-    }
-    pub fn pts(&self) -> Us {
-        self.head().pts
-    }
-    pub fn size(&self) -> (u32, u32) {
-        (self.head().w.max(0) as u32, self.head().h.max(0) as u32)
     }
 }
 
@@ -404,7 +522,14 @@ pub struct Picture {
 impl Picture {
     /// Row `y` of plane `i`.
     pub fn row(&self, i: usize, y: u32) -> &[u8] {
-        let (h, l) = (self.raw.head(), &self.layout);
+        let f = match &self.raw {
+            Raw::Lib(f) => f,
+            #[cfg(windows)]
+            Raw::Windows(mf::Frame::Film(f)) => return f.row(i, y),
+            #[cfg(windows)]
+            Raw::Windows(_) => return &[],
+        };
+        let (h, l) = (f.head(), &self.layout);
         let (w, k) = ((h.w as u32), if i == 0 { (0, 0) } else { l.sub });
         let y = y.min((h.h as u32 - 1) >> k.1) as isize;
         let n = ((w + (1 << k.0) - 1) >> k.0) as usize * if l.bits > 8 { 2 } else { 1 } * if l.mixed && i > 0 { 2 } else { 1 };
@@ -423,13 +548,117 @@ pub enum Step {
 
 impl Decoder {
     pub fn new(track: &Arc<Track>, threads: i64) -> Result<Decoder, String> {
-        let lib = lib().ok_or(MISSING)?;
-        let (dec, id) = lib.decoder(track.codec).ok_or("The FFmpeg libraries of this system cannot decode this format.")?;
+        #[cfg(windows)]
+        if with(track.codec).is_none() {
+            return Ok(Decoder { by: By::Windows(mf::Decoder::new(track, threads)?), track: track.clone(), colours: None });
+        }
+        Ok(Decoder { by: By::Lib(Context::new(track, threads)?), track: track.clone(), colours: None })
+    }
+
+    /// Hands over a packet, or with `None` says that no more will come. False if it has to be
+    /// tried again after taking frames out.
+    pub fn send(&mut self, p: Option<&Packet>) -> bool {
+        match &mut self.by {
+            By::Lib(d) => d.send(p),
+            #[cfg(windows)]
+            By::Windows(d) => d.send(p),
+        }
+    }
+    pub fn take(&mut self) -> Step {
+        match &mut self.by {
+            By::Lib(d) => d.take(),
+            #[cfg(windows)]
+            By::Windows(d) => match d.take() {
+                mf::Step::More => Step::More,
+                mf::Step::End => Step::End,
+                mf::Step::Frame(f) => Step::Frame(Raw::Windows(f)),
+                mf::Step::Failed => Step::Failed,
+            },
+        }
+    }
+    /// Forgets everything, to go on somewhere else.
+    pub fn flush(&mut self) {
+        match &mut self.by {
+            By::Lib(d) => d.flush(),
+            #[cfg(windows)]
+            By::Windows(d) => d.flush(),
+        }
+    }
+    /// Leaves out frames that no other depends on.
+    pub fn hurry(&mut self, on: bool) {
+        match &mut self.by {
+            By::Lib(d) => d.hurry(on),
+            #[cfg(windows)]
+            By::Windows(d) => d.hurry = on,
+        }
+    }
+
+    pub fn picture(&mut self, raw: Raw) -> Option<Picture> {
+        let (w, h) = raw.size();
+        let (mut layout, says) = match (&raw, &self.by) {
+            (Raw::Lib(f), By::Lib(d)) => {
+                let l = d.layout(f.head())?;
+                let says = self.colours.unwrap_or_else(|| {
+                    let hd = match d.option(c"colorspace") {
+                        Some(1 | 9) => true,
+                        Some(4..=6) => false,
+                        _ => h >= 720,
+                    };
+                    (hd, d.option(c"color_range") == Some(2))
+                });
+                (l, says)
+            }
+            #[cfg(windows)]
+            (Raw::Windows(mf::Frame::Film(f)), _) => (f.layout, (f.hd.unwrap_or(h >= 720), f.layout.full)),
+            #[cfg(windows)]
+            _ => return None,
+        };
+        self.colours = Some(says);
+        let (hd, full) = says;
+        layout.full |= full;
+        let shown = self.track.shown((w, h));
+        Some(Picture { raw, layout, hd, turn: self.track.turn, shown })
+    }
+
+    /// The samples of a frame as pairs, and their rate.
+    pub fn samples(&mut self, raw: &Raw, out: &mut Vec<[f32; 2]>) -> Option<u32> {
+        match (raw, &self.by) {
+            (Raw::Lib(f), By::Lib(d)) => d.samples(f.head(), &self.track, out),
+            #[cfg(windows)]
+            (Raw::Windows(mf::Frame::Sound { channels, rate, samples, .. }), _) => {
+                pairs(*channels, samples.len() / channels, |c, i| samples[i * channels + c], out);
+                Some(*rate)
+            }
+            #[cfg(windows)]
+            _ => None,
+        }
+    }
+}
+
+/// Puts `n` samples of `ch` channels, which `read` gives, on two loudspeakers.
+fn pairs(ch: usize, n: usize, read: impl Fn(usize, usize) -> f32, out: &mut Vec<[f32; 2]>) {
+    let clean = |v: f32| if v.is_finite() { v } else { 0. };
+    out.reserve(n);
+    out.extend((0..n).map(|i| match ch {
+        1 => [clean(read(0, i)); 2],
+        2 => [clean(read(0, i)), clean(read(1, i))],
+        _ => {
+            // Front, centre and surround on two loudspeakers.
+            let c = read(2, i) * 0.707;
+            let back = |s: usize| if ch >= 6 { read(4 + s, i) * 0.5 } else if ch >= 5 { read(3 + s, i) * 0.5 } else { 0. };
+            [clean((read(0, i) + c + back(0)) * 0.6), clean((read(1, i) + c + back(1)) * 0.6)]
+        }
+    }));
+}
+
+impl Context {
+    fn new(track: &Track, threads: i64) -> Result<Context, String> {
+        let (lib, (dec, id)) = with(track.codec).and_then(|l| Some((l, l.decoder(track.codec)?))).ok_or_else(|| why_not(track.codec))?;
         // SAFETY: the calls follow the library's documentation; what is allocated goes to `d`,
         // which frees it, or is freed right here.
         unsafe {
             let f = &lib.f;
-            let d = Decoder { lib, cx: (f.avcodec_alloc_context3)(dec), pkt: (f.av_packet_alloc)(), track: track.clone(), colours: None };
+            let d = Context { lib, cx: (f.avcodec_alloc_context3)(dec), pkt: (f.av_packet_alloc)() };
             let mut p = (f.avcodec_parameters_alloc)();
             if d.cx.is_null() || d.pkt.is_null() || p.is_null() {
                 (f.avcodec_parameters_free)(&mut p);
@@ -464,9 +693,7 @@ impl Decoder {
         }
     }
 
-    /// Hands over a packet, or with `None` says that no more will come. False if it has to be
-    /// tried again after taking frames out.
-    pub fn send(&mut self, p: Option<&Packet>) -> bool {
+    fn send(&mut self, p: Option<&Packet>) -> bool {
         const AGAIN: c_int = -11;
         let f = &self.lib.f;
         // SAFETY: the packet's buffer has the size that was asked for; the library copies or
@@ -488,26 +715,24 @@ impl Decoder {
         }
     }
 
-    pub fn take(&mut self) -> Step {
+    fn take(&mut self) -> Step {
         const AGAIN: c_int = -11;
         const EOF: c_int = -0x2046_4f45;
-        let Some(raw) = Raw::new(self.lib) else { return Step::Failed };
+        let Some(raw) = Counted::new(self.lib) else { return Step::Failed };
         // SAFETY: both are valid.
         match unsafe { (self.lib.f.avcodec_receive_frame)(self.cx, raw.p) } {
-            0 => Step::Frame(raw),
+            0 => Step::Frame(Raw::Lib(raw)),
             AGAIN => Step::More,
             EOF => Step::End,
             _ => Step::Failed,
         }
     }
 
-    /// Forgets everything, to go on somewhere else.
-    pub fn flush(&mut self) {
+    fn flush(&mut self) {
         // SAFETY: the context is open.
         unsafe { (self.lib.f.avcodec_flush_buffers)(self.cx) }
     }
-    /// Leaves out frames that no other depends on.
-    pub fn hurry(&mut self, on: bool) {
+    fn hurry(&mut self, on: bool) {
         // SAFETY: only sets a field.
         unsafe { (self.lib.f.av_opt_set)(self.cx, c"skip_frame".as_ptr(), if on { c"noref" } else { c"default" }.as_ptr(), 0) };
     }
@@ -517,37 +742,24 @@ impl Decoder {
         (unsafe { (self.lib.f.av_opt_get_int)(self.cx, k.as_ptr(), 0, &mut v) } >= 0).then_some(v)
     }
 
-    pub fn picture(&mut self, raw: Raw) -> Option<Picture> {
-        let h = raw.head();
-        let mut layout = self.lib.formats.iter().find(|f| f.0 == h.format)?.1;
+    /// How to read a picture, if it is as it should be.
+    fn layout(&self, h: &FrameHead) -> Option<Layout> {
+        let layout = self.lib.formats.iter().find(|f| f.0 == h.format)?.1;
         let planes = if layout.mixed { 2 } else { 3 };
         let wide = |i: usize| ((h.w >> if i == 0 { 0 } else { layout.sub.0 }) * if layout.bits > 8 { 2 } else { 1 } * if layout.mixed && i > 0 { 2 } else { 1 }) as i64;
         if h.w < 1 || h.h < 1 || h.w > 16384 || h.h > 16384 || (0..planes).any(|i| h.data[i].is_null() || (h.line[i] as i64) < wide(i)) {
             return None;
         }
-        let (hd, full) = self.colours.unwrap_or_else(|| {
-            let hd = match self.option(c"colorspace") {
-                Some(1 | 9) => true,
-                Some(4..=6) => false,
-                _ => h.h >= 720,
-            };
-            (hd, self.option(c"color_range") == Some(2))
-        });
-        self.colours = Some((hd, full));
-        layout.full |= full;
-        let shown = self.track.shown(raw.size());
-        Some(Picture { raw, layout, hd, turn: self.track.turn, shown })
+        Some(layout)
     }
 
-    /// The samples of a frame as pairs, and their rate.
-    pub fn samples(&mut self, raw: &Raw, out: &mut Vec<[f32; 2]>) -> Option<u32> {
-        let h = raw.head();
+    fn samples(&self, h: &FrameHead, track: &Track, out: &mut Vec<[f32; 2]>) -> Option<u32> {
         let n = usize::try_from(h.samples).ok().filter(|n| *n <= 1 << 20)?;
-        let rate = self.option(c"ar").filter(|r| (1000..=384_000).contains(r)).map_or(self.track.rate, |r| r as u32);
+        let rate = self.option(c"ar").filter(|r| (1000..=384_000).contains(r)).map_or(track.rate, |r| r as u32);
         // Formats: 0–4 have the channels side by side, 5–9 one plane for each.
         let split = (5..10).contains(&h.format);
         let width = [1, 2, 4, 4, 8][usize::try_from(h.format).ok()? % 5];
-        let ch = if split { h.data.iter().take_while(|p| !p.is_null()).count() } else { self.track.channels.clamp(1, 8) as usize };
+        let ch = if split { h.data.iter().take_while(|p| !p.is_null()).count() } else { track.channels.clamp(1, 8) as usize };
         if ch == 0 || h.format > 9 || h.data[0].is_null() || (h.line[0] as usize) < n * width * if split { 1 } else { ch } {
             return None;
         }
@@ -564,22 +776,11 @@ impl Decoder {
                 }
             }
         };
-        let clean = |v: f32| if v.is_finite() { v } else { 0. };
-        out.reserve(n);
-        out.extend((0..n).map(|i| match ch {
-            1 => [clean(read(0, i)); 2],
-            2 => [clean(read(0, i)), clean(read(1, i))],
-            _ => {
-                // Front, centre and surround on two loudspeakers.
-                let c = read(2, i) * 0.707;
-                let back = |s: usize| if ch >= 6 { read(4 + s, i) * 0.5 } else if ch >= 5 { read(3 + s, i) * 0.5 } else { 0. };
-                [clean((read(0, i) + c + back(0)) * 0.6), clean((read(1, i) + c + back(1)) * 0.6)]
-            }
-        }));
+        pairs(ch, n, read, out);
         Some(rate)
     }
 }
-impl Drop for Decoder {
+impl Drop for Context {
     fn drop(&mut self) {
         // SAFETY: both were allocated by the library, or are null, which it accepts.
         unsafe {
@@ -598,6 +799,19 @@ mod tests {
         assert_eq!(i("ID=cachyos\nID_LIKE=arch\n"), "sudo pacman -S ffmpeg");
         assert_eq!(i("ID=nobara\nID_LIKE=\"rhel centos fedora\"\n"), "sudo dnf install ffmpeg-free");
         assert_eq!(i("ID=nixos\n"), "");
+    }
+    #[test]
+    fn finds_what_came_with_it() {
+        let d = std::env::temp_dir().join(format!("graviton-ours-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        std::fs::create_dir_all(d.join("lib/graviton")).unwrap();
+        let (bin, far) = (d.join("bin"), d.join("lib/graviton").join(super::OURS));
+        assert_eq!(super::ours_of(&bin), None);
+        std::fs::write(&far, "").unwrap();
+        assert_eq!(super::ours_of(&bin), Some(far).filter(|_| cfg!(unix)));
+        std::fs::write(bin.join(super::OURS), "").unwrap();
+        assert_eq!(super::ours_of(&bin), Some(bin.join(super::OURS)));
+        std::fs::remove_dir_all(&d).unwrap();
     }
     #[test]
     fn sees_newer_versions() {

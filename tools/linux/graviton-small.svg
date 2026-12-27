@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-256 -256 512 512" width="16" height="16">
+  <!-- The logo for less than 32 pixels: fewer and thicker shapes. -->
+  <circle r="250" fill="#0b0f18"/>
+  <path fill="#e9edf5" d="M-183.1 -32.72A186 186 0 0 1 183.1 -32.72L242 0L183.1 32.72A186 186 0 0 1 -183.1 32.72L-242 0Z"/>
+  <circle r="148" fill="#0b0f18"/>
+  <circle r="110" fill="#7aa2ff"/>
+  <path fill="#e9edf5" d="M-240 0Q0 -60 240 0Q0 60 -240 0Z"/>
+</svg>

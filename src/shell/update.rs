@@ -8,6 +8,7 @@
 //! neither somebody on the way nor somebody who gets into the account can hand out a program of their
 //! own. Only newer versions are taken, and only if they start on this computer.
 use super::*;
+use crate::media::av;
 use crate::net::Response;
 use std::fs::File;
 use std::io::{Error, Read, Write};
@@ -74,28 +75,40 @@ fn read(list: &[u8], key: &str) -> Res<Offer> {
     if fits { Ok(o) } else { Err("the list of the new version makes no sense".into()) }
 }
 
+/// What there is in a release for this computer: the program, and the free decoders for videos that come with it.
+#[derive(Debug, Default, PartialEq)]
+struct Files {
+    program: Vec<u8>,
+    media: Option<Vec<u8>>,
+}
+
 /// Whether a member of the release archive is the program itself for this kind of computer.
 fn is_program_member(name: &str, windows: bool) -> bool {
     matches!(name.rsplit('/').next(), Some("graviton")) || (windows && name.rsplit('/').next() == Some("graviton.exe"))
 }
 
-/// The program out of a packed release.
-fn unpack(b: &[u8]) -> Res<Vec<u8>> {
+/// The files out of a packed release.
+fn unpack(b: &[u8]) -> Res<Files> {
     unpack_for(b, cfg!(windows))
 }
-fn unpack_for(b: &[u8], windows: bool) -> Res<Vec<u8>> {
+fn unpack_for(b: &[u8], windows: bool) -> Res<Files> {
     let t = crate::net::gunzip(b)?;
-    let (mut at, bad) = (0, || "the release cannot be unpacked".to_string());
+    let (mut at, mut out, bad) = (0, Files::default(), || "the release cannot be unpacked".to_string());
     while let Some(head) = t.get(at..at + 512).filter(|h| h[0] != 0) {
         let text = |r: std::ops::Range<usize>| String::from_utf8_lossy(&head[r]).trim_matches(['\0', ' ']).to_string();
         let size = usize::from_str_radix(&text(124..136), 8).map_err(|_| bad())?;
         let body = t.get(at + 512..(at + 512).checked_add(size).ok_or_else(bad)?).ok_or_else(bad)?;
-        if matches!(head[156], 0 | b'0') && is_program_member(&text(0..100), windows) {
-            return Ok(body.to_vec());
+        if matches!(head[156], 0 | b'0') {
+            let name = text(0..100);
+            if is_program_member(&name, windows) {
+                out.program = body.to_vec();
+            } else if name.rsplit('/').next() == Some(av::OURS) {
+                out.media = Some(body.to_vec());
+            }
         }
         at += 512 + size.next_multiple_of(512);
     }
-    Err(bad())
+    if out.program.is_empty() { Err(bad()) } else { Ok(out) }
 }
 
 fn fetch(u: &str, most: usize) -> Res<Response> {
@@ -140,6 +153,36 @@ fn beside(exe: &Path) -> std::io::Result<(PathBuf, File)> {
     o.mode(0o700);
     let f = o.open(&p)?;
     Ok((p, f))
+}
+
+/// Whether the user may put something there.
+fn own(exe: &Path) -> bool {
+    beside(exe).is_ok_and(|(p, _)| std::fs::remove_file(p).is_ok())
+}
+
+/// Puts the decoders next to the program, completely or not at all. Every version can use those of any other.
+fn swap_media(exe: &Path, new: &[u8]) -> std::io::Result<()> {
+    let [to, p, old] = [av::OURS, ".graviton-media-new", ".graviton-media-old"].map(|n| exe.with_file_name(n));
+    let _ = std::fs::remove_file(&old);
+    if std::fs::read(&to).is_ok_and(|b| b == new) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&p);
+    let mut f = File::options().write(true).create_new(true).open(&p)?;
+    f.write_all(new).and_then(|_| f.sync_all())?;
+    drop(f);
+    // On Windows a library that is in use can neither be replaced nor removed, but it can have another name.
+    let moved = cfg!(windows) && std::fs::rename(&to, &old).is_ok();
+    let r = std::fs::rename(&p, &to);
+    if r.is_err() {
+        let _ = std::fs::remove_file(&p);
+        if moved {
+            let _ = std::fs::rename(&old, &to);
+        }
+    } else if moved {
+        let _ = std::fs::remove_file(&old);
+    }
+    r
 }
 
 /// Puts another program in the place of this one, completely or not at all. Those that run keep what they have.
@@ -369,30 +412,39 @@ fn swap_and_exit(exe: &Path) -> ! {
 
 /// Looks for a new version, and with `get` puts it in the place of `exe`. Returns what has become of that, and the version.
 fn update(from: &str, key: &str, exe: &Path, get: bool) -> Res<(&'static str, String)> {
-    let own = env!("CARGO_PKG_VERSION");
+    let this = env!("CARGO_PKG_VERSION");
     // Two at the same time would get in each other's way.
     let one = File::open(exe).map_err(|e| e.to_string())?;
     one.try_lock().map_err(|_| "another window is looking already")?;
     let o = read(&fetch(&format!("{from}/latest/download/update-{}-{}.txt", std::env::consts::OS, std::env::consts::ARCH), LIST)?.body, key)?;
-    if !newer(&o.version, own) {
-        return Ok(("none", own.into()));
+    let load = || {
+        let r = fetch(&format!("{from}/download/v{}/{}", o.version, o.file), PROGRAM)?;
+        if r.body.len() != o.size || sum(&r.body) != o.sum { Err("the download is damaged, please try again".into()) } else { unpack(&r.body) }
+    };
+    if !newer(&o.version, this) {
+        // Versions before the decoders came along have only taken the program out of the release.
+        if get && o.version == this && exe.parent().is_some_and(|d| av::ours_of(d).is_none()) && own(exe) {
+            if let Some(m) = load()?.media {
+                swap_media(exe, &m).map_err(|e| e.to_string())?;
+            }
+        }
+        return Ok(("none", this.into()));
     }
     // Another window may have done it already.
     if version_of(exe).is_some_and(|v| v == o.version || newer(&v, &o.version)) {
         return Ok(("ready", o.version));
     }
-    match beside(exe) {
-        Ok((p, _)) => drop(std::fs::remove_file(p)),
-        Err(_) => return Ok(("elsewhere", o.version)),
+    if !own(exe) {
+        return Ok(("elsewhere", o.version));
     }
     if !get {
         return Ok(("there", o.version));
     }
-    let r = fetch(&format!("{from}/download/v{}/{}", o.version, o.file), PROGRAM)?;
-    if r.body.len() != o.size || sum(&r.body) != o.sum {
-        return Err("the download is damaged, please try again".into());
+    let new = load()?;
+    if let Some(m) = &new.media {
+        swap_media(exe, m).map_err(|e| e.to_string())?;
     }
-    swap(exe, &unpack(&r.body)?, &o.version)?;
+    swap(exe, &new.program, &o.version)?;
     Ok(("ready", o.version))
 }
 
@@ -535,7 +587,8 @@ mod tests {
     fn release_named(program: &[u8], member: &str) -> Vec<u8> {
         let mut t = vec![];
         let name = format!("graviton-9.9.9/{member}");
-        for (name, b) in [("graviton-9.9.9/LICENSE".to_string(), &b"text"[..]), (name, program)] {
+        let media = format!("graviton-9.9.9/{}", av::OURS);
+        for (name, b) in [("graviton-9.9.9/LICENSE".to_string(), &b"text"[..]), (name, program), (media, b"decoders")] {
             let mut h = [0; 512];
             h[..name.len()].copy_from_slice(name.as_bytes());
             h[124..135].copy_from_slice(format!("{:011o}", b.len()).as_bytes());
@@ -575,7 +628,7 @@ mod tests {
     #[test]
     fn windows_names_and_swap_info() {
         // A Windows archive has `graviton.exe` in it; a Linux one has `graviton`.
-        assert_eq!(unpack_for(&release_named(b"win", "graviton.exe"), true).unwrap(), b"win");
+        assert_eq!(unpack_for(&release_named(b"win", "graviton.exe"), true).unwrap(), Files { program: b"win".into(), media: Some(b"decoders".into()) });
         assert!(unpack_for(&release_named(b"win", "graviton.exe"), false).is_err());
         assert!(unpack_for(&release_named(b"not in a folder", "other.exe"), true).is_err());
         assert!(is_program_member("graviton-0.2.1/graviton", false) && is_program_member("graviton-0.2.1/graviton.exe", true));
@@ -592,6 +645,20 @@ mod tests {
         assert_eq!(parse_swap_info(&format!("4242\n{at}\n2\n")), None);
         assert_eq!(parse_swap_info(&format!("4242\n{at}\n0\nextra\n")), None);
         assert_eq!(swap_info_path(Path::new("/x/graviton")).to_str(), Some("/x/graviton.swap-info"));
+    }
+
+    #[test]
+    fn decoders_next_to_the_program() {
+        let d = std::env::temp_dir().join(format!("graviton-swap-media-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (exe, to) = (d.join("graviton"), d.join(av::OURS));
+        for b in [&b"first"[..], b"first", b"second"] {
+            swap_media(&exe, b).unwrap();
+            assert_eq!(std::fs::read(&to).unwrap(), b);
+            assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(swap_media(&exe, b"x").is_err());
     }
 
     #[cfg(windows)]
@@ -639,7 +706,7 @@ mod tests {
         let is = |v: &str| format!("#!/bin/sh\necho Graviton {v}\n").into_bytes();
         std::fs::write(&exe, is("0.0.1")).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o750)).unwrap();
-        let new = unpack(&release_named(&is("9.9.9"), "graviton")).unwrap();
+        let new = unpack(&release_named(&is("9.9.9"), "graviton")).unwrap().program;
         assert_eq!(new, is("9.9.9"));
         // One that says something else, or does not run, does not take the place of the old one.
         assert!(swap(&exe, &is("9.9.8"), "9.9.9").is_err() && swap(&exe, b"\x7fELF", "9.9.9").is_err());

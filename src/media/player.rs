@@ -826,6 +826,18 @@ impl Voice {
             let Some((k, p)) = next else {
                 if whole && !self.drained && self.key.is_some() {
                     self.drained = true;
+                    // Some decoders keep the last piece until they hear that nothing follows.
+                    if let Some(d) = &mut self.dec {
+                        let (mut l, mut hz) = (vec![], self.hz);
+                        d.send(None);
+                        while let Step::Frame(raw) = d.take() {
+                            hz = d.samples(&raw, &mut l).unwrap_or(hz);
+                        }
+                        d.flush();
+                        if let (true, Some(at)) = (hz == self.hz && l.iter().flatten().all(|s| s.abs() <= 4.), self.expect) {
+                            self.add(at, hz, &mut l, false);
+                        }
+                    }
                     if let Some(o) = &self.out {
                         o.add(std::mem::take(&mut self.stretch).rest());
                         o.end();
@@ -1081,7 +1093,7 @@ impl Loop {
                 if l.is_empty() {
                     let c = st.tracks[0].codec;
                     drop(st);
-                    self.fail(if av::lib().is_none() { av::MISSING.into() } else { format!("The FFmpeg libraries of this system cannot decode {c:?}.") });
+                    self.fail(av::why_not(c));
                     return Duration::ZERO;
                 }
                 st.tracks = l;
@@ -1330,7 +1342,9 @@ impl Loop {
                 return;
             }
             let full = !st.video.evict(now, FILE_VIDEO) || !st.audio.evict(now, FILE_AUDIO);
-            if !st.tracks.is_empty() && (ahead > if st.eager { 30 * SEC } else { 3 * SEC } || full && ahead > SEC || v + a > 2 * (FILE_VIDEO + FILE_AUDIO)) {
+            // Nothing is ahead of the last byte. Then the file still has to be told that this was all.
+            let more = self.file.passed(&st.video, &st.audio) != [file::END; 2];
+            if more && !st.tracks.is_empty() && (ahead > if st.eager { 30 * SEC } else { 3 * SEC } || full && ahead > SEC || v + a > 2 * (FILE_VIDEO + FILE_AUDIO)) {
                 return;
             }
             let mut to = Into { video: &mut st.video, audio: &mut st.audio, tracks: &mut st.tracks, dur: &mut st.dur };
@@ -1398,7 +1412,7 @@ fn give_back() {
 
 /// Everything that is needed to say whether a kind of file can be played.
 pub fn can(m: &Mime) -> bool {
-    m.codecs.iter().all(|c| c.is_ok_and(|c| (!m.audio_only || !c.video()) && av::plays(c)))
+    m.codecs.iter().all(|c| c.is_ok_and(|c| (!m.audio_only || !c.video()) && av::plays(c))) && (!m.high10 || av::lib().is_some())
 }
 
 /// How well: large pictures at high rates are too much without help from the graphics card. Sites
@@ -1455,6 +1469,34 @@ mod tests {
         }
         p.play(true);
         wait(&|e| *e == Ev::Ended);
+    }
+
+    #[test]
+    fn films_have_an_end() {
+        // Ten pictures and one second of sound, for the kinds that this system can decode.
+        for (d, codecs) in [(&include_bytes!("../../tests/media/small.mp4")[..], [Codec::H264, Codec::Aac]), (include_bytes!("../../tests/media/small.webm"), [Codec::Vp9, Codec::Opus])] {
+            if !codecs.iter().all(|c| av::plays(*c)) {
+                eprintln!("{codecs:?} cannot be tried here");
+                continue;
+            }
+            let (tx, rx) = channel();
+            let tx = Mutex::new(tx);
+            let p = Player::new(Some(whole(Arc::new(d.to_vec()))), Box::new(|_| true), Box::new(move |e| drop(tx.lock().unwrap().send(e)))).unwrap();
+            p.view(true, (64, 48));
+            p.eager();
+            p.play(true);
+            let mut l = vec![];
+            while l.last() != Some(&Ev::Ended) {
+                l.push(rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("{codecs:?}: nothing after {l:?}")));
+            }
+            let s = p.lock();
+            assert_eq!((s.natural, s.has(true), s.has(false)), ((64, 48), true, true));
+            assert!(s.shown >= 5 && s.now() >= SEC, "{} pictures, {} us", s.shown, s.now());
+            // The last picture is full of colours, not grey or green.
+            let px = &s.frame.as_ref().unwrap().bm.px;
+            let all = |i: u32| px.iter().map(|p| (p >> i & 255) as u8).collect::<std::collections::HashSet<u8>>().len();
+            assert!([0, 8, 16].iter().all(|i| all(*i) > 20));
+        }
     }
 
     #[test]
