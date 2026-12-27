@@ -54,7 +54,8 @@ pub fn forget(win: u32) {
 
 /// Whether `win` is a frame directly inside this page.
 pub fn is_kid(h: &Host, win: u32) -> bool {
-    h.frames.borrow().kids.values().any(|k| k.win == win)
+    let fr = h.frames.borrow();
+    fr.kids.values().any(|k| k.win == win) || fr.is_retired(win)
 }
 
 /// Whether `win` is a page above this one or a frame below it in the frame tree.

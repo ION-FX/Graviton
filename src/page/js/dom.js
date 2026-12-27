@@ -2655,6 +2655,7 @@ function winDocState(win) {
 // object that stands for it here. Cross-origin ones follow cross-origin Window rules; same-origin
 // child frames also give their document and window properties through the bridge.
 const winds = new Map(), denied = () => new DOMException(`Blocked a frame with origin "${N.origin()}" from accessing a cross-origin frame.`, 'SecurityError');
+const frRetire = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(id => { try { N.dropRetired(id); } catch { } }) : null;
 const XWIN = ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage'];
 const abs = u => new URL(String(u), document.baseURI).href;
 const mailTo = (o, x) => {
@@ -2686,7 +2687,7 @@ function windowOf(id) {
       if (k === WIN_REF) return { win: id };
       if (typeof k === 'symbol' || k === 'then') return k === Symbol.toStringTag ? 'Window' : undefined;
       if (Object.hasOwn(own, k)) return own[k]; if (k === 'window' || k === 'self' || k === 'frames') return w; if (k === 'closed') return !N.winAlive(id);
-      if (k === 'frameElement') { const n = N.frameNode(id); return n ? wrap(n) : null; }
+      if (k === 'frameElement') { const n = N.frameNode(id); if (n && !mayOpenDoc(wrap(n))) throw denied(); return n ? wrap(n) : null; }
       if (k === 'document') { const st = winDocState(id); if (st) return st.doc; if (st === false) throw denied(); return null; }
       if (k === 'location') { if (N.kidWin(id) || N.above.indexOf(id) >= 0) { const [yes, l] = kidGet('location'); if (yes && l !== undefined) return l; } return loc; }
       if (k === 'top') return N.above.length ? windowOf(N.above[N.above.length - 1]) : G; if (k === 'parent') return i < 0 ? G : windowOf(N.above[Math.min(i + 1, N.above.length - 1)]);
@@ -2706,6 +2707,7 @@ function windowOf(id) {
     getOwnPropertyDescriptor(t, k) { if (XWIN.includes(k)) return { configurable: true, enumerable: false, writable: true, value: undefined }; return undefined; },
   });
   if (winds.size > 40) for (const k of [...winds.keys()]) if (!N.winAlive(k)) winds.delete(k);
+  frRetire && frRetire.register(w, id);
   winds.set(id, w); return w;
 }
 __WINDOWS__

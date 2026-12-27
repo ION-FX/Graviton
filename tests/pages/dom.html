@@ -943,6 +943,23 @@ test('srcdoc clean window intrinsics', async () => {
   ok('cross-origin window nonthrowing ops', [xw.length >= 0, !!xw.location, no(() => xw.location.href), 'postMessage' in xw, 'notAWindowProp' in xw, no(() => { xw.expandoWrite = 1; }), no(() => xw.notAWindowProp)], [true, true, 'SecurityError', true, false, 'none', 'SecurityError']);
   x.remove();
 });
+test('detached same-origin window globals and proxy edges', async () => {
+  if (!location.protocol.startsWith('http') || location.origin === 'null') return;
+  // Friendly Captcha keeps an about:blank iframe's contentWindow, removes the iframe, then reads w.Error.
+  const f = document.createElement('iframe'); f.style.display = 'none'; document.body.append(f);
+  await new Promise(r => setTimeout(r, 80));
+  const w = f.contentWindow; w.detachedKeep = 41; f.remove();
+  await new Promise(r => setTimeout(r, 120));
+  const err = (w.Error || Error)('FriendlyCaptcha_DummyTrace');
+  ok('detached window Error and state', [w.closed, f.contentWindow, w.detachedKeep, typeof w.Error, err.name, typeof err.stack, w.then === undefined], [true, null, 41, 'function', 'Error', 'string', true]);
+  ok('detached window document and eval', [typeof w.document === 'object' && w.document !== null, w.eval('6 * 7'), w.frameElement], [true, 42, null]);
+  if (!location.hostname.includes('127.0.0.1')) return;
+  const x = document.createElement('iframe'); x.src = location.origin.replace('127.0.0.1', 'localhost') + '/frame.html'; document.body.append(x);
+  await new Promise(r => { x.onload = r; setTimeout(r, 200); });
+  const xw = x.contentWindow, no = fn => { try { fn(); return 'none'; } catch (e) { return e.name; } };
+  ok('cross-origin window proxy edges', [no(() => xw.Error), no(() => xw.frameElement), xw.then === undefined, Object.keys(xw).length, w.closed && typeof w.Error === 'function'], ['SecurityError', 'SecurityError', true, 0, true]);
+  x.remove();
+});
 test('links for other programs', async () => {
   const before = location.href, l = document.createElement('a');
   l.href = 'roblox-player://1/places/123?a=1&b=2'; document.body.append(l);

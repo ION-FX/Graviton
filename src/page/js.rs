@@ -1461,6 +1461,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         origin | | h.origin();
         frame |n: u32| super::frames::window(&h, n);
         kidWin |id: u32| super::frame_doc::is_kid(&h, id);
+        dropRetired |id: u32| super::frames::drop_retired(&h, id);
         frameNode |id: u32| super::frames::node_of_win(&h, id);
         frameBridge |c: Ctx<'js>, id: u32, v: Value<'js>| Nul(super::frame_doc::ask(&c, &h, id, v));
         frameFn |c: Ctx<'js>, win: u32, id: u32, name: S, len: u32, ctor: bool, inst: S| super::frame_doc::make_win_fn(&c, &h, win, id, &name.0, len, ctor, &inst.0);

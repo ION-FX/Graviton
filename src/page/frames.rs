@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 /// Frames that one page may have, and how deep they may be within each other.
 const MAX: usize = 60;
+const MAX_RETIRED: usize = 64;
 const DEEP: usize = 8;
 
 /// What `sandbox` leaves a frame.
@@ -122,6 +123,9 @@ impl Drop for Kid {
 #[derive(Default)]
 pub struct Frames {
     pub kids: HashMap<NodeId, Kid>,
+    /// Windows of frames that left the page, kept alive briefly so a script still holding their
+    /// `contentWindow` can read their globals. They are closed (`closed` is true, not in `WINDOWS`).
+    retired: Vec<Kid>,
     pub look: Look,
     /// The page is a frame that is out of sight itself.
     pub hidden: bool,
@@ -327,13 +331,36 @@ fn drop_kid(h: &Host, n: NodeId) {
     // The page may have waited for it.
     let _ = d.tx.send(Msg::More { gen: d.gen });
     drop(d);
-    drop(k);
+    if let Some(k) = k {
+        // Removing an iframe closes its browsing context, but the window object stays alive for
+        // anyone still holding it. Keep its engine reachable over the bridge (the bridge still
+        // checks origins on every call), and close the oldest when too many build up.
+        windows(|w| w.remove(&k.win));
+        let mut old = Vec::new();
+        {
+            let mut fr = h.frames.borrow_mut();
+            fr.retired.push(k);
+            while fr.retired.len() > MAX_RETIRED {
+                old.push(fr.retired.remove(0));
+            }
+        }
+        drop(old);
+    }
     let f = &mut *h.frames.borrow_mut();
     for x in [&mut f.held, &mut f.inside] {
         if *x == n {
             *x = 0;
         }
     }
+}
+
+/// Releases the kept-alive engine of a removed frame once nothing in script holds its window.
+pub fn drop_retired(h: &Host, win: u32) {
+    let k = {
+        let mut fr = h.frames.borrow_mut();
+        fr.retired.iter().position(|k| k.win == win).map(|i| fr.retired.remove(i))
+    };
+    drop(k);
 }
 
 /// Whether the page still has to wait for one before it is complete itself.
@@ -693,6 +720,12 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) -> bool {
 pub fn node_of_win(h: &Host, win: u32) -> NodeId {
     h.frames.borrow().kids.iter().find(|(_, k)| k.win == win).map_or(0, |(&n, _)| n)
 }
+impl Frames {
+    pub fn is_retired(&self, win: u32) -> bool {
+        self.retired.iter().any(|k| k.win == win)
+    }
+}
+
 /// Whether a frame with a page of its own is there.
 pub fn is_kid(h: &Host, n: NodeId) -> bool {
     h.frames.borrow().kids.contains_key(&n)
