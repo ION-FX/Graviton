@@ -576,6 +576,11 @@ impl Decoder {
             },
         }
     }
+    /// Whether the last piece of sound only comes once it hears that nothing follows. FFmpeg gives each
+    /// piece at once.
+    pub fn keeps(&self) -> bool {
+        !matches!(self.by, By::Lib(_))
+    }
     /// Forgets everything, to go on somewhere else.
     pub fn flush(&mut self) {
         match &mut self.by {

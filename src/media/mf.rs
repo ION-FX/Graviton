@@ -340,7 +340,7 @@ impl Decoder {
         if track.codec == Codec::H264 {
             // SAFETY: gives the decoder's own settings.
             if let Some(a) = Com::made(|p| unsafe { call!(t, 8, p => *mut P) }) {
-                a.set(&AT_ONCE, std::env::var("LOW").map_or(1, |v| v.parse().unwrap()));
+                a.set(&AT_ONCE, 1);
                 a.set(&THREADS, threads.clamp(1, 16) as u32);
             }
         }

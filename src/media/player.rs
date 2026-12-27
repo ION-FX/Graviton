@@ -826,8 +826,7 @@ impl Voice {
             let Some((k, p)) = next else {
                 if whole && !self.drained && self.key.is_some() {
                     self.drained = true;
-                    // Some decoders keep the last piece until they hear that nothing follows.
-                    if let Some(d) = &mut self.dec {
+                    if let Some(d) = self.dec.as_mut().filter(|d| d.keeps()) {
                         let (mut l, mut hz) = (vec![], self.hz);
                         d.send(None);
                         while let Step::Frame(raw) = d.take() {
@@ -837,6 +836,8 @@ impl Voice {
                         if let (true, Some(at)) = (hz == self.hz && l.iter().flatten().all(|s| s.abs() <= 4.), self.expect) {
                             self.add(at, hz, &mut l, false);
                         }
+                        // Pages may still add something. The decoder begins anew then, which would click.
+                        self.torn = true;
                     }
                     if let Some(o) = &self.out {
                         o.add(std::mem::take(&mut self.stretch).rest());
