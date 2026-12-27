@@ -411,6 +411,7 @@ pub fn run(line: OwnedFd) -> ! {
     unsafe {
         forget_variables()
     }
+    #[cfg(target_os = "linux")]
     crate::page::statm();
     #[cfg(target_os = "linux")]
     crate::util::many_files();

@@ -398,6 +398,7 @@ pub fn serve(exe: &Path, what: &str) -> std::io::Result<String> {
     if o.status.success() { Ok(text(o.stdout)) } else { Err(Error::other(text(o.stderr))) }
 }
 /// Starts the program anew, as it was started, but without the addresses.
+#[cfg(unix)]
 pub fn start_again(exe: &Path) {
     let a: Vec<_> = std::env::args_os().skip(1).collect();
     let mut keep = vec![];
@@ -549,14 +550,15 @@ mod tests {
         assert!(!is_program_member("graviton.exe", false) && !is_program_member("other/graviton.exe", false));
 
         // The swap state survives a round trip and refuses anything incomplete or odd.
-        let new = PathBuf::from("/opt/graviton-new");
+        let at = if cfg!(windows) { "C:\\a" } else { "/a" };
+        let new = PathBuf::from(at).join("graviton-new");
         let s = format_swap_info(4242, &new, true).unwrap();
         assert_eq!(parse_swap_info(&s), Some((4242, new, true)));
         assert_eq!(format_swap_info(0, Path::new("/a"), false), None);
         assert_eq!(format_swap_info(1, Path::new("/a\nb"), false), None);
         assert_eq!(parse_swap_info("4242\nrel\n0\n"), None);
-        assert_eq!(parse_swap_info("4242\n/a\n2\n"), None);
-        assert_eq!(parse_swap_info("4242\n/a\n0\nextra\n"), None);
+        assert_eq!(parse_swap_info(&format!("4242\n{at}\n2\n")), None);
+        assert_eq!(parse_swap_info(&format!("4242\n{at}\n0\nextra\n")), None);
         assert_eq!(swap_info_path(Path::new("/x/graviton")).to_str(), Some("/x/graviton.swap-info"));
     }
 

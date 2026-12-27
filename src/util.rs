@@ -44,23 +44,21 @@ pub fn room<T>(v: &mut Vec<T>) {
 }
 
 /// Lets this process have as many files open as it may: those that the user gives to pages count.
+#[cfg(unix)]
 pub fn many_files() {
-    #[cfg(unix)]
-    {
-        extern "C" {
-            fn getrlimit(what: i32, l: *mut [u64; 2]) -> i32;
-            fn setrlimit(what: i32, l: *const [u64; 2]) -> i32;
-        }
-        // RLIMIT_NOFILE. A Mac refuses more than OPEN_MAX, even if it says that there is no limit.
-        const WHAT: i32 = if cfg!(target_os = "linux") { 7 } else { 8 };
-        const MOST: u64 = if cfg!(target_os = "macos") { 10240 } else { 1 << 16 };
-        let mut l = [0; 2];
-        // SAFETY: `l` is a `struct rlimit`: what counts now and the most there can be.
-        unsafe {
-            if getrlimit(WHAT, &mut l) == 0 {
-                l[0] = l[1].min(MOST).max(l[0]);
-                setrlimit(WHAT, &l);
-            }
+    extern "C" {
+        fn getrlimit(what: i32, l: *mut [u64; 2]) -> i32;
+        fn setrlimit(what: i32, l: *const [u64; 2]) -> i32;
+    }
+    // RLIMIT_NOFILE. A Mac refuses more than OPEN_MAX, even if it says that there is no limit.
+    const WHAT: i32 = if cfg!(target_os = "linux") { 7 } else { 8 };
+    const MOST: u64 = if cfg!(target_os = "macos") { 10240 } else { 1 << 16 };
+    let mut l = [0; 2];
+    // SAFETY: `l` is a `struct rlimit`: what counts now and the most there can be.
+    unsafe {
+        if getrlimit(WHAT, &mut l) == 0 {
+            l[0] = l[1].min(MOST).max(l[0]);
+            setrlimit(WHAT, &l);
         }
     }
 }
@@ -182,7 +180,8 @@ impl Moment {
         {
             // The performance counter behind `Instant` goes on during sleep there.
             static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            Moment(START.get_or_init(std::time::Instant::now).elapsed())
+            // Not from zero, so that there are times before the first one.
+            Moment(std::time::Duration::from_secs(1 << 20) + START.get_or_init(std::time::Instant::now).elapsed())
         }
         #[cfg(unix)]
         {
@@ -293,20 +292,41 @@ fn recode_win(b: &[u8], name: &str) -> Option<String> {
     if b.is_empty() {
         return Some(String::new());
     }
-    let len = b.len().min(i32::MAX as usize) as i32;
-    // SAFETY: `b` has `len` bytes; a null destination with capacity 0 asks for the needed length.
-    let need = unsafe { MultiByteToWideChar(cp, 0, b.as_ptr(), len, std::ptr::null_mut(), 0) };
-    if need <= 0 {
-        return None;
+    let read = |b: &[u8], flags: u32| {
+        let len = i32::try_from(b.len()).ok()?;
+        // SAFETY: `b` has `len` bytes; a null destination with capacity 0 asks for the needed length.
+        let need = unsafe { MultiByteToWideChar(cp, flags, b.as_ptr(), len, std::ptr::null_mut(), 0) };
+        let mut w = vec![0u16; usize::try_from(need).ok().filter(|n| *n > 0)?];
+        // SAFETY: `w` has room for `need` UTF-16 units and `b` has `len` bytes.
+        let got = unsafe { MultiByteToWideChar(cp, flags, b.as_ptr(), len, w.as_mut_ptr(), need) };
+        w.truncate(usize::try_from(got).ok()?);
+        Some(String::from_utf16_lossy(&w))
+    };
+    // Where a letter can have several bytes, some that are none would become a letter that nobody has written.
+    const STRICT: u32 = 8;
+    if !matches!(cp, 932 | 936 | 949 | 950 | 20932 | 51949 | 54936) {
+        return read(b, 0);
     }
-    let mut w = vec![0u16; need as usize];
-    // SAFETY: `w` has room for `need` UTF-16 units and `b` has `len` bytes.
-    let got = unsafe { MultiByteToWideChar(cp, 0, b.as_ptr(), len, w.as_mut_ptr(), need) };
-    if got <= 0 {
-        return None;
+    if let Some(s) = read(b, STRICT) {
+        return Some(s);
     }
-    w.truncate(got as usize);
-    Some(String::from_utf16_lossy(&w))
+    // No letter has the end of a line in it.
+    let mut out = String::with_capacity(b.len() * 2);
+    for line in b.split_inclusive(|c| *c == b'\n') {
+        if let Some(s) = read(line, STRICT) {
+            out += &s;
+            continue;
+        }
+        let mut l = line;
+        while !l.is_empty() {
+            match (1..=l.len().min(4)).find_map(|n| Some((n, read(&l[..n], STRICT)?))) {
+                Some((n, s)) => (out, l) = (out + &s, &l[n..]),
+                // No letter starts with this byte, or it is cut off.
+                None => (out, l) = (out + "\u{fffd}", &l[1..]),
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Lets other threads go first from now on. For work that nobody waits for.

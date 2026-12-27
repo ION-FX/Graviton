@@ -116,9 +116,9 @@ struct MonitorInfo {
 struct MinMaxInfo {
     ptReserved: Point,
     ptMaxSize: Point,
+    ptMaxPosition: Point,
     ptMinTrackSize: Point,
     ptMaxTrackSize: Point,
-    ptMaxPosition: Point,
 }
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -228,6 +228,7 @@ extern "system" {
     fn DispatchMessageW(m: *const Msg) -> isize;
     fn GetSystemMetrics(idx: i32) -> i32;
     fn MonitorFromWindow(hwnd: HWND, flags: u32) -> HMONITOR;
+    fn MonitorFromRect(r: *const RectW, flags: u32) -> HMONITOR;
     fn GetMonitorInfoW(m: HMONITOR, info: *mut MonitorInfo) -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
     fn SetProcessDpiAwarenessContext(ctx: *mut c_void) -> i32;
@@ -571,9 +572,6 @@ impl Window for WinWindow {
         // SAFETY: the text ends with a zero.
         unsafe { SetWindowTextW(self.hwnd, wide(t).as_ptr()) };
     }
-    fn name(&self) -> String {
-        format!("win32:{:x}", self.hwnd as usize)
-    }
     fn cursor(&mut self, c: Cursor, edge: Option<Edge>) {
         let to = if self.locked { (Cursor::None, None) } else { (c, edge) };
         if self.shown != Some(to) {
@@ -777,7 +775,17 @@ unsafe fn message(s: &WndState, hwnd: HWND, msg: u32, wparam: usize, lparam: isi
     let mouse = |kind, (x, y): (f32, f32), button| s.send(WinEv::Mouse { kind, x, y, button, mods: mods_now() });
     match msg {
         // The interface draws its own title bar and edges: all of the window is for it.
-        WM_NCCALCSIZE if wparam != 0 => {}
+        WM_NCCALCSIZE if wparam != 0 => {
+            // A maximised window goes over the edges of the screen by the width of its border.
+            let r = &mut *(lparam as *mut RectW);
+            if IsZoomed(hwnd) != 0 && GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME as isize != 0 {
+                *r = monitor_info(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST)).rcWork;
+                // A taskbar that hides itself comes back when the mouse touches the edge, so that must not be covered.
+                if SHAppBarMessage(4, &mut AppBar { size: size_of::<AppBar>() as u32, ..Default::default() }) & 1 != 0 {
+                    r.bottom -= 2;
+                }
+            }
+        }
         WM_NCHITTEST => return Some(HTCLIENT),
         WM_NCACTIVATE => return Some(DefWindowProcW(hwnd, msg, wparam, -1)),
         WM_ERASEBKGND => return Some(1),
@@ -800,16 +808,12 @@ unsafe fn message(s: &WndState, hwnd: HWND, msg: u32, wparam: usize, lparam: isi
             }
         }
         WM_GETMINMAXINFO => {
-            // Without a border it would cover the taskbar when it is maximised.
             let info = &mut *(lparam as *mut MinMaxInfo);
             let m = monitor(hwnd);
             let (w, h) = (m.rcWork.right - m.rcWork.left, m.rcWork.bottom - m.rcWork.top);
             let k = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
             info.ptMinTrackSize = Point { x: ((640. * k) as i32).min(w), y: ((420. * k) as i32).min(h) };
-            // One that hides itself comes back when the mouse touches the edge, so that must not be covered.
-            let hides = SHAppBarMessage(4, &mut AppBar { size: size_of::<AppBar>() as u32, ..Default::default() }) & 1 != 0;
-            info.ptMaxSize = Point { x: w, y: h - if hides { 2 } else { 0 } };
-            info.ptMaxPosition = Point { x: m.rcWork.left - m.rcMonitor.left, y: m.rcWork.top - m.rcMonitor.top };
+            return Some(0);
         }
         WM_DPICHANGED => {
             if s.s.scale.is_none() {
@@ -988,8 +992,10 @@ unsafe fn lock_mouse(s: &WndState, hwnd: HWND, on: bool) {
             let (mut p, mut r) = (Point::default(), RectW::default());
             GetCursorPos(&mut p);
             GetWindowRect(hwnd, &mut r);
+            let mut inside = p;
+            ScreenToClient(hwnd, &mut inside);
             s.last.set(None);
-            s.lock.set(Some((((p.x - r.left) as f32, (p.y - r.top) as f32), p)));
+            s.lock.set(Some(((inside.x as f32, inside.y as f32), p)));
             // In the middle, and nowhere else, it cannot touch anything of the system.
             let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
             ClipCursor(&RectW { left: x, top: y, right: x + 1, bottom: y + 1 });
@@ -1026,9 +1032,13 @@ unsafe fn moved(s: &WndState, input: isize) -> Option<(f32, f32)> {
 }
 
 fn monitor(hwnd: HWND) -> MonitorInfo {
+    // SAFETY: only a call.
+    monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
+}
+fn monitor_info(at: HMONITOR) -> MonitorInfo {
     let mut m = MonitorInfo { cbSize: size_of::<MonitorInfo>() as u32, ..Default::default() };
     // SAFETY: the structure has the size that it says.
-    unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m) };
+    unsafe { GetMonitorInfoW(at, &mut m) };
     m
 }
 
@@ -1198,6 +1208,18 @@ mod tests {
         wait(&|e| matches!(e, Ev::Win(WinEv::Size(x, y)) if (*x, *y) == screen));
         wait(&|e| matches!(e, Ev::Win(WinEv::Fullscreen(true))));
         w.fullscreen(false);
+        wait(&|e| matches!(e, Ev::Win(WinEv::Size(x, y)) if (*x, *y) == size));
+        // Maximised, it leaves the taskbar free, and nothing of it is outside of the screen.
+        let r = monitor(w.hwnd).rcWork;
+        let most = |e: &Ev| matches!(e, Ev::Win(WinEv::Size(x, y)) if *x == r.right - r.left && (0..3).contains(&(r.bottom - r.top - y)));
+        w.toggle_max();
+        wait(&most);
+        wait(&|e| matches!(e, Ev::Win(WinEv::Maximized(true))));
+        w.fullscreen(true);
+        wait(&|e| matches!(e, Ev::Win(WinEv::Size(x, y)) if (*x, *y) == screen));
+        w.fullscreen(false);
+        wait(&most);
+        w.toggle_max();
         wait(&|e| matches!(e, Ev::Win(WinEv::Size(x, y)) if (*x, *y) == size));
         let s = w.s.clone();
         drop(w);

@@ -52,9 +52,7 @@ fn section(out: &mut String, title: &str, l: &[String]) {
 }
 
 fn head(url: &Url) -> String {
-    let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    let os = os.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).unwrap_or("Linux").trim_matches('"').to_string();
-    format!("Graviton {} on {os}\nPage: {}\nLocked in: {}\n", env!("CARGO_PKG_VERSION"), url.discreet(), crate::lock::brief())
+    format!("Graviton {} on {}\nPage: {}\nLocked in: {}\n", env!("CARGO_PKG_VERSION"), crate::system::name(), url.discreet(), crate::lock::brief())
 }
 /// What the browser can say itself if the page does not: `why` tells that.
 pub fn without(url: &str, why: &str) -> String {

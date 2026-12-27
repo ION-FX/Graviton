@@ -1,3 +1,5 @@
+// Windows would open a terminal next to the window.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 mod apart;
 mod crypto;
 mod css;
@@ -20,6 +22,7 @@ mod paint;
 mod pool;
 mod shell;
 mod svg;
+mod system;
 mod util;
 mod wasm;
 
@@ -38,15 +41,17 @@ usage: graviton [ADDRESS]...
 
 fn main() {
     page::set_up_heap();
-    #[cfg(unix)]
+    #[cfg(windows)]
+    system::console();
+    #[cfg(target_os = "linux")]
     apart::start();
     let a: Vec<String> = std::env::args().skip(1).collect();
     let has = |k: &str| a.iter().any(|x| x == k);
     let dir = a.iter().position(|x| x == "--profile").and_then(|i| a.get(i + 1)).map_or_else(shell::profile_dir, |d| std::path::absolute(d).unwrap_or(d.into()));
     let all = |k: &str| a.iter().enumerate().filter(|(_, x)| *x == k).filter_map(|(i, _)| a.get(i + 1).cloned()).collect::<Vec<_>>();
     let allow = all("--allow").iter().filter_map(|d| std::path::Path::new(d).canonicalize().map_err(|e| eprintln!("{d}: {e}")).ok()).collect();
-    // On Windows tabs run on threads in this process; nothing claims a sandbox there.
-    let mut s = shell::Start { dir, urls: vec![], allow, locked: !cfg!(windows) && !has("--unlocked") };
+    // Elsewhere tabs run on threads in this process, and nothing claims a sandbox.
+    let mut s = shell::Start { dir, urls: vec![], allow, locked: cfg!(target_os = "linux") && !has("--unlocked") };
     if let Some(to) = all("--fetch-pass-cli").first() {
         shell::pass::install_and_exit(to)
     } else if a.len() == 3 && a[0] == "--update" {
@@ -75,6 +80,8 @@ fn main() {
         }
         if let Err(e) = shell::run(s) {
             eprintln!("graviton: {e}");
+            #[cfg(windows)]
+            system::tell(&e);
             std::process::exit(1);
         }
     }

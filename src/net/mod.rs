@@ -6,6 +6,7 @@ mod h2;
 mod hpack;
 pub mod login;
 pub mod pieces;
+mod sock;
 pub mod tape;
 pub mod url;
 pub mod ws;
@@ -13,6 +14,7 @@ pub mod ws;
 use crate::apart::inside;
 use crate::given::{Body, Gone, PIECE};
 use cookies::Jar;
+use sock::{sock, Sock};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use std::collections::{HashMap, VecDeque};
@@ -24,7 +26,22 @@ use std::time::{Duration, Instant};
 use crate::util::Moment;
 use url::Url;
 
-pub const USER_AGENT: &str = concat!("Mozilla/5.0 (X11; Linux x86_64) Graviton/", env!("CARGO_PKG_VERSION"));
+macro_rules! user_agent {
+    ($system:literal) => {
+        concat!("Mozilla/5.0 (", $system, ") Graviton/", env!("CARGO_PKG_VERSION"))
+    };
+}
+/// Tells sites the system, by which they choose downloads and names of keys, and nothing about its version:
+/// all browsers say the same there.
+pub const USER_AGENT: &str = if cfg!(windows) {
+    user_agent!("Windows NT 10.0; Win64; x64")
+} else if cfg!(target_os = "macos") {
+    user_agent!("Macintosh; Intel Mac OS X 10_15_7")
+} else {
+    user_agent!("X11; Linux x86_64")
+};
+/// `navigator.platform`.
+pub const PLATFORM: &str = if cfg!(windows) { "Win32" } else if cfg!(target_os = "macos") { "MacIntel" } else { "Linux x86_64" };
 const MAX_PER_HOST: usize = 6;
 const WORKERS: usize = 24;
 /// How many of them unpack answers and read files at the same time.
@@ -430,8 +447,8 @@ pub fn latin(b: &[u8]) -> String {
 }
 
 enum Stream {
-    Plain(TcpStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Plain(Sock),
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, Sock>>),
 }
 impl Read for Stream {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
@@ -531,7 +548,7 @@ impl Wire {
         }
         Ok(())
     }
-    fn sock(&self) -> &TcpStream {
+    fn sock(&self) -> &Sock {
         match &self.s {
             Stream::Plain(s) => s,
             Stream::Tls(s) => &s.sock,
@@ -1214,14 +1231,14 @@ impl Net {
         job.old.take_if(|e| e.good(req.kept)).and_then(|e| e.open().ok()).map(|r| Ok(Response { url: req.url.clone(), ..r }))
     }
 
-    fn connect(&self, u: &Url, old: bool) -> Result<(TcpStream, Option<rustls::ClientConnection>), String> {
+    fn connect(&self, u: &Url, old: bool) -> Result<(Sock, Option<rustls::ClientConnection>), String> {
         let port = u.port.or(url::default_port(&u.scheme)).unwrap_or(80);
         let host = u.host.trim_matches(['[', ']']);
         let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("DNS lookup failed for {host}: {e}"))?.collect();
         let mut last = "no address".to_string();
         // IPv4 first: broken IPv6 is far more common than broken IPv4.
         for a in addrs.iter().filter(|a| a.is_ipv4()).chain(addrs.iter().filter(|a| a.is_ipv6())) {
-            match TcpStream::connect_timeout(a, Duration::from_secs(8)) {
+            match TcpStream::connect_timeout(a, Duration::from_secs(8)).and_then(sock) {
                 Ok(mut s) => {
                     let _ = s.set_nodelay(true);
                     watch(&s);
@@ -1248,7 +1265,7 @@ impl Net {
     }
 
     /// Finds out what a new connection speaks.
-    fn link(&'static self, key: &str, s: TcpStream, tls: Option<rustls::ClientConnection>) -> Result<(Way, Option<Conn>), String> {
+    fn link(&'static self, key: &str, s: Sock, tls: Option<rustls::ClientConnection>) -> Result<(Way, Option<Conn>), String> {
         if tls.as_ref().is_some_and(|c| c.alpn_protocol() == Some(b"h2")) {
             return Ok((Way::Two(h2::H2::start(self, key, s, tls).map_err(|e| e.to_string())?), None));
         }
@@ -1555,7 +1572,7 @@ fn guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| Err("internal network error".into()))
 }
 
-fn plain(s: TcpStream, tls: Option<rustls::ClientConnection>) -> Conn {
+fn plain(s: Sock, tls: Option<rustls::ClientConnection>) -> Conn {
     // Whoever waits looks up now and then, see `Wire`.
     let _ = (s.set_read_timeout(Some(Duration::from_millis(500))), s.set_write_timeout(Some(Duration::from_millis(500))));
     let s = match tls {
@@ -1729,28 +1746,43 @@ impl ServerCertVerifier for CapturingVerifier {
 }
 
 /// Has the system find out when a server cannot be reached any more: networks lose connections without a word.
-fn watch(s: &TcpStream) {
+fn watch(s: &Sock) {
     // SO_KEEPALIVE; TCP_KEEPIDLE and TCP_KEEPINTVL in seconds; TCP_USER_TIMEOUT, for what it does not confirm.
+    #[cfg(target_os = "linux")]
     set(s, &[(1, 9, 1), (6, 4, 45), (6, 5, 10), (6, 18, 60_000)]);
+    // The last two have other names here: TCP_KEEPCNT, and TCP_RXT_CONNDROPTIME or TCP_MAXRT in seconds.
+    #[cfg(target_os = "macos")]
+    set(s, &[(0xffff, 8, 1), (6, 0x10, 45), (6, 0x101, 10), (6, 0x102, 6), (6, 0x80, 60)]);
+    #[cfg(windows)]
+    set(s, &[(0xffff, 8, 1), (6, 3, 45), (6, 17, 10), (6, 16, 6), (6, 5, 60)]);
 }
 /// The system takes no more of an upload than it can send soon, so that it is known how far that is.
-fn little_ahead(s: &TcpStream) {
+/// Windows decides that by itself.
+fn little_ahead(s: &Sock) {
     // TCP_NOTSENT_LOWAT
-    set(s, &[(6, 25, 2 * PIECE as i32)]);
+    #[cfg(unix)]
+    set(s, &[(6, if cfg!(target_os = "macos") { 0x201 } else { 25 }, 2 * PIECE as i32)]);
+    #[cfg(windows)]
+    let _ = s;
 }
-#[cfg(unix)]
-fn set(s: &TcpStream, l: &[(i32, i32, i32)]) {
+fn set(s: &Sock, l: &[(i32, i32, i32)]) {
+    #[cfg(unix)]
+    use std::os::fd::{AsRawFd, RawFd as Raw};
+    #[cfg(windows)]
+    use std::os::windows::io::{AsRawSocket, RawSocket as Raw};
+    #[cfg_attr(windows, link(name = "ws2_32"))]
     extern "C" {
-        fn setsockopt(fd: i32, level: i32, name: i32, v: *const i32, n: u32) -> i32;
+        fn setsockopt(s: Raw, level: i32, name: i32, v: *const i32, n: u32) -> i32;
     }
+    #[cfg(unix)]
+    let raw = s.as_raw_fd();
+    #[cfg(windows)]
+    let raw = s.as_raw_socket();
     for &(level, name, v) in l {
-        // SAFETY: the descriptor is open and `v` is as long as it says.
-        unsafe { setsockopt(std::os::fd::AsRawFd::as_raw_fd(s), level, name, &v, 4) };
+        // SAFETY: the socket is open and `v` is as long as it says.
+        unsafe { setsockopt(raw, level, name, &v, 4) };
     }
 }
-// The socket option levels and numbers above are Linux's; Windows keeps its own defaults.
-#[cfg(windows)]
-fn set(_s: &TcpStream, _l: &[(i32, i32, i32)]) {}
 
 fn unpack(enc: &str, b: &[u8]) -> Result<Vec<u8>, String> {
     let mut l = enc.split(',').rev();
@@ -1939,7 +1971,7 @@ mod tests {
             let t = h[..4].to_string() + body;
             (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{t}", t.len()), false)
         });
-        let text: String = (0..400_000u32).map(|i| char::from(b'a' + (i * i % 23) as u8)).collect();
+        let text: String = (0..400_000u32).map(|i| char::from(b'a' + (i.wrapping_mul(i) % 23) as u8)).collect();
         let g = Given::new(file(text.as_bytes()), None).unwrap();
         let part = |at, n| Part::File { file: g.clone(), at, n };
         let body = Body::new(vec![Part::Bytes(Arc::new(b"head".to_vec())), part(7, 300_000), part(0, 0), part(399_990, 10)]).unwrap();
@@ -2086,6 +2118,10 @@ mod tests {
             let mut s = l.accept().unwrap().0;
             s.read_exact(&mut [0; 100]).unwrap();
             s.write_all(ok("too much").as_bytes()).unwrap();
+            // Windows forgets what has come when the other side ends a connection without reading the rest.
+            if cfg!(windows) {
+                std::io::copy(&mut s, &mut std::io::sink()).unwrap();
+            }
         });
         assert_eq!(wait(ask(client(), "POST", &at, |r| r.body = vec![0; 20 << 20].into())).unwrap(), "too much");
         // Packed data without its end.
@@ -2251,7 +2287,7 @@ mod names {
         };
         for (head, name) in [
             ("attachment; filename=\"a;b, c.txt\"", "a;b, c.txt"),
-            ("attachment; filename=\"with \\\"quote\\\".txt\"; size=5", "with \"quote\".txt"),
+            ("attachment; filename=\"with \\\"quote\\\".txt\"; size=5", if cfg!(windows) { "with _quote_.txt" } else { "with \"quote\".txt" }),
             ("attachment; filename=\"x.txt\"; filename*=UTF-8''%e2%82%ac%20rates.txt", "€ rates.txt"),
             ("attachment; filename*=ISO-8859-1'en'%E9t%E9.txt", "été.txt"),
             ("ATTACHMENT; FILENAME = plain.txt ", "plain.txt"),

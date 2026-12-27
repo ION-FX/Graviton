@@ -21,7 +21,9 @@ use crate::net::url::percent_decode;
 use crate::net::url::Url;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Error, ErrorKind, Read, Result};
+use std::io::{Error, ErrorKind, Result};
+#[cfg(unix)]
+use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::io::IsTerminal;
 #[cfg(target_os = "linux")]
@@ -31,11 +33,13 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// Requests and lists of addresses are not longer than this.
@@ -237,12 +241,10 @@ fn space_of(f: &File) -> Option<u64> {
 }
 /// Programs need some room, too. What is small may use it.
 pub const SPARE: u64 = 500 << 20;
-/// Hands over the addresses that other starts of Graviton want opened, for as long as it runs.
-pub fn watch(f: impl Fn(Vec<String>) + Send + 'static) {
-    watch_inner(f)
-}
+/// Hands over the addresses that other starts of Graviton want opened, for as long as it runs. On Windows
+/// the window itself gets them, see `win32.rs`.
 #[cfg(target_os = "linux")]
-fn watch_inner(f: impl Fn(Vec<String>) + Send + 'static) {
+pub fn watch(f: impl Fn(Vec<String>) + Send + 'static) {
     let _ = std::thread::Builder::new().name("helper".into()).stack_size(128 << 10).spawn(move || {
         let mut b = vec![0; MOST];
         while let Some(l) = LINE.get() {
@@ -255,7 +257,7 @@ fn watch_inner(f: impl Fn(Vec<String>) + Send + 'static) {
 }
 /// They come to a socket in the profile.
 #[cfg(target_os = "macos")]
-fn watch_inner(f: impl Fn(Vec<String>) + Send + 'static) {
+pub fn watch(f: impl Fn(Vec<String>) + Send + 'static) {
     let sock = here().dir.join("socket");
     let _ = std::fs::remove_file(&sock);
     let Ok(l) = UnixListener::bind(&sock) else { return };
@@ -268,9 +270,6 @@ fn watch_inner(f: impl Fn(Vec<String>) + Send + 'static) {
         }
     });
 }
-/// The window itself gets them, see `win32.rs`.
-#[cfg(windows)]
-fn watch_inner(_f: impl Fn(Vec<String>) + Send + 'static) {}
 
 // ---------------------------------------------------------------- the helper's side
 
@@ -304,8 +303,8 @@ struct Helper {
 static AGAIN: AtomicBool = AtomicBool::new(false);
 /// Starts the program again if that was asked for, once everything is saved. Not in a browser that is
 /// locked in: there the helper does it. On Windows the swap helper of `update.rs` starts it again.
+#[cfg(unix)]
 pub fn again() {
-    #[cfg(unix)]
     if AGAIN.load(Ordering::Relaxed) {
         update::start_again(&std::env::current_exe().unwrap_or_default());
     }
@@ -450,9 +449,9 @@ fn create(dir: &Path, name: &str, size: i64) -> Result<(File, String)> {
                     if unsafe { fallocate(f.as_raw_fd(), KEEP_SIZE, 0, size) } == 0 { None } else { Error::last_os_error().raw_os_error() }
                 };
                 #[cfg(not(target_os = "linux"))]
-                let e: Option<i32> = full.then_some(if cfg!(windows) { 112 } else { 28 }); // files grow as the download comes in
+                let e = full.then_some(crate::system::FULL[0]); // files grow as the download comes in
                 // Too large, the disk is full, or the user's part of it: half a file is of no use.
-                if let Some(e) = e.filter(|e| matches!(e, 27 | 28 | 122) || *e == 112 && cfg!(windows)) {
+                if let Some(e) = e.filter(|e| crate::system::FULL.contains(e) || *e == crate::system::TOO_LARGE) {
                     let _ = std::fs::remove_file(dir.join(&n));
                     return Err(Error::from_raw_os_error(e));
                 }

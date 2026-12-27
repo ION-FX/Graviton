@@ -8,9 +8,11 @@ pub mod downloads;
 mod filters;
 mod give;
 pub mod helper;
+#[cfg(target_os = "linux")]
+mod icon;
 pub mod links;
 pub mod pass;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 mod portal;
 mod regex;
 mod screen;
@@ -19,7 +21,7 @@ pub mod settings;
 mod suggest;
 pub mod test;
 pub mod update;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod x11;
 #[cfg(windows)]
 pub mod win32;
@@ -58,6 +60,9 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 pub enum WinEv {
     Size(i32, i32),
+    /// The window is on a screen with other pixels. `Size` follows.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Scale(f32),
     Focus(bool),
     /// Minimised, or fully covered.
     Hidden(bool),
@@ -90,6 +95,7 @@ pub trait Window {
     fn present(&mut self, parts: &[IRect]);
     fn title(&mut self, t: &str);
     /// What other programs call it, for their dialogs.
+    #[cfg(target_os = "linux")]
     fn name(&self) -> String {
         String::new()
     }
@@ -442,18 +448,7 @@ pub struct Options {
 
 /// Memory of Graviton and its tabs.
 fn used_mb() -> f64 {
-    rss_mb() + outside::memory_mb()
-}
-fn rss_mb() -> f64 {
-    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    s.lines().find_map(|l| l.strip_prefix("VmRSS:")?.trim().split(' ').next()?.parse::<f64>().ok()).unwrap_or(0.) / 1024.
-}
-
-/// Memory of the computer: what programs can still get, and all of it.
-fn computer_mb() -> (f64, f64) {
-    let s = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let f = |k: &str| s.lines().find_map(|l| l.strip_prefix(k)?.trim().split(' ').next()?.parse::<f64>().ok()).unwrap_or(0.) / 1024.;
-    (f("MemAvailable:"), f("MemTotal:"))
+    crate::system::memory().0 as f64 / 1048576. + outside::memory_mb()
 }
 
 /// From here on memory counts as nearly full, and down to here tabs are put to sleep.
@@ -988,7 +983,7 @@ impl Browser {
         obj! {
             "totalMB": used_mb().round(), "tabs": self.tabs.len(), "live": n(&|t| t.live.is_some()),
             "asleep": n(&|t| t.live.is_none() && !t.parked), "parked": n(&|t| t.parked), "savedMB": self.saved_mb.round(),
-            "limitMB": self.set.v.n("memoryLimitMB"), "tight": self.fill >= TIGHT, "computerMB": computer_mb().1.round(),
+            "limitMB": self.set.v.n("memoryLimitMB"), "tight": self.fill >= TIGHT, "computerMB": crate::system::computer_mb().1.round(),
         }
     }
 
@@ -1077,7 +1072,7 @@ impl Browser {
         let mut fill = if limit > 0. { used_mb() / limit } else { 0. };
         if self.set.v.s("suspendWhen") == "full" {
             // Somebody who relies on this alone also wants it when the computer runs out.
-            let (free, all) = computer_mb();
+            let (free, all) = crate::system::computer_mb();
             fill = fill.max(if all > 0. { 1. - free / all } else { 0. });
         }
         let was = std::mem::replace(&mut self.fill, fill);
@@ -2246,6 +2241,14 @@ impl Browser {
                     }
                 }
             }
+            WinEv::Scale(k) => {
+                if k != self.scale {
+                    self.scale = k;
+                    self.ui.send(Cmd::Resize { w: self.size.0 as f32 / k, h: self.size.1 as f32 / k, scale: k });
+                    self.damage_all();
+                    self.place();
+                }
+            }
             WinEv::Maximized(on) => {
                 if on != self.maximized {
                     self.maximized = on;
@@ -2543,8 +2546,14 @@ fn close_in<T>(s: &Start, listen: bool, write: Vec<PathBuf>, open: impl FnOnce()
     Ok(r)
 }
 
+/// There is no window for macOS yet, only the ways to run without one.
+#[cfg(target_os = "macos")]
+pub fn run(_: Start) -> Result<(), String> {
+    Err("Graviton cannot open a window on macOS yet; see --help for what works without one".into())
+}
+
 /// Runs the browser with a real window.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn run(s: Start) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(&s.dir).map_err(|e| format!("{}: {e}", s.dir.display()))?;
@@ -2578,16 +2587,27 @@ pub fn run(s: Start) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs the browser with a native Windows window. Tabs run on threads in this process.
+/// The same on Windows, where tabs run on threads and a second start finds the window instead of a socket.
 #[cfg(windows)]
 pub fn run(s: Start) -> Result<(), String> {
     std::fs::create_dir_all(&s.dir).map_err(|e| format!("{}: {e}", s.dir.display()))?;
-    // A lock on a file in the profile, because opening a directory fails on Windows.
+    // Folders cannot be locked here.
     let own = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(s.dir.join("profile.lock")).map_err(|e| format!("{}: {e}", s.dir.display()))?;
-    if own.try_lock().is_err() {
-        return Err(format!("another Graviton uses {}", s.dir.display()));
+    let end = Instant::now() + Duration::from_secs(15);
+    while let Err(e) = own.try_lock() {
+        match e {
+            std::fs::TryLockError::Error(e) => return Err(format!("{}: {e}", s.dir.display())),
+            _ if win32::hand_over(&s.dir, &s.urls) => return Ok(()),
+            // It is just starting, or ends and has to save everything first.
+            _ if Instant::now() < end => std::thread::sleep(Duration::from_millis(50)),
+            _ => return Err(format!("another Graviton uses {} and does not answer", s.dir.display())),
+        }
     }
-    // Sets up the in-process helper for downloads and `pass-cli` on Windows; `win32::run` opens the window.
-    helper::start(helper::Setup { dir: s.dir.clone(), urls: s.urls.clone(), folders: s.allow.clone(), listen: false }, false).map_err(|e| format!("cannot start the helper: {e}"))?;
-    win32::run(s)
+    close_in(&s, false, vec![], || Ok(()))?;
+    let (tx, rx) = channel();
+    let (win, size, scale, screen) = win32::open(&s.dir, tx.clone())?;
+    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart: false });
+    b.run(None);
+    b.shut_down();
+    Ok(())
 }

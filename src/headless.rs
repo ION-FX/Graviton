@@ -265,8 +265,8 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
         ok &= save(&f, &last);
     }
     if a.iter().any(|x| x == "--mem") {
-        let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        s.lines().filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM") || l.starts_with("RssAnon")).for_each(|l| eprintln!("{l}"));
+        let (now, most) = crate::system::memory();
+        eprintln!("VmHWM: {} kB\nVmRSS: {} kB", most / 1024, now / 1024);
     }
     if ok && !crashed { 0 } else { 1 }
 }

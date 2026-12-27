@@ -51,6 +51,7 @@ enum Way {
 #[derive(Clone, Debug)]
 pub enum Guest {
     Over { x: f32, y: f32, names: Vec<String> },
+    #[cfg_attr(windows, allow(dead_code))] // that only tells of the drop
     Leave,
     Drop { uris: Vec<String> },
 }

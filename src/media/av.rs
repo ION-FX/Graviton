@@ -205,7 +205,8 @@ pub fn missing() -> String {
         return format!("Videos cannot be played: the FFmpeg on this computer (libavcodec {n}) is newer than this version of Graviton knows. A newer Graviton is needed.");
     }
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    let how = install(&os);
+    // The package without "Shared" has only programs and no libraries.
+    let how = if cfg!(windows) { "winget install Gyan.FFmpeg.Shared" } else { install(&os) };
     if how.is_empty() { MISSING.into() } else { format!("To play videos, Graviton needs FFmpeg. Install it with: {how} \u{2013} then start Graviton again.") }
 }
 fn install(os: &str) -> &'static str {

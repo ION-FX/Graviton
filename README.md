@@ -58,6 +58,20 @@ cargo build --release
 ./target/release/graviton https://www.g2g.com/
 ```
 
+On Windows 10 (1903) or newer, 64-bit, the compiler has to be Clang, as Microsoft's cannot read QuickJS.
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) (the one with `ucrt` and `x86_64` in its name) has all
+that is needed. Its `bin` folder belongs in `PATH`:
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnullvm
+$env:RUSTFLAGS = "-Ctarget-feature=+crt-static"
+cargo +stable-x86_64-pc-windows-gnullvm build --release
+```
+
+That is a single `graviton.exe` that needs nothing else. Videos need FFmpeg's libraries:
+`winget install Gyan.FFmpeg.Shared`. On Windows, WebGL is missing, and so is the lock described under
+[Security](#security).
+
 It opens an X11 window; on Wayland it runs through XWayland. Settings, tabs,
 cookies, history and the cache are kept in `~/.local/share/graviton`.
 
@@ -184,7 +198,7 @@ are already there. A tab with nothing to do uses next to no CPU.
 - `Intl` is mostly English
 - Logins of servers other than `Basic` (`Digest`, `Negotiate`)
 - GPU rendering, extensions, developer tools
-- Windows and macOS
+- macOS
 
 ## Security
 
@@ -193,6 +207,9 @@ which Linux offers to every program, the browser can only use its own folder, th
 fonts of the system, and sound. Even a bug that lets a page run native code does not let it read
 your files or start programs, on Linux 5.13 or newer; with version 9 of Landlock it is also kept from the desktop's
 other services. The settings say at the bottom whether the lock is on, and `GRAVITON_LOG=lock` why not.
+
+Windows has none of this yet. There, all tabs are threads of one process that may do whatever you may, so a bug that
+lets a page run native code gives it your files.
 
 A second, very small process stays outside. It creates downloads (always new files, never over one
 that is there), names and deletes only those that are not complete, opens folders, runs Proton's program, and opens the pages from your disk that you

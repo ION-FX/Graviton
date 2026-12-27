@@ -473,6 +473,7 @@ pub fn heap_use() -> (usize, usize, usize) {
     (used, kept, 0)
 }
 /// Where the system says how much memory this process has. The process of a tab opens it as long as it can.
+#[cfg(target_os = "linux")]
 pub fn statm() -> Option<&'static std::fs::File> {
     static F: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
     F.get_or_init(|| std::fs::File::open("/proc/self/statm").ok()).as_ref()
@@ -480,14 +481,14 @@ pub fn statm() -> Option<&'static std::fs::File> {
 
 /// Resident memory that is neither heap in use nor mapped blocks: code, fonts and freed heap.
 pub fn heap_slack() -> usize {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     let rss = {
         let mut b = [0; 128];
         let n = statm().and_then(|f| std::os::unix::fs::FileExt::read_at(f, &mut b, 0).ok()).unwrap_or(0);
         String::from_utf8_lossy(&b[..n]).split(' ').nth(1).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0) * 4096
     };
-    #[cfg(windows)]
-    let rss: usize = 0;
+    #[cfg(not(target_os = "linux"))]
+    let rss = crate::system::memory().0;
     let (used, _, mapped) = heap_use();
     if used == 0 { 0 } else { rss.saturating_sub(used + mapped) }
 }

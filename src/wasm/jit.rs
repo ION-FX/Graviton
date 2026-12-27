@@ -1,4 +1,4 @@
-//! Machine code for x86-64 on Linux, made from the operations of the interpreter.
+//! Machine code for x86-64 on Linux and Windows, made from the operations of the interpreter.
 //!
 //! A function is translated when it is called for the first time. Its slots stay where the
 //! interpreter has them, relative to `rbx`; between two labels the ones in use are kept in
@@ -10,16 +10,73 @@
 use super::compile::{Code, Op, K};
 use super::run::{Trap, BOUNDS, DEEP, DIV, OVER, UNREACHABLE};
 use super::*;
-use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-extern "C" {
-    fn mmap(at: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
-    fn munmap(at: *mut c_void, n: usize) -> i32;
-    fn mprotect(at: *mut c_void, n: usize, prot: i32) -> i32;
+/// Pages of the system that can be written or run.
+#[cfg(target_os = "linux")]
+mod pages {
+    use std::ffi::c_void;
+    extern "C" {
+        fn mmap(at: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        fn munmap(at: *mut c_void, n: usize) -> i32;
+        fn mprotect(at: *mut c_void, n: usize, prot: i32) -> i32;
+    }
+    const READ_WRITE: i32 = 3;
+    const READ_EXEC: i32 = 5;
+    const PRIVATE_ANONYMOUS: i32 = 0x22;
+
+    pub fn new(n: usize) -> Option<*mut u8> {
+        // SAFETY: asks for new pages.
+        let at = unsafe { mmap(std::ptr::null_mut(), n, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0) };
+        (at as isize != -1).then_some(at.cast())
+    }
+    /// # Safety
+    /// They are from `new`, and nothing in them runs while they can be written.
+    pub unsafe fn set(at: *mut u8, n: usize, run: bool) -> bool {
+        mprotect(at.cast(), n, if run { READ_EXEC } else { READ_WRITE }) == 0
+    }
+    /// # Safety
+    /// They are from `new` and not used any more.
+    pub unsafe fn free(at: *mut u8, n: usize) {
+        munmap(at.cast(), n);
+    }
 }
-const READ_WRITE: i32 = 3;
-const READ_EXEC: i32 = 5;
+#[cfg(windows)]
+mod pages {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn VirtualAlloc(at: *mut c_void, n: usize, how: u32, prot: u32) -> *mut c_void;
+        fn VirtualFree(at: *mut c_void, n: usize, how: u32) -> i32;
+        fn VirtualProtect(at: *mut c_void, n: usize, prot: u32, old: *mut u32) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn FlushInstructionCache(process: *mut c_void, at: *const c_void, n: usize) -> i32;
+    }
+    const RESERVE_COMMIT: u32 = 0x3000;
+    const RELEASE: u32 = 0x8000;
+    const READ_WRITE: u32 = 4;
+    const READ_EXEC: u32 = 0x20;
+
+    pub fn new(n: usize) -> Option<*mut u8> {
+        // SAFETY: asks for new pages.
+        let at = unsafe { VirtualAlloc(std::ptr::null_mut(), n, RESERVE_COMMIT, READ_WRITE) };
+        (!at.is_null()).then_some(at.cast())
+    }
+    /// # Safety
+    /// They are from `new`, and nothing in them runs while they can be written.
+    pub unsafe fn set(at: *mut u8, n: usize, run: bool) -> bool {
+        let ok = VirtualProtect(at.cast(), n, if run { READ_EXEC } else { READ_WRITE }, &mut 0) != 0;
+        if ok && run {
+            FlushInstructionCache(GetCurrentProcess(), at.cast(), n);
+        }
+        ok
+    }
+    /// # Safety
+    /// They are from `new` and not used any more.
+    pub unsafe fn free(at: *mut u8, _n: usize) {
+        VirtualFree(at.cast(), 0, RELEASE);
+    }
+}
 
 /// A piece of memory for code. It can be written or run, but never both.
 struct Chunk {
@@ -29,21 +86,18 @@ struct Chunk {
 }
 impl Chunk {
     fn new(size: usize) -> Option<Chunk> {
-        const PRIVATE_ANONYMOUS: i32 = 0x22;
-        // SAFETY: asks for new pages.
-        let at = unsafe { mmap(std::ptr::null_mut(), size, READ_WRITE, PRIVATE_ANONYMOUS, -1, 0) };
-        (at as isize != -1).then_some(Chunk { at: at as *mut u8, size, used: 0 })
+        Some(Chunk { at: pages::new(size)?, size, used: 0 })
     }
     fn add(&mut self, code: &[u8]) -> Option<usize> {
         let at = self.at.wrapping_add(self.used);
         // SAFETY: the pages are our own, there is room, and nothing in them runs meanwhile: only
         // this thread knows them, and it is here.
         unsafe {
-            if mprotect(self.at as *mut c_void, self.size, READ_WRITE) != 0 {
+            if !pages::set(self.at, self.size, false) {
                 return None;
             }
             std::ptr::copy_nonoverlapping(code.as_ptr(), at, code.len());
-            if mprotect(self.at as *mut c_void, self.size, READ_EXEC) != 0 {
+            if !pages::set(self.at, self.size, true) {
                 return None;
             }
         }
@@ -53,8 +107,8 @@ impl Chunk {
 }
 impl Drop for Chunk {
     fn drop(&mut self) {
-        // SAFETY: from `mmap`, and the instance whose code this is has gone.
-        unsafe { munmap(self.at as *mut c_void, self.size) };
+        // SAFETY: from `new`, and the instance whose code this is has gone.
+        unsafe { pages::free(self.at, self.size) };
     }
 }
 
