@@ -42,12 +42,12 @@
     bot:     '<svg viewBox="0 0 24 24"><rect x="4" y="8" width="16" height="11" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 8V4M9.5 13.5h.01M14.5 13.5h.01M2.5 12.5h1.5M20 12.5h1.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="3.5" r="1.3" fill="currentColor"/></svg>',
   };
 
+  // tools/linux/graviton-small.svg without its badge.
   const logo = `
-  <svg viewBox="0 0 24 24" class="logo-svg">
-    <ellipse cx="12" cy="12" rx="9.5" ry="4" fill="none" stroke="currentColor" stroke-width="1.3" opacity=".5" transform="rotate(-24 12 12)"/>
-    <ellipse cx="12" cy="12" rx="9.5" ry="4" fill="none" stroke="currentColor" stroke-width="1.3" opacity=".5" transform="rotate(52 12 12)"/>
-    <circle cx="12" cy="12" r="2.4" fill="currentColor"/>
-    <circle cx="19.4" cy="8.2" r="1.5" fill="var(--accent, #7aa2ff)"/>
+  <svg viewBox="-264 -264 528 528" class="logo-svg">
+    <path fill="currentColor" fill-rule="evenodd" d="M-183.1 -32.72A186 186 0 0 1 183.1 -32.72L242 0L183.1 32.72A186 186 0 0 1 -183.1 32.72L-242 0ZM-148 0A148 148 0 0 0 148 0A148 148 0 0 0 -148 0Z"/>
+    <circle r="110" fill="var(--accent, #7aa2ff)"/>
+    <path fill="currentColor" d="M-240 0Q0 -60 240 0Q0 60 -240 0Z"/>
   </svg>`;
 
   function icon(name, cls) {
