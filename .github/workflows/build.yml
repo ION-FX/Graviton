@@ -2,10 +2,11 @@
 # them, see tools/sign-release.sh for what comes after that.
 name: Build
 on:
+  # Not other branches: their pull requests test them, and with a push as well, one commit would have two checks of the same
+  # name. For a branch without a pull request there is "Run workflow" on the page of the workflow.
   push:
-    branches: ['**']
+    branches: [main]
     tags: ['v*']
-  # Those from this repository have been built when they were pushed.
   pull_request:
   workflow_dispatch:
 
@@ -30,10 +31,12 @@ defaults:
   run:
     shell: bash
 
+# The settings of the repository can require these checks for `main`, by their names. If one gets another name, also by
+# another image below, it has to change there too, or nothing can be merged. GitHub takes a skipped job for one that passed:
+# so only the release has an `if:`, and where a job needs another one, both have to be required.
 jobs:
   test-linux:
     name: Tests on Linux
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -60,7 +63,6 @@ jobs:
 
   clippy:
     name: Likely mistakes
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -73,7 +75,6 @@ jobs:
 
   known-holes:
     name: Known holes in dependencies
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     # When a hole becomes known, this fails for changes that have nothing to do with it. So a release does not wait for it.
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -90,7 +91,6 @@ jobs:
 
   test-windows:
     name: Tests on Windows
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -110,7 +110,6 @@ jobs:
 
   check-macos:
     name: Compiles on macOS
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     # With a processor from Intel, as GitHub often has none from Apple to spare. It compiles for both.
     runs-on: macos-15-intel
     timeout-minutes: 30
@@ -127,7 +126,6 @@ jobs:
 
   media:
     name: Decoders for videos
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     # As old as the one for the program, for the same reason.
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -151,7 +149,6 @@ jobs:
   linux:
     name: Files for Linux
     needs: media
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     # An old one: the program runs where the C library is at least as new as here.
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -243,7 +240,6 @@ jobs:
   windows:
     name: Files for Windows
     needs: media
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
