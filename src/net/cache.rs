@@ -272,8 +272,11 @@ impl Cache {
     /// Keeps everything in a directory from now on.
     pub fn open(&'static self, dir: PathBuf) {
         // What somebody reads is nobody else's business.
-        use std::os::unix::fs::DirBuilderExt;
-        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        let _ = b.create(&dir);
         self.0.lock().unwrap().dir = Some(dir.clone());
         // There may be thousands of files; nothing has to wait for them.
         let _ = std::thread::Builder::new().name("cache".into()).stack_size(256 << 10).spawn(move || {

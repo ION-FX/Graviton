@@ -1,18 +1,29 @@
+#![cfg_attr(windows, allow(dead_code))]
 //! Logins from Proton Pass, through `pass-cli`, Proton's own program for the command line. The
 //! vault stays there: only names, user names and addresses of the entries are kept here, and a
 //! password is fetched when its entry is picked.
 use super::*;
 use crate::net::url::site_of;
 use crate::page::Filled;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
 use std::net::Shutdown;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::sync::Mutex;
 
 const HOME: &str = "https://proton.me/download/pass-cli/";
@@ -87,7 +98,12 @@ struct Cli {
 }
 
 impl Cli {
+    #[cfg(unix)]
     fn ask(&self, words: &[&str]) -> std::io::Result<UnixStream> {
+        helper::ask(&[&["pass", if self.dbus { "dbus" } else { "kernel" }], words].concat())
+    }
+    #[cfg(windows)]
+    fn ask(&self, words: &[&str]) -> std::io::Result<impl Read> {
         helper::ask(&[&["pass", if self.dbus { "dbus" } else { "kernel" }], words].concat())
     }
     /// One of the requests in `serve`; what it printed comes after a `y`.
@@ -182,11 +198,13 @@ impl Login {
 // ---------------------------------------------------------------- in the helper
 
 /// How to start `pass-cli`. Graviton has a session of its own, apart from the one in a terminal.
+#[cfg(unix)]
 struct Program {
     exe: PathBuf,
     session: PathBuf,
     dbus: bool,
 }
+#[cfg(unix)]
 impl Program {
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(&self.exe);
@@ -223,18 +241,31 @@ impl Program {
 }
 
 fn own_cli(dir: &Path) -> PathBuf {
-    helper::programs(dir).join("pass-cli")
+    helper::programs(dir).join(if cfg!(windows) { "pass-cli.exe" } else { "pass-cli" })
 }
 /// Where the program is: one the user has installed, or the one that Graviton has fetched. Never one
 /// from the profile, where the browser could have put it.
 fn find(dir: &Path) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin"));
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(".local/bin"));
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let ok = |f: &PathBuf| f.is_absolute() && !f.starts_with(dir) && f.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    std::env::split_paths(&path).chain(home).map(|d| d.join("pass-cli")).chain([own_cli(dir)]).find(ok)
+    let name = if cfg!(windows) { "pass-cli.exe" } else { "pass-cli" };
+    let ok = |f: &PathBuf| {
+        let exec = f.metadata().is_ok_and(|m| m.is_file() && exec_bit(&m));
+        f.is_absolute() && !f.starts_with(dir) && exec
+    };
+    std::env::split_paths(&path).chain(home).map(|d| d.join(name)).chain([own_cli(dir)]).find(ok)
+}
+#[cfg(unix)]
+fn exec_bit(m: &std::fs::Metadata) -> bool {
+    m.permissions().mode() & 0o111 != 0
+}
+#[cfg(windows)]
+fn exec_bit(m: &std::fs::Metadata) -> bool {
+    !m.permissions().readonly()
 }
 
 /// Does what the browser asks for: one of these commands, and nothing else.
+#[cfg(unix)]
 pub fn serve(dir: &Path, words: &[&str], mut s: UnixStream) {
     let mut say = |r: std::io::Result<(bool, Secret)>| {
         let (ok, t) = r.unwrap_or_else(|e| (false, Secret(format!("Error: {e}").into())));
@@ -268,6 +299,7 @@ pub fn serve(dir: &Path, words: &[&str], mut s: UnixStream) {
 
 /// Passes on what `pass-cli` prints, and the answers of the user. In the end comes a zero, and `y` or `n`.
 /// The sign-in is stopped when the browser hangs up.
+#[cfg(unix)]
 fn sign_in((t, mut out): (Term, File), mut s: UnixStream) {
     let t = Arc::new(t);
     if let Ok(answers) = s.try_clone() {
@@ -289,6 +321,7 @@ fn sign_in((t, mut out): (Term, File), mut s: UnixStream) {
 
 /// Runs this program once more, for `install`: it may write to the folder, and it takes the memory for
 /// the download with it.
+#[cfg(unix)]
 fn fetch(to: &Path) -> std::io::Result<(bool, Secret)> {
     let o = Command::new("/proc/self/exe").arg("--fetch-pass-cli").arg(to).stdin(Stdio::null()).stdout(Stdio::null()).output()?;
     Ok((o.status.success(), Secret(o.stderr)))
@@ -301,6 +334,7 @@ pub fn install_and_exit(to: &str) -> ! {
     std::process::exit(r.is_err() as i32)
 }
 
+#[cfg(unix)]
 extern "C" {
     fn posix_openpt(flags: i32) -> i32;
     fn grantpt(fd: i32) -> i32;
@@ -313,10 +347,12 @@ extern "C" {
 
 /// A sign-in that is under way, in the helper. It runs in a terminal, as `pass-cli` asks for the second password of a
 /// vault there and nowhere else.
+#[cfg(unix)]
 struct Term {
     tty: Mutex<File>,
     child: Mutex<Child>,
 }
+#[cfg(unix)]
 impl Term {
     fn start(mut c: Command) -> std::io::Result<(Term, File)> {
         /// Without it, the terminal becomes that of Graviton itself if a desktop started it, and takes it
@@ -392,7 +428,10 @@ fn install(to: &Path) -> Result<(), String> {
         return Err("the download is damaged, please try again".into());
     }
     let tmp = to.with_extension("tmp");
-    std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(&tmp, &r.body[..])).and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700))).and_then(|_| std::fs::rename(&tmp, to)).map_err(|e| e.to_string())
+    let done = std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(&tmp, &r.body[..]));
+    #[cfg(unix)]
+    let done = done.and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)));
+    done.and_then(|_| std::fs::rename(&tmp, to)).map_err(|e| e.to_string())
 }
 
 /// News from the threads that wait for `pass-cli`. The number tells what was started before something
@@ -436,6 +475,7 @@ pub struct Pass {
     loading: bool,
     waiting: Vec<Field>,
     /// The line to a sign-in that is under way.
+    #[cfg(unix)]
     term: Option<UnixStream>,
     link: String,
     ask: bool,
@@ -443,6 +483,7 @@ pub struct Pass {
 }
 impl Drop for Pass {
     fn drop(&mut self) {
+        #[cfg(unix)]
         self.term.iter().for_each(|t| drop(t.shutdown(Shutdown::Both)));
     }
 }
@@ -489,6 +530,7 @@ impl Browser {
     }
 
     /// What the settings page asks for.
+#[cfg(unix)]
     pub(super) fn pass_do(&mut self, what: &str, p: &Json) {
         let (tx, cli) = (self.tx.clone(), self.cli());
         let note = move |n: Note| drop(tx.send(Ev::Pass(n)));
@@ -541,6 +583,7 @@ impl Browser {
         self.pass_tell();
     }
 
+#[cfg(unix)]
     fn pass_sign_in(&mut self, dbus: bool) {
         let (t, mut out) = match (Cli { dbus }).ask(&["login"]).and_then(|s| Ok((s.try_clone()?, s))) {
             Ok(t) => t,
@@ -608,7 +651,10 @@ impl Browser {
                 self.pass.link.clear();
                 self.pass.ask = true;
             }
+            #[cfg(unix)]
             Note::Ready(r, dbus) if r == round => self.pass_sign_in(dbus),
+            #[cfg(windows)]
+            Note::Ready(r, _) if r == round => {}
             Note::SignedIn(r, Ok(dbus)) if r == round => {
                 self.set.set(&obj! {"pass": obj! {"dbus": dbus}});
                 self.pass_reset(State::In);
@@ -697,6 +743,35 @@ impl Browser {
     }
 }
 
+
+#[cfg(windows)]
+impl Browser {
+    /// `pass-cli.exe` works through the helper for vaults and passwords. Signing in from the browser
+    /// needs a terminal on Windows too, so the user signs in with `pass-cli` in one themselves.
+    pub(super) fn pass_do(&mut self, what: &str, p: &Json) {
+        let (tx, cli) = (self.tx.clone(), self.cli());
+        match (what, cli) {
+            ("copy", _) => return self.win.copy(&self.pass.link),
+            ("refresh", _) => return self.pass_load(),
+            ("logout", Some(c)) => {
+                self.pass_reset(State::Out);
+                std::thread::spawn(move || {
+                    if c.run(&["logout"]).is_err() {
+                        let _ = c.run(&["forget"]);
+                    }
+                });
+            }
+            _ => {
+                self.pass_reset(State::Out);
+                self.pass.error = if what == "install" { "Proton's pass-cli for Windows is not downloaded by Graviton yet.".into() } else { "Sign in with Proton's pass-cli.exe in a terminal first.".into() };
+                let _ = tx;
+            }
+        }
+        self.pass_tell();
+        let _ = p;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +806,7 @@ mod tests {
         assert_eq!(link("open:\n\nhttps://account.proton.me/x#payload=0\r\n\r\nWaiting").as_deref(), Some("https://account.proton.me/x#payload=0"));
     }
     /// The same in a process like one that a desktop starts: at the head of a session without a terminal.
+    #[cfg(unix)]
     #[test]
     fn terminal_from_a_desktop() {
         let mut c = Command::new(std::env::current_exe().unwrap());
@@ -741,6 +817,7 @@ mod tests {
         assert!(s.success(), "{s}");
     }
     /// All the way through both halves, with a program that acts like Proton's.
+    #[cfg(unix)]
     #[test]
     fn sign_in_and_stop() {
         let run = |script: &str| {
@@ -761,6 +838,7 @@ mod tests {
         h.join().unwrap();
         assert!(t.elapsed() < Duration::from_secs(5));
     }
+    #[cfg(unix)]
     #[test]
     fn terminal() {
         let mut c = Command::new("sh");

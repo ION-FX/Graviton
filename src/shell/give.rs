@@ -2,19 +2,27 @@
 //! or lists folders for the one in the interface if there is none, and sends what was chosen, open for reading.
 //! A page only gets that: contents, names, sizes and dates, never where the files are.
 use super::*;
+#[cfg(unix)]
 use crate::apart::line::Line;
 use crate::given::{self, Given, Picked};
 use crate::net::url::percent_decode;
 use crate::page::drag::{Drag, Step};
+#[cfg(unix)]
 use crate::shell::portal;
 use std::cell::Cell;
 use std::fs::File;
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::sync::mpsc as ch;
 use std::time::UNIX_EPOCH;
 
 // ---------------------------------------------------------------- the window's side
@@ -56,7 +64,11 @@ struct Asked {
     inst: u32,
     ticket: u32,
     site: String,
+    #[cfg(unix)]
     line: Arc<Line>,
+    /// Answers of the user, for the dialog thread on Windows.
+    #[cfg(windows)]
+    tx: ch::Sender<Json>,
     /// The dialog is that of the interface.
     own: bool,
 }
@@ -81,6 +93,7 @@ fn site(url: &str) -> String {
 impl Browser {
     /// A page wants files. It only gets as far as this if the user has just done something there, looks at
     /// it, and is not choosing files already. Everything else is dropped: nobody waits for an answer.
+    #[cfg(unix)]
     pub(super) fn choose(&mut self, id: u32, ticket: u32, many: bool, folder: bool, accept: &str) {
         let Some(t) = self.tab().filter(|t| t.id == id && self.visible) else { return };
         let (inst, site) = (t.inst, site(&t.url));
@@ -101,6 +114,7 @@ impl Browser {
     }
 
     /// Has the helper open what was dropped or pasted.
+    #[cfg(unix)]
     fn bring(&mut self, uris: Vec<String>, way: Way) {
         let Some((inst, site)) = self.tab().filter(|t| t.live.is_some()).map(|t| (t.inst, site(&t.url))) else { return self.win.dropped(false) };
         let Ok(s) = helper::ask(&["give"]) else { return self.win.dropped(false) };
@@ -198,6 +212,7 @@ impl Browser {
     /// The user has decided, or does not have to any more.
     pub(super) fn give_end(&mut self, l: Option<Vec<Picked>>) {
         let Some(a) = self.give.open.take() else { return };
+        #[cfg(unix)]
         a.line.close();
         if a.own {
             self.emit("ui:files", Json::Null);
@@ -228,6 +243,13 @@ impl Browser {
     }
     /// What the user does in the dialog of the interface.
     pub(super) fn give_say(&mut self, what: &str, p: &Json) {
+        #[cfg(windows)]
+        return match &self.give.open {
+            Some(a) if what == "say" => _ = a.tx.send(p.clone()),
+            Some(_) => self.give_end(None),
+            None => {}
+        };
+        #[cfg(unix)]
         match &self.give.open {
             Some(a) if what == "say" => _ = a.line.send([Line::message(), p.to_string().into_bytes()].concat(), None, None, false),
             Some(_) => self.give_end(None),
@@ -237,6 +259,7 @@ impl Browser {
 }
 
 /// Passes on what the helper sends.
+#[cfg(unix)]
 fn listen(line: Arc<Line>, no: u32, tx: Sender<Ev>) {
     let _ = std::thread::Builder::new().name("files".into()).stack_size(256 << 10).spawn(move || {
         let mut r = line.reader();
@@ -262,8 +285,15 @@ const SHOWN: usize = 5000;
 
 /// Opens a file for reading, however it got here. `Err` for everything that is not a plain file.
 fn open(p: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
     const NONBLOCK_NOCTTY: i32 = 0o4000 | 0o400;
-    let f = File::options().read(true).custom_flags(NONBLOCK_NOCTTY).open(p)?;
+    let f = {
+        let mut o = File::options();
+        o.read(true);
+        #[cfg(unix)]
+        o.custom_flags(NONBLOCK_NOCTTY);
+        o.open(p)?
+    };
     if f.metadata()?.is_file() { Ok(f) } else { Err(ErrorKind::InvalidInput.into()) }
 }
 
@@ -276,21 +306,43 @@ struct Rooms {
 impl Rooms {
     fn new(own: &Path) -> Rooms {
         let real = |p: &Path| p.canonicalize().unwrap_or(p.into());
-        Rooms { home: real(Path::new(&std::env::var_os("HOME").unwrap_or("/".into()))), own: real(own) }
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_else(|| if cfg!(windows) { "C:\\".into() } else { "/".into() });
+        Rooms { home: real(Path::new(&home)), own: real(own) }
     }
     /// Whether the window can have something without a dialog of the desktop, where nobody but the window
     /// says that the user wants it. Keys and passwords are in hidden folders, and what is not a disk is no file.
     fn may(&self, p: &Path) -> bool {
         let rest = p.strip_prefix(&self.home).unwrap_or(p);
-        !p.starts_with(&self.own) && !["/proc", "/sys", "/dev"].iter().any(|d| p.starts_with(d)) && !rest.iter().any(|c| c.as_bytes().starts_with(b".")) && !p.iter().any(|c| c == "..")
+        let hidden = rest.iter().any(|c| c.to_string_lossy().starts_with('.'));
+        let parent = p.iter().any(|c| c == "..");
+        let system = cfg!(unix) && ["/proc", "/sys", "/dev"].iter().any(|d| p.starts_with(d));
+        !p.starts_with(&self.own) && !system && !hidden && !parent
     }
     /// Opens a file if it may, where it really is after all links.
+    #[cfg(unix)]
     fn open(&self, p: &Path) -> std::io::Result<File> {
         let f = open(p)?;
         let at = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))?;
         if self.may(&at) { Ok(f) } else { Err(ErrorKind::PermissionDenied.into()) }
     }
+    #[cfg(windows)]
+    fn open(&self, p: &Path) -> std::io::Result<File> {
+        let at = p.canonicalize()?;
+        if self.may(&at) { open(&at) } else { Err(ErrorKind::PermissionDenied.into()) }
+    }
     /// Where people keep things, with an icon for each.
+    #[cfg(windows)]
+    fn places(&self) -> Vec<(String, &'static str, PathBuf)> {
+        let mut l = vec![("Home".to_string(), "home", self.home.clone())];
+        for name in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"] {
+            let p = self.home.join(name);
+            if p.is_dir() && self.may(&p) {
+                l.push((name.to_string(), "folder", p));
+            }
+        }
+        l
+    }
+    #[cfg(unix)]
     fn places(&self) -> Vec<(String, &'static str, PathBuf)> {
         let conf = std::env::var_os("XDG_CONFIG_HOME").map_or(self.home.join(".config"), PathBuf::from);
         let t = std::fs::read_to_string(conf.join("user-dirs.dirs")).unwrap_or_default();
@@ -344,10 +396,16 @@ fn by_name(a: &str, b: &str) -> std::cmp::Ordering {
     split(a).cmp(&split(b)).then_with(|| a.cmp(b))
 }
 
+/// Where a dialog sends its lists and reads answers from: the helper's line, or threads of this process.
+trait Talk {
+    fn send(&self, j: Json) -> bool;
+    fn next(&mut self) -> Option<Json>;
+}
+
 /// The dialog of the interface, as far as it needs somebody who can look into folders.
 struct Dialog<'a> {
     rooms: Rooms,
-    line: &'a Arc<Line>,
+    talk: &'a mut dyn Talk,
     many: bool,
     folder: bool,
     accept: &'a str,
@@ -358,21 +416,21 @@ impl Dialog<'_> {
     /// Shows a folder, or says why not.
     fn go(&mut self, d: PathBuf) -> bool {
         let Ok(d) = d.canonicalize() else {
-            say(self.line, obj! {"kind": "note", "text": "There is no such folder."}, None);
+            self.talk.send(obj! {"kind": "note", "text": "There is no such folder."});
             return false;
         };
         let l = match std::fs::read_dir(&d) {
             Ok(l) if self.rooms.may(&d) => l,
             Err(e) if e.kind() != ErrorKind::PermissionDenied => {
-                say(self.line, obj! {"kind": "note", "text": format!("The folder cannot be opened: {e}")}, None);
+                self.talk.send(obj! {"kind": "note", "text": format!("The folder cannot be opened: {e}")});
                 return false;
             }
             _ => {
-                say(self.line, obj! {"kind": "note", "text": "This folder is not open to Graviton."}, None);
+                self.talk.send(obj! {"kind": "note", "text": "This folder is not open to Graviton."});
                 return false;
             }
         };
-        let mut items: Vec<Item> = l.flatten().take(20 * SHOWN).filter(|e| !e.file_name().as_bytes().starts_with(b".") && self.rooms.may(&e.path())).filter_map(|e| {
+        let mut items: Vec<Item> = l.flatten().take(20 * SHOWN).filter(|e| !e.file_name().to_string_lossy().starts_with('.') && self.rooms.may(&e.path())).filter_map(|e| {
             let m = std::fs::metadata(e.path()).ok().filter(|m| m.is_dir() || m.is_file())?;
             let date = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64);
             Some(Item { path: e.path(), name: e.file_name().to_string_lossy().into_owned(), dir: m.is_dir(), size: m.len(), date })
@@ -386,23 +444,25 @@ impl Dialog<'_> {
         }).collect();
         let places: Vec<Json> = self.rooms.places().into_iter().map(|p| obj! {"name": p.0, "icon": p.1, "here": p.2 == d}).collect();
         (self.dir, self.items) = (d, items);
-        say(self.line, obj! {
+        self.talk.send(obj! {
             "kind": "list", "many": self.many, "folder": self.folder, "all": self.accept.trim().is_empty(), "crumbs": [vec![Json::from(up)], rest.into_iter().map(Json::from).collect()].concat(),
             "places": places, "entries": entries, "more": more,
-        }, None);
+        });
         true
     }
     /// The names of the folders that a folder is in, from the user's own or from the top on, and of itself.
     fn above(&self, d: &Path) -> (&'static str, Vec<String>) {
-        let (up, rest) = d.strip_prefix(&self.rooms.home).map_or(("Computer", d.strip_prefix("/").unwrap_or(d)), |r| ("Home", r));
-        (up, rest.iter().map(|c| c.to_string_lossy().into_owned()).collect())
+        let inside = d.strip_prefix(&self.rooms.home).is_ok();
+        let rest = d.strip_prefix(&self.rooms.home).unwrap_or(d).components().filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+            _ => None,
+        }).collect();
+        (if inside { "Home" } else { "Computer" }, rest)
     }
     /// The files, once the user has chosen some; `None` if they do not want to.
     fn run(&mut self) -> Option<Vec<PathBuf>> {
-        let mut r = self.line.reader();
         loop {
-            let (b, ..) = r.next()?;
-            let j = std::str::from_utf8(&b).ok().and_then(json::parse)?;
+            let j = self.talk.next()?;
             let n = j.n("i") as usize;
             match j.s("do") {
                 "entry" => _ = self.items.get(n).filter(|i| i.dir).map(|i| i.path.clone()).map(|p| self.go(p)),
@@ -433,8 +493,31 @@ impl Dialog<'_> {
     }
 }
 
+#[cfg(unix)]
 fn say(l: &Arc<Line>, j: Json, fd: Option<OwnedFd>) -> bool {
     l.send([Line::message(), j.to_string().into_bytes()].concat(), None, fd, false)
+}
+
+#[cfg(unix)]
+struct LineTalk<'a> {
+    r: crate::apart::line::Reader,
+    line: &'a Arc<Line>,
+}
+#[cfg(unix)]
+impl LineTalk<'_> {
+    fn new(line: &Arc<Line>) -> LineTalk<'_> {
+        LineTalk { r: line.reader(), line }
+    }
+}
+#[cfg(unix)]
+impl Talk for LineTalk<'_> {
+    fn send(&self, j: Json) -> bool {
+        say(self.line, j, None)
+    }
+    fn next(&mut self) -> Option<Json> {
+        let (b, ..) = self.r.next()?;
+        std::str::from_utf8(&b).ok().and_then(json::parse)
+    }
 }
 
 /// Everything in a folder, but not what is hidden, and nothing that is somewhere else and only linked.
@@ -443,7 +526,7 @@ fn walk(top: &Path) -> Vec<(PathBuf, String)> {
     let (mut todo, mut out, mut i) = (vec![(top.to_path_buf(), name)], vec![], 0);
     while let Some((d, at)) = todo.get(i).cloned() {
         i += 1;
-        let mut l: Vec<_> = std::fs::read_dir(d).into_iter().flatten().flatten().filter(|e| !e.file_name().as_bytes().starts_with(b".")).collect();
+        let mut l: Vec<_> = std::fs::read_dir(d).into_iter().flatten().flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.')).collect();
         l.sort_by_key(|e| e.file_name());
         for e in l {
             let p = format!("{at}/{}", e.file_name().to_string_lossy());
@@ -462,6 +545,7 @@ fn walk(top: &Path) -> Vec<(PathBuf, String)> {
 }
 
 /// Sends files to the window. `rooms` is there if only the window says that the user wants them.
+#[cfg(unix)]
 fn hand_over(line: &Arc<Line>, l: Vec<PathBuf>, folder: bool, rooms: Option<&Rooms>) {
     let mut l: Vec<(PathBuf, String)> = if folder { l.iter().take(1).flat_map(|p| walk(p)).collect() } else { l.into_iter().map(|p| (p, String::new())).collect() };
     let trouble = |t: String| _ = say(line, obj! {"kind": "trouble", "text": t}, None);
@@ -490,6 +574,7 @@ fn hand_over(line: &Arc<Line>, l: Vec<PathBuf>, folder: bool, rooms: Option<&Roo
 }
 
 /// Names for the dialog of the desktop, from an `accept` like `image/*,.pdf`.
+#[cfg(any(unix, test))]
 fn filter(accept: &str) -> Option<(String, Vec<String>)> {
     let l: Vec<&str> = accept.split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
     if l.is_empty() || l.iter().any(|a| matches!(*a, "*" | "*/*")) {
@@ -511,11 +596,13 @@ fn filter(accept: &str) -> Option<(String, Vec<String>)> {
 }
 
 /// Lets the user choose files, and sends them to the window: `how` is what `choose` above has asked for.
+#[cfg(unix)]
 pub fn serve(own: &Path, how: &[&str], s: UnixStream) {
+    use std::ffi::OsString;
     let [window, title, many, folder, accept] = how[..] else { return };
     let (many, folder) = (!many.is_empty(), !folder.is_empty());
     let last = own.join("last-folder");
-    let start = std::fs::read(&last).ok().map(|b| PathBuf::from(std::ffi::OsString::from_vec(b))).filter(|p| p.is_dir());
+    let start = std::fs::read(&last).ok().map(|b| PathBuf::from(OsString::from_vec(b))).filter(|p| p.is_dir());
     let boss = s.as_raw_fd();
     let line = Line::new(s.into(), true);
     let ask = portal::Ask { window, title, many, folder, filter: filter(accept).filter(|_| !folder), start: start.as_deref() };
@@ -525,7 +612,8 @@ pub fn serve(own: &Path, how: &[&str], s: UnixStream) {
         Err(e) if e.kind() == ErrorKind::Interrupted => return,
         Err(_) => {
             let r = Rooms::new(own);
-            let mut d = Dialog { dir: r.home.clone(), rooms: r, line: &line, many, folder, accept, items: vec![] };
+            let mut t = LineTalk::new(&line);
+            let mut d = Dialog { dir: r.home.clone(), rooms: r, talk: &mut t, many, folder, accept, items: vec![] };
             if !start.clone().is_some_and(|s| d.go(s)) {
                 d.go(d.rooms.home.clone());
             }
@@ -536,12 +624,14 @@ pub fn serve(own: &Path, how: &[&str], s: UnixStream) {
     };
     let Some(l) = l else { return };
     if let Some(d) = l.first().and_then(|p| p.parent()) {
+        #[cfg(unix)]
         let _ = std::fs::write(last, d.as_os_str().as_bytes());
     }
     hand_over(&line, if many { l } else { l.into_iter().take(1).collect() }, folder, rooms.as_ref());
 }
 
 /// Opens files that were dropped on a page or pasted, going by their addresses.
+#[cfg(unix)]
 pub fn bring(own: &Path, s: UnixStream) {
     let line = Line::new(s.into(), true);
     let Some(j) = line.reader().next().and_then(|m| json::parse(std::str::from_utf8(&m.0).ok()?)) else { return };
@@ -550,10 +640,118 @@ pub fn bring(own: &Path, s: UnixStream) {
     hand_over(&line, l, false, Some(&Rooms::new(own)));
 }
 
+
+// ---------------------------------------------------------------- Windows: dialog in this process
+
+/// A local file address as a path on Windows (`file:///C:/...` gives `C:\...`).
+#[cfg(windows)]
+fn uri_path(u: &str) -> Option<PathBuf> {
+    let raw = String::from_utf8_lossy(&percent_decode(u.strip_prefix("file://")?)).into_owned();
+    let rest = raw.split(['#', '?']).next().unwrap_or("").to_string();
+    let b = rest.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        return Some(PathBuf::from(&rest[1..]));
+    }
+    Some(PathBuf::from(rest))
+}
+
+/// Opens chosen files right here, for a browser without a sandbox that keeps it from opening files.
+#[cfg(windows)]
+fn pick_files(l: Vec<PathBuf>, folder: bool, rooms: &Rooms) -> (Vec<Picked>, Vec<String>) {
+    let mut pairs: Vec<(PathBuf, String)> = if folder {
+        l.iter().take(1).flat_map(|p| walk(p)).collect()
+    } else {
+        l.into_iter().map(|p| { let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned(); (p, name) }).collect()
+    };
+    pairs.truncate(given::MOST);
+    let mut out = vec![];
+    let mut bad = vec![];
+    for (p, path) in pairs {
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match rooms.open(&p).and_then(|f| Given::new(f, None)) {
+            Ok(g) => out.push(Picked::new(name, path, g)),
+            Err(_) => bad.push(name),
+        }
+    }
+    (out, bad)
+}
+
+#[cfg(windows)]
+impl Browser {
+    /// Lets a page choose files with the dialog of the interface, served by a thread of this process.
+    pub(super) fn choose(&mut self, id: u32, ticket: u32, many: bool, folder: bool, accept: &str) {
+        let Some(t) = self.tab().filter(|t| t.id == id && self.visible) else { return };
+        let (inst, site) = (t.inst, site(&t.url));
+        if self.give.open.is_some() || !self.give.used.get().is_some_and(|u| u.0 == inst && u.1.elapsed() < AFTER) {
+            return;
+        }
+        self.give.used.set(None);
+        self.give.next += 1;
+        let (no, own, tx, accept) = (self.give.next, self.dir.clone(), self.tx.clone(), accept.chars().filter(|c| !c.is_control()).take(2000).collect::<String>());
+        let (utx, urx) = ch::channel::<Json>();
+        struct ChanTalk {
+            ev: Sender<Ev>,
+            no: u32,
+            rx: ch::Receiver<Json>,
+        }
+        impl Talk for ChanTalk {
+            fn send(&self, j: Json) -> bool {
+                self.ev.send(Ev::Give(self.no, Note::Show(j))).is_ok()
+            }
+            fn next(&mut self) -> Option<Json> {
+                self.rx.recv().ok()
+            }
+        }
+        self.give.open = Some(Asked { no, inst, ticket, site, tx: utx, own: false });
+        let _ = std::thread::Builder::new().name("files".into()).stack_size(512 << 10).spawn(move || {
+            let mut talk = ChanTalk { ev: tx, no, rx: urx };
+            let last = own.join("last-folder");
+            let start = std::fs::read_to_string(&last).ok().map(PathBuf::from).filter(|p| p.is_dir());
+            let chosen = {
+                let r = Rooms::new(&own);
+                let home = r.home.clone();
+                let mut d = Dialog { dir: home, rooms: r, talk: &mut talk, many, folder, accept: &accept, items: vec![] };
+                if !start.clone().is_some_and(|s| d.go(s)) {
+                    d.go(d.rooms.home.clone());
+                }
+                d.run()
+            };
+            let Some(l) = chosen else {
+                let _ = talk.ev.send(Ev::Give(no, Note::Done(None)));
+                return;
+            };
+            if let Some(dir) = l.first().and_then(|p| p.parent()) {
+                let _ = std::fs::write(&last, dir.to_string_lossy().as_bytes());
+            }
+            let rooms = Rooms::new(&own);
+            let folder_l = if many { l } else { l.into_iter().take(1).collect() };
+            let (picked, bad) = pick_files(folder_l, folder, &rooms);
+            for t in bad {
+                _ = talk.ev.send(Ev::Give(no, Note::Trouble(format!("Graviton cannot read \u{201c}{t}\u{201d}."))));
+            }
+            let _ = talk.ev.send(Ev::Give(no, Note::Done(Some(picked))));
+        });
+    }
+
+    /// Opens what was dropped on a page or pasted, in this process.
+    fn bring(&mut self, uris: Vec<String>, way: Way) {
+        let Some((inst, site)) = self.tab().filter(|t| t.live.is_some()).map(|t| (t.inst, site(&t.url))) else { return self.win.dropped(false) };
+        self.give.next += 1;
+        let (no, tx) = (self.give.next, self.tx.clone());
+        self.give.bring = Some((no, inst, site, way));
+        let own = self.dir.clone();
+        let _ = std::thread::Builder::new().name("give".into()).spawn(move || {
+            let (picked, _) = pick_files(uris.iter().filter_map(|u| uri_path(u)).collect(), false, &Rooms::new(&own));
+            let _ = tx.send(Ev::Give(no, Note::Done(Some(picked))));
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn what_the_window_may_have() {
         let d = std::env::temp_dir().join(format!("graviton-give-{}", std::process::id())).join("home");
@@ -583,7 +781,8 @@ mod tests {
         let home = d.clone();
         let t = std::thread::spawn(move || {
             let r = Rooms { own: home.join("graviton"), home };
-            let mut d = Dialog { dir: r.home.clone(), rooms: r, line: &yours, many: false, folder: false, accept: "image/*", items: vec![] };
+            let mut t = LineTalk::new(&yours);
+            let mut d = Dialog { dir: r.home.clone(), rooms: r, talk: &mut t, many: false, folder: false, accept: "image/*", items: vec![] };
             d.go(d.rooms.home.clone());
             let l = d.run().unwrap();
             hand_over(&yours, l, false, Some(&d.rooms));

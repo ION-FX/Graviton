@@ -933,7 +933,7 @@ impl Net {
         }).take(WORKERS).count();
         (0..ready.min(q.idle)).for_each(|_| self.wake.notify_one());
         for _ in q.idle..ready {
-            if q.workers >= WORKERS || std::thread::Builder::new().name("net".into()).stack_size(512 << 10).spawn(move || self.worker()).is_err() {
+            if q.workers >= WORKERS || std::thread::Builder::new().name("net".into()).stack_size(if cfg!(windows) { 4 << 20 } else { 512 << 10 }).spawn(move || self.worker()).is_err() {
                 break;
             }
             q.workers += 1;
@@ -1723,6 +1723,7 @@ fn little_ahead(s: &TcpStream) {
     // TCP_NOTSENT_LOWAT
     set(s, &[(6, 25, 2 * PIECE as i32)]);
 }
+#[cfg(unix)]
 fn set(s: &TcpStream, l: &[(i32, i32, i32)]) {
     extern "C" {
         fn setsockopt(fd: i32, level: i32, name: i32, v: *const i32, n: u32) -> i32;
@@ -1732,6 +1733,9 @@ fn set(s: &TcpStream, l: &[(i32, i32, i32)]) {
         unsafe { setsockopt(std::os::fd::AsRawFd::as_raw_fd(s), level, name, &v, 4) };
     }
 }
+// The socket option levels and numbers above are Linux's; Windows keeps its own defaults.
+#[cfg(windows)]
+fn set(_s: &TcpStream, _l: &[(i32, i32, i32)]) {}
 
 fn unpack(enc: &str, b: &[u8]) -> Result<Vec<u8>, String> {
     let mut l = enc.split(',').rev();

@@ -2,37 +2,52 @@
 //! their way to the window.
 use super::line::Line;
 use crate::gfx::Bitmap;
+#[cfg(unix)]
 use std::ffi::{c_int, c_long, c_uint, c_void};
+#[cfg(unix)]
+use std::io::Result;
+use std::io::Error;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{Error, Result};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle as OwnedFd;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(unix)]
 extern "C" {
     fn mmap(at: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn munmap(at: *mut c_void, len: usize) -> c_int;
     fn fcntl(fd: c_int, what: c_int, ...) -> c_int;
     fn syscall(n: c_long, ...) -> c_long;
 }
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(unix, target_arch = "x86_64"))]
 const MEMFD_CREATE: c_long = 319;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(unix, not(target_arch = "x86_64")))]
 const MEMFD_CREATE: c_long = 279;
 
+#[cfg(unix)]
 const ADD_SEALS: c_int = 1033;
+#[cfg(unix)]
 const GET_SEALS: c_int = 1034;
 /// Its size stays as it is: whoever reads memory that is gone would be killed.
+#[cfg(unix)]
 const FIXED: c_int = 1 | 2 | 4;
 
 /// A piece of memory with a descriptor by which others can get at it.
+#[cfg(unix)]
 pub struct Map {
     at: *mut u8,
     pub len: usize,
 }
 // SAFETY: only a place; what is in there has its own rules.
+#[cfg(unix)]
 unsafe impl Send for Map {}
+#[cfg(unix)]
 unsafe impl Sync for Map {}
+#[cfg(unix)]
 impl Map {
     /// New memory, all zeros.
     pub fn new(len: usize) -> Result<(Map, OwnedFd)> {
@@ -86,10 +101,39 @@ impl Map {
         self.at.cast()
     }
 }
+#[cfg(unix)]
 impl Drop for Map {
     fn drop(&mut self) {
         // SAFETY: whoever uses it holds it.
         unsafe { munmap(self.at.cast(), self.len) };
+    }
+}
+
+
+/// Shared memory without a file descriptor is never handed to another process on Windows; large pictures
+/// are then plain bitmaps in the same memory as the page that drew them.
+#[cfg(windows)]
+pub struct Map {
+    at: *mut u8,
+    pub len: usize,
+}
+#[cfg(windows)]
+unsafe impl Send for Map {}
+#[cfg(windows)]
+unsafe impl Sync for Map {}
+#[cfg(windows)]
+impl Map {
+    pub fn new(_len: usize) -> std::io::Result<(Map, OwnedFd)> {
+        Err(Error::other("no shared memory files between processes on Windows"))
+    }
+    pub fn for_others(_len: usize) -> std::io::Result<(Map, OwnedFd)> {
+        Err(Error::other("no shared memory files between processes on Windows"))
+    }
+    pub fn open(_fd: OwnedFd, _write: bool) -> std::io::Result<Map> {
+        Err(Error::other("no shared memory files between processes on Windows"))
+    }
+    pub fn place<T>(&self) -> *mut T {
+        self.at.cast()
     }
 }
 

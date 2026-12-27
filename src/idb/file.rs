@@ -11,7 +11,53 @@ use super::tree::Node;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
-use std::os::unix::fs::FileExt;
+
+/// Positional reads and writes without moving the file's cursor, on Linux and on Windows alike.
+trait FileAt {
+    fn read_at(&self, b: &mut [u8], at: u64) -> std::io::Result<usize>;
+    fn read_exact_at(&self, b: &mut [u8], at: u64) -> std::io::Result<()>;
+    fn write_all_at(&self, b: &[u8], at: u64) -> std::io::Result<()>;
+}
+impl FileAt for std::fs::File {
+    #[cfg(unix)]
+    fn read_at(&self, b: &mut [u8], at: u64) -> std::io::Result<usize> {
+        std::os::unix::fs::FileExt::read_at(self, b, at)
+    }
+    #[cfg(windows)]
+    fn read_at(&self, b: &mut [u8], at: u64) -> std::io::Result<usize> {
+        std::os::windows::fs::FileExt::seek_read(self, b, at)
+    }
+    #[cfg(unix)]
+    fn read_exact_at(&self, b: &mut [u8], at: u64) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(self, b, at)
+    }
+    #[cfg(windows)]
+    fn read_exact_at(&self, mut b: &mut [u8], mut at: u64) -> std::io::Result<()> {
+        while !b.is_empty() {
+            let n = std::os::windows::fs::FileExt::seek_read(self, b, at)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            b = &mut b[n..];
+            at += n as u64;
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    fn write_all_at(&self, b: &[u8], at: u64) -> std::io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(self, b, at)
+    }
+    #[cfg(windows)]
+    fn write_all_at(&self, mut b: &[u8], mut at: u64) -> std::io::Result<()> {
+        while !b.is_empty() {
+            let n = std::os::windows::fs::FileExt::seek_write(self, b, at)?;
+            b = &b[n..];
+            at += n as u64;
+        }
+        Ok(())
+    }
+}
+
 use std::rc::Rc;
 
 /// Everything begins at a multiple of this.
@@ -189,6 +235,7 @@ impl Head {
     }
 }
 
+#[cfg(unix)]
 extern "C" {
     fn fallocate(fd: i32, mode: i32, from: i64, n: i64) -> i32;
 }
@@ -232,11 +279,16 @@ impl Disk {
     }
     /// Gives room back that is in the middle. Not every file system can do that, and none has to.
     fn hole(&self, at: u64, n: u64) {
-        use std::os::fd::AsRawFd;
         #[cfg(test)]
         self.note(Done::Hole(at, n));
-        // SAFETY: a plain system call. 3: the length of the file stays.
-        unsafe { fallocate(self.f.as_raw_fd(), 3, at as i64, n as i64) };
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: a plain system call. 3: the length of the file stays.
+            unsafe { fallocate(self.f.as_raw_fd(), 3, at as i64, n as i64) };
+        }
+        #[cfg(windows)]
+        let _ = (at, n);
     }
 }
 

@@ -4,8 +4,12 @@ use super::cookies::Reach;
 use super::{log_enabled, url::Url, Kind, Net, MAX_BODY, USER_AGENT};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -56,7 +60,28 @@ pub enum Ws {
 }
 pub struct Here {
     sh: Arc<Shared>,
-    wake: UnixStream,
+    wake: Wake,
+}
+
+#[cfg(unix)]
+type Wake = UnixStream;
+#[cfg(windows)]
+type Wake = TcpStream;
+
+/// A local pair that wakes the socket's thread from another thread: a Unix socket pair there, or loopback
+/// sockets on Windows where `poll` (`WSAPoll`) works on sockets.
+#[cfg(unix)]
+fn bell_pair() -> io::Result<(Wake, Wake)> {
+    UnixStream::pair()
+}
+#[cfg(windows)]
+fn bell_pair() -> io::Result<(Wake, Wake)> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let a = TcpStream::connect(l.local_addr()?)?;
+    let (b, _) = l.accept()?;
+    a.set_nodelay(true)?;
+    b.set_nodelay(true)?;
+    Ok((a, b))
 }
 
 impl Ws {
@@ -65,7 +90,7 @@ impl Ws {
         if let Some(t) = crate::apart::inside::me() {
             return Ok(Ws::There(t.socket(url, page, protocols, out)));
         }
-        let (wake, bell) = UnixStream::pair()?;
+        let (wake, bell) = bell_pair()?;
         wake.set_nonblocking(true)?;
         bell.set_nonblocking(true)?;
         let sh = Arc::new(Shared::default());
@@ -353,18 +378,27 @@ fn parse(b: &[u8]) -> Result<Option<(bool, u8, std::ops::Range<usize>)>, u16> {
 
 #[repr(C)]
 struct PollFd {
+    #[cfg(unix)]
     fd: i32,
+    #[cfg(windows)]
+    fd: usize,
     events: i16,
     revents: i16,
 }
+#[cfg(unix)]
 extern "C" {
     fn poll(fds: *mut PollFd, n: std::ffi::c_ulong, ms: i32) -> i32;
+}
+#[cfg(windows)]
+#[link(name = "ws2_32")]
+extern "C" {
+    fn WSAPoll(fds: *mut PollFd, n: u32, ms: i32) -> i32;
 }
 
 struct Talk<'a> {
     link: Link,
     sh: &'a Shared,
-    bell: &'a UnixStream,
+    bell: &'a Wake,
     out: &'a dyn Fn(Ev),
     inp: Vec<u8>,
     /// A message that comes in several frames.
@@ -498,16 +532,28 @@ impl Talk<'_> {
                 return Err("connection lost".into());
             }
             let full = self.sh.unseen.load(Ordering::Relaxed) > AHEAD;
+            #[cfg(unix)]
+            let (sfd, bfd) = (self.link.s.as_raw_fd(), self.bell.as_raw_fd());
+            #[cfg(windows)]
+            let (sfd, bfd) = (self.link.s.as_raw_socket() as usize, self.bell.as_raw_socket() as usize);
             let mut f = [
-                PollFd { fd: self.link.s.as_raw_fd(), events: if full { 0 } else { 1 } | if self.link.waits() { 4 } else { 0 }, revents: 0 },
-                PollFd { fd: self.bell.as_raw_fd(), events: 1, revents: 0 },
+                PollFd { fd: sfd, events: if full { 0 } else { 1 } | if self.link.waits() { 4 } else { 0 }, revents: 0 },
+                PollFd { fd: bfd, events: 1, revents: 0 },
             ];
             let ms = self.left.map_or(-1, |t| (FAREWELL.saturating_sub(t.elapsed()).as_millis() as i32) + 1);
             // SAFETY: `f` holds two entries and both descriptors stay open meanwhile.
-            unsafe { poll(f.as_mut_ptr(), 2, ms) };
+            #[cfg(unix)]
+            unsafe {
+                poll(f.as_mut_ptr(), 2, ms);
+            }
+            #[cfg(windows)]
+            unsafe {
+                WSAPoll(f.as_mut_ptr(), 2, ms);
+            }
             if f[1].revents != 0 {
                 let mut b = [0; 64];
-                while matches!(self.bell.read(&mut b), Ok(1..)) {}
+                let mut bell = self.bell;
+                while matches!(bell.read(&mut b), Ok(1..)) {}
             }
             if f[0].revents & !4 != 0 {
                 open = self.link.read(&mut self.inp).map_err(e)?;

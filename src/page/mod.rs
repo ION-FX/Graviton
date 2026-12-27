@@ -421,7 +421,7 @@ pub type Sink = Arc<dyn Fn(Out) + Send + Sync>;
 /// Sets up the C heap. By default every thread has a heap of its own, and large blocks move into
 /// them once some have been freed; what is left between small ones then stays occupied for good.
 pub fn set_up_heap() {
-    #[cfg(target_env = "gnu")]
+    #[cfg(target_os = "linux")]
     {
         extern "C" {
             fn mallopt(what: i32, value: i32) -> i32;
@@ -443,7 +443,7 @@ pub fn set_up_heap() {
 pub fn trim_heap() {
     unsafe { rquickjs::qjs::JS_TrimHeap(std::ptr::null_mut()) }
     crate::heap::trim();
-    #[cfg(target_env = "gnu")]
+    #[cfg(target_os = "linux")]
     {
         extern "C" {
             fn malloc_trim(pad: usize) -> i32;
@@ -458,7 +458,7 @@ pub fn trim_heap() {
 pub fn heap_use() -> (usize, usize, usize) {
     let (mut used, mut kept) = (0, 0);
     unsafe { rquickjs::qjs::JS_GetHeapUse(&mut used, &mut kept) }
-    #[cfg(target_env = "gnu")]
+    #[cfg(target_os = "linux")]
     {
         // arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost
         #[repr(C)]
@@ -469,7 +469,7 @@ pub fn heap_use() -> (usize, usize, usize) {
         let Info(m) = unsafe { mallinfo2() };
         (m[7] + used, m[8] + kept, m[4])
     }
-    #[cfg(not(target_env = "gnu"))]
+    #[cfg(not(target_os = "linux"))]
     (used, kept, 0)
 }
 /// Where the system says how much memory this process has. The process of a tab opens it as long as it can.
@@ -480,10 +480,14 @@ pub fn statm() -> Option<&'static std::fs::File> {
 
 /// Resident memory that is neither heap in use nor mapped blocks: code, fonts and freed heap.
 pub fn heap_slack() -> usize {
-    let mut b = [0; 128];
-    let n = statm().and_then(|f| std::os::unix::fs::FileExt::read_at(f, &mut b, 0).ok()).unwrap_or(0);
-    let s = String::from_utf8_lossy(&b[..n]);
-    let rss = s.split(' ').nth(1).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0) * 4096;
+    #[cfg(unix)]
+    let rss = {
+        let mut b = [0; 128];
+        let n = statm().and_then(|f| std::os::unix::fs::FileExt::read_at(f, &mut b, 0).ok()).unwrap_or(0);
+        String::from_utf8_lossy(&b[..n]).split(' ').nth(1).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0) * 4096
+    };
+    #[cfg(windows)]
+    let rss: usize = 0;
     let (used, _, mapped) = heap_use();
     if used == 0 { 0 } else { rss.saturating_sub(used + mapped) }
 }

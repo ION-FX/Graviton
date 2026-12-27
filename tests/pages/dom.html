@@ -1315,6 +1315,134 @@ test('wasm simd validation rejects bad alignments and lane indices', () => {
   ok('Module throws CompileError', mods.map(b => { try { new WebAssembly.Module(b); return 'ok'; } catch (e) { return e.name; } }), ['CompileError', 'CompileError', 'CompileError']);
 });
 
+// Web Audio API tests (injected before the load summary).
+const waErr = f => { try { f(); return 'none'; } catch (e) { return e && e.name || String(e); } };
+const waSleep = ms => new Promise(r => setTimeout(r, ms));
+const waWav16 = (ch, rate, frames, sample) => {
+  const dv = new DataView(new ArrayBuffer(44 + frames * ch * 2)), u8 = new Uint8Array(dv.buffer), w = (o, s) => { for (let i = 0; i < s.length; i++) u8[o + i] = s.charCodeAt(i); };
+  w(0, 'RIFF'); dv.setUint32(4, 36 + frames * ch * 2, true); w(8, 'WAVE'); w(12, 'fmt '); dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true); dv.setUint16(22, ch, true); dv.setUint32(24, rate, true); dv.setUint32(28, rate * ch * 2, true);
+  dv.setUint16(32, ch * 2, true); dv.setUint16(34, 16, true); w(36, 'data'); dv.setUint32(40, frames * ch * 2, true);
+  let o = 44;
+  for (let f = 0; f < frames; f++) for (let c = 0; c < ch; c++) { dv.setInt16(o, sample(f, c), true); o += 2; }
+  return dv.buffer;
+};
+test('web audio context & state', async () => {
+  const ctx = new AudioContext();
+  ok('wa globals', [typeof AudioContext, webkitAudioContext === AudioContext, typeof AudioParam, typeof GainNode], ['function', true, 'function', 'function']);
+  ok('wa basics', [ctx.sampleRate, ctx.destination instanceof AudioDestinationNode, ctx.destination.context === ctx, ctx.destination.numberOfInputs, ctx.destination.numberOfOutputs, ctx.destination.maxChannelCount], [48000, true, true, 1, 0, 2]);
+  ok('wa initial state', ['running', 'suspended'].includes(ctx.state) && ctx instanceof BaseAudioContext && ctx instanceof EventTarget, true);
+  let sc = 0, osc = 0; ctx.addEventListener('statechange', () => sc++); ctx.onstatechange = () => osc++;
+  await ctx.suspend(); ok('wa suspend', ctx.state, 'suspended');
+  sc = 0; osc = 0; await ctx.resume();
+  ok('wa resume & events', [ctx.state, sc, osc], ['running', 1, 1]);
+  const t0 = ctx.currentTime; await waSleep(150); const t1 = ctx.currentTime;
+  ok('wa currentTime advances', [t1 > t0 + 0.06, t1 <= t0 + 0.6], [true, true]);
+  await ctx.suspend(); const s0 = ctx.currentTime; await waSleep(130); const s1 = ctx.currentTime;
+  ok('wa frozen while suspended', [ctx.state, s0 === s1, s1 >= t1], ['suspended', true, true]);
+  await ctx.resume(); const r0 = ctx.currentTime; await waSleep(90);
+  ok('wa resumes from frozen time', ctx.currentTime > r0, true);
+  ok('wa node types & channels', [() => new AudioNode(), () => new AudioParam(), () => new AudioDestinationNode()].map(f => waErr(f)), ['TypeError', 'TypeError', 'TypeError']);
+  ok('wa bad sampleRate', waErr(() => new AudioContext({ sampleRate: 999999 })), 'NotSupportedError');
+  await ctx.close();
+  ok('wa closed', ctx.state, 'closed');
+  ok('wa closed rejects', [await ctx.resume().then(() => 'ok', e => e.name), await ctx.suspend().then(() => 'ok', e => e.name)], ['InvalidStateError', 'InvalidStateError']);
+});
+test('web audio nodes connect & disconnect', async () => {
+  const ctx = new AudioContext();
+  const g = ctx.createGain(), src = ctx.createBufferSource(), p = ctx.createStereoPanner();
+  ok('wa connect chaining', src.connect(g) === g && g.connect(p) === p && p.connect(ctx.destination) === ctx.destination, true);
+  ok('wa io counts', [g.numberOfInputs, g.numberOfOutputs, src.numberOfInputs, src.numberOfOutputs, g instanceof AudioNode, p instanceof AudioNode], [1, 1, 0, 1, true, true]);
+  ok('wa channel props', [g.channelCount, g.channelCountMode, g.channelInterpretation], [2, 'max', 'speakers']);
+  g.channelCount = 1; g.channelCountMode = 'explicit'; g.channelInterpretation = 'discrete';
+  ok('wa channel setters', [g.channelCount, g.channelCountMode, g.channelInterpretation], [1, 'explicit', 'discrete']);
+  ok('wa channel bad', [waErr(() => g.channelCount = 0), waErr(() => g.channelCountMode = 'bad'), waErr(() => g.channelInterpretation = 'bad')], ['IndexSizeError', 'TypeError', 'TypeError']);
+  ok('wa connect errors', [waErr(() => src.connect({})), waErr(() => src.connect(null)), waErr(() => src.connect(ctx.destination, 4)), waErr(() => src.connect(ctx.destination, 0, 2)), waErr(() => src.connect(src)), waErr(() => g.connect(g))], ['TypeError', 'TypeError', 'IndexSizeError', 'IndexSizeError', 'IndexSizeError', 'NotSupportedError']);
+  const a = ctx.createGain(), b = ctx.createGain(); a.connect(b);
+  ok('wa cycle rejected', waErr(() => b.connect(a)), 'NotSupportedError');
+  const ctx2 = new AudioContext();
+  ok('wa cross context', waErr(() => src.connect(ctx2.destination)), 'InvalidAccessError');
+  await ctx2.close();
+  src.disconnect(); g.disconnect(p); g.disconnect();
+  ok('wa disconnect errors', [waErr(() => g.disconnect({})), waErr(() => g.disconnect(p, 5))], ['TypeError', 'IndexSizeError']);
+  await ctx.close();
+});
+test('web audio AudioBuffer', async () => {
+  const b = new AudioBuffer({ length: 128, numberOfChannels: 2, sampleRate: 48000 });
+  ok('wa buffer props', [b.length, b.numberOfChannels, b.sampleRate, Math.abs(b.duration - 128 / 48000) < 1e-12], [128, 2, 48000, true]);
+  const d0 = b.getChannelData(0);
+  ok('wa getChannelData identity', [d0 instanceof Float32Array, d0.length, b.getChannelData(0) === d0, b.getChannelData(1) !== d0], [true, 128, true, true]);
+  d0[5] = 0.75; ok('wa shared mutation', b.getChannelData(0)[5], 0.75);
+  b.copyToChannel(new Float32Array([1, 2, 3]), 1, 10);
+  const dst = new Float32Array(3); b.copyFromChannel(dst, 1, 10);
+  ok('wa copy roundtrip', Array.from(dst), [1, 2, 3]);
+  const tail = new Float32Array(6).fill(-1); b.copyFromChannel(tail, 1, 126);
+  ok('wa copy clamp', Array.from(tail), [0, 0, -1, -1, -1, -1]);
+  ok('wa buffer bounds', [waErr(() => b.getChannelData(2)), waErr(() => b.getChannelData(-1)), waErr(() => b.copyFromChannel(new Float32Array(2), 0, -1)), waErr(() => b.copyFromChannel(new Float32Array(2), 5)), waErr(() => b.copyToChannel(new Float32Array(2), 0, 129)), waErr(() => b.copyToChannel([1], 0))], ['IndexSizeError', 'IndexSizeError', 'RangeError', 'IndexSizeError', 'RangeError', 'TypeError']);
+  const ctx = new AudioContext(), cb = ctx.createBuffer(3, 64, 44100);
+  ok('wa createBuffer', [cb.length, cb.numberOfChannels, cb.sampleRate, Math.abs(cb.duration - 64 / 44100) < 1e-12], [64, 3, 44100, true]);
+  await ctx.close();
+});
+test('web audio AudioParam & source lifecycle', async () => {
+  const ctx = new AudioContext(); await ctx.resume();
+  const gn = ctx.createGain(), gp = gn.gain; gn.connect(ctx.destination);
+  ok('wa gain param defaults', [gp.defaultValue, gp.minValue < 0, gp.maxValue > 0, gp.value], [1, true, true, 1]);
+  ok('wa param chain & value', [gp.setValueAtTime(0.5, ctx.currentTime) === gp, gp.linearRampToValueAtTime(0.8, ctx.currentTime + 0.1) === gp, gp.exponentialRampToValueAtTime(0.2, ctx.currentTime + 0.2) === gp, gp.setTargetAtTime(0.4, ctx.currentTime + 0.2, 0.05) === gp], [true, true, true, true]);
+  ok('wa param errors', [waErr(() => gp.exponentialRampToValueAtTime(0, 1)), waErr(() => gp.exponentialRampToValueAtTime(-2, 1)), waErr(() => gp.setValueAtTime(1, -1)), waErr(() => gp.setValueAtTime(1, NaN)), waErr(() => gp.linearRampToValueAtTime(NaN, 1)), waErr(() => gp.setTargetAtTime(1, 0, -1))], ['RangeError', 'RangeError', 'RangeError', 'RangeError', 'TypeError', 'RangeError']);
+  ok('wa param cancel & set', [gp.cancelScheduledValues(ctx.currentTime) === gp, gp.cancelAndHoldAtTime(ctx.currentTime) === gp, (gp.value = 0.25, Math.abs(gp.value - 0.25) < 1e-6)], [true, true, true]);
+  const sp = ctx.createStereoPanner();
+  ok('wa pan param', [sp.pan.defaultValue, sp.pan.minValue, sp.pan.maxValue, (sp.pan.value = -0.5, sp.pan.value)], [0, -1, 1, -0.5]);
+  const bq = ctx.createBiquadFilter();
+  bq.type = 'bandpass';
+  ok('wa biquad', [bq.type, bq.frequency.value, bq.Q.value, waErr(() => bq.type = 'xyz')], ['bandpass', 350, 1, 'TypeError']);
+
+  const b = new AudioBuffer({ length: 4800, numberOfChannels: 1, sampleRate: 48000 });
+  b.getChannelData(0).fill(0.25);
+  const s = ctx.createBufferSource();
+  ok('wa source defaults', [s.buffer, s.loop, s.loopStart, s.loopEnd, s.playbackRate instanceof AudioParam, s.playbackRate.value], [null, false, 0, 0, true, 1]);
+  s.buffer = b; s.loop = true; s.loopStart = 0.01; s.loopEnd = 0.09; s.connect(ctx.destination);
+  ok('wa source setters', [s.buffer === b, s.loop, s.loopStart, s.loopEnd], [true, true, 0.01, 0.09]);
+  ok('wa stop before start', waErr(() => s.stop()), 'InvalidStateError');
+  let end1 = 0, ev1 = 0; s.onended = () => end1++; s.addEventListener('ended', () => ev1++);
+  s.start(); const twice = waErr(() => s.start());
+  s.stop(); s.stop();
+  await waSleep(260);
+  ok('wa start twice & stop ended', [twice, end1, ev1], ['InvalidStateError', 1, 1]);
+
+  const s2 = ctx.createBufferSource(); s2.buffer = b; s2.connect(gn);
+  let end2 = 0; s2.addEventListener('ended', () => end2++);
+  s2.start(0, 0, 0.05); // 50 ms natural duration
+  await waSleep(220);
+  ok('wa natural duration ended once', end2, 1);
+  const s3 = ctx.createBufferSource(); s3.buffer = b; // unconnected still finishes and fires ended
+  let end3 = 0; s3.onended = () => end3++;
+  s3.start(0, 0, 0.04);
+  await waSleep(180);
+  ok('wa unconnected source ended once', end3, 1);
+  await ctx.close();
+});
+test('web audio decodeAudioData', async () => {
+  const ctx = new AudioContext(), sr = ctx.sampleRate, N = 960;
+  const wav = waWav16(2, sr, N, (f, c) => c === 0 ? f * 10 - 4000 : 8000 - f * 5);
+  const b = await ctx.decodeAudioData(wav);
+  ok('wa decode promise shape', [b instanceof AudioBuffer, b.numberOfChannels, b.length, b.sampleRate], [true, 2, N, sr]);
+  ok('wa decode samples', [Math.abs(b.getChannelData(0)[100] - (100 * 10 - 4000) / 32768) < 1e-4, Math.abs(b.getChannelData(1)[200] - (8000 - 200 * 5) / 32768) < 1e-4], [true, true]);
+
+  const mono = waWav16(1, 24000, 480, (f) => (f % 20) * 100);
+  let cbOk = null, cbErr = null;
+  const ret = await ctx.decodeAudioData(mono, x => { cbOk = x; }, e => { cbErr = e; });
+  ok('wa decode callbacks', [cbErr, cbOk === ret, cbOk && cbOk.numberOfChannels, cbOk && cbOk.sampleRate, cbOk && cbOk.length], [null, true, 1, sr, 960]);
+
+  const badName = await ctx.decodeAudioData(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]).buffer).then(() => 'resolved', e => e && e.name);
+  ok('wa decode invalid rejects', badName, 'EncodingError');
+  const emptyName = await ctx.decodeAudioData(new ArrayBuffer(0)).then(() => 'resolved', e => e && e.name);
+  ok('wa decode empty rejects', emptyName, 'EncodingError');
+  let errCb = null;
+  await ctx.decodeAudioData(new Uint8Array(40).buffer, () => { errCb = 'ok'; }, e => { errCb = e && e.name; });
+  ok('wa decode error callback', errCb, 'EncodingError');
+  ok('wa decode type error', await ctx.decodeAudioData('nope').then(() => 'resolved', e => e instanceof TypeError), true);
+  await ctx.close();
+});
 window.addEventListener('load', async e => {
   test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');

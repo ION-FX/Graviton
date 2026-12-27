@@ -1,14 +1,21 @@
-//! Sound output through ALSA, which leads to PipeWire or PulseAudio on most desktops.
+//! Sound output through ALSA on Linux (which leads to PipeWire or PulseAudio on most desktops),
+//! and through the Win32 `waveOut` device on Windows. The mixer and its fade envelope are shared.
+#[cfg(unix)]
 use super::av::{functions, Dl};
-use std::ffi::{c_char, c_int, c_long, c_uint, c_void};
+#[cfg(unix)]
+use std::ffi::{c_char, c_int, c_long, c_uint};
+use std::ffi::c_void;
 use std::collections::VecDeque;
 use std::ptr::null_mut;
 use crate::apart::{self, inside, shared::Map};
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+#[cfg(unix)]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 type P = *mut c_void;
+#[cfg(unix)]
 functions!(Api {
     snd_pcm_open: fn(*mut P, *const c_char, c_int, c_int) -> c_int;
     snd_pcm_set_params: fn(P, c_int, c_int, c_uint, c_uint, c_int, c_uint) -> c_int;
@@ -23,6 +30,7 @@ functions!(Api {
     snd_lib_error_set_handler: fn(Option<unsafe extern "C" fn()>) -> c_int;
 });
 
+#[cfg(unix)]
 fn api() -> Option<&'static Api> {
     static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| {
@@ -37,6 +45,7 @@ fn api() -> Option<&'static Api> {
 }
 
 /// An open output for pairs of samples.
+#[cfg(unix)]
 struct Out {
     a: &'static Api,
     p: P,
@@ -44,6 +53,7 @@ struct Out {
     size: usize,
 }
 
+#[cfg(unix)]
 impl Out {
     fn open(rate: u32) -> Option<Out> {
         let a = api()?;
@@ -110,6 +120,7 @@ impl Out {
         self.running = false;
     }
 }
+#[cfg(unix)]
 impl Drop for Out {
     fn drop(&mut self) {
         // SAFETY: closed once.
@@ -118,7 +129,235 @@ impl Drop for Out {
 }
 
 /// Size of the device's buffer in microseconds.
+#[cfg(unix)]
 const ROOM: c_uint = 160_000;
+
+/// Bookkeeping of fixed-size blocks for the `waveOut` backend. It is separate from the Win32
+/// handles so tests can drive it with simulated hardware and check every block transition.
+#[cfg(any(windows, test))]
+struct Blocks {
+    /// Pairs that fit in one block.
+    chunk: usize,
+    /// Pairs in each block.
+    len: Vec<usize>,
+    /// Blocks given to the device and not finished yet, in the order they play.
+    queued: VecDeque<usize>,
+    /// Blocks free to fill; the last is the next one taken.
+    free: Vec<usize>,
+}
+#[cfg(any(windows, test))]
+impl Blocks {
+    const COUNT: usize = 32;
+    fn new(hz: u32) -> Blocks {
+        // Blocks of about 5 ms: 32 of them hold 160 ms, as the ALSA buffer does.
+        let chunk = (hz as usize / 200).max(1);
+        Blocks { chunk, len: vec![0; Self::COUNT], queued: VecDeque::new(), free: (0..Self::COUNT).rev().collect() }
+    }
+    fn size(&self) -> usize {
+        self.chunk * Self::COUNT
+    }
+    /// Recycles blocks the device reports as done.
+    fn reap(&mut self, mut done: impl FnMut(usize) -> bool) {
+        let mut q = VecDeque::with_capacity(self.queued.len());
+        while let Some(i) = self.queued.pop_front() {
+            if done(i) { self.free.push(i); } else { q.push_back(i); }
+        }
+        self.queued = q;
+    }
+    fn room(&self) -> usize {
+        self.free.len() * self.chunk
+    }
+    /// Pairs handed to the device that it has not finished yet.
+    fn delay(&self) -> usize {
+        self.queued.iter().map(|&i| self.len[i]).sum()
+    }
+    /// Hands blocks filled from `s` to `put`, which returns false if the device refused one.
+    fn push(&mut self, s: &[[i16; 2]], mut put: impl FnMut(usize, &[[i16; 2]]) -> bool) -> usize {
+        let mut off = 0;
+        while off < s.len() {
+            let Some(i) = self.free.pop() else { break };
+            let n = (s.len() - off).min(self.chunk);
+            if !put(i, &s[off..off + n]) {
+                self.free.push(i);
+                break;
+            }
+            self.len[i] = n;
+            self.queued.push_back(i);
+            off += n;
+        }
+        off
+    }
+    /// Takes all blocks back after a device reset, which has marked them done.
+    fn reset(&mut self) {
+        self.queued.clear();
+        self.free = (0..Self::COUNT).rev().collect();
+        self.len.fill(0);
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WaveFormatEx {
+    format: u16,
+    channels: u16,
+    rate: u32,
+    bytes_per_sec: u32,
+    align: u16,
+    bits: u16,
+    extra: u16,
+}
+#[cfg(windows)]
+#[repr(C)]
+struct WaveHdr {
+    data: *mut u8,
+    len: u32,
+    recorded: u32,
+    user: usize,
+    flags: u32,
+    loops: u32,
+    next: *mut WaveHdr,
+    reserved: usize,
+}
+#[cfg(windows)]
+#[link(name = "winmm")]
+extern "system" {
+    fn waveOutOpen(h: *mut P, dev: u32, fmt: *const WaveFormatEx, callback: usize, instance: usize, flags: u32) -> u32;
+    fn waveOutClose(h: P) -> u32;
+    fn waveOutPrepareHeader(h: P, wh: *mut WaveHdr, size: u32) -> u32;
+    fn waveOutUnprepareHeader(h: P, wh: *mut WaveHdr, size: u32) -> u32;
+    fn waveOutWrite(h: P, wh: *mut WaveHdr, size: u32) -> u32;
+    fn waveOutRestart(h: P) -> u32;
+    fn waveOutReset(h: P) -> u32;
+}
+
+/// An open Windows waveform output for pairs of 16-bit samples.
+#[cfg(windows)]
+struct Slot {
+    hdr: Box<WaveHdr>,
+    buf: Box<[[i16; 2]]>,
+}
+#[cfg(windows)]
+struct Out {
+    h: P,
+    slots: Vec<Slot>,
+    blocks: Blocks,
+    running: bool,
+    size: usize,
+}
+#[cfg(windows)]
+impl Out {
+    fn open(rate: u32) -> Option<Out> {
+        let fmt = WaveFormatEx {
+            // WAVE_FORMAT_PCM, stereo, signed 16 bits little-endian.
+            format: 1,
+            channels: 2,
+            rate,
+            bytes_per_sec: rate * 4,
+            align: 4,
+            bits: 16,
+            extra: 0,
+        };
+        let mut h = null_mut();
+        // SAFETY: format and handle out-pointer are valid; no callback runs (CALLBACK_NULL).
+        if unsafe { waveOutOpen(&mut h, u32::MAX, &fmt, 0, 0, 0) } != 0 || h.is_null() {
+            return None;
+        }
+        let blocks = Blocks::new(rate);
+        let mut slots = Vec::with_capacity(Blocks::COUNT);
+        for _ in 0..Blocks::COUNT {
+            let mut buf = vec![[0; 2]; blocks.chunk].into_boxed_slice();
+            let hdr = Box::new(WaveHdr {
+                data: buf.as_mut_ptr().cast::<u8>(),
+                len: (blocks.chunk * 4) as u32,
+                recorded: 0,
+                user: 0,
+                flags: 0,
+                loops: 0,
+                next: null_mut(),
+                reserved: 0,
+            });
+            slots.push(Slot { hdr, buf });
+        }
+        let mut o = Out { h, slots, size: blocks.size(), blocks, running: false };
+        const HDR_BYTES: u32 = size_of::<WaveHdr>() as u32;
+        // Prepare each header once; they stay prepared across writes until closed.
+        // SAFETY: each header and its buffer live in boxes at fixed addresses until drop.
+        let ok = o.slots.iter_mut().all(|s| {
+            let hp: *mut WaveHdr = &mut *s.hdr;
+            unsafe { waveOutPrepareHeader(o.h, hp, HDR_BYTES) == 0 }
+        });
+        ok.then_some(o)
+    }
+    fn hdr(&self, i: usize) -> *mut WaveHdr {
+        &*self.slots[i].hdr as *const WaveHdr as *mut WaveHdr
+    }
+    fn reap(&mut self) {
+        const DONE: u32 = 1; // WHDR_DONE
+        let hdrs: Vec<*mut WaveHdr> = (0..self.slots.len()).map(|i| self.hdr(i)).collect();
+        // SAFETY: only reads flags of headers owned by this open device.
+        self.blocks.reap(|i| unsafe { (*hdrs[i]).flags & DONE != 0 });
+    }
+    /// How many pairs fit now, and whether it had run dry. `None` if the device is gone.
+    fn room(&mut self) -> Option<(usize, bool)> {
+        self.reap();
+        let dry = self.running && self.blocks.queued.is_empty();
+        if dry {
+            self.running = false;
+        }
+        Some((self.blocks.room(), dry))
+    }
+    /// Writes as many pairs as fit and returns their number.
+    fn write(&mut self, s: &[[i16; 2]]) -> usize {
+        self.reap();
+        const HDR_BYTES: u32 = size_of::<WaveHdr>() as u32;
+        let h = self.h;
+        let mut hdrs: Vec<*mut WaveHdr> = (0..self.slots.len()).map(|i| self.hdr(i)).collect();
+        let dsts: Vec<*mut [i16; 2]> = self.slots.iter().map(|s| s.buf.as_ptr() as *mut [i16; 2]).collect();
+        self.blocks.push(s, |i, part| {
+            // SAFETY: the slot is free, so the device is not reading it; `part` fits `chunk`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(part.as_ptr(), dsts[i], part.len());
+                (*hdrs[i]).len = (part.len() * 4) as u32;
+                (*hdrs[i]).recorded = 0;
+                (*hdrs[i]).flags &= !1; // clear WHDR_DONE; WHDR_PREPARED stays set
+                waveOutWrite(h, hdrs[i], HDR_BYTES) == 0
+            }
+        })
+    }
+    fn start(&mut self) {
+        if !self.running {
+            // SAFETY: a no-op for a device that is already playing.
+            unsafe { waveOutRestart(self.h) };
+            self.running = true;
+        }
+    }
+    fn delay(&mut self) -> usize {
+        self.reap();
+        self.blocks.delay()
+    }
+    /// Lets the device rest. `Line::run` only calls this once the fade has finished and only
+    /// silence is left in the queue, so resetting cuts nothing audible.
+    fn stop(&mut self) {
+        // SAFETY: the handle is open; all buffers belong to us and are marked done by reset.
+        unsafe { waveOutReset(self.h) };
+        self.blocks.reset();
+        self.running = false;
+    }
+}
+#[cfg(windows)]
+impl Drop for Out {
+    fn drop(&mut self) {
+        const HDR_BYTES: u32 = size_of::<WaveHdr>() as u32;
+        // SAFETY: reset stops playback before any header is unprepared or memory freed; close is last.
+        unsafe {
+            waveOutReset(self.h);
+            for i in 0..self.slots.len() {
+                waveOutUnprepareHeader(self.h, self.hdr(i), HDR_BYTES);
+            }
+            waveOutClose(self.h);
+        }
+    }
+}
 
 /// What the player hands over. Sound never starts, stops or jumps at once: that is a loud click,
 /// whatever the volume of the sound itself.
@@ -265,7 +504,10 @@ impl Line {
     /// Feeds the device. Nothing else happens on this thread, so nothing can hold it up.
     fn run(&self, hz: u32) {
         // The sound before this one may still be fading out on a device that takes only one.
+        #[cfg(unix)]
         let mut tries = if api().is_some() { 20 } else { 1 };
+        #[cfg(windows)]
+        let mut tries = 20;
         let mut o = loop {
             if let Some(o) = Out::open(hz) {
                 break o;
@@ -695,5 +937,140 @@ mod tests {
         s.0.lock().take(3000, false, &mut l);
         assert!(step(&l) < 1800);
         assert_eq!(s.pause(), s.0.lock().head + 384);
+    }
+
+    /// Drives `Reel` and the `Blocks` queue of the Windows backend together against simulated
+    /// hardware: no sample step may click, no reset may discard audible samples, and every frame
+    /// written must either have been played or still be sitting in the device queue.
+    #[test]
+    fn block_queue_never_clicks_or_loses_frames() {
+        let mut blocks = Blocks::new(HZ);
+        assert_eq!(blocks.size(), HZ as usize / 200 * Blocks::COUNT);
+        let mut buf = vec![vec![[0i16; 2]; blocks.chunk]; Blocks::COUNT];
+        let mut done = vec![false; Blocks::COUNT];
+        let mut playhead = 0usize;
+        let (mut consumed, mut discarded, mut resets) = (0u64, 0u64, 0u64);
+        let line = Line { m: Mutex::new(Reel { hz: HZ, volume: 1., now: 1., playing: true, ..Default::default() }), wake: Condvar::new() };
+        let s = Here(Arc::new(line));
+        let mut l = vec![];
+        // One continuous 440 Hz sine, fed by pair index so only the mixer and device queue can introduce steps.
+        let mut pair_idx = s.add(tone(0, HZ as usize));
+        let mut heard: Vec<[i16; 2]> = vec![];
+        let size = blocks.size();
+        let goal = (HZ as usize * 80 / 1000).min(size);
+        let mut quiet_ticks = 0usize;
+        // 2 seconds in 2.5 ms ticks (120 pairs), with the driver waking every 5 ms.
+        for tick in 0..(HZ as usize * 2 / 120) {
+            // Simulated sound card consumes 120 pairs per 2.5 ms.
+            let mut want_play = 120;
+            while want_play > 0 {
+                if blocks.queued.is_empty() {
+                    playhead = 0;
+                    break;
+                }
+                let i = blocks.queued[0];
+                if done[i] {
+                    blocks.reap(|k| done[k]);
+                    playhead = 0;
+                    continue;
+                }
+                let avail = blocks.len[i] - playhead;
+                let n = avail.min(want_play);
+                heard.extend_from_slice(&buf[i][playhead..playhead + n]);
+                playhead += n;
+                consumed += n as u64;
+                want_play -= n;
+                if playhead == blocks.len[i] {
+                    done[i] = true;
+                    playhead = 0;
+                }
+            }
+            blocks.reap(|k| done[k]);
+
+            let ms = tick * 5 / 2;
+            if tick % 2 == 0 {
+                // Pauses, jumps, volume changes, seams, a starved gap and the end.
+                match ms {
+                    40 => { s.pause(); }
+                    120 => { s.play(0.8); }
+                    200 => { pair_idx = s.cut(); }
+                    300 => { s.play(0.25); }
+                    360 => s.seam(),
+                    900 => s.end(),
+                    _ => {}
+                }
+                // 500..620 ms: feed nothing, so the device starves.
+                if (ms < 500 || ms >= 620) && ms < 880 {
+                    let want_pairs = 240;
+                    if s.0.lock().q.len() < 4096 {
+                        let count = want_pairs * 10;
+                        assert_eq!(s.add(tone(pair_idx as usize, count)), pair_idx);
+                        pair_idx += count as u64;
+                    }
+                }
+                let mut r = s.0.lock();
+                let room = blocks.room();
+                let fill = size - room;
+                let want = goal.saturating_sub(fill);
+                l.clear();
+                r.take(want, fill > goal * 5 / 8, &mut l);
+                drop(r);
+                let n = blocks.push(&l, |i, part| {
+                    buf[i][..part.len()].copy_from_slice(part);
+                    done[i] = false;
+                    true
+                });
+                let mut r = s.0.lock();
+                if n < l.len() {
+                    r.out -= (l.len() - n) as u64;
+                    r.log.clear();
+                }
+                // Only silence may ever be reset away, after 500 ms of quiet like `Line::run`.
+                let idle = r.fade == 0 && r.old.is_empty() && (r.q.is_empty() || !r.playing || r.over);
+                if !idle {
+                    quiet_ticks = 0;
+                } else {
+                    quiet_ticks += 5;
+                }
+                let out_frames = r.out;
+                drop(r);
+                if idle && quiet_ticks >= 500 {
+                    for &i in &blocks.queued {
+                        for s in &buf[i][playhead..blocks.len[i]] {
+                            assert_eq!(*s, [0; 2], "reset would discard audible samples at {ms} ms");
+                        }
+                    }
+                    discarded += (blocks.delay() - playhead) as u64;
+                    blocks.reset();
+                    done.fill(false);
+                    playhead = 0;
+                    quiet_ticks = 0;
+                    resets += 1;
+                }
+                assert_eq!(out_frames, consumed + discarded + (blocks.delay() - playhead) as u64, "frame conservation failed at {ms} ms");
+            }
+        }
+        assert!(heard.len() > HZ as usize / 4, "heard only {} frames", heard.len());
+        assert!(step(&heard) < 1800, "largest sample step in heard output was {}", step(&heard));
+        assert!(resets > 0, "expected the device to rest and reset");
+    }
+
+    #[test]
+    fn blocks_handle_refusals_and_partials() {
+        let mut b = Blocks::new(HZ);
+        let full = vec![[1i16; 2]; b.chunk * 3 + 17];
+        // Refuse the fourth block: only whole accepted blocks count.
+        let mut calls = 0;
+        let n = b.push(&full, |_, part| {
+            calls += 1;
+            calls < 4 && !part.is_empty()
+        });
+        assert_eq!(calls, 4);
+        assert_eq!(n, b.chunk * 3);
+        assert_eq!(b.delay(), n);
+        assert_eq!(b.queued.len(), 3);
+        b.reap(|_| true);
+        assert_eq!(b.delay(), 0);
+        assert_eq!(b.free.len(), Blocks::COUNT);
     }
 }

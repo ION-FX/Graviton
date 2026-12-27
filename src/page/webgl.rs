@@ -11,7 +11,9 @@ use rquickjs::function::Rest;
 use rquickjs::{qjs, Ctx, IntoJs, Object, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+#[cfg(unix)]
+use std::ffi::c_int;
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -23,9 +25,13 @@ extern "C" {
 }
 
 /// A shared library handle that stays loaded for the process lifetime.
+#[cfg(unix)]
 struct Lib(*mut c_void);
+#[cfg(unix)]
 unsafe impl Send for Lib {}
+#[cfg(unix)]
 unsafe impl Sync for Lib {}
+#[cfg(unix)]
 impl Lib {
     fn open(names: &[&str]) -> Option<Lib> {
         for n in names {
@@ -42,6 +48,15 @@ impl Lib {
         // SAFETY: handle is kept open for the whole process.
         unsafe { dlsym(self.0, name.as_ptr()) }
     }
+}
+
+/// No EGL shared libraries are loaded by name on Windows yet: WebGL contexts report unavailable.
+#[cfg(windows)]
+struct Lib;
+#[cfg(windows)]
+impl Lib {
+    fn open(_names: &[&str]) -> Option<Lib> { None }
+    fn sym(&self, _name: &CStr) -> *mut c_void { std::ptr::null_mut() }
 }
 
 type EglDisplay = *mut c_void;

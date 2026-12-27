@@ -10,6 +10,7 @@ mod give;
 pub mod helper;
 pub mod links;
 pub mod pass;
+#[cfg(unix)]
 mod portal;
 mod regex;
 mod screen;
@@ -18,7 +19,10 @@ pub mod settings;
 mod suggest;
 pub mod test;
 pub mod update;
+#[cfg(unix)]
 pub mod x11;
+#[cfg(windows)]
+pub mod win32;
 
 use crate::apart::outside::{self, Peer};
 use crate::css::style::Cursor;
@@ -2505,9 +2509,15 @@ impl Browser {
     }
 }
 
+#[cfg(unix)]
 pub fn profile_dir() -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or(home.join(".local/share")).join("graviton")
+}
+#[cfg(windows)]
+pub fn profile_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("LOCALAPPDATA")).or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
+    PathBuf::from(base).join("Graviton")
 }
 
 /// What the command line says about how to start.
@@ -2524,6 +2534,7 @@ pub struct Start {
 fn close_in<T>(s: &Start, listen: bool, write: Vec<PathBuf>, open: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let t = helper::Setup { dir: s.dir.clone(), urls: s.urls.clone(), folders: s.allow.clone(), listen };
     helper::start(t, s.locked).map_err(|e| format!("cannot start the helper: {e}"))?;
+    #[cfg(unix)]
     crate::util::many_files();
     let r = open()?;
     if s.locked {
@@ -2533,6 +2544,7 @@ fn close_in<T>(s: &Start, listen: bool, write: Vec<PathBuf>, open: impl FnOnce()
 }
 
 /// Runs the browser with a real window.
+#[cfg(unix)]
 pub fn run(s: Start) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(&s.dir).map_err(|e| format!("{}: {e}", s.dir.display()))?;
@@ -2564,4 +2576,18 @@ pub fn run(s: Start) -> Result<(), String> {
         helper::again();
     }
     Ok(())
+}
+
+/// Runs the browser with a native Windows window. Tabs run on threads in this process.
+#[cfg(windows)]
+pub fn run(s: Start) -> Result<(), String> {
+    std::fs::create_dir_all(&s.dir).map_err(|e| format!("{}: {e}", s.dir.display()))?;
+    // A lock on a file in the profile, because opening a directory fails on Windows.
+    let own = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(s.dir.join("profile.lock")).map_err(|e| format!("{}: {e}", s.dir.display()))?;
+    if own.try_lock().is_err() {
+        return Err(format!("another Graviton uses {}", s.dir.display()));
+    }
+    // Sets up the in-process helper for downloads and `pass-cli` on Windows; `win32::run` opens the window.
+    helper::start(helper::Setup { dir: s.dir.clone(), urls: s.urls.clone(), folders: s.allow.clone(), listen: false }, false).map_err(|e| format!("cannot start the helper: {e}"))?;
+    win32::run(s)
 }

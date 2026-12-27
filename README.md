@@ -99,6 +99,9 @@ needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup
 - WebGL 1 and WebGL 2 on the system's OpenGL ES libraries (`libEGL` and `libGLESv2`, loaded at
   runtime, so a machine without them still runs pages): shaders, textures, framebuffers, vertex
   array objects and instancing. Not inside Web Workers yet
+- Web Audio (`AudioContext`) for page and game sounds: `decodeAudioData` (WAV built in, MP3 and AAC
+  through FFmpeg), buffers, sources with loops and playback rate, gain and stereo-pan automation
+  and biquad filters, mixed into the click-free sound output
 - Pointer Lock for games: pages can capture the mouse after a user click (relative `movementX` and
   `movementY`, hidden cursor) and Escape always releases it
 - Settings page with sections on the left and search over all settings; clicking the lock icon in
@@ -171,6 +174,8 @@ are already there. A tab with nothing to do uses next to no CPU.
   card
 - WebAssembly threads, shared and service workers, WebRTC (voice and
   video calls), protected video (DRM)
+- Web Audio nodes beyond the basics: oscillators, convolution reverb, delays, dynamics
+  compressors, waveshapers, analysers, 3D panning and `AudioWorklet` are not in yet
 - Windows that a page opens are tabs: pages cannot reach into each other's document or call each
   other's functions, and cannot send a `MessagePort`.
 - HTTP/3

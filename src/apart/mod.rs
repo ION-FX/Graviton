@@ -1,3 +1,4 @@
+#![cfg_attr(windows, allow(dead_code))]
 //! Tabs in processes of their own. The browser itself has the window, the network with the cookies,
 //! what pages have stored, and the sound; the process of a tab has a web page and nothing else, not even
 //! the right to open a file or a connection (`lock::tab`). It asks the browser for all of that, on a
@@ -28,7 +29,10 @@ use crate::page::host::Nav;
 use crate::page::storage::Map;
 use crate::page::{Cmd, Look, Out};
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle as OwnedFd;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use wire::{choices, records, Wire};

@@ -262,7 +262,9 @@ typedef struct JSMallocState {
     void *opaque; /* user opaque */
 } JSMallocState;
 
+#ifndef _WIN32
 #include <pthread.h>
+#endif
 #include "quickjs-heap.h" /* graviton */
 
 typedef struct JSRuntimeFinalizerState {
@@ -2099,11 +2101,35 @@ void JS_GetHeapUse(size_t *used, size_t *kept)
 /* graviton: start. A heap for the host, which all of its threads share. They
    are expected to keep some blocks and to come here for several at a time. */
 static JSHeap js_host_heap;
+#ifdef _WIN32
+static SRWLOCK js_host_lock = SRWLOCK_INIT;
+
+static inline void js_host_lock_take(void)
+{
+    AcquireSRWLockExclusive(&js_host_lock);
+}
+
+static inline void js_host_lock_give(void)
+{
+    ReleaseSRWLockExclusive(&js_host_lock);
+}
+#else
 static pthread_mutex_t js_host_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static inline void js_host_lock_take(void)
+{
+    pthread_mutex_lock(&js_host_lock);
+}
+
+static inline void js_host_lock_give(void)
+{
+    pthread_mutex_unlock(&js_host_lock);
+}
+#endif
 
 static JSHeap *js_host_enter(void)
 {
-    pthread_mutex_lock(&js_host_lock);
+    js_host_lock_take();
     if (!js_host_heap.plain.next)
         js_heap_init(&js_host_heap);
     return &js_host_heap;
@@ -2134,7 +2160,7 @@ unsigned JS_HostTake(unsigned size_idx, unsigned count, void **first)
         first = p;
     }
     *first = NULL;
-    pthread_mutex_unlock(&js_host_lock);
+    js_host_lock_give();
     return i;
 }
 
@@ -2146,7 +2172,7 @@ void JS_HostGive(void *first, unsigned count)
         first = *(void **)p;
         js_block_free(h, p);
     }
-    pthread_mutex_unlock(&js_host_lock);
+    js_host_lock_give();
 }
 
 /* 'size' must be larger than those of JS_HostSize() */
@@ -2154,7 +2180,7 @@ void *JS_HostLarge(size_t size, bool zero)
 {
     JSHeap *h = js_host_enter();
     void *p = js_block_new(h, size, JS_BLOCK_DATA, &size);
-    pthread_mutex_unlock(&js_host_lock);
+    js_host_lock_give();
     if (p && zero && (size <= JS_RUN_MAX * JS_PAGE_SIZE || JS_HEAP_PLAIN))
         memset(p, 0, size);
     return p;
@@ -2164,21 +2190,21 @@ void JS_HostFreeLarge(void *p)
 {
     JSHeap *h = js_host_enter();
     js_block_free(h, p);
-    pthread_mutex_unlock(&js_host_lock);
+    js_host_lock_give();
 }
 
 void *JS_HostResize(void *p, size_t size)
 {
     JSHeap *h = js_host_enter();
     p = js_block_resize(h, p, size);
-    pthread_mutex_unlock(&js_host_lock);
+    js_host_lock_give();
     return p;
 }
 
 void JS_HostTrim(void)
 {
     js_heap_trim(js_host_enter());
-    pthread_mutex_unlock(&js_host_lock);
+    js_host_lock_give();
 }
 /* graviton: end */
 
@@ -61275,12 +61301,19 @@ static const char *js_zone_name(double t, int offset, char *buf, size_t size)
     struct tm tm;
     size_t i;
 
+#ifndef _WIN32
     if (localtime_r(&ti, &tm) && tm.tm_zone) {
         for(i = 0; i < countof(zones); i++) {
             if (zones[i].offset == offset && !strcmp(zones[i].abbr, tm.tm_zone))
                 return zones[i].name;
         }
     }
+#else
+    /* C's localtime_s has no zone abbreviation, so use the GMT offset below. */
+    (void)ti;
+    (void)tm;
+    (void)i;
+#endif
     snprintf(buf, size, "GMT%c%02d:%02d", offset < 0 ? '-' : '+', abs(offset) / 60, abs(offset) % 60);
     return buf;
 }

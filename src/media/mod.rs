@@ -6,6 +6,7 @@ pub mod file;
 pub mod mp4;
 pub mod player;
 pub mod sound;
+pub mod webaudio;
 pub mod webm;
 pub mod yuv;
 

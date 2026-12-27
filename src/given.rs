@@ -2,11 +2,44 @@
 //! page. Those stay on the disk, whatever their size; only what is needed next is read.
 use std::fs::File;
 use std::io::{self, Error};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle as OwnedFd;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+use std::time::UNIX_EPOCH;
+
+/// Seconds and nanoseconds since 1970 when a file was last changed.
+#[cfg(unix)]
+fn mtime(m: &std::fs::Metadata) -> (i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (m.mtime(), m.mtime_nsec())
+}
+#[cfg(windows)]
+fn mtime(m: &std::fs::Metadata) -> (i64, i64) {
+    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or((0, 0), |d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+}
+
+/// Reads exactly `b` starting at `at`, without moving the file's own position.
+#[cfg(unix)]
+fn read_at_exact(f: &File, b: &mut [u8], at: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, b, at)
+}
+#[cfg(windows)]
+fn read_at_exact(f: &File, mut b: &mut [u8], mut at: u64) -> io::Result<()> {
+    while !b.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_read(f, b, at)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        b = &mut b[n..];
+        at += n as u64;
+    }
+    Ok(())
+}
 
 /// What is read at once.
 pub const PIECE: usize = 64 << 10;
@@ -36,7 +69,7 @@ impl Given {
         if !m.is_file() {
             return Err(Error::other("not a file"));
         }
-        Ok(Arc::new(Given { no: NO.fetch_add(1, Ordering::Relaxed), file, size: m.len(), time: (m.mtime(), m.mtime_nsec()), _one: one }))
+        Ok(Arc::new(Given { no: NO.fetch_add(1, Ordering::Relaxed), file, size: m.len(), time: mtime(&m), _one: one }))
     }
     /// Milliseconds since 1970.
     pub fn date(&self) -> i64 {
@@ -45,10 +78,10 @@ impl Given {
     /// Fills `b` with what is there from `at` on. A file that has changed is not what the user has given.
     pub fn read(&self, b: &mut [u8], at: u64) -> io::Result<()> {
         let m = self.file.metadata()?;
-        if (m.len(), m.mtime(), m.mtime_nsec()) != (self.size, self.time.0, self.time.1) {
+        if (m.len(), mtime(&m)) != (self.size, self.time) {
             return Err(Error::other("the file has changed"));
         }
-        self.file.read_exact_at(b, at)
+        read_at_exact(&self.file, b, at)
     }
     /// The same open file for another process.
     pub fn copy(&self) -> Option<OwnedFd> {
@@ -258,9 +291,10 @@ impl std::fmt::Debug for Gone {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub mod tests {
     use super::*;
+    use std::os::unix::fs::FileExt;
     /// A file that has no name any more.
     pub fn file(b: &[u8]) -> File {
         static NO: AtomicU32 = AtomicU32::new(0);

@@ -5,7 +5,6 @@ use super::*;
 use crate::net::pieces::{Pieces, Sink as Taker};
 use crate::net::{Response, BLOCKED};
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -26,6 +25,36 @@ const PAUSES: [u64; 6] = [1, 2, 4, 8, 15, 30];
 const TWICE: u64 = 4096;
 /// Without a size there is a look at the disk now and then.
 const LOOK: u64 = 16 << 20;
+
+/// Reads exactly `b` at offset `at` without moving the file's position.
+fn read_exact_at(f: &File, #[allow(unused_mut)] mut b: &mut [u8], #[allow(unused_mut)] mut at: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(f, b, at);
+    #[cfg(windows)]
+    while !b.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_read(f, b, at)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        b = &mut b[n..];
+        at += n as u64;
+    }
+    #[cfg(windows)]
+    Ok(())
+}
+/// Writes all of `b` at offset `at` without moving the file's position.
+fn write_all_at(f: &File, #[allow(unused_mut)] mut b: &[u8], #[allow(unused_mut)] mut at: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::write_all_at(f, b, at);
+    #[cfg(windows)]
+    while !b.is_empty() {
+        let n = std::os::windows::fs::FileExt::seek_write(f, b, at)?;
+        b = &b[n..];
+        at += n as u64;
+    }
+    #[cfg(windows)]
+    Ok(())
+}
 
 /// Where a file comes from.
 #[derive(Clone)]
@@ -181,7 +210,7 @@ impl Load {
         if let (Some(tag), Some(f), 1..) = (&t.tag, &t.file, t.at) {
             let from = t.at.saturating_sub(TWICE);
             let mut b = vec![0; (t.at - from) as usize];
-            if f.read_exact_at(&mut b, from).is_ok() {
+            if read_exact_at(&f, &mut b, from).is_ok() {
                 r.headers.push(("Range".into(), format!("bytes={from}-")));
                 r.headers.push(("If-Range".into(), tag.clone()));
                 r.kept = crate::net::Kept::Never;
@@ -341,7 +370,7 @@ impl Saver {
                 return false;
             }
         }
-        if let Err(e) = f.write_all_at(b, t.at) {
+        if let Err(e) = write_all_at(&f, b, t.at) {
             t.fault = Some(Fault::Final(trouble(e)));
             return self.fail(t);
         }

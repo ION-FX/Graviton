@@ -1037,6 +1037,7 @@ impl Host {
         self.idb.close();
         self.frames.borrow_mut().kids.clear();
         self.s.borrow_mut().players.clear();
+        crate::media::webaudio::close_host_key(self as *const Self as usize);
     }
 
     /// Whether the text that has arrived so far has nothing to show.

@@ -20,15 +20,29 @@ use crate::util::Bytes;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
+#[cfg(unix)]
 use std::ffi::{c_char, CStr};
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
+#[cfg(windows)]
+use std::os::windows::io::OwnedHandle as OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 extern "C" {
     fn _exit(code: i32) -> !;
+}
+
+fn exit_now() -> ! {
+    #[cfg(unix)]
+    unsafe {
+        _exit(0)
+    }
+    #[cfg(windows)]
+    std::process::exit(0)
 }
 
 /// A request without an answer yet.
@@ -367,6 +381,7 @@ fn settle(s: Settings) {
 ///
 /// # Safety
 /// There must not be another thread.
+#[cfg(unix)]
 unsafe fn forget_variables() {
     extern "C" {
         static mut environ: *mut *mut c_char;
@@ -392,8 +407,12 @@ unsafe fn forget_variables() {
 /// What the process of a tab does, from the beginning to the end.
 pub fn run(line: OwnedFd) -> ! {
     // SAFETY: there is only this thread so far.
-    unsafe { forget_variables() };
+    #[cfg(unix)]
+    unsafe {
+        forget_variables()
+    }
     crate::page::statm();
+    #[cfg(unix)]
     crate::util::many_files();
     crate::lock::tab();
     let line = Line::new(line, true);
@@ -402,8 +421,8 @@ pub fn run(line: OwnedFd) -> ! {
     let me = Me { line: line.clone(), next: AtomicU32::new(1), waits: Default::default(), lends: Default::default(), asks: Default::default(), sockets: Default::default(), bases: Default::default(), clock: OnceLock::new(), cookies: Default::default(), flying: Default::default() };
     let _ = ME.set(me);
     listen(ME.get().unwrap(), line.reader());
-    // SAFETY: ends the process at once. The browser has closed the line, or does not want it any more.
-    unsafe { _exit(0) }
+    // Ends the process at once, without running cleanups of threads that are gone.
+    exit_now()
 }
 
 /// Reads the line until it ends.
@@ -422,8 +441,7 @@ fn listen(me: &'static Me, mut r: Reader) {
                 let cfg = Config { w: s.size.0, h: s.size.1, scale: s.size.2, look: s.look, visible: s.visible, screen: s.screen, privileged: false, headless: s.headless, within: None, around: s.around, sessions: sessions.clone() };
                 let end = || {
                     me.line.flush(1000);
-                    // SAFETY: see above.
-                    unsafe { _exit(0) }
+                    exit_now()
                 };
                 tab = Some(tab::spawn_until(cfg, Arc::new(|o| me.out(o)), end));
             }

@@ -20,7 +20,11 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 #include "cutils.h"
 #include "list.h"
 
@@ -202,6 +206,35 @@ static inline uint8_t *js_page_start(const JSPage *pg)
     return (uint8_t *)seg + (pg - seg->pages) * JS_PAGE_SIZE;
 }
 
+#ifdef _WIN32
+/* address space that begins at a multiple of JS_SEG_SIZE. Windows can only
+   release a whole VirtualAlloc reservation, so the base of the reservation is
+   kept in one committed page right before the aligned segment. */
+static void *js_seg_map(size_t size)
+{
+    uint8_t *base = VirtualAlloc(NULL, size + JS_SEG_SIZE, MEM_RESERVE, PAGE_READWRITE);
+    uint8_t *q;
+
+    if (!base)
+        return NULL;
+    /* strictly after base, so the page before q belongs to this reservation */
+    q = (uint8_t *)(((uintptr_t)base + JS_PAGE_SIZE + JS_SEG_SIZE - 1) & ~(uintptr_t)(JS_SEG_SIZE - 1));
+    if (!VirtualAlloc(q - JS_PAGE_SIZE, JS_PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE) ||
+        !VirtualAlloc(q, size, MEM_COMMIT, PAGE_READWRITE)) {
+        VirtualFree(base, 0, MEM_RELEASE);
+        return NULL;
+    }
+    *(uint8_t **)(q - JS_PAGE_SIZE) = base;
+    return q;
+}
+
+static void js_seg_release(void *seg, size_t size)
+{
+    uint8_t *base = *(uint8_t **)((uint8_t *)seg - JS_PAGE_SIZE);
+    (void)size;
+    VirtualFree(base, 0, MEM_RELEASE);
+}
+#else
 /* address space that begins at a multiple of JS_SEG_SIZE */
 static void *js_seg_map(size_t size)
 {
@@ -226,6 +259,12 @@ static void *js_seg_map(size_t size)
     return q;
 }
 
+static void js_seg_release(void *seg, size_t size)
+{
+    munmap(seg, size);
+}
+#endif
+
 static void js_seg_unmap(void *seg, size_t size)
 {
     int i;
@@ -239,7 +278,7 @@ static void js_seg_unmap(void *seg, size_t size)
             }
         }
     }
-    munmap(seg, size);
+    js_seg_release(seg, size);
 }
 
 static void *js_seg_take_kept(void)
@@ -639,6 +678,8 @@ static void *js_block_resize(JSHeap *h, void *p, size_t size)
         n = (size + JS_PAGE_SIZE - 1) / JS_PAGE_SIZE;
         if (n * JS_PAGE_SIZE == old && size > JS_SLAB_MAX)
             return p;
+        /* Windows cannot remap a range in place, so it uses alloc and copy below. */
+#ifndef _WIN32
         if (seg->single) {
             if (n > JS_RUN_MAX && size <= SIZE_MAX / 2) {
                 /* moves the pages instead of copying them */
@@ -662,7 +703,9 @@ static void *js_block_resize(JSHeap *h, void *p, size_t size)
                 js_heap_count(h, (ptrdiff_t)n - (ptrdiff_t)(old / JS_PAGE_SIZE), 0);
                 return (uint8_t *)seg + JS_SEG_FIRST * JS_PAGE_SIZE;
             }
-        } else if (size > JS_SLAB_MAX && n <= JS_RUN_MAX) {
+        } else
+#endif
+        if (size > JS_SLAB_MAX && n <= JS_RUN_MAX) {
             int i, first = pg - seg->pages, have = pg->pages;
             if ((int)n < have) {
                 pg->pages = n;
@@ -782,7 +825,7 @@ static void js_heap_drop_kept(void)
 {
     void *seg;
     while ((seg = js_seg_take_kept()) != NULL)
-        munmap(seg, JS_SEG_SIZE);
+        js_seg_release(seg, JS_SEG_SIZE);
 }
 
 /* returns the memory of free pages to the system */
@@ -806,14 +849,17 @@ static void js_heap_trim(JSHeap *h)
             while (j < JS_SEG_PAGES && js_page_is_free(seg, j) && seg->pages[j].resident)
                 j++;
             js_heap_count(h, 0, i - j);
+#ifndef _WIN32
+            /* On Windows free pages stay committed for reuse until the segment goes. */
             if (seg->n_free < JS_SEG_PAGES - JS_SEG_FIRST)
                 madvise((uint8_t *)seg + i * JS_PAGE_SIZE, (j - i) * JS_PAGE_SIZE, MADV_DONTNEED);
+#endif
             for (; i < j; i++)
                 seg->pages[i].resident = 0;
         }
         if (seg->n_free == JS_SEG_PAGES - JS_SEG_FIRST) {
             h->segs[seg->index] = NULL;
-            munmap(seg, JS_SEG_SIZE);
+            js_seg_release(seg, JS_SEG_SIZE);
         }
     }
     while (h->seg_count > 0 && !h->segs[h->seg_count - 1])

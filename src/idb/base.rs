@@ -579,7 +579,7 @@ impl Base {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::super::file::Done;
     use super::super::key::tests::{num, txt};

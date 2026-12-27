@@ -921,6 +921,7 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     canvas(cx, h, &o)?;
     super::webgl::install(cx, h, &o)?;
     media(cx, h, &o)?;
+    webaudio(cx, h, &o)?;
     web_assembly(cx, h, &o)?;
     super::idb::install(cx, h, &o)?;
     Ok(o)
@@ -1718,9 +1719,38 @@ fn media<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
 }
 
 
+/// Web Audio API contexts, graph nodes, parameters and decoding (`media/webaudio.rs`).
+fn webaudio<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {
+    use crate::media::webaudio as wa;
+    prims! { o, cx, h;
+        waOpen |hz: u32, run: bool| wa::open(Rc::as_ptr(&h) as usize, hz, run);
+        waClose |id: u32| wa::close(id);
+        waState |id: u32| wa::state(id);
+        waTime |id: u32| wa::time_frames(id);
+        waResume |id: u32| wa::resume(id);
+        waSuspend |id: u32| wa::suspend(id);
+        waNode |ctx: u32, kind: u32, name: T, a: f64, b: f64| wa::node(ctx, kind, name.0, a, b);
+        waConnect |ctx: u32, src: u32, dst: u32, out: u32, inp: u32| wa::connect(ctx, src, dst, out, inp);
+        waDisconnect |ctx: u32, src: u32, dst: u32, out: u32, inp: u32| wa::disconnect(ctx, src, dst, out, inp);
+        waLoop |ctx: u32, node: u32, on: bool, ls: f64, le: f64| wa::set_loop(ctx, node, on, ls, le);
+        waBqType |ctx: u32, node: u32, code: u32| wa::set_biquad_type(ctx, node, code);
+        waBuffer |ctx: u32, node: u32, rate: u32, chs: Rest<Buf>| wa::set_buffer(ctx, node, rate, chs.0.into_iter().map(|b| b.0).collect());
+        waStart |ctx: u32, node: u32, when: f64, offset: f64, dur: f64| wa::start(ctx, node, when, offset, dur);
+        waStop |ctx: u32, node: u32, when: f64| wa::stop(ctx, node, when);
+        waParamGet |ctx: u32, node: u32, slot: u32| wa::param_get(ctx, node, slot);
+        waParamSet |ctx: u32, node: u32, slot: u32, v: f64| wa::param_set(ctx, node, slot, v);
+        waParamSched |ctx: u32, node: u32, slot: u32, kind: u32, v: f64, t: f64, x: f64| wa::param_sched(ctx, node, slot, kind, v, t, x);
+        waEnded |ctx: u32| wa::ended(ctx);
+        waDecStart |id: u32, data: Buf, rate: u32| wa::decode_start(id, data.0, rate);
+        waDecPoll |id: u32| Nul(wa::decode_poll(id).map(Buf));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use rquickjs::{Context, Runtime};
+
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 

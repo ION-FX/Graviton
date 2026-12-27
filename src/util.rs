@@ -45,16 +45,19 @@ pub fn room<T>(v: &mut Vec<T>) {
 
 /// Lets this process have as many files open as it may: those that the user gives to pages count.
 pub fn many_files() {
-    extern "C" {
-        fn getrlimit(what: i32, l: *mut [u64; 2]) -> i32;
-        fn setrlimit(what: i32, l: *const [u64; 2]) -> i32;
-    }
-    let mut l = [0; 2];
-    // SAFETY: 7 is RLIMIT_NOFILE, and `l` is a `struct rlimit`: what counts now and the most there can be.
-    unsafe {
-        if getrlimit(7, &mut l) == 0 {
-            l[0] = l[1].min(1 << 16).max(l[0]);
-            setrlimit(7, &l);
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn getrlimit(what: i32, l: *mut [u64; 2]) -> i32;
+            fn setrlimit(what: i32, l: *const [u64; 2]) -> i32;
+        }
+        let mut l = [0; 2];
+        // SAFETY: 7 is RLIMIT_NOFILE, and `l` is a `struct rlimit`: what counts now and the most there can be.
+        unsafe {
+            if getrlimit(7, &mut l) == 0 {
+                l[0] = l[1].min(1 << 16).max(l[0]);
+                setrlimit(7, &l);
+            }
         }
     }
 }
@@ -68,6 +71,7 @@ pub enum Bytes {
 unsafe impl Send for Bytes {}
 unsafe impl Sync for Bytes {}
 
+#[cfg(unix)]
 extern "C" {
     fn mmap(at: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
     fn munmap(at: *mut std::ffi::c_void, len: usize) -> i32;
@@ -78,14 +82,33 @@ impl Bytes {
         Bytes::of(&std::fs::File::open(file).ok()?)
     }
     pub fn of(f: &std::fs::File) -> Option<Bytes> {
-        use std::os::fd::AsRawFd;
         let len = f.metadata().ok()?.len() as usize;
         if len == 0 {
             return None;
         }
-        // SAFETY: a new private mapping; PROT_READ=1, MAP_PRIVATE=2.
-        let p = unsafe { mmap(std::ptr::null_mut(), len, 1, 2, f.as_raw_fd(), 0) };
-        (p as isize != -1).then_some(Bytes::Map(p, len))
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: a new private mapping; PROT_READ=1, MAP_PRIVATE=2.
+            let p = unsafe { mmap(std::ptr::null_mut(), len, 1, 2, f.as_raw_fd(), 0) };
+            (p as isize != -1).then_some(Bytes::Map(p, len))
+        }
+        #[cfg(windows)]
+        {
+            // Read the file into owned memory without moving the caller's cursor.
+            let mut v = vec![0u8; len];
+            let (mut off, mut done) = (0u64, 0usize);
+            while done < len {
+                let n = std::os::windows::fs::FileExt::seek_read(f, &mut v[done..], off).ok()?;
+                if n == 0 {
+                    v.truncate(done);
+                    return (!v.is_empty()).then_some(Bytes::Own(v));
+                }
+                done += n;
+                off += n as u64;
+            }
+            Some(Bytes::Own(v))
+        }
     }
 }
 impl std::ops::Deref for Bytes {
@@ -100,6 +123,7 @@ impl std::ops::Deref for Bytes {
 }
 impl Drop for Bytes {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if let Bytes::Map(p, n) = self {
             // SAFETY: nothing borrows from it any more.
             unsafe { munmap(*p, *n) };
@@ -112,13 +136,22 @@ impl Drop for Bytes {
 pub struct Moment(pub std::time::Duration);
 impl Moment {
     pub fn now() -> Moment {
-        extern "C" {
-            fn clock_gettime(clock: i32, to: *mut [std::ffi::c_long; 2]) -> i32;
+        #[cfg(windows)]
+        {
+            // UCRT's timespec is 16 bytes (64-bit time_t, 32-bit long); use a monotonic Instant instead.
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            return Moment(START.get_or_init(std::time::Instant::now).elapsed());
         }
-        let mut t = [0; 2];
-        // SAFETY: a `timespec` is two of these; 7 is CLOCK_BOOTTIME.
-        unsafe { clock_gettime(7, &mut t) };
-        Moment(std::time::Duration::new(t[0] as u64, t[1] as u32))
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn clock_gettime(clock: i32, to: *mut [std::ffi::c_long; 2]) -> i32;
+            }
+            let mut t = [0; 2];
+            // SAFETY: a `timespec` is two of these; 7 is CLOCK_BOOTTIME.
+            unsafe { clock_gettime(7, &mut t) };
+            Moment(std::time::Duration::new(t[0] as u64, t[1] as u32))
+        }
     }
     pub fn elapsed(self) -> std::time::Duration {
         Moment::now().0.saturating_sub(self.0)
@@ -127,6 +160,14 @@ impl Moment {
 
 /// Text in an old encoding, read with the tables of the system's C library. `None` if it has none for `name`.
 pub fn recode(b: &[u8], name: &str) -> Option<String> {
+    #[cfg(windows)]
+    return recode_win(b, name);
+    #[cfg(unix)]
+    recode_unix(b, name)
+}
+
+#[cfg(unix)]
+fn recode_unix(b: &[u8], name: &str) -> Option<String> {
     use std::ffi::{c_char, c_void, CString};
     extern "C" {
         fn iconv_open(to: *const c_char, from: *const c_char) -> *mut c_void;
@@ -174,13 +215,54 @@ pub fn calm(f: impl FnOnce()) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
 }
 
+#[cfg(windows)]
+fn recode_win(b: &[u8], name: &str) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(cp: u32, flags: u32, src: *const u8, len: i32, dst: *mut u16, cap: i32) -> i32;
+    }
+    let lower = name.trim().to_ascii_lowercase();
+    let n = lower.as_str();
+    let cp: u32 = match n {
+        "utf-8" | "utf8" => 65001,
+        "utf-16" | "utf-16le" => 1200,
+        "iso-8859-1" | "latin1" | "latin-1" | "l1" => 28591,
+        "windows-1252" | "cp1252" => 1252,
+        "shift-jis" | "shift_jis" | "sjis" => 932,
+        "gbk" | "gb2312" => 936,
+        "big5" => 950,
+        "euc-kr" | "euc_kr" => 949,
+        _ => n.strip_prefix("windows-").or_else(|| n.strip_prefix("cp")).and_then(|d| d.parse().ok()).unwrap_or(1252),
+    };
+    if b.is_empty() {
+        return Some(String::new());
+    }
+    let len = b.len().min(i32::MAX as usize) as i32;
+    // SAFETY: `b` has `len` bytes; a null destination with capacity 0 asks for the needed length.
+    let need = unsafe { MultiByteToWideChar(cp, 0, b.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if need <= 0 {
+        return None;
+    }
+    let mut w = vec![0u16; need as usize];
+    // SAFETY: `w` has room for `need` UTF-16 units and `b` has `len` bytes.
+    let got = unsafe { MultiByteToWideChar(cp, 0, b.as_ptr(), len, w.as_mut_ptr(), need) };
+    if got <= 0 {
+        return None;
+    }
+    w.truncate(got as usize);
+    Some(String::from_utf16_lossy(&w))
+}
+
 /// Lets other threads go first from now on. For work that nobody waits for.
 pub fn step_back() {
-    extern "C" {
-        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        // SAFETY: only changes a number; 0, 0 stands for the calling thread on Linux.
+        unsafe { setpriority(0, 0, 10) };
     }
-    // SAFETY: only changes a number; 0, 0 stands for the calling thread on Linux.
-    unsafe { setpriority(0, 0, 10) };
 }
 
 /// Whether `GRAVITON_LOG` asks for this kind of messages.

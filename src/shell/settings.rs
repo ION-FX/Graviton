@@ -83,9 +83,12 @@ fn defaults() -> Json {
 
 /// Writes through a temporary file, so a crash never leaves half a file behind.
 pub fn write(p: &Path, text: impl AsRef<[u8]>) {
-    use std::os::unix::fs::OpenOptionsExt;
     let tmp = p.with_extension("tmp");
-    let f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let f = o.open(&tmp);
     let done = f.and_then(|mut f| std::io::Write::write_all(&mut f, text.as_ref())).and_then(|_| std::fs::rename(&tmp, p));
     if let Err(e) = done {
         eprintln!("graviton: {}: {e}", p.display());

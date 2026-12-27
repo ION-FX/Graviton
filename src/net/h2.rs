@@ -108,7 +108,7 @@ impl H2 {
         let st = State { streams: HashMap::new(), next: 1, enc: Encoder::new(), send: 65535, initial: 65535, limit: 100, closed: false, heard: Moment::now() };
         let c = Arc::new(H2 { key: key.into(), sock, tls: tls.map(Mutex::new), writer: Mutex::new(()), out: Mutex::new(out), st: Mutex::new(st), moved: Condvar::new() });
         let me = c.clone();
-        std::thread::Builder::new().name("h2".into()).stack_size(256 << 10).spawn(move || {
+        std::thread::Builder::new().name("h2".into()).stack_size(if cfg!(windows) { 2 << 20 } else { 256 << 10 }).spawn(move || {
             let why = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.read(net))).unwrap_or_else(|_| Err("internal network error".into()));
             me.close(net, &why.err().unwrap_or_default());
         })?;

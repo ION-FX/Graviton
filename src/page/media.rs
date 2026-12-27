@@ -14,7 +14,24 @@ use crate::media::*;
 use crate::net::url::Url;
 use crate::net::{self, Kind, Request};
 use rquickjs::Ctx;
-use std::os::unix::fs::FileExt;
+/// Reads exactly `b` from a file at offset `at`, without moving its cursor.
+fn read_exact_at(f: &std::fs::File, b: &mut [u8], at: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(f, b, at);
+    #[cfg(windows)]
+    {
+        let (mut b, mut at) = (b, at);
+        while !b.is_empty() {
+            let n = std::os::windows::fs::FileExt::seek_read(f, b, at)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            b = &mut b[n..];
+            at += n as u64;
+        }
+        Ok(())
+    }
+}
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -144,7 +161,7 @@ fn fetcher(d: &Doc, url: &Url, cors: bool, stop: &Arc<AtomicBool>, foreign: &Arc
                 let f = f.clone();
                 crate::pool::run(move || {
                     let mut v = vec![0; b.min(n).saturating_sub(a) as usize];
-                    answer(f.read_exact_at(&mut v, a).map(|()| Got { at: a, data: Arc::new(v), total: Some(n) }).map_err(|e| e.to_string()));
+                    answer(read_exact_at(&f, &mut v, a).map(|()| Got { at: a, data: Arc::new(v), total: Some(n) }).map_err(|e| e.to_string()));
                 });
             }))
         }

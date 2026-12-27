@@ -2,10 +2,13 @@
 //! are first needed. Only the parts of their structures that all of these versions agree on are
 //! touched; everything else goes through functions and named options.
 use super::*;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr};
+#[cfg(unix)]
+use std::ffi::CString;
 use std::ptr::null_mut;
 use std::sync::OnceLock;
 
+#[cfg(unix)]
 extern "C" {
     fn dlopen(name: *const c_char, how: c_int) -> *mut c_void;
     fn dlsym(lib: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -13,6 +16,7 @@ extern "C" {
 }
 /// A library that stays loaded.
 pub struct Dl(*mut c_void);
+#[cfg(unix)]
 impl Dl {
     pub fn open(name: &str) -> Option<Dl> {
         const NOW: c_int = 2;
@@ -24,6 +28,41 @@ impl Dl {
     pub fn get(&self, name: &CStr) -> *mut c_void {
         // SAFETY: the handle is valid for good.
         unsafe { dlsym(self.0, name.as_ptr()) }
+    }
+}
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetProcAddress(lib: *mut c_void, name: *const u8) -> *mut c_void;
+}
+#[cfg(windows)]
+impl Dl {
+    pub fn open(name: &str) -> Option<Dl> {
+        use std::os::windows::ffi::OsStrExt;
+        // With a full path, altered search order also looks beside the DLL for the libraries it needs.
+        if let Some(full) = std::env::current_exe().ok().and_then(|exe| {
+            let p = exe.parent()?.join(name);
+            p.is_file().then_some(p)
+        }) {
+            let w: Vec<u16> = full.as_os_str().encode_wide().chain(Some(0)).collect();
+            const ALTERED_SEARCH: u32 = 0x0000_0008;
+            // SAFETY: NUL-terminated wide path; Windows owns the loaded module from then on.
+            let p = unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), ALTERED_SEARCH) };
+            if !p.is_null() {
+                return Some(Dl(p));
+            }
+        }
+        // Bare names search the folder of graviton.exe, the system folders and PATH.
+        let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: NUL-terminated wide name; Windows owns the loaded module from then on.
+        let p = unsafe { LoadLibraryW(w.as_ptr()) };
+        (!p.is_null()).then_some(Dl(p))
+    }
+    pub fn get(&self, name: &CStr) -> *mut c_void {
+        // SAFETY: the handle is valid for good; the symbol name ends in NUL.
+        unsafe { GetProcAddress(self.0, name.as_ptr() as *const u8) }
     }
 }
 
@@ -44,6 +83,7 @@ macro_rules! functions {
         }
     };
 }
+#[cfg(unix)]
 pub(super) use functions;
 
 type P = *mut c_void;
@@ -125,15 +165,37 @@ pub struct Layout {
     pub full: bool,
 }
 
+#[cfg(unix)]
 const NAMES: [(&str, &str, &str); 6] = [("libavcodec.so.63", "libavutil.so.61", "9"), ("libavcodec.so.62", "libavutil.so.60", "8"), ("libavcodec.so.61", "libavutil.so.59", "7"), ("libavcodec.so.60", "libavutil.so.58", "6"), ("libavcodec.so.59", "libavutil.so.57", "5"), ("libavcodec.so.58", "libavutil.so.56", "4")];
+#[cfg(windows)]
+const NAMES: [(&str, &str, &str); 6] = [("avcodec-63.dll", "avutil-61.dll", "9"), ("avcodec-62.dll", "avutil-60.dll", "8"), ("avcodec-61.dll", "avutil-59.dll", "7"), ("avcodec-60.dll", "avutil-58.dll", "6"), ("avcodec-59.dll", "avutil-57.dll", "5"), ("avcodec-58.dll", "avutil-56.dll", "4")];
+
+/// The major version in the file name of an avcodec library on Linux or Windows.
+fn avcodec_major(f: &str) -> Option<u32> {
+    let rest = f.strip_prefix("libavcodec.so.").or_else(|| f.strip_prefix("avcodec-"))?;
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse().ok()
+}
 
 /// The number in the name of a library that is newer than all those known here.
 fn newer(files: impl Iterator<Item = String>) -> Option<u32> {
-    let known = NAMES[0].0.rsplit('.').next()?.parse().ok()?;
-    files.filter_map(|f| f.strip_prefix("libavcodec.so.")?.split('.').next()?.parse().ok()).filter(|n| *n > known).max()
+    let known = avcodec_major(NAMES[0].0)?;
+    files.filter_map(|f| avcodec_major(&f)).filter(|n| *n > known).max()
 }
+#[cfg(unix)]
 fn too_new() -> Option<u32> {
     let dirs = ["/usr/lib", "/usr/lib64", "/usr/local/lib", &format!("/usr/lib/{}-linux-gnu", std::env::consts::ARCH)];
+    newer(dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()))
+}
+#[cfg(windows)]
+fn too_new() -> Option<u32> {
+    let mut dirs = vec![];
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
+        dirs.push(d);
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
     newer(dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()))
 }
 
@@ -163,6 +225,7 @@ fn install(os: &str) -> &'static str {
 }
 
 /// Which FFmpeg is used, or why there is none.
+#[cfg(unix)]
 pub fn state() -> String {
     if lib().is_some() {
         // The first one that opens is the one in use.
@@ -187,6 +250,24 @@ pub fn state() -> String {
         why.push(format!("libavcodec.so.{n} is newer than this version of Graviton knows"));
     }
     if why.is_empty() { "no FFmpeg libraries (libavcodec.so.58 to 63) are installed".into() } else { format!("FFmpeg cannot be used: {}", why.join("; ")) }
+}
+
+#[cfg(windows)]
+pub fn state() -> String {
+    if lib().is_some() {
+        return NAMES.iter().find(|n| Dl::open(n.0).is_some()).map_or("FFmpeg".into(), |n| format!("FFmpeg {} ({})", n.2, n.0));
+    }
+    let mut why = vec![];
+    for (c, u, version) in NAMES {
+        let (a, b) = (Dl::open(c).is_some(), Dl::open(u).is_some());
+        if a || b {
+            why.push(format!("{c} {} and {u} {} (FFmpeg {version})", if a { "is there" } else { "is missing" }, if b { "is there" } else { "is missing" }));
+        }
+    }
+    if let Some(n) = too_new() {
+        why.push(format!("avcodec-{n}.dll is newer than this version of Graviton knows"));
+    }
+    if why.is_empty() { "no FFmpeg DLLs (avcodec-58.dll to avcodec-63.dll with their avutil DLLs) were found next to graviton.exe or on PATH".into() } else { format!("FFmpeg cannot be used: {}", why.join("; ")) }
 }
 
 pub fn lib() -> Option<&'static Lib> {
@@ -260,7 +341,10 @@ pub fn plays(c: Codec) -> bool {
 }
 
 /// Tells people what is missing.
+#[cfg(unix)]
 pub const MISSING: &str = "Playing videos needs the FFmpeg libraries, which are not installed. Install the package \u{201c}ffmpeg\u{201d} (or \u{201c}libavcodec\u{201d}) and start Graviton again.";
+#[cfg(windows)]
+pub const MISSING: &str = "Playing videos needs the FFmpeg shared libraries, which were not found. Put the FFmpeg DLLs (avcodec-58.dll to avcodec-63.dll and their avutil DLLs) in the same folder as graviton.exe or on PATH, and start Graviton again.";
 
 pub struct Decoder {
     lib: &'static Lib,
@@ -519,5 +603,7 @@ mod tests {
         let l = |f: &[&str]| super::newer(f.iter().map(|f| f.to_string()));
         assert_eq!(l(&["libavcodec.so.62", "libavcodec.so.63", "libavcodec.so.63.24.100", "libavcodec.so", "libavutil.so.99"]), None);
         assert_eq!(l(&["libavcodec.so.9", "libavcodec.so.64.1.100", "libavcodec.so.65"]), Some(65));
+        assert_eq!(l(&["avcodec-63.dll", "avcodec-62.dll", "avutil-60.dll", "avcodec.dll"]), None);
+        assert_eq!(l(&["avcodec-62.dll", "avcodec-64.dll", "avcodec-65.dll"]), Some(65));
     }
 }
