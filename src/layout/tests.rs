@@ -682,3 +682,13 @@ fn counters_nest() {
     t.sort();
     assert_eq!(t, ["1.1Ib", "1.2IIc", "1Ia", "2IId"]);
 }
+
+#[test]
+fn size_far_down() {
+    // The lower edge is in a range where numbers are further apart than where the upper one is.
+    for y in ["500.1", "1000.3", "4000.7", "16300.1"] {
+        let p = page(&format!("#s{{height:{y}px}}#a{{width:300px;height:150px}}"), "<div id=s></div><div id=a></div>");
+        let b = p.1.bounding(&p.0, p.0.by_id("a"));
+        assert_eq!((b.w, b.h), (300., 150.), "{y}");
+    }
+}

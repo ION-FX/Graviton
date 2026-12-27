@@ -65,7 +65,7 @@ jobs:
         run: |
           n=llvm-mingw-$LLVM_MINGW-ucrt-x86_64
           curl -sSfL -o "$RUNNER_TEMP/mingw.zip" "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/$n.zip"
-          (cd "$RUNNER_TEMP" && echo "$LLVM_MINGW_SUM  mingw.zip" | sha256sum -c - && unzip -q mingw.zip)
+          (cd "$RUNNER_TEMP" && echo "$LLVM_MINGW_SUM  mingw.zip" | sha256sum -c - && /c/Windows/System32/tar.exe -xf mingw.zip)
           cygpath -w "$RUNNER_TEMP/$n/bin" >> "$GITHUB_PATH"
           rustup toolchain install "$RUST" --profile minimal --target x86_64-pc-windows-gnullvm && rustup default "$RUST"
       - run: cargo test --profile fast --locked --target x86_64-pc-windows-gnullvm
@@ -157,8 +157,8 @@ jobs:
           command -v graviton; graviton --version
           echo '<!doctype html><title>It works</title><p>å ä ö' > /tmp/page.html
           graviton --allow /tmp --headless file:///tmp/page.html --screenshot /tmp/page.png 2>&1 | tee /tmp/log
-          grep 'title: It works' /tmp/log; test -s /tmp/page.png
-          $remove; ! command -v graviton
+          grep 'title: It works' /tmp/log; test -s /tmp/page.png; test -e /usr/share/applications/graviton.desktop
+          $remove; test ! -e /usr/bin/graviton
           END
           docker run --rm -v "$PWD/files:/files:ro" -v "$PWD/try.sh:/try.sh:ro" "$IMAGE" bash /try.sh
 
@@ -176,7 +176,7 @@ jobs:
           n=llvm-mingw-$LLVM_MINGW-ucrt-x86_64
           curl -sSfL -o "$RUNNER_TEMP/mingw.zip" "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/$n.zip"
           curl -sSfL -o "$RUNNER_TEMP/inno.exe" "https://github.com/jrsoftware/issrc/releases/download/is-${INNO//./_}/innosetup-$INNO.exe"
-          (cd "$RUNNER_TEMP" && printf '%s  %s\n' "$LLVM_MINGW_SUM" mingw.zip "$INNO_SUM" inno.exe | sha256sum -c - && unzip -q mingw.zip)
+          (cd "$RUNNER_TEMP" && printf '%s  %s\n' "$LLVM_MINGW_SUM" mingw.zip "$INNO_SUM" inno.exe | sha256sum -c - && /c/Windows/System32/tar.exe -xf mingw.zip)
           cygpath -w "$RUNNER_TEMP/$n/bin" >> "$GITHUB_PATH"
           MSYS2_ARG_CONV_EXCL='*' "$RUNNER_TEMP/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /PORTABLE=1 /NORESTART "/DIR=$(cygpath -w "$RUNNER_TEMP/inno")"
           echo "ISCC=$(cygpath "$RUNNER_TEMP")/inno/ISCC.exe" >> "$GITHUB_ENV"
