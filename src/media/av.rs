@@ -1,6 +1,9 @@
 //! Decoding with the FFmpeg libraries of the system (versions 4 to 9), which are loaded when they
 //! are first needed. Only the parts of their structures that all of these versions agree on are
-//! touched; everything else goes through functions and named options.
+//! touched; everything else goes through functions and named options. What they cannot do, or all
+//! of it if they are missing, is left to the decoders of Windows, see `mf`.
+#[cfg(windows)]
+use super::mf;
 use super::*;
 use std::ffi::{c_char, c_int, c_void, CStr};
 #[cfg(unix)]
@@ -60,6 +63,14 @@ impl Dl {
         let p = unsafe { LoadLibraryW(w.as_ptr()) };
         (!p.is_null()).then_some(Dl(p))
     }
+    /// A library that is a part of Windows, looked for nowhere else.
+    pub fn system(name: &str) -> Option<Dl> {
+        let w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        const SYSTEM_ONLY: u32 = 0x800;
+        // SAFETY: NUL-terminated wide name; Windows owns the loaded module from then on.
+        let p = unsafe { LoadLibraryExW(w.as_ptr(), null_mut(), SYSTEM_ONLY) };
+        (!p.is_null()).then_some(Dl(p))
+    }
     pub fn get(&self, name: &CStr) -> *mut c_void {
         // SAFETY: the handle is valid for good; the symbol name ends in NUL.
         unsafe { GetProcAddress(self.0, name.as_ptr() as *const u8) }
@@ -83,7 +94,6 @@ macro_rules! functions {
         }
     };
 }
-#[cfg(unix)]
 pub(super) use functions;
 
 type P = *mut c_void;
@@ -200,15 +210,21 @@ fn too_new() -> Option<u32> {
 }
 
 /// The same with the command for this system, as far as it is known.
+#[cfg(windows)]
+pub fn missing() -> String {
+    MISSING.into()
+}
+/// The same with the command for this system, as far as it is known.
+#[cfg(unix)]
 pub fn missing() -> String {
     if let Some(n) = too_new() {
         return format!("Videos cannot be played: the FFmpeg on this computer (libavcodec {n}) is newer than this version of Graviton knows. A newer Graviton is needed.");
     }
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    // The package without "Shared" has only programs and no libraries.
-    let how = if cfg!(windows) { "winget install Gyan.FFmpeg.Shared" } else { install(&os) };
+    let how = install(&os);
     if how.is_empty() { MISSING.into() } else { format!("To play videos, Graviton needs FFmpeg. Install it with: {how} \u{2013} then start Graviton again.") }
 }
+#[cfg(any(unix, test))]
 fn install(os: &str) -> &'static str {
     let ids: Vec<&str> = os.lines().filter_map(|l| l.strip_prefix("ID=").or(l.strip_prefix("ID_LIKE="))).flat_map(|l| l.trim_matches('"').split(' ')).collect();
     let is = |n: &str| ids.iter().any(|i| i.starts_with(n));
@@ -255,8 +271,9 @@ pub fn state() -> String {
 
 #[cfg(windows)]
 pub fn state() -> String {
+    let own = if mf::any() { "the decoders of Windows" } else { "no decoders in Windows" };
     if lib().is_some() {
-        return NAMES.iter().find(|n| Dl::open(n.0).is_some()).map_or("FFmpeg".into(), |n| format!("FFmpeg {} ({})", n.2, n.0));
+        return NAMES.iter().find(|n| Dl::open(n.0).is_some()).map_or("FFmpeg".into(), |n| format!("FFmpeg {} ({}), {own}", n.2, n.0));
     }
     let mut why = vec![];
     for (c, u, version) in NAMES {
@@ -268,7 +285,7 @@ pub fn state() -> String {
     if let Some(n) = too_new() {
         why.push(format!("avcodec-{n}.dll is newer than this version of Graviton knows"));
     }
-    if why.is_empty() { "no FFmpeg DLLs (avcodec-58.dll to avcodec-63.dll with their avutil DLLs) were found next to graviton.exe or on PATH".into() } else { format!("FFmpeg cannot be used: {}", why.join("; ")) }
+    if why.is_empty() { own.into() } else { format!("{own}; FFmpeg cannot be used: {}", why.join("; ")) }
 }
 
 pub fn lib() -> Option<&'static Lib> {
@@ -338,56 +355,94 @@ impl Lib {
 
 /// Whether this can be decoded here.
 pub fn plays(c: Codec) -> bool {
+    #[cfg(windows)]
+    if mf::plays(c) {
+        return true;
+    }
     matches!(c, Codec::Pcm(_) | Codec::Float) || lib().is_some_and(|l| l.plays(c))
+}
+/// Whether there are any decoders. Loads them the first time.
+pub fn any() -> bool {
+    #[cfg(windows)]
+    if mf::any() {
+        return true;
+    }
+    lib().is_some()
 }
 
 /// Tells people what is missing.
 #[cfg(unix)]
 pub const MISSING: &str = "Playing videos needs the FFmpeg libraries, which are not installed. Install the package \u{201c}ffmpeg\u{201d} (or \u{201c}libavcodec\u{201d}) and start Graviton again.";
 #[cfg(windows)]
-pub const MISSING: &str = "Playing videos needs the FFmpeg shared libraries, which were not found. Put the FFmpeg DLLs (avcodec-58.dll to avcodec-63.dll and their avutil DLLs) in the same folder as graviton.exe or on PATH, and start Graviton again.";
+pub const MISSING: &str = "To play videos, this edition of Windows needs the \u{201c}Media Feature Pack\u{201d} from Microsoft. Add it in the settings of Windows under Apps \u{2192} Optional features, and restart the computer.";
 
 pub struct Decoder {
-    lib: &'static Lib,
-    cx: P,
-    pkt: *mut PacketHead,
+    by: By,
     pub track: Arc<Track>,
     /// What the options say about colours, once the first frame is there.
     colours: Option<(bool, bool)>,
 }
+enum By {
+    Lib(Context),
+    #[cfg(windows)]
+    Windows(mf::Decoder),
+}
+/// An open decoder of the library.
+struct Context {
+    lib: &'static Lib,
+    cx: P,
+    pkt: *mut PacketHead,
+}
 // SAFETY: a context may be used by one thread at a time, which `&mut` sees to.
-unsafe impl Send for Decoder {}
+unsafe impl Send for Context {}
 
-/// A decoded frame, which belongs to the library.
-pub struct Raw {
+/// A decoded frame.
+pub enum Raw {
+    Lib(Counted),
+    #[cfg(windows)]
+    Windows(mf::Frame),
+}
+impl Raw {
+    pub fn pts(&self) -> Us {
+        match self {
+            Raw::Lib(f) => f.head().pts,
+            #[cfg(windows)]
+            Raw::Windows(f) => f.pts(),
+        }
+    }
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Raw::Lib(f) => (f.head().w.max(0) as u32, f.head().h.max(0) as u32),
+            #[cfg(windows)]
+            Raw::Windows(f) => f.size(),
+        }
+    }
+}
+
+/// A frame that belongs to the library.
+pub struct Counted {
     lib: &'static Lib,
     p: *mut FrameHead,
 }
 // SAFETY: frames are counted references to buffers that nobody writes to any more.
-unsafe impl Send for Raw {}
+unsafe impl Send for Counted {}
 // SAFETY: a shared one can only be read.
-unsafe impl Sync for Raw {}
-impl Drop for Raw {
+unsafe impl Sync for Counted {}
+impl Drop for Counted {
     fn drop(&mut self) {
         // SAFETY: allocated by `av_frame_alloc` and freed once.
         unsafe { (self.lib.f.av_frame_free)(&mut self.p) }
     }
 }
-impl Raw {
-    fn new(lib: &'static Lib) -> Option<Raw> {
+impl Counted {
+    fn new(lib: &'static Lib) -> Option<Counted> {
         // SAFETY: no conditions.
         let p = unsafe { (lib.f.av_frame_alloc)() };
-        (!p.is_null()).then_some(Raw { lib, p })
+        (!p.is_null()).then_some(Counted { lib, p })
     }
     fn head(&self) -> &FrameHead {
         // SAFETY: not null, and the structure starts like this in every supported version.
         unsafe { &*self.p }
-    }
-    pub fn pts(&self) -> Us {
-        self.head().pts
-    }
-    pub fn size(&self) -> (u32, u32) {
-        (self.head().w.max(0) as u32, self.head().h.max(0) as u32)
     }
 }
 
@@ -404,7 +459,14 @@ pub struct Picture {
 impl Picture {
     /// Row `y` of plane `i`.
     pub fn row(&self, i: usize, y: u32) -> &[u8] {
-        let (h, l) = (self.raw.head(), &self.layout);
+        let f = match &self.raw {
+            Raw::Lib(f) => f,
+            #[cfg(windows)]
+            Raw::Windows(mf::Frame::Film(f)) => return f.row(i, y),
+            #[cfg(windows)]
+            Raw::Windows(_) => return &[],
+        };
+        let (h, l) = (f.head(), &self.layout);
         let (w, k) = ((h.w as u32), if i == 0 { (0, 0) } else { l.sub });
         let y = y.min((h.h as u32 - 1) >> k.1) as isize;
         let n = ((w + (1 << k.0) - 1) >> k.0) as usize * if l.bits > 8 { 2 } else { 1 } * if l.mixed && i > 0 { 2 } else { 1 };
@@ -423,13 +485,118 @@ pub enum Step {
 
 impl Decoder {
     pub fn new(track: &Arc<Track>, threads: i64) -> Result<Decoder, String> {
+        #[cfg(windows)]
+        if !lib().is_some_and(|l| l.plays(track.codec)) {
+            return Ok(Decoder { by: By::Windows(mf::Decoder::new(track, threads)?), track: track.clone(), colours: None });
+        }
+        Ok(Decoder { by: By::Lib(Context::new(track, threads)?), track: track.clone(), colours: None })
+    }
+
+    /// Hands over a packet, or with `None` says that no more will come. False if it has to be
+    /// tried again after taking frames out.
+    pub fn send(&mut self, p: Option<&Packet>) -> bool {
+        match &mut self.by {
+            By::Lib(d) => d.send(p),
+            #[cfg(windows)]
+            By::Windows(d) => d.send(p),
+        }
+    }
+    pub fn take(&mut self) -> Step {
+        match &mut self.by {
+            By::Lib(d) => d.take(),
+            #[cfg(windows)]
+            By::Windows(d) => match d.take() {
+                mf::Step::More => Step::More,
+                mf::Step::End => Step::End,
+                mf::Step::Frame(f) => Step::Frame(Raw::Windows(f)),
+                mf::Step::Failed => Step::Failed,
+            },
+        }
+    }
+    /// Forgets everything, to go on somewhere else.
+    pub fn flush(&mut self) {
+        match &mut self.by {
+            By::Lib(d) => d.flush(),
+            #[cfg(windows)]
+            By::Windows(d) => d.flush(),
+        }
+    }
+    /// Leaves out frames that no other depends on.
+    pub fn hurry(&mut self, on: bool) {
+        match &mut self.by {
+            By::Lib(d) => d.hurry(on),
+            #[cfg(windows)]
+            By::Windows(d) => d.hurry = on,
+        }
+    }
+
+    pub fn picture(&mut self, raw: Raw) -> Option<Picture> {
+        let (w, h) = raw.size();
+        let (mut layout, says) = match (&raw, &self.by) {
+            (Raw::Lib(f), By::Lib(d)) => {
+                let l = d.layout(f.head())?;
+                let says = self.colours.unwrap_or_else(|| {
+                    let hd = match d.option(c"colorspace") {
+                        Some(1 | 9) => true,
+                        Some(4..=6) => false,
+                        _ => h >= 720,
+                    };
+                    (hd, d.option(c"color_range") == Some(2))
+                });
+                (l, says)
+            }
+            #[cfg(windows)]
+            (Raw::Windows(mf::Frame::Film(f)), _) => (f.layout, (f.hd.unwrap_or(h >= 720), f.layout.full)),
+            #[cfg(windows)]
+            _ => return None,
+        };
+        self.colours = Some(says);
+        let (hd, full) = says;
+        layout.full |= full;
+        let shown = self.track.shown((w, h));
+        Some(Picture { raw, layout, hd, turn: self.track.turn, shown })
+    }
+
+    /// The samples of a frame as pairs, and their rate.
+    pub fn samples(&mut self, raw: &Raw, out: &mut Vec<[f32; 2]>) -> Option<u32> {
+        match (raw, &self.by) {
+            (Raw::Lib(f), By::Lib(d)) => d.samples(f.head(), &self.track, out),
+            #[cfg(windows)]
+            (Raw::Windows(mf::Frame::Sound { channels, rate, samples, .. }), _) => {
+                pairs(*channels, samples.len() / channels, |c, i| samples[i * channels + c], out);
+                Some(*rate)
+            }
+            #[cfg(windows)]
+            _ => None,
+        }
+    }
+}
+
+/// Puts `n` samples of `ch` channels, which `read` gives, on two loudspeakers.
+fn pairs(ch: usize, n: usize, read: impl Fn(usize, usize) -> f32, out: &mut Vec<[f32; 2]>) {
+    let clean = |v: f32| if v.is_finite() { v } else { 0. };
+    out.reserve(n);
+    out.extend((0..n).map(|i| match ch {
+        1 => [clean(read(0, i)); 2],
+        2 => [clean(read(0, i)), clean(read(1, i))],
+        _ => {
+            // Front, centre and surround on two loudspeakers.
+            let c = read(2, i) * 0.707;
+            let back = |s: usize| if ch >= 6 { read(4 + s, i) * 0.5 } else if ch >= 5 { read(3 + s, i) * 0.5 } else { 0. };
+            [clean((read(0, i) + c + back(0)) * 0.6), clean((read(1, i) + c + back(1)) * 0.6)]
+        }
+    }));
+}
+
+impl Context {
+    fn new(track: &Track, threads: i64) -> Result<Context, String> {
         let lib = lib().ok_or(MISSING)?;
         let (dec, id) = lib.decoder(track.codec).ok_or("The FFmpeg libraries of this system cannot decode this format.")?;
         // SAFETY: the calls follow the library's documentation; what is allocated goes to `d`,
         // which frees it, or is freed right here.
         unsafe {
             let f = &lib.f;
-            let d = Decoder { lib, cx: (f.avcodec_alloc_context3)(dec), pkt: (f.av_packet_alloc)(), track: track.clone(), colours: None };
+            let d = Context { lib, cx: (f.avcodec_alloc_context3)(dec), pkt: (f.av_packet_alloc)() };
             let mut p = (f.avcodec_parameters_alloc)();
             if d.cx.is_null() || d.pkt.is_null() || p.is_null() {
                 (f.avcodec_parameters_free)(&mut p);
@@ -464,9 +631,7 @@ impl Decoder {
         }
     }
 
-    /// Hands over a packet, or with `None` says that no more will come. False if it has to be
-    /// tried again after taking frames out.
-    pub fn send(&mut self, p: Option<&Packet>) -> bool {
+    fn send(&mut self, p: Option<&Packet>) -> bool {
         const AGAIN: c_int = -11;
         let f = &self.lib.f;
         // SAFETY: the packet's buffer has the size that was asked for; the library copies or
@@ -488,26 +653,24 @@ impl Decoder {
         }
     }
 
-    pub fn take(&mut self) -> Step {
+    fn take(&mut self) -> Step {
         const AGAIN: c_int = -11;
         const EOF: c_int = -0x2046_4f45;
-        let Some(raw) = Raw::new(self.lib) else { return Step::Failed };
+        let Some(raw) = Counted::new(self.lib) else { return Step::Failed };
         // SAFETY: both are valid.
         match unsafe { (self.lib.f.avcodec_receive_frame)(self.cx, raw.p) } {
-            0 => Step::Frame(raw),
+            0 => Step::Frame(Raw::Lib(raw)),
             AGAIN => Step::More,
             EOF => Step::End,
             _ => Step::Failed,
         }
     }
 
-    /// Forgets everything, to go on somewhere else.
-    pub fn flush(&mut self) {
+    fn flush(&mut self) {
         // SAFETY: the context is open.
         unsafe { (self.lib.f.avcodec_flush_buffers)(self.cx) }
     }
-    /// Leaves out frames that no other depends on.
-    pub fn hurry(&mut self, on: bool) {
+    fn hurry(&mut self, on: bool) {
         // SAFETY: only sets a field.
         unsafe { (self.lib.f.av_opt_set)(self.cx, c"skip_frame".as_ptr(), if on { c"noref" } else { c"default" }.as_ptr(), 0) };
     }
@@ -517,37 +680,24 @@ impl Decoder {
         (unsafe { (self.lib.f.av_opt_get_int)(self.cx, k.as_ptr(), 0, &mut v) } >= 0).then_some(v)
     }
 
-    pub fn picture(&mut self, raw: Raw) -> Option<Picture> {
-        let h = raw.head();
-        let mut layout = self.lib.formats.iter().find(|f| f.0 == h.format)?.1;
+    /// How to read a picture, if it is as it should be.
+    fn layout(&self, h: &FrameHead) -> Option<Layout> {
+        let layout = self.lib.formats.iter().find(|f| f.0 == h.format)?.1;
         let planes = if layout.mixed { 2 } else { 3 };
         let wide = |i: usize| ((h.w >> if i == 0 { 0 } else { layout.sub.0 }) * if layout.bits > 8 { 2 } else { 1 } * if layout.mixed && i > 0 { 2 } else { 1 }) as i64;
         if h.w < 1 || h.h < 1 || h.w > 16384 || h.h > 16384 || (0..planes).any(|i| h.data[i].is_null() || (h.line[i] as i64) < wide(i)) {
             return None;
         }
-        let (hd, full) = self.colours.unwrap_or_else(|| {
-            let hd = match self.option(c"colorspace") {
-                Some(1 | 9) => true,
-                Some(4..=6) => false,
-                _ => h.h >= 720,
-            };
-            (hd, self.option(c"color_range") == Some(2))
-        });
-        self.colours = Some((hd, full));
-        layout.full |= full;
-        let shown = self.track.shown(raw.size());
-        Some(Picture { raw, layout, hd, turn: self.track.turn, shown })
+        Some(layout)
     }
 
-    /// The samples of a frame as pairs, and their rate.
-    pub fn samples(&mut self, raw: &Raw, out: &mut Vec<[f32; 2]>) -> Option<u32> {
-        let h = raw.head();
+    fn samples(&self, h: &FrameHead, track: &Track, out: &mut Vec<[f32; 2]>) -> Option<u32> {
         let n = usize::try_from(h.samples).ok().filter(|n| *n <= 1 << 20)?;
-        let rate = self.option(c"ar").filter(|r| (1000..=384_000).contains(r)).map_or(self.track.rate, |r| r as u32);
+        let rate = self.option(c"ar").filter(|r| (1000..=384_000).contains(r)).map_or(track.rate, |r| r as u32);
         // Formats: 0–4 have the channels side by side, 5–9 one plane for each.
         let split = (5..10).contains(&h.format);
         let width = [1, 2, 4, 4, 8][usize::try_from(h.format).ok()? % 5];
-        let ch = if split { h.data.iter().take_while(|p| !p.is_null()).count() } else { self.track.channels.clamp(1, 8) as usize };
+        let ch = if split { h.data.iter().take_while(|p| !p.is_null()).count() } else { track.channels.clamp(1, 8) as usize };
         if ch == 0 || h.format > 9 || h.data[0].is_null() || (h.line[0] as usize) < n * width * if split { 1 } else { ch } {
             return None;
         }
@@ -564,22 +714,11 @@ impl Decoder {
                 }
             }
         };
-        let clean = |v: f32| if v.is_finite() { v } else { 0. };
-        out.reserve(n);
-        out.extend((0..n).map(|i| match ch {
-            1 => [clean(read(0, i)); 2],
-            2 => [clean(read(0, i)), clean(read(1, i))],
-            _ => {
-                // Front, centre and surround on two loudspeakers.
-                let c = read(2, i) * 0.707;
-                let back = |s: usize| if ch >= 6 { read(4 + s, i) * 0.5 } else if ch >= 5 { read(3 + s, i) * 0.5 } else { 0. };
-                [clean((read(0, i) + c + back(0)) * 0.6), clean((read(1, i) + c + back(1)) * 0.6)]
-            }
-        }));
+        pairs(ch, n, read, out);
         Some(rate)
     }
 }
-impl Drop for Decoder {
+impl Drop for Context {
     fn drop(&mut self) {
         // SAFETY: both were allocated by the library, or are null, which it accepts.
         unsafe {
