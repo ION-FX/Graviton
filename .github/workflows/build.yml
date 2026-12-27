@@ -23,6 +23,8 @@ env:
   LLVM_MINGW_SUM: 3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797
   INNO: 6.7.3
   INNO_SUM: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
+  CARGO_AUDIT: 0.23.0
+  CARGO_AUDIT_SUM: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
 
 defaults:
   run:
@@ -55,6 +57,36 @@ jobs:
             if grep -q 'title: PASS' page.txt; then exit 0; fi
           done
           exit 1
+
+  clippy:
+    name: Likely mistakes
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal --component clippy && rustup default "$RUST"
+      # The rest of Clippy is about taste, and has some 400 remarks here.
+      - run: cargo clippy --profile fast --locked --all-targets -- -A clippy::all -D clippy::correctness -D clippy::suspicious
+
+  known-holes:
+    name: Known holes in dependencies
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    # When a hole becomes known, this fails for changes that have nothing to do with it. So a release does not wait for it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for the dependencies in the list of RustSec
+        run: |
+          n=cargo-audit-x86_64-unknown-linux-musl-v$CARGO_AUDIT
+          curl -sSfL -o "$RUNNER_TEMP/audit.tgz" "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$CARGO_AUDIT/$n.tgz"
+          (cd "$RUNNER_TEMP" && echo "$CARGO_AUDIT_SUM  audit.tgz" | sha256sum -c - && tar -xzf audit.tgz)
+          "$RUNNER_TEMP/$n/cargo-audit" audit
 
   test-windows:
     name: Tests on Windows

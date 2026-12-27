@@ -309,6 +309,11 @@ layout of the page from scratch and lists where the step-by-step result was
 different; `check:` does the same for the pixels. `GRAVITON_LOG=net` lists
 every request, `GRAVITON_LOG=time` every step of 2 ms or more.
 
+## Helping
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test a change and how it gets in, and how a release is made. Please
+report security holes as [SECURITY.md](SECURITY.md) says, and not in an issue.
+
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE). [NOTICE](NOTICE) covers the parts taken from

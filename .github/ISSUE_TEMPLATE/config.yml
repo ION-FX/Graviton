@@ -1,0 +1,6 @@
+# Also without a form, for what fits into none.
+blank_issues_enabled: true
+contact_links:
+  - name: A security hole
+    url: https://github.com/ION-FX/Graviton/security/policy
+    about: Please do not write about it in an issue, where everybody can read it. This says how to report it privately.
