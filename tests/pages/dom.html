@@ -1001,9 +1001,30 @@ test('detached same-origin window globals and proxy edges', async () => {
   const S = window.String; window.String = kw.String; const viaThem = kw.String.fromCharCode(72, 105) + window.String(5); window.String = S; ok('with its String', viaThem, 'Hi5');
   ok('of the frame itself', [new kw.Function('return window')() === kw, kw.Function('return this')() === kw, kw.eval('[] instanceof Array'), kw.Object.getOwnPropertyNames(kw.document).length >= 0], [true, true, true, true]);
   k.remove();
+  // Calls nested too deeply are what they are, also if that comes to light on the way to a frame.
+  const z = document.createElement('iframe'); document.body.append(z); const zw = z.contentWindow; z.remove(); const names = new Set(); let depth = 0, most = 0; const plain = () => { most++; plain(); }; try { plain(); } catch { } const down = () => { if (++depth > most - 40) zw.Error; down(); };
+  for (let i = 0; i < 3; i++) try { depth = 0; down(); } catch (e) { names.add(e.name); } ok('nested too deeply', [[...names], depth > 100, typeof zw.Error], [['RangeError'], true, 'function']);
   // A window that is still held outlives many that are not.
   for (let i = 0; i < 14; i++) { const u = document.createElement('iframe'); document.body.append(u); void u.contentWindow; u.remove(); await new Promise(r => setTimeout(r, 5)); }
   ok('held among many', [w.detachedKeep, typeof w.Error, w.closed], [41, 'function', true]);
+});
+test('functions of the page stay out of what a frame is asked', async () => {
+  // Pages put their own in the place of these, and those ask a frame for the original.
+  const f = document.createElement('iframe'); document.body.append(f); const zw = f.contentWindow, own = [3], ap = Reflect.apply, make = Reflect.construct, define = Object.defineProperty, back = [], bad = {}, all = { Array, Object, Reflect, String, RegExp, Map, WeakMap, Set, WeakSet, Symbol, Number, JSON, WeakRef };
+  let on = '', deep = 0, most = 0; const ways = Object.keys(all).flatMap(n => all[n].prototype ? [[n, all[n]], [n + '.prototype', all[n].prototype]] : [[n, all[n]]]);
+  const put = (o, k, d, value) => { back.push([o, k, d]); define(o, k, { ...d, value }); };
+  const tries = { constructor: () => zw.Error, namespace: () => zw.JSON, method: () => zw.Array.prototype.push, browser: () => zw.setTimeout, class: () => zw.XMLHttpRequest, document: () => zw.document, push: () => ap(zw.Array.prototype.push, own, [1]), parse: () => zw.JSON.parse('{"a":[1]}'), array: () => new zw.Array(3), error: () => new zw.Error('x'), set: () => { zw.mine = { a: 1 }; }, read: () => zw.mine.a };
+  const l = Object.keys(tries), fails = []; let i = 0;
+  try {
+    for (const [n, o] of ways) for (const k of Reflect.ownKeys(o)) { const d = Object.getOwnPropertyDescriptor(o, k); if (typeof d.value !== 'function' || k === 'constructor' || !d.configurable || !d.writable) continue; const was = d.value, name = `${n}.${String(k)}`; put(o, k, d, function (...a) { if (on) bad[on + ' ' + name] = 1; return new.target ? make(was, a, new.target) : ap(was, this, a); }); }
+    for (; i < l.length; i++) { on = l[i]; try { tries[l[i]](); } catch (e) { fails[fails.length] = l[i] + ' ' + e; } on = ''; }
+  } finally { on = ''; for (i = back.length - 1; i >= 0; i--) define(back[i][0], back[i][1], back[i][2]); }
+  ok('none of them', [Object.keys(bad), fails, own], [[], [], [3, 1]]);
+  // One that does ask gets an answer, and is not asked again meanwhile.
+  const g = document.createElement('iframe'); document.body.append(g); const gw = g.contentWindow, was = Array.prototype.slice, kind = [];
+  Array.prototype.slice = function (...a) { deep++; most = Math.max(most, deep); try { if (deep < 50) kind.push(typeof gw.Error); return ap(was, this, a); } finally { deep--; } };
+  try { [1, 2].slice(1); } finally { Array.prototype.slice = was; }
+  ok('one that asks', [most, kind], [1, ['function']]); f.remove(); g.remove();
 });
 test('the rest of WebGL 2', async () => {
   const c = document.createElement('canvas'); c.width = c.height = 4; const g = c.getContext('webgl2'); if (!g) return; const no = f => { try { f(); return 'none'; } catch (e) { return e.name; } };

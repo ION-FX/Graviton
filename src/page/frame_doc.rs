@@ -110,18 +110,19 @@ pub fn pump(cx: &Ctx, h: &Host) {
 }
 
 /// Sends a request to a related window and waits for its answer, serving incoming requests of
-/// our own meanwhile. Returns `None` if the window is not reachable, foreign or gone.
-pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> Option<Value<'js>> {
+/// our own meanwhile. Returns `None` if the window is not reachable, foreign or gone, and an error if
+/// something went wrong here, as when the page has nested its calls too deeply: that is not a refusal.
+pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquickjs::Result<Option<Value<'js>>> {
     // Direct kid or ancestor, or a descendant deeper down once its engine has registered.
     let kin = |target: u32| is_kid(h, target) || h.within.as_ref().is_some_and(|w| w.above.iter().any(|a| a.0 == target)) || peers(|p| p.get(&target).is_some_and(|peer| peer.above.contains(&h.win)));
     if target == 0 || target == h.win || !kin(target) {
-        return None;
+        return Ok(None);
     }
-    let env = Object::new(cx.clone()).ok()?;
-    env.set("req", req).ok()?;
-    env.set("fromOrigin", h.origin()).ok()?;
-    env.set("fromWin", h.win).ok()?;
-    let bytes = worker::pack(&env.into_value()).catch(cx).ok()?;
+    let env = Object::new(cx.clone())?;
+    env.set("req", req)?;
+    env.set("fromOrigin", h.origin())?;
+    env.set("fromWin", h.win)?;
+    let bytes = worker::pack(&env.into_value())?;
     let (tx, rx) = sync_channel(1);
     let start = Instant::now();
     let mut sent = false;
@@ -139,18 +140,18 @@ pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> Option
         std::thread::sleep(Duration::from_millis(1));
     }
     if !sent {
-        return None;
+        return Ok(None);
     }
     let end = Instant::now() + Duration::from_secs(15);
     let mut spins = 0;
     loop {
         match rx.try_recv() {
-            Ok(b) => return worker::unpack(cx, &b).catch(cx).ok(),
-            Err(TryRecvError::Disconnected) => return None,
+            Ok(b) => return worker::unpack(cx, &b).map(Some),
+            Err(TryRecvError::Disconnected) => return Ok(None),
             Err(TryRecvError::Empty) => {}
         }
         if Instant::now() > end || h.stop.load(Ordering::Relaxed) {
-            return None;
+            return Ok(None);
         }
         pump(cx, h);
         if spins < 32 {
