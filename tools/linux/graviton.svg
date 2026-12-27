@@ -1,6 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -1 2 2" width="256" height="256">
-  <!-- The logo that src/shell/icon.rs draws: a body and its orbit. -->
-  <circle r=".98" fill="#0b0f18"/>
-  <path transform="rotate(-24.064)" fill="#e9edf5" fill-rule="evenodd" d="M-.9135 0A.9135 .36975 0 1 0 .9135 0A.9135 .36975 0 1 0 -.9135 0ZM-.7665 0A.7665 .31025 0 1 0 .7665 0A.7665 .31025 0 1 0 -.7665 0Z"/>
-  <circle r=".26" fill="#7aa2ff"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-256 -256 512 512" width="256" height="256">
+  <!-- The logo that src/shell/icon.rs draws: a heavy body, and an orbit whose light it bends. -->
+  <circle r="250" fill="#0b0f18"/>
+  <path fill="#e9edf5" d="M-166.145 -36A170 170 0 0 1 166.145 -36Q169.2 -26.2 177 -23Q204 -13 231 0Q204 13 177 23Q169.2 26.2 166.145 36A170 170 0 0 1 -166.145 36Q-169.2 26.2 -177 23Q-204 13 -231 0Q-204 -13 -177 -23Q-169.2 -26.2 -166.145 -36Z"/>
+  <path fill="#0b0f18" d="M-134.29 -21.5A136 136 0 0 1 134.29 -21.5L193 0L134.29 21.5A136 136 0 0 1 -134.29 21.5L-193 0Z"/>
+  <circle r="113" fill="#7aa2ff"/>
+  <path fill="#e9edf5" d="M-214 0Q0 -31 214 0Q0 31 -214 0Z"/>
 </svg>

@@ -33,7 +33,8 @@ install -D -m 755 "$D/graviton" "$R/usr/bin/graviton"
 install -D -m 644 tools/linux/graviton.desktop "$S/applications/graviton.desktop"
 install -D -m 644 tools/linux/graviton.svg "$S/icons/hicolor/scalable/apps/graviton.svg"
 for n in 16 24 32 48 64 128 256; do
-  mkdir -p "$S/icons/hicolor/${n}x$n/apps"; rsvg-convert -w $n -h $n tools/linux/graviton.svg -o "$S/icons/hicolor/${n}x$n/apps/graviton.png"
+  I=graviton; [ $n -ge 32 ] || I=graviton-small
+  mkdir -p "$S/icons/hicolor/${n}x$n/apps"; rsvg-convert -w $n -h $n tools/linux/$I.svg -o "$S/icons/hicolor/${n}x$n/apps/graviton.png"
 done
 mkdir -p "$S/doc/graviton"; install -m 644 LICENSE NOTICE README.md THIRD-PARTY-LICENSES.txt "$S/doc/graviton"
 
