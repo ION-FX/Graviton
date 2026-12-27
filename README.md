@@ -45,7 +45,8 @@ From the [releases](https://github.com/ION-FX/Graviton/releases/latest):
   administrator rights, and has Windows offer it as a browser. `graviton-…-windows-x86_64-portable.zip` only needs to be
   unpacked. Neither is signed with a certificate that Windows knows, so that it warns: "More info", then "Run anyway".
   Most videos need FFmpeg: `winget install Gyan.FFmpeg.Shared`.
-- **Linux**, 64-bit with X11 or XWayland. Most videos need FFmpeg from your system.
+- **Linux**, 64-bit with X11 or XWayland, from about 2022 on (glibc 2.35: Ubuntu 22.04, Debian 12, Fedora 36). Most videos
+  need FFmpeg from your system.
   - Debian, Ubuntu, Mint: `sudo apt install ./graviton-…-linux-x86_64.deb`
   - Fedora, openSUSE: `sudo dnf install ./graviton-…-linux-x86_64.rpm` or `sudo zypper install ./graviton-…-linux-x86_64.rpm`
   - Any other, or without installing: `graviton-…-linux-x86_64.AppImage` is one file that runs as it is, once it is allowed

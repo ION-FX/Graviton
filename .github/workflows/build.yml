@@ -79,15 +79,19 @@ jobs:
   check-macos:
     name: Compiles on macOS
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: macos-latest
+    # With a processor from Intel, as GitHub often has none from Apple to spare. It compiles for both.
+    runs-on: macos-15-intel
     timeout-minutes: 30
+    # It can still give up after waiting for a computer, which says nothing about the rest.
+    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - run: rustup toolchain install "$RUST" --profile minimal --target aarch64-apple-darwin && rustup default "$RUST"
       # There is no window for macOS yet, so there is nothing to give to anybody.
       - run: cargo build --profile fast --locked && ./target/fast/graviton --version
+      - run: cargo build --profile fast --locked --target aarch64-apple-darwin
 
   linux:
     name: Files for Linux
@@ -211,7 +215,8 @@ jobs:
   release:
     name: Release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [test-linux, test-windows, check-macos, linux, install-linux, windows]
+    # Not check-macos: that gives no files, and can wait for a free computer for a long time.
+    needs: [test-linux, test-windows, linux, install-linux, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

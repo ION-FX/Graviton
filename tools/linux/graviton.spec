@@ -1,4 +1,4 @@
-# For tools/package-linux.sh, which has the files ready in %{from}.
+# For tools/package-linux.sh, which says in "from" where it has the files ready.
 Name:           graviton
 Version:        %{version}
 Release:        1
