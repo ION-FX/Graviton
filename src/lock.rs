@@ -450,6 +450,7 @@ pub use imp::*;
 mod fallback {
     use std::path::PathBuf;
 
+    #[allow(dead_code)] // the same as on Linux for those who fill it
     #[derive(Default)]
     pub struct Rooms {
         pub write: Vec<PathBuf>,

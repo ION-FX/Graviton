@@ -1,0 +1,253 @@
+# Tests every change, and makes and tries out the files for the download page. A tag like v0.2.4 also makes a release of
+# them, see tools/sign-release.sh for what comes after that.
+name: Build
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  # Those from this repository have been built when they were pushed.
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+env:
+  RUST: 1.101.0
+  # Compilers and tools that run here have to be the ones that were looked at.
+  LLVM_MINGW: 20261215
+  LLVM_MINGW_SUM: 3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797
+  INNO: 6.7.3
+  INNO_SUM: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test-linux:
+    name: Tests on Linux
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get what the tests need
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq ffmpeg libasound2t64 libegl1 libgles2 libgl1-mesa-dri fonts-dejavu fonts-liberation fonts-noto-color-emoji
+          rustup toolchain install "$RUST" --profile minimal && rustup default "$RUST"
+      - run: cargo test --profile fast --locked
+      - name: Load the test page
+        run: |
+          cargo build --profile fast --locked
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory tests/pages > /dev/null 2>&1 &
+          sleep 1
+          # Some of its checks are about time, and a busy computer misses one now and then. What is broken fails every time.
+          for i in 1 2 3; do
+            ./target/fast/graviton --headless http://127.0.0.1:8000/dom.html --wait 15000 --do 'eval:console.log("SUMMARY " + window.summary)' 2>&1 | tee page.txt
+            if grep -q 'title: PASS' page.txt; then exit 0; fi
+          done
+          exit 1
+
+  test-windows:
+    name: Tests on Windows
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the compilers
+        run: |
+          n=llvm-mingw-$LLVM_MINGW-ucrt-x86_64
+          curl -sSfL -o "$RUNNER_TEMP/mingw.zip" "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/$n.zip"
+          (cd "$RUNNER_TEMP" && echo "$LLVM_MINGW_SUM  mingw.zip" | sha256sum -c - && /c/Windows/System32/tar.exe -xf mingw.zip)
+          cygpath -w "$RUNNER_TEMP/$n/bin" >> "$GITHUB_PATH"
+          rustup toolchain install "$RUST" --profile minimal --target x86_64-pc-windows-gnullvm && rustup default "$RUST"
+      - run: cargo test --profile fast --locked --target x86_64-pc-windows-gnullvm
+        env:
+          RUSTFLAGS: -Ctarget-feature=+crt-static
+
+  check-macos:
+    name: Compiles on macOS
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    # With a processor from Intel, as GitHub often has none from Apple to spare. It compiles for both.
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    # It can still give up after waiting for a computer, which says nothing about the rest.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST" --profile minimal --target aarch64-apple-darwin && rustup default "$RUST"
+      # There is no window for macOS yet, so there is nothing to give to anybody.
+      - run: cargo build --profile fast --locked && ./target/fast/graviton --version
+      - run: cargo build --profile fast --locked --target aarch64-apple-darwin
+
+  linux:
+    name: Files for Linux
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    # An old one: the program runs where the C library is at least as new as here.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq rpm dpkg-dev squashfs-tools librsvg2-bin desktop-file-utils fuse3 xvfb imagemagick x11-utils fonts-dejavu fonts-liberation fonts-noto-color-emoji libasound2
+          rustup toolchain install "$RUST" --profile minimal --component llvm-tools && rustup default "$RUST"
+      - name: Build
+        run: tools/release.sh
+      - name: Pack
+        run: |
+          desktop-file-validate tools/linux/graviton.desktop
+          tools/package-linux.sh
+          dpkg-deb -I target/publish/*.deb; dpkg-deb -c target/publish/*.deb; rpm -qp --requires --recommends target/publish/*.rpm
+      - name: Open the window of the AppImage
+        run: |
+          mkdir try && cp target/publish/*.AppImage try/graviton.AppImage && mkdir try/Graviton-Data && cp tests/pages/login.html try
+          export RUN='try/graviton.AppImage "$PWD/try/login.html" & sleep 12; import -window root window.png; xwininfo -root -tree | grep -i graviton; kill -0 $! && kill $!'
+          GRAVITON_LOG=lock xvfb-run -a -s '-screen 0 1400x900x24' bash -ec "$RUN"
+          ls try/Graviton-Data
+          test -e try/Graviton-Data/settings.json || test -d try/Graviton-Data/cache
+          test "$(identify -format %k window.png)" -gt 50
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: window-linux
+          path: window.png
+          if-no-files-found: ignore
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-linux
+          path: target/publish/graviton-*
+          if-no-files-found: error
+          retention-days: 14
+
+  install-linux:
+    name: Install on ${{ matrix.image }}
+    needs: linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'ubuntu:24.04', 'debian:12', 'debian:13', 'fedora:latest', 'opensuse/tumbleweed:latest']
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: files-linux
+          path: files
+      - name: Install, open a page, remove
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          cat > try.sh <<'END'
+          set -eux
+          case $(. /etc/os-release; echo "$ID") in
+            ubuntu|debian) apt-get update -q; apt-get install -yq --no-install-recommends /files/*.deb fonts-dejavu-core; remove="apt-get remove -yq graviton";;
+            fedora) dnf install -yq --setopt=install_weak_deps=False /files/*.rpm dejavu-sans-fonts; remove="dnf remove -yq graviton";;
+            opensuse*) zypper -nq install --no-recommends --allow-unsigned-rpm /files/*.rpm dejavu-fonts; remove="zypper -nq remove graviton";;
+          esac
+          command -v graviton; graviton --version
+          echo '<!doctype html><title>It works</title><p>å ä ö' > /tmp/page.html
+          graviton --allow /tmp --headless file:///tmp/page.html --screenshot /tmp/page.png 2>&1 | tee /tmp/log
+          grep 'title: It works' /tmp/log; test -s /tmp/page.png; test -e /usr/share/applications/graviton.desktop
+          $remove; test ! -e /usr/bin/graviton
+          END
+          docker run --rm -v "$PWD/files:/files:ro" -v "$PWD/try.sh:/try.sh:ro" "$IMAGE" bash /try.sh
+
+  windows:
+    name: Files for Windows
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the compilers and Inno Setup
+        run: |
+          n=llvm-mingw-$LLVM_MINGW-ucrt-x86_64
+          curl -sSfL -o "$RUNNER_TEMP/mingw.zip" "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/$n.zip"
+          curl -sSfL -o "$RUNNER_TEMP/inno.exe" "https://github.com/jrsoftware/issrc/releases/download/is-${INNO//./_}/innosetup-$INNO.exe"
+          (cd "$RUNNER_TEMP" && printf '%s  %s\n' "$LLVM_MINGW_SUM" mingw.zip "$INNO_SUM" inno.exe | sha256sum -c - && /c/Windows/System32/tar.exe -xf mingw.zip)
+          cygpath -w "$RUNNER_TEMP/$n/bin" >> "$GITHUB_PATH"
+          MSYS2_ARG_CONV_EXCL='*' "$RUNNER_TEMP/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /PORTABLE=1 /NORESTART "/DIR=$(cygpath -w "$RUNNER_TEMP/inno-setup")" "/LOG=$(cygpath -w "$RUNNER_TEMP/inno.log")" || { tail -40 "$RUNNER_TEMP/inno.log"; exit 1; }
+          echo "ISCC=$(cygpath "$RUNNER_TEMP")/inno-setup/ISCC.exe" >> "$GITHUB_ENV"
+          rustup toolchain install "$RUST" --profile minimal --target x86_64-pc-windows-gnullvm && rustup default "$RUST"
+      - name: Build
+        run: tools/build-windows.sh
+      - name: Pack
+        run: tools/package-windows.sh
+      - name: Install, open a page, remove
+        run: |
+          set -x
+          export MSYS2_ARG_CONV_EXCL='*'
+          target/publish/graviton-*-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          at="$(cygpath "$LOCALAPPDATA")/Programs/Graviton"; ls "$at"
+          reg query 'HKCU\Software\RegisteredApplications' /v Graviton
+          echo '<!doctype html><title>It works</title><p>å ä ö' > page.html
+          "$at/graviton.exe" --allow . --headless "file:///$(cygpath -m "$PWD")/page.html" --screenshot page.png 2>&1 | tee log.txt
+          grep 'title: It works' log.txt; test -s page.png
+          "$at/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+          for i in {1..20}; do [ -e "$at/graviton.exe" ] || break; sleep 1; done; test ! -e "$at/graviton.exe"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-windows
+          path: target/publish/graviton-*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    # Not check-macos: that gives no files, and can wait for a free computer for a long time.
+    needs: [test-linux, test-windows, linux, install-linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: files-*
+          path: files
+          merge-multiple: true
+      - name: Put the files on the download page
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ "$TAG" = "v$V" ] || { echo "The tag is $TAG, but Cargo.toml says $V."; exit 1; }
+          (cd files && sha256sum graviton-* > SHA256SUMS && cat SHA256SUMS)
+          cat > notes.md <<END
+          | System | File |
+          | --- | --- |
+          | Windows 10 and 11 | \`graviton-$V-windows-x86_64-setup.exe\` installs it, \`graviton-$V-windows-x86_64-portable.zip\` only needs to be unpacked |
+          | Debian, Ubuntu, Mint | \`graviton-$V-linux-x86_64.deb\` |
+          | Fedora, openSUSE | \`graviton-$V-linux-x86_64.rpm\` |
+          | Any other Linux | \`graviton-$V-linux-x86_64.AppImage\` is one file that runs as it is, \`graviton-$V-linux-x86_64.tar.gz\` updates itself |
+
+          Windows warns about the program, as it is not signed with a certificate that Windows knows: "More info", then "Run anyway".
+          END
+          # Not the latest one yet: every Graviton out there looks for a signed list in that, which only the key for
+          # releases can make. tools/sign-release.sh does that, and makes it the latest.
+          gh release create "$TAG" --verify-tag --latest=false --title "Graviton $V" --notes-file notes.md --generate-notes files/*

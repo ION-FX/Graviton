@@ -39,14 +39,26 @@ Heavy web apps remain the expensive case, as most of their memory belongs to the
 
 ## Get it
 
-Take `graviton-…-linux-x86_64.tar.gz` from the [releases](https://github.com/ION-FX/Graviton/releases/latest),
-unpack it into a folder of your own and start `graviton`. It needs 64-bit Linux with X11 or XWayland, and FFmpeg
-from your system for most videos.
+From the [releases](https://github.com/ION-FX/Graviton/releases/latest):
+
+- **Windows**, 10 (1903) or newer, 64-bit: `graviton-…-windows-x86_64-setup.exe` installs it for you alone, without
+  administrator rights, and has Windows offer it as a browser. `graviton-…-windows-x86_64-portable.zip` only needs to be
+  unpacked. Neither is signed with a certificate that Windows knows, so that it warns: "More info", then "Run anyway".
+  Most videos need FFmpeg: `winget install Gyan.FFmpeg.Shared`.
+- **Linux**, 64-bit with X11 or XWayland, from about 2022 on (glibc 2.35: Ubuntu 22.04, Debian 12, Fedora 36). Most videos
+  need FFmpeg from your system.
+  - Debian, Ubuntu, Mint: `sudo apt install ./graviton-…-linux-x86_64.deb`
+  - Fedora, openSUSE: `sudo dnf install ./graviton-…-linux-x86_64.rpm` or `sudo zypper install ./graviton-…-linux-x86_64.rpm`
+  - Any other, or without installing: `graviton-…-linux-x86_64.AppImage` is one file that runs as it is, once it is allowed
+    to (`chmod +x`). `graviton-…-linux-x86_64.tar.gz` is for a folder of your own.
+
+If there is a folder `Graviton-Data` next to the program, everything that it saves is in there, and you can take both along.
+The portable version for Windows comes with that folder; make one yourself anywhere else.
 
 From then on it updates itself: twice a day it asks GitHub for the newest release, puts that in the place of the old
 program, and tells you to start it again when you like. GitHub sees your address and nothing else. The switch is in
-Settings → Updates. A Graviton that you have built yourself does not do that, and one in a folder that you may not
-write to only tells you.
+Settings → Updates. A Graviton that you have built yourself does not do that, and one that it may not write to, such as from
+a `.deb`, an `.rpm` or an AppImage, only tells you.
 
 ## Build and run
 
@@ -57,6 +69,20 @@ ring. There are no system libraries to install.
 cargo build --release
 ./target/release/graviton https://www.g2g.com/
 ```
+
+On Windows 10 (1903) or newer, 64-bit, the compiler has to be Clang, as Microsoft's cannot read QuickJS.
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw/releases) (the one with `ucrt` and `x86_64` in its name) has all
+that is needed. Its `bin` folder belongs in `PATH`:
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnullvm
+$env:RUSTFLAGS = "-Ctarget-feature=+crt-static"
+cargo +stable-x86_64-pc-windows-gnullvm build --release
+```
+
+That is a single `graviton.exe` that needs nothing else. Videos need FFmpeg's libraries:
+`winget install Gyan.FFmpeg.Shared`. On Windows, WebGL is missing, and so is the lock described under
+[Security](#security).
 
 It opens an X11 window; on Wayland it runs through XWayland. Settings, tabs,
 cookies, history and the cache are kept in `~/.local/share/graviton`.
@@ -184,7 +210,7 @@ are already there. A tab with nothing to do uses next to no CPU.
 - `Intl` is mostly English
 - Logins of servers other than `Basic` (`Digest`, `Negotiate`)
 - GPU rendering, extensions, developer tools
-- Windows and macOS
+- macOS
 
 ## Security
 
@@ -193,6 +219,9 @@ which Linux offers to every program, the browser can only use its own folder, th
 fonts of the system, and sound. Even a bug that lets a page run native code does not let it read
 your files or start programs, on Linux 5.13 or newer; with version 9 of Landlock it is also kept from the desktop's
 other services. The settings say at the bottom whether the lock is on, and `GRAVITON_LOG=lock` why not.
+
+Windows has none of this yet. There, all tabs are threads of one process that may do whatever you may, so a bug that
+lets a page run native code gives it your files.
 
 A second, very small process stays outside. It creates downloads (always new files, never over one
 that is there), names and deletes only those that are not complete, opens folders, runs Proton's program, and opens the pages from your disk that you
@@ -248,6 +277,10 @@ with changes), `ttf-parser` (font outlines),
 | `ui`         | the interface, plain HTML, CSS and JavaScript            |
 | `third_party` | the JavaScript engine with our changes, see its README  |
 | `tests/pages`, `tests/train` | pages that check the engine, and one that makes it work |
+
+`tools/build-windows.sh` and `tools/package-windows.sh` make the installer and the portable version for Windows,
+`tools/release.sh` and `tools/package-linux.sh` the packages for Linux. On GitHub, a workflow does all of that for every
+change, and a tag like `v0.2.4` makes a release of it. `tools/sign-release.sh` then lets every Graviton update to that.
 
 Tests:
 

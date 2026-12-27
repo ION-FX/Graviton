@@ -104,7 +104,9 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
         eprintln!("--headless needs an address");
         return 2;
     };
-    let url = if url.contains(':') { url } else { format!("file://{}", std::fs::canonicalize(&url).map_or(url.clone(), |p| p.display().to_string())) };
+    let file = |p: &str| std::fs::canonicalize(p).ok().map(|p| crate::net::url::of_file(&p.to_string_lossy()));
+    // The colon after the letter of a drive does not make it an address.
+    let url = if cfg!(windows) && url.as_bytes().get(1) == Some(&b':') || !url.contains(':') { file(&url).unwrap_or(url) } else { url };
     if start.locked {
         // It opens and saves what the command line names, and has nothing to do with the user's profile.
         let folder = |f: &str| Some(std::path::absolute(f).ok()?.parent()?.to_path_buf());
@@ -263,8 +265,8 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
         ok &= save(&f, &last);
     }
     if a.iter().any(|x| x == "--mem") {
-        let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        s.lines().filter(|l| l.starts_with("VmRSS") || l.starts_with("VmHWM") || l.starts_with("RssAnon")).for_each(|l| eprintln!("{l}"));
+        let (now, most) = crate::system::memory();
+        eprintln!("VmHWM: {} kB\nVmRSS: {} kB", most / 1024, now / 1024);
     }
     if ok && !crashed { 0 } else { 1 }
 }

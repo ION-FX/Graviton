@@ -1,5 +1,6 @@
 //! Software graphics: paths, rasterizer, fonts and image decoding.
 pub mod canvas;
+pub mod colr;
 pub mod damage;
 pub mod filter;
 pub mod font;

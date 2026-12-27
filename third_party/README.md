@@ -63,6 +63,7 @@ Changes to the C code are marked with `graviton:`:
 - `Object.assign` and `{...o}` copy objects of plain values without a list of their names; an empty
   target gets the shape of the source (`js_copy_plain_object`).
 - Regular expressions count their steps across calls, so that many short matches can be interrupted too.
+- On Windows, local time follows the rules for the date itself instead of those of today.
 - Running out of memory while an array of a subclass, or a bound function, is made, or while a script
   is compiled, does not crash.
 - Strings of one ASCII character exist once per runtime.

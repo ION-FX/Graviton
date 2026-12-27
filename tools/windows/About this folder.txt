@@ -1,0 +1,6 @@
+Graviton keeps your settings, tabs, history, cookies and saved website data in this folder, because it is next to
+graviton.exe. Take both along, on a USB stick for example, and everything is as you left it.
+
+Delete this folder, and Graviton uses your Windows account's folder for programs instead (%APPDATA%\Graviton).
+
+Whoever has this folder has your logins. Do not give it to anybody.

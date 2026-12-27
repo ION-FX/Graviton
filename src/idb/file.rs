@@ -8,12 +8,13 @@
 //! there. After an accident the newest of all heads is used of which every piece is as it should be, and pieces have
 //! checksums to tell that.
 use super::tree::Node;
+use crate::system;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 
 /// Positional reads and writes without moving the file's cursor, on Linux and on Windows alike.
-trait FileAt {
+pub(super) trait FileAt {
     fn read_at(&self, b: &mut [u8], at: u64) -> std::io::Result<usize>;
     fn read_exact_at(&self, b: &mut [u8], at: u64) -> std::io::Result<()>;
     fn write_all_at(&self, b: &[u8], at: u64) -> std::io::Result<()>;
@@ -83,7 +84,7 @@ impl From<std::io::Error> for Fail {
     fn from(e: std::io::Error) -> Fail {
         match (e.kind(), e.raw_os_error()) {
             // No space, over the quota, file too large.
-            (_, Some(28 | 122 | 27)) => Fail::Full,
+            (_, Some(n)) if system::FULL.contains(&n) || n == system::TOO_LARGE => Fail::Full,
             (ErrorKind::UnexpectedEof, _) => Fail::Damaged,
             _ => Fail::Disk(e),
         }
@@ -235,11 +236,6 @@ impl Head {
     }
 }
 
-#[cfg(unix)]
-extern "C" {
-    fn fallocate(fd: i32, mode: i32, from: i64, n: i64) -> i32;
-}
-
 /// The system's file. Tests note what is done to it.
 pub struct Disk {
     f: std::fs::File,
@@ -281,14 +277,7 @@ impl Disk {
     fn hole(&self, at: u64, n: u64) {
         #[cfg(test)]
         self.note(Done::Hole(at, n));
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: a plain system call. 3: the length of the file stays.
-            unsafe { fallocate(self.f.as_raw_fd(), 3, at as i64, n as i64) };
-        }
-        #[cfg(windows)]
-        let _ = (at, n);
+        system::hole(&self.f, at, n);
     }
 }
 

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1 -1 2 2" width="256" height="256">
+  <!-- The logo that src/shell/icon.rs draws: a body and its orbit. -->
+  <circle r=".98" fill="#0b0f18"/>
+  <path transform="rotate(-24.064)" fill="#e9edf5" fill-rule="evenodd" d="M-.9135 0A.9135 .36975 0 1 0 .9135 0A.9135 .36975 0 1 0 -.9135 0ZM-.7665 0A.7665 .31025 0 1 0 .7665 0A.7665 .31025 0 1 0 -.7665 0Z"/>
+  <circle r=".26" fill="#7aa2ff"/>
+</svg>

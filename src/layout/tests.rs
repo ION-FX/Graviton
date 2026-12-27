@@ -16,7 +16,8 @@ impl Res for NoRes {
 fn page(css: &str, html: &str) -> (Dom, Layout) {
     let mut d = crate::html::parse_document(format!("<!doctype html><body>{html}"));
     let mut st = Stylist::new(Env { vw: 800., vh: 600., dpr: 1., dark: false, reduced_motion: false });
-    let base = "body{margin:0;font:10px/20px 'DejaVu Sans Mono'}";
+    // The second one is as wide, for systems without the first.
+    let base = "body{margin:0;font:10px/20px 'DejaVu Sans Mono','Courier New'}";
     let r = parse_sheet(&format!("{base}{css}"), &mut st.layers, None);
     st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![] });
     st.rebuild(&mut d);
@@ -184,7 +185,7 @@ fn picture_ratios() {
 #[test]
 fn fields_clip() {
     // Hidden overflow of a field neither moves its baseline nor lets it shrink in a flex line.
-    let p = page(".f{display:flex;width:300px}input{border:0;padding:0;font:10px 'DejaVu Sans Mono'}#b{width:80px}", "<div class=f><input id=a value='some very long text that is much wider than the field'><i id=x style='width:290px;flex:none'></i></div><div>t<input id=b value=abc><span id=s style='display:inline-block;line-height:normal'>abc</span></div>");
+    let p = page(".f{display:flex;width:300px}input{border:0;padding:0;font:10px 'DejaVu Sans Mono','Courier New'}#b{width:80px}", "<div class=f><input id=a value='some very long text that is much wider than the field'><i id=x style='width:290px;flex:none'></i></div><div>t<input id=b value=abc><span id=s style='display:inline-block;line-height:normal'>abc</span></div>");
     assert!(p.1.b[p.1.box_of(p.0.by_id("b")) as usize].style.clips());
     assert!(r(&p, "a")[2] > 60);
     assert_eq!((r(&p, "b")[1], r(&p, "b")[3]), (r(&p, "s")[1], r(&p, "s")[3]));
@@ -503,7 +504,7 @@ fn patches_match_layout_from_scratch() {
         (0..3).for_each(|_| scribble(&mut r, 4, &mut html));
         let mut d = crate::html::parse_document(format!("<!doctype html><body>{html}"));
         let mut st = Stylist::new(Env { vw: 400., vh: 300., dpr: 1., dark: false, reduced_motion: false });
-        let rules = parse_sheet(&format!("body{{margin:0;font:10px/14px 'DejaVu Sans Mono'}}{RULES}"), &mut st.layers, None);
+        let rules = parse_sheet(&format!("body{{margin:0;font:10px/14px 'DejaVu Sans Mono','Courier New'}}{RULES}"), &mut st.layers, None);
         st.sheets.push(Sheet { scope: 0, rules: Rc::new(rules), media: vec![] });
         st.rebuild(&mut d);
         st.restyle(&mut d);
@@ -665,7 +666,7 @@ fn line_ends() {
     let ends = |p: char, a: char, b: char| inline::may_break(Some(p), a, b, false);
     assert!(ends('x', '。', '中') && ends('1', '-', '2') && ends('x', ')', '(') && !ends('(', '-', '2') && !ends('x', '“', '中') && !ends('x', '—', '—'));
     // Tabs go to the next stop.
-    let p = page("pre{margin:0;tab-size:8}", "<pre>a\t<i id=a>x</i>\nabcdefgh\t<i id=b>x</i></pre>");
+    let p = page("pre{margin:0;tab-size:8;font-family:inherit}", "<pre>a\t<i id=a>x</i>\nabcdefgh\t<i id=b>x</i></pre>");
     let em = r(&p, "a")[2] as f32;
     assert!((r(&p, "a")[0] as f32 - 8. * em).abs() < 2. && (r(&p, "b")[0] as f32 - 16. * em).abs() < 4., "{:?} {:?}", r(&p, "a"), r(&p, "b"));
 }
@@ -680,4 +681,14 @@ fn counters_nest() {
     let mut t: Vec<&str> = p.1.b.iter().filter_map(|b| b.inl.as_ref()).map(|i| i.text.as_str()).collect();
     t.sort();
     assert_eq!(t, ["1.1Ib", "1.2IIc", "1Ia", "2IId"]);
+}
+
+#[test]
+fn size_far_down() {
+    // The lower edge is in a range where numbers are further apart than where the upper one is.
+    for y in ["500.1", "1000.3", "4000.7", "16300.1"] {
+        let p = page(&format!("#s{{height:{y}px}}#a{{width:300px;height:150px}}"), "<div id=s></div><div id=a></div>");
+        let b = p.1.bounding(&p.0, p.0.by_id("a"));
+        assert_eq!((b.w, b.h), (300., 150.), "{y}");
+    }
 }

@@ -136,7 +136,7 @@ pub fn open(Display(conn, n, db): Display, tx: Sender<Ev>) -> Result<(X11, (i32,
         let (minw, minh) = (((640. * scale) as i32).min(sw), ((420. * scale) as i32).min(sh));
         let hints = x11rb::properties::WmSizeHints { min_size: Some((minw, minh)), ..Default::default() };
         hints.set_normal_hints(&conn, win)?;
-        conn.change_property32(PropMode::REPLACE, win, a._NET_WM_ICON, AtomEnum::CARDINAL, &icon(64))?;
+        conn.change_property32(PropMode::REPLACE, win, a._NET_WM_ICON, AtomEnum::CARDINAL, &[vec![64, 64], super::icon::icon(64)].concat())?;
         conn.map_window(win)?;
         conn.flush()?;
         Ok((win, gc))
@@ -148,28 +148,6 @@ pub fn open(Display(conn, n, db): Display, tx: Sender<Ev>) -> Result<(X11, (i32,
     let t = s.clone();
     std::thread::Builder::new().name("x11".into()).stack_size(512 << 10).spawn(move || Reader::new(t, tx).run()).map_err(|x| e(&x))?;
     Ok((X11 { s, gc, depth, shm, buf: Buffer::None, cursors, loaded: HashMap::new(), shown: None }, (w, h), scale, main))
-}
-
-/// The logo as `_NET_WM_ICON` data: a body and its orbit.
-fn icon(n: u32) -> Vec<u32> {
-    let mut v = vec![n, n];
-    let c = n as f32 / 2.;
-    for y in 0..n {
-        for x in 0..n {
-            let (dx, dy) = ((x as f32 + 0.5 - c) / c, (y as f32 + 0.5 - c) / c);
-            let r = (dx * dx + dy * dy).sqrt();
-            let (s, k) = (0.42f32.sin(), 0.42f32.cos());
-            let (u, w) = (dx * k - dy * s, dx * s + dy * k);
-            let ring = ((u / 0.84).powi(2) + (w / 0.34).powi(2)).sqrt();
-            let mix = |a: f32| (a.clamp(0., 1.) * 255.) as u32;
-            let soft = |d: f32| 0.5 - d * c;
-            let core = mix(soft(r - 0.26));
-            let orbit = mix(soft((ring - 1.).abs() * 0.4 - 0.035));
-            let disc = mix(soft(r - 0.98));
-            v.push(if core > 127 { 0xff7a_a2ff } else if orbit > 127 { 0xffe9_edf5 } else { disc << 24 | 0x0b0f18 });
-        }
-    }
-    v
 }
 
 impl X11 {

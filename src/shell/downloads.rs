@@ -4,6 +4,7 @@
 use super::*;
 use crate::net::pieces::{Pieces, Sink as Taker};
 use crate::net::{Response, BLOCKED};
+use crate::system;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -152,9 +153,10 @@ fn length(r: &Response) -> Option<u64> {
 /// What people should read about an error of the disk.
 fn trouble(e: std::io::Error) -> String {
     let e = e.to_string();
-    if e.contains("os error 28") || e.contains("os error 122") {
+    let is = |n: i32| e.contains(&format!("os error {n})"));
+    if system::FULL.iter().any(|n| is(*n)) {
         "There is not enough room on the disk".into()
-    } else if e.contains("os error 27") {
+    } else if is(system::TOO_LARGE) {
         "The file is too large for this disk".into()
     } else {
         e
@@ -814,7 +816,8 @@ mod tests {
         run(&l).unwrap();
         assert_eq!(lock(&l.s).name, "good (1).bin");
         assert!(run(&load(&format!("{at}/missing"))).unwrap_err().contains("404"));
-        assert!(run(&load(&format!("{at}/huge.bin"))).unwrap_err().contains("room"));
+        let e = run(&load(&format!("{at}/huge.bin"))).unwrap_err();
+        assert!(e.contains("room"), "{e}");
         assert!(!there("huge.bin.part") && !there("huge.bin"));
         // What is not complete is never called by its name, and goes away when nobody wants it.
         let l = load(&format!("{at}/long.bin"));
