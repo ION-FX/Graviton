@@ -182,8 +182,8 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/inno.exe" "https://github.com/jrsoftware/issrc/releases/download/is-${INNO//./_}/innosetup-$INNO.exe"
           (cd "$RUNNER_TEMP" && printf '%s  %s\n' "$LLVM_MINGW_SUM" mingw.zip "$INNO_SUM" inno.exe | sha256sum -c - && /c/Windows/System32/tar.exe -xf mingw.zip)
           cygpath -w "$RUNNER_TEMP/$n/bin" >> "$GITHUB_PATH"
-          MSYS2_ARG_CONV_EXCL='*' "$RUNNER_TEMP/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /PORTABLE=1 /NORESTART "/DIR=$(cygpath -w "$RUNNER_TEMP/inno")" "/LOG=$(cygpath -w "$RUNNER_TEMP/inno.log")" || { tail -40 "$RUNNER_TEMP/inno.log"; exit 1; }
-          echo "ISCC=$(cygpath "$RUNNER_TEMP")/inno/ISCC.exe" >> "$GITHUB_ENV"
+          MSYS2_ARG_CONV_EXCL='*' "$RUNNER_TEMP/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /PORTABLE=1 /NORESTART "/DIR=$(cygpath -w "$RUNNER_TEMP/inno-setup")" "/LOG=$(cygpath -w "$RUNNER_TEMP/inno.log")" || { tail -40 "$RUNNER_TEMP/inno.log"; exit 1; }
+          echo "ISCC=$(cygpath "$RUNNER_TEMP")/inno-setup/ISCC.exe" >> "$GITHUB_ENV"
           rustup toolchain install "$RUST" --profile minimal --target x86_64-pc-windows-gnullvm && rustup default "$RUST"
       - name: Build
         run: tools/build-windows.sh
