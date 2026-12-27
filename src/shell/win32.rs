@@ -1,21 +1,23 @@
-//! The Win32 window: a frameless window with a persistent pixel buffer drawn with `StretchDIBits`,
-//! keyboard and mouse input, clipboard and dropped files, all through plain Win32 FFI.
+//! The window on Windows, with nothing but the system's own functions: the picture, keyboard and mouse,
+//! the clipboard and dropped files.
 //!
-//! Everything here lives on the thread that opens the window: Win32 runs a window's procedure on the
-//! thread that created it, and `Browser` is not `Send` and stays on that thread too. The procedure
-//! only writes into the channel and touches `Cell`/`RefCell` fields of `WndState`, never `WinWindow`.
-#![allow(non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code)]
+//! It has a thread of its own, because Windows delivers a window's messages where it was made, and stays
+//! in there for as long as the user moves or resizes it. The browser goes on drawing meanwhile. `wndproc`
+//! only passes on what happens; what has to be done in its thread comes there as a message (`DO_...`).
+#![allow(non_snake_case, clippy::upper_case_acronyms)]
 
 use super::give::{names, Guest};
-use super::{Browser, Edge, Ev, Options, Start, WinEv, Window};
+use super::{Edge, Ev, WinEv, Window};
 use crate::css::style::Cursor;
 use crate::gfx::IRect;
 use crate::page::input::{Key, Mods, MouseKind};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 type HWND = *mut c_void;
 type HDC = *mut c_void;
@@ -26,8 +28,7 @@ type HMONITOR = *mut c_void;
 type HGLOBAL = *mut c_void;
 type HDROP = *mut c_void;
 
-const NULL_HWND: HWND = 0 as HWND;
-const HWND_TOP: HWND = 0 as HWND;
+const NULL_HWND: HWND = std::ptr::null_mut();
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -130,6 +131,51 @@ struct WindowPlacement {
     rcNormalPosition: RectW,
 }
 
+/// `RAWINPUTDEVICE`.
+#[repr(C)]
+struct RawDevice {
+    page: u16,
+    usage: u16,
+    flags: u32,
+    to: HWND,
+}
+/// `RAWINPUT` of a mouse.
+#[repr(C)]
+struct RawInput {
+    kind: u32,
+    size: u32,
+    device: *mut c_void,
+    wparam: usize,
+    flags: u16,
+    buttons: [u32; 2],
+    x: i32,
+    y: i32,
+    extra: u32,
+}
+impl Default for RawInput {
+    fn default() -> Self {
+        RawInput { kind: 0, size: 0, device: std::ptr::null_mut(), wparam: 0, flags: 0, buttons: [0; 2], x: 0, y: 0, extra: 0 }
+    }
+}
+/// `COPYDATASTRUCT`.
+#[repr(C)]
+struct CopyData {
+    what: usize,
+    len: u32,
+    at: *const u8,
+}
+/// `APPBARDATA`.
+#[repr(C)]
+#[derive(Default)]
+struct AppBar {
+    size: u32,
+    hwnd: usize,
+    callback: u32,
+    edge: u32,
+    rect: RectW,
+    param: isize,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(c: *const WndClassExW) -> u16;
@@ -137,11 +183,15 @@ extern "system" {
     fn DefWindowProcW(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize;
     fn DestroyWindow(hwnd: HWND) -> i32;
     fn ShowWindow(hwnd: HWND, cmd: i32) -> i32;
-    fn UpdateWindow(hwnd: HWND) -> i32;
+    fn ShowWindowAsync(hwnd: HWND, cmd: i32) -> i32;
     fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn SetWindowTextW(hwnd: HWND, s: *const u16) -> i32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
-    fn BringWindowToTop(hwnd: HWND) -> i32;
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
+    fn FindWindowExW(parent: HWND, after: HWND, class: *const u16, title: *const u16) -> HWND;
+    fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
+    fn SetPropW(hwnd: HWND, name: *const u16, v: *mut c_void) -> i32;
+    fn GetPropW(hwnd: HWND, name: *const u16) -> *mut c_void;
     fn IsIconic(hwnd: HWND) -> i32;
     fn IsZoomed(hwnd: HWND) -> i32;
     fn GetClientRect(hwnd: HWND, r: *mut RectW) -> i32;
@@ -150,51 +200,48 @@ extern "system" {
     fn SetWindowPlacement(hwnd: HWND, wp: *const WindowPlacement) -> i32;
     fn ScreenToClient(hwnd: HWND, p: *mut Point) -> i32;
     fn GetCursorPos(p: *mut Point) -> i32;
+    fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn ClipCursor(r: *const RectW) -> i32;
+    fn RegisterRawInputDevices(d: *const RawDevice, n: u32, size: u32) -> i32;
+    fn GetRawInputData(input: *mut c_void, what: u32, to: *mut c_void, size: *mut u32, head: u32) -> u32;
     fn GetDC(hwnd: HWND) -> HDC;
     fn ReleaseDC(hwnd: HWND, dc: HDC) -> i32;
     fn BeginPaint(hwnd: HWND, ps: *mut PaintStruct) -> HDC;
     fn EndPaint(hwnd: HWND, ps: *const PaintStruct) -> i32;
-    fn InvalidateRect(hwnd: HWND, r: *const RectW, erase: i32) -> i32;
     fn SetCapture(hwnd: HWND) -> HWND;
     fn ReleaseCapture() -> i32;
-    fn GetCapture() -> HWND;
     fn SendMessageW(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize;
+    fn SendMessageTimeoutW(hwnd: HWND, msg: u32, w: usize, l: isize, how: u32, ms: u32, r: *mut usize) -> isize;
+    fn PostMessageW(hwnd: HWND, msg: u32, w: usize, l: isize) -> i32;
+    fn PostQuitMessage(code: i32);
+    fn LoadImageW(inst: HINSTANCE, name: *const u16, kind: u32, w: i32, h: i32, how: u32) -> *mut c_void;
     fn SetWindowLongPtrW(hwnd: HWND, idx: i32, v: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: HWND, idx: i32) -> isize;
     fn LoadCursorW(inst: HINSTANCE, name: *const u16) -> HCURSOR;
-    fn CreateCursor(inst: HINSTANCE, hx: i32, hy: i32, w: i32, h: i32, and_mask: *const c_void, xor_mask: *const c_void) -> HCURSOR;
-    fn DestroyCursor(c: HCURSOR) -> i32;
     fn SetCursor(c: HCURSOR) -> HCURSOR;
     fn GetKeyState(vk: i32) -> i16;
-    fn GetKeyboardState(state: *mut u8) -> i32;
     fn MapVirtualKeyW(code: u32, kind: u32) -> u32;
-    fn ToUnicodeEx(vk: u32, scan: u32, state: *const u8, buf: *mut u16, cap: i32, flags: u32, layout: *mut c_void) -> i32;
-    fn GetKeyboardLayout(thread: u32) -> *mut c_void;
     fn TrackMouseEvent(t: *mut TrackMouseEvent) -> i32;
+    fn GetMessageW(m: *mut Msg, hwnd: HWND, min: u32, max: u32) -> i32;
     fn PeekMessageW(m: *mut Msg, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32;
     fn TranslateMessage(m: *const Msg) -> i32;
     fn DispatchMessageW(m: *const Msg) -> isize;
-    fn MsgWaitForMultipleObjectsEx(n: u32, handles: *const *mut c_void, ms: u32, mask: u32, flags: u32) -> u32;
     fn GetSystemMetrics(idx: i32) -> i32;
     fn MonitorFromWindow(hwnd: HWND, flags: u32) -> HMONITOR;
     fn GetMonitorInfoW(m: HMONITOR, info: *mut MonitorInfo) -> i32;
     fn GetDpiForWindow(hwnd: HWND) -> u32;
-    fn GetDpiForSystem() -> u32;
-    fn SetProcessDPIAware() -> i32;
     fn SetProcessDpiAwarenessContext(ctx: *mut c_void) -> i32;
     fn OpenClipboard(hwnd: HWND) -> i32;
     fn CloseClipboard() -> i32;
     fn EmptyClipboard() -> i32;
     fn GetClipboardData(format: u32) -> *mut c_void;
     fn SetClipboardData(format: u32, h: *mut c_void) -> *mut c_void;
-    fn IsClipboardFormatAvailable(format: u32) -> i32;
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
 #[link(name = "gdi32")]
 extern "system" {
     fn StretchDIBits(dc: HDC, dx: i32, dy: i32, dw: i32, dh: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: *const c_void, bmi: *const BitmapInfoHeader, usage: u32, rop: u32) -> i32;
-    fn GetDeviceCaps(dc: HDC, index: i32) -> i32;
     fn GdiFlush() -> i32;
 }
 
@@ -213,31 +260,40 @@ extern "system" {
     fn DragAcceptFiles(hwnd: HWND, accept: i32);
     fn DragQueryFileW(drop: HDROP, i: u32, name: *mut u16, cap: u32) -> u32;
     fn DragFinish(drop: HDROP);
+    fn DragQueryPoint(drop: HDROP, p: *mut Point) -> i32;
+    fn SHAppBarMessage(what: u32, d: *mut AppBar) -> usize;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const [i32; 4]) -> i32;
 }
 
 // Messages.
-const WM_PAINT: u32 = 0x000F;
-const WM_CLOSE: u32 = 0x0010;
-const WM_QUIT: u32 = 0x0012;
-const WM_ERASEBKGND: u32 = 0x0014;
-const WM_SETCURSOR: u32 = 0x0020;
-const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_CREATE: u32 = 0x0001;
 const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
 const WM_SETFOCUS: u32 = 0x0007;
 const WM_KILLFOCUS: u32 = 0x0008;
-const WM_SIZE: u32 = 0x0005;
+const WM_PAINT: u32 = 0x000F;
+const WM_CLOSE: u32 = 0x0010;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_ENDSESSION: u32 = 0x0016;
+const WM_SETCURSOR: u32 = 0x0020;
+const WM_GETMINMAXINFO: u32 = 0x0024;
+const WM_COPYDATA: u32 = 0x004A;
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 const WM_NCCALCSIZE: u32 = 0x0083;
 const WM_NCHITTEST: u32 = 0x0084;
+const WM_NCACTIVATE: u32 = 0x0086;
 const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+const WM_INPUT: u32 = 0x00FF;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
 const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_SYSCHAR: u32 = 0x0106;
-const WM_IME_CHAR: u32 = 0x0286;
-const WM_DROPFILES: u32 = 0x0233;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -250,100 +306,60 @@ const WM_XBUTTONDOWN: u32 = 0x020B;
 const WM_XBUTTONUP: u32 = 0x020C;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 const WM_CAPTURECHANGED: u32 = 0x0215;
+const WM_DROPFILES: u32 = 0x0233;
+const WM_IME_CHAR: u32 = 0x0286;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_DPICHANGED: u32 = 0x02E0;
-const SIZE_MINIMIZED: usize = 1;
-const MA_ACTIVATE: isize = 1;
+// Our own, for what only the window's thread can do.
+const DO_CURSOR: u32 = 0x8001;
+const DO_GRAB: u32 = 0x8002;
+const DO_LOCK: u32 = 0x8003;
+const DO_FULL: u32 = 0x8004;
+const DO_END: u32 = 0x8005;
 const HTCLIENT: isize = 1;
-const HTCAPTION: usize = 2;
 const GWLP_USERDATA: i32 = -21;
-const WM_CREATE: u32 = 0x0001;
+const GWL_STYLE: i32 = -16;
 
 // Window styles and placement flags.
-const WS_POPUP: u32 = 0x8000_0000;
+const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
 const WS_THICKFRAME: u32 = 0x0004_0000;
 const WS_MINIMIZEBOX: u32 = 0x0002_0000;
 const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
-const WS_SYSMENU: u32 = 0x0008_0000;
-const WS_CLIPCHILDREN: u32 = 0x0200_0000;
-const WS_EX_APPWINDOW: u32 = 0x0004_0000;
-const CS_OWNDC: u32 = 0x0020;
-const SW_SHOW: i32 = 5;
-const SW_MINIMIZE: i32 = 6;
-const SW_MAXIMIZE: i32 = 3;
 const SW_SHOWNORMAL: u32 = 1;
+const SW_MAXIMIZE: i32 = 3;
+const SW_MINIMIZE: i32 = 6;
 const SW_RESTORE: i32 = 9;
-const SWP_FRAMECHANGED: u32 = 0x0020;
-const SWP_SHOWWINDOW: u32 = 0x0040;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const PM_REMOVE: u32 = 1;
-const QS_ALLINPUT: u32 = 0x04BF;
-const MWMO_INPUTAVAILABLE: u32 = 0x0004;
-const LOGPIXELSX: i32 = 88;
+const TME_LEAVE: u32 = 2;
 
-// Mouse, clipboard and bitmap constants.
-const WHEEL_DELTA: f32 = 120.0;
+// Clipboard and pictures.
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const GMEM_MOVEABLE: u32 = 2;
-const BI_RGB: u32 = 0;
-const DIB_RGB_COLORS: u32 = 0;
 const SRCCOPY: u32 = 0x00CC_0020;
-const TME_LEAVE: u32 = 1;
 
-// Virtual key codes used directly.
+// Virtual keys that are looked at.
 const VK_BACK: u32 = 0x08;
 const VK_TAB: u32 = 0x09;
 const VK_RETURN: u32 = 0x0D;
 const VK_SHIFT: u32 = 0x10;
 const VK_CONTROL: u32 = 0x11;
 const VK_MENU: u32 = 0x12;
-const VK_CAPITAL: u32 = 0x14;
 const VK_ESCAPE: u32 = 0x1B;
-const VK_SPACE: u32 = 0x20;
-const VK_F4: u32 = 0x73;
 const VK_LWIN: u32 = 0x5B;
 const VK_RWIN: u32 = 0x5C;
-const VK_NUMLOCK: u32 = 0x90;
 const VK_F1: u32 = 0x70;
-const VK_NUMPAD0: u32 = 0x60;
-const VK_MAPVK_VK_TO_CHAR: u32 = 2;
+const VK_F4: u32 = 0x73;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn low_word(v: isize) -> i16 {
-    (v as usize & 0xffff) as u16 as i16
-}
-fn high_word(v: isize) -> i16 {
-    ((v as usize >> 16) & 0xffff) as u16 as i16
-}
-
-/// `file:///C:/...` for a drive path, `file://server/share` for a network share, escaped for URLs.
-pub fn file_uri(path: &str) -> String {
-    let raw = path.strip_prefix(r"\\?\").unwrap_or(path);
-    let norm = if let Some(rest) = raw.strip_prefix(r"UNC\") { format!(r"\\{rest}") } else { raw.to_string() };
-    let body: String = norm.replace('\\', "/").chars().fold(String::new(), |mut s, c| {
-        if c.is_ascii_alphanumeric() || matches!(c, '/' | ':' | '-' | '_' | '.' | '~' | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | '@') {
-            s.push(c);
-        } else {
-            let mut b = [0u8; 4];
-            for byte in c.encode_utf8(&mut b).as_bytes() {
-                s.push_str(&format!("%{byte:02X}"));
-            }
-        }
-        s
-    });
-    if body.starts_with("//") {
-        format!("file:{body}")
-    } else if body.starts_with('/') {
-        format!("file://{body}")
-    } else {
-        format!("file:///{body}")
-    }
 }
 
 /// Intersects `parts` with a `w * h` buffer, dropping what falls outside it.
@@ -352,111 +368,61 @@ fn clip_parts(parts: &[IRect], w: i32, h: i32) -> Vec<IRect> {
     parts.iter().map(|r| r.and(&all)).filter(|r| !r.is_empty()).collect()
 }
 
-/// A complete 24-bit BMP file, bottom-up rows, from the window's premultiplied ARGB pixels.
-pub fn bmp_bytes(w: i32, h: i32, px: &[u32]) -> Vec<u8> {
-    let (w, h) = (w.max(0), h.max(0));
-    let stride = (w as usize * 3 + 3) & !3;
-    let size = stride * h as usize;
-    let mut out = Vec::with_capacity(54 + size);
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&((54 + size) as u32).to_le_bytes());
-    out.extend_from_slice(&[0; 4]);
-    out.extend_from_slice(&54u32.to_le_bytes());
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&w.to_le_bytes());
-    out.extend_from_slice(&h.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&24u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(size as u32).to_le_bytes());
-    out.extend_from_slice(&2835i32.to_le_bytes());
-    out.extend_from_slice(&2835i32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    for y in (0..h).rev() {
-        let row = &px[y as usize * w as usize..(y as usize + 1) * w as usize];
-        for p in row {
-            out.extend_from_slice(&[(*p & 255) as u8, (*p >> 8 & 255) as u8, (*p >> 16 & 255) as u8]);
-        }
-        out.resize(out.len() + stride - w as usize * 3, 0);
-    }
-    out
-}
-
-/// DOM `KeyboardEvent.code` for a Win32 virtual key.
-fn vk_code(vk: u32, extended: bool, scan: u32) -> &'static str {
-    const KEY: [&str; 26] = ["KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ"];
-    const DIGIT: [&str; 10] = ["Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9"];
-    const F: [&str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
-    const PAD: [&str; 10] = ["Numpad0", "Numpad1", "Numpad2", "Numpad3", "Numpad4", "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9"];
-    match vk {
-        0x41..=0x5a => KEY[(vk - 0x41) as usize],
-        0x30..=0x39 => DIGIT[(vk - 0x30) as usize],
-        0x70..=0x7b => F[(vk - VK_F1) as usize],
-        0x60..=0x69 => PAD[(vk - VK_NUMPAD0) as usize],
-        VK_BACK => "Backspace",
-        VK_TAB => "Tab",
-        VK_RETURN if extended => "NumpadEnter",
-        VK_RETURN => "Enter",
-        VK_SHIFT if scan == 0x36 => "ShiftRight",
-        VK_SHIFT => "ShiftLeft",
-        VK_CONTROL if extended => "ControlRight",
-        VK_CONTROL => "ControlLeft",
-        VK_MENU if extended => "AltRight",
-        VK_MENU => "AltLeft",
-        VK_SPACE => "Space",
-        VK_CAPITAL => "CapsLock",
-        VK_ESCAPE => "Escape",
-        VK_LWIN => "MetaLeft",
-        VK_RWIN => "MetaRight",
-        VK_NUMLOCK => "NumLock",
-        0x91 => "ScrollLock",
-        0x21 => "PageUp",
-        0x22 => "PageDown",
-        0x23 => "End",
-        0x24 => "Home",
-        0x25 => "ArrowLeft",
-        0x26 => "ArrowUp",
-        0x27 => "ArrowRight",
-        0x28 => "ArrowDown",
-        0x2c => "PrintScreen",
-        0x2d => "Insert",
-        0x2e => "Delete",
-        0x5d => "ContextMenu",
-        0x13 => "Pause",
-        0x6a => "NumpadMultiply",
-        0x6b => "NumpadAdd",
-        0x6d => "NumpadSubtract",
-        0x6e => "NumpadDecimal",
-        0x6f => "NumpadDivide",
-        0xba => "Semicolon",
-        0xbb => "Equal",
-        0xbc => "Comma",
-        0xbd => "Minus",
-        0xbe => "Period",
-        0xbf => "Slash",
-        0xc0 => "Backquote",
-        0xdb => "BracketLeft",
-        0xdc => "Backslash",
-        0xdd => "BracketRight",
-        0xde => "Quote",
-        0xe2 => "IntlBackslash",
-        0xa6 => "BrowserBack",
-        0xa7 => "BrowserForward",
-        _ => "",
+/// The name of the physical key, as in the DOM's `KeyboardEvent.code`: the layout does not matter.
+fn code_of(scan: u32, extended: bool) -> &'static str {
+    const MAIN: [&str; 0x59] = [
+        "", "Escape", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0", "Minus", "Equal", "Backspace", "Tab",
+        "KeyQ", "KeyW", "KeyE", "KeyR", "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP", "BracketLeft", "BracketRight", "Enter", "ControlLeft", "KeyA", "KeyS",
+        "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL", "Semicolon", "Quote", "Backquote", "ShiftLeft", "Backslash", "KeyZ", "KeyX", "KeyC", "KeyV",
+        "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash", "ShiftRight", "NumpadMultiply", "AltLeft", "Space", "CapsLock", "F1", "F2", "F3", "F4", "F5",
+        "F6", "F7", "F8", "F9", "F10", "Pause", "ScrollLock", "Numpad7", "Numpad8", "Numpad9", "NumpadSubtract", "Numpad4", "Numpad5", "Numpad6", "NumpadAdd", "Numpad1",
+        "Numpad2", "Numpad3", "Numpad0", "NumpadDecimal", "PrintScreen", "", "IntlBackslash", "F11", "F12",
+    ];
+    match (scan, extended) {
+        (0x1c, true) => "NumpadEnter",
+        (0x1d, true) => "ControlRight",
+        (0x35, true) => "NumpadDivide",
+        (0x37, true) => "PrintScreen",
+        (0x38, true) => "AltRight",
+        (0x45, true) => "NumLock",
+        (0x47, true) => "Home",
+        (0x48, true) => "ArrowUp",
+        (0x49, true) => "PageUp",
+        (0x4b, true) => "ArrowLeft",
+        (0x4d, true) => "ArrowRight",
+        (0x4f, true) => "End",
+        (0x50, true) => "ArrowDown",
+        (0x51, true) => "PageDown",
+        (0x52, true) => "Insert",
+        (0x53, true) => "Delete",
+        (0x5b, true) => "MetaLeft",
+        (0x5c, true) => "MetaRight",
+        (0x5d, true) => "ContextMenu",
+        (0x69, true) => "BrowserForward",
+        (0x6a, true) => "BrowserBack",
+        (_, true) => "",
+        (0x73, _) => "IntlRo",
+        (0x7d, _) => "IntlYen",
+        _ => MAIN.get(scan as usize).copied().unwrap_or(""),
     }
 }
 
-/// DOM `KeyboardEvent.key` for keys that never type a character.
-fn named_vk(vk: u32, numlock: bool) -> Option<&'static str> {
+/// The name of a key that does not write anything, as in the DOM's `KeyboardEvent.key`.
+fn named_vk(vk: u32) -> Option<&'static str> {
+    const F: [&str; 24] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24"];
     Some(match vk {
         VK_BACK => "Backspace",
         VK_TAB => "Tab",
         VK_RETURN => "Enter",
         VK_ESCAPE => "Escape",
+        VK_SHIFT => "Shift",
+        VK_CONTROL => "Control",
+        VK_MENU => "Alt",
+        VK_LWIN | VK_RWIN => "Meta",
+        VK_F1..=0x87 => F[(vk - VK_F1) as usize],
+        0x0c => "Clear",
         0x13 => "Pause",
-        VK_CAPITAL => "CapsLock",
-        0x91 => "ScrollLock",
+        0x14 => "CapsLock",
         0x21 => "PageUp",
         0x22 => "PageDown",
         0x23 => "End",
@@ -469,915 +435,713 @@ fn named_vk(vk: u32, numlock: bool) -> Option<&'static str> {
         0x2d => "Insert",
         0x2e => "Delete",
         0x5d => "ContextMenu",
-        VK_NUMLOCK => "NumLock",
-        VK_SHIFT => "Shift",
-        VK_CONTROL => "Control",
-        VK_MENU => "Alt",
-        VK_LWIN | VK_RWIN => "Meta",
-        VK_F1..=0x7b => F_NAME[(vk - VK_F1) as usize],
-        0x0c => "Clear",
+        0x90 => "NumLock",
+        0x91 => "ScrollLock",
         0xa6 => "BrowserBack",
         0xa7 => "BrowserForward",
-        0x60..=0x69 if !numlock => ["Insert", "End", "ArrowDown", "PageDown", "ArrowLeft", "Clear", "ArrowRight", "Home", "ArrowUp", "PageUp"][(vk - VK_NUMPAD0) as usize],
-        0x6e if !numlock => "Delete",
         _ => return None,
     })
 }
-const F_NAME: [&str; 12] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
 
-/// Stock cursor identifier for a shape and optional resize direction (`0`..`7` as in `_NET_WM_MOVERESIZE`).
-fn cursor_id(c: Cursor, edge: Option<Edge>) -> u16 {
+/// The system's own cursor for a shape, or for an edge in the order of `_NET_WM_MOVERESIZE`; 0 for none.
+fn cursor_id(c: Cursor, edge: Option<Edge>) -> usize {
     if let Some(e) = edge {
-        return [32642, 32645, 32643, 32644, 32642, 32645, 32643, 32644][e as usize % 8];
+        return [32642, 32645, 32643, 32644, 32642, 32645, 32643, 32644, 32512][e.min(8) as usize];
     }
     match c {
-        Cursor::Auto | Cursor::Default => 32512, // IDC_ARROW
-        Cursor::Pointer => 32649,               // IDC_HAND
-        Cursor::Text => 32513,                  // IDC_IBEAM
-        Cursor::Move => 32646,                  // IDC_SIZEALL
-        Cursor::Grab | Cursor::Grabbing => 32649,
-        Cursor::NotAllowed => 32648,            // IDC_NO
-        Cursor::ColResize => 32644,             // IDC_SIZEWE
-        Cursor::RowResize => 32645,             // IDC_SIZENS
-        Cursor::Wait => 32514,                  // IDC_WAIT
-        Cursor::Crosshair => 32515,             // IDC_CROSS
-        Cursor::Help => 32651,                  // IDC_HELP
+        Cursor::Auto | Cursor::Default | Cursor::Other => 32512, // IDC_ARROW
+        Cursor::Pointer | Cursor::Grab | Cursor::Grabbing => 32649, // IDC_HAND
+        Cursor::Text => 32513,                                   // IDC_IBEAM
+        Cursor::Move => 32646,                                   // IDC_SIZEALL
+        Cursor::NotAllowed => 32648,                             // IDC_NO
+        Cursor::ColResize => 32644,                              // IDC_SIZEWE
+        Cursor::RowResize => 32645,                              // IDC_SIZENS
+        Cursor::Wait => 32514,                                   // IDC_WAIT
+        Cursor::Crosshair => 32515,                              // IDC_CROSS
+        Cursor::Help => 32651,                                   // IDC_HELP
         Cursor::None => 0,
-        Cursor::Other => 32512, // Arrow, as in `x11.rs`.
     }
 }
 
+fn pressed(vk: u32) -> bool {
+    // SAFETY: only asks what this thread has heard of the keyboard.
+    unsafe { GetKeyState(vk as i32) < 0 }
+}
 fn mods_now() -> Mods {
-    unsafe {
-        Mods {
-            shift: GetKeyState(VK_SHIFT as i32) < 0,
-            ctrl: GetKeyState(VK_CONTROL as i32) < 0,
-            alt: GetKeyState(VK_MENU as i32) < 0,
-            meta: GetKeyState(VK_LWIN as i32) < 0 || GetKeyState(VK_RWIN as i32) < 0,
-        }
-    }
+    Mods { shift: pressed(VK_SHIFT), ctrl: pressed(VK_CONTROL), alt: pressed(VK_MENU), meta: pressed(VK_LWIN) || pressed(VK_RWIN) }
 }
 
-/// What the keyboard remembers for `ToUnicodeEx`, refreshed from the system state of this thread.
-struct Keys {
-    kbd: [u8; 256],
-}
-impl Default for Keys {
-    fn default() -> Self {
-        let mut k = Keys { kbd: [0; 256] };
-        unsafe { GetKeyboardState(k.kbd.as_mut_ptr()) };
-        k
-    }
-}
-
-/// State shared with the window procedure. It never holds `&mut WinWindow`, so synchronous Win32 calls
-/// that dispatch messages (`SetWindowPos`, `SendMessageW`) cannot alias a borrow of `WinWindow`.
-struct WndState {
+/// What both threads need: the one of the window, where Windows calls `wndproc`, and the browser's own.
+struct Shared {
     tx: Sender<Ev>,
-    client: Cell<(i32, i32)>,
+    /// The cursor over the window; 0 hides it.
+    cursor: AtomicUsize,
+    /// The window belongs to a browser that has not ended yet.
+    lives: Mutex<bool>,
+    ended: Condvar,
+    /// `GRAVITON_SCALE`, which the system does not change.
+    scale: Option<f32>,
+}
+/// What only the window's thread needs.
+struct WndState {
+    s: Arc<Shared>,
     minimized: Cell<bool>,
     inside: Cell<bool>,
+    /// Buttons that are held, one bit for each.
     buttons: Cell<u32>,
-    cursor: Cell<HCURSOR>,
-    scale: Cell<f32>,
-    keys: RefCell<Keys>,
+    /// The first half of a character that comes in two.
+    half: Cell<u16>,
+    /// Where the window was before it filled the screen.
+    before_full: Cell<Option<WindowPlacement>>,
+    /// While a page has the mouse: where that would be without any edges, and where it was.
+    lock: Cell<Option<((f32, f32), Point)>>,
+    /// The last place, if a device tells places instead of movements.
+    last: Cell<Option<(i32, i32)>>,
 }
-
 impl WndState {
     fn send(&self, e: WinEv) {
-        let _ = self.tx.send(Ev::Win(e));
+        let _ = self.s.tx.send(Ev::Win(e));
     }
 }
 
 pub struct WinWindow {
     hwnd: HWND,
-    dc: HDC,
-    state: Box<WndState>,
+    s: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
     px: Vec<u32>,
     bw: i32,
     bh: i32,
     shown: Option<(Cursor, Option<Edge>)>,
-    blank: HCURSOR,
-    full: bool,
-    before_full: Option<WindowPlacement>,
+    locked: bool,
+    /// It is not shown before there is something to see.
+    seen: bool,
 }
-
 impl WinWindow {
-    pub fn hwnd(&self) -> *mut c_void {
-        self.hwnd
-    }
-
-    fn monitor_info(&self) -> MonitorInfo {
-        let mut m = MonitorInfo { cbSize: std::mem::size_of::<MonitorInfo>() as u32, ..Default::default() };
-        unsafe {
-            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            if mon.is_null() || GetMonitorInfoW(mon, &mut m) == 0 {
-                let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
-                m.rcWork = RectW { left: 0, top: 0, right: sw, bottom: sh };
-                m.rcMonitor = m.rcWork;
-            }
-        }
-        m
-    }
-
-    /// Saves the visible pixels to a 24-bit BMP file.
-    pub fn save_bmp(&self, path: &Path) -> Result<(), String> {
-        let data = bmp_bytes(self.bw, self.bh, &self.px);
-        std::fs::write(path, data).map_err(|e| format!("{}: {e}", path.display()))
-    }
-
-    fn apply_cursor(&mut self, c: Cursor, edge: Option<Edge>) {
-        if self.shown == Some((c, edge)) {
-            return;
-        }
-        self.shown = Some((c, edge));
-        let id = cursor_id(c, edge);
-        let h = unsafe {
-            if id == 0 {
-                self.blank
-            } else {
-                LoadCursorW(std::ptr::null_mut(), id as usize as *const u16)
-            }
-        };
-        self.state.cursor.set(h);
-        unsafe { SetCursor(h) };
+    /// Has the window's thread do something.
+    fn tell(&self, what: u32, w: usize) {
+        // SAFETY: the window lives as long as this.
+        unsafe { PostMessageW(self.hwnd, what, w, 0) };
     }
 }
-
 impl Drop for WinWindow {
     fn drop(&mut self) {
-        unsafe {
-            // Stop the window procedure from touching `state` before `state` is freed.
-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-            DragAcceptFiles(self.hwnd, 0);
-            if !self.dc.is_null() {
-                ReleaseDC(self.hwnd, self.dc);
-            }
-            DestroyWindow(self.hwnd);
-            if !self.blank.is_null() {
-                DestroyCursor(self.blank);
-            }
-        }
+        *self.s.lives.lock().unwrap() = false;
+        self.s.ended.notify_all();
+        self.tell(DO_END, 0);
+        let _ = self.thread.take().map(|t| t.join());
     }
 }
 
 impl Window for WinWindow {
     fn buffer(&mut self, w: i32, h: i32) -> &mut [u32] {
         let (w, h) = (w.max(1), h.max(1));
-        let n = w as usize * h as usize;
-        if (self.bw, self.bh) != (w, h) || self.px.len() != n {
-            self.px = vec![0; n];
+        if (self.bw, self.bh) != (w, h) {
+            self.px = vec![0; w as usize * h as usize];
             (self.bw, self.bh) = (w, h);
         }
         &mut self.px
     }
-
     fn present(&mut self, parts: &[IRect]) {
-        if parts.is_empty() || self.bw <= 0 || self.bh <= 0 || self.px.is_empty() {
+        let mut parts = clip_parts(parts, self.bw, self.bh);
+        if parts.is_empty() {
             return;
         }
-        let (cw, ch) = self.state.client.get();
-        let rects = clip_parts(parts, self.bw.min(cw), self.bh.min(ch));
-        if rects.is_empty() {
-            return;
-        }
-        // A 32-bit BI_RGB DIB has bytes [B, G, R, X] on little-endian, which is the layout of `px`.
-        // Negative height makes the bitmap top-down so window y and bitmap row y match.
-        let bmi = BitmapInfoHeader {
-            biSize: std::mem::size_of::<BitmapInfoHeader>() as u32,
-            biWidth: self.bw,
-            biHeight: -self.bh,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: (self.bw * self.bh * 4) as u32,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
+        // Rows from top to bottom, with the bytes of a pixel as they are in `px`.
+        let how = BitmapInfoHeader { biSize: size_of::<BitmapInfoHeader>() as u32, biWidth: self.bw, biHeight: -self.bh, biPlanes: 1, biBitCount: 32, ..Default::default() };
+        // SAFETY: `px` has all rows that `how` describes, and the parts are within them.
         unsafe {
-            for r in rects {
-                StretchDIBits(self.dc, r.x0, r.y0, r.w(), r.h(), r.x0, r.y0, r.w(), r.h(), self.px.as_ptr().cast(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+            if !self.seen {
+                self.seen = true;
+                const SW_SHOWDEFAULT: i32 = 10;
+                ShowWindow(self.hwnd, SW_SHOWDEFAULT);
+                SetForegroundWindow(self.hwnd);
+                parts = vec![IRect { x0: 0, y0: 0, x1: self.bw, y1: self.bh }];
+            }
+            let dc = GetDC(self.hwnd);
+            for r in parts {
+                // The rows are counted from the first one of the part, so only those are looked at.
+                let how = BitmapInfoHeader { biHeight: -r.h(), ..how };
+                StretchDIBits(dc, r.x0, r.y0, r.w(), r.h(), r.x0, 0, r.w(), r.h(), self.px[r.y0 as usize * self.bw as usize..].as_ptr().cast(), &how, 0, SRCCOPY);
             }
             GdiFlush();
+            ReleaseDC(self.hwnd, dc);
         }
     }
-
     fn title(&mut self, t: &str) {
-        let s = wide(t);
-        unsafe { SetWindowTextW(self.hwnd, s.as_ptr()) };
+        // SAFETY: the text ends with a zero.
+        unsafe { SetWindowTextW(self.hwnd, wide(t).as_ptr()) };
     }
-
     fn name(&self) -> String {
         format!("win32:{:x}", self.hwnd as usize)
     }
-
     fn cursor(&mut self, c: Cursor, edge: Option<Edge>) {
-        self.apply_cursor(c, edge);
+        let to = if self.locked { (Cursor::None, None) } else { (c, edge) };
+        if self.shown != Some(to) {
+            self.shown = Some(to);
+            // SAFETY: cursors of the system, which are never freed.
+            let h = match cursor_id(to.0, to.1) {
+                0 => 0,
+                id => unsafe { LoadCursorW(std::ptr::null_mut(), id as *const u16) as usize },
+            };
+            self.s.cursor.store(h, Ordering::Relaxed);
+            self.tell(DO_CURSOR, 0);
+        }
     }
-
     fn minimize(&mut self) {
-        unsafe { ShowWindow(self.hwnd, SW_MINIMIZE) };
+        // SAFETY: only a call, like the next ones.
+        unsafe { ShowWindowAsync(self.hwnd, SW_MINIMIZE) };
     }
-
     fn toggle_max(&mut self) {
-        unsafe {
-            let next = if IsZoomed(self.hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE };
-            ShowWindow(self.hwnd, next);
-        }
+        unsafe { ShowWindowAsync(self.hwnd, if IsZoomed(self.hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE }) };
     }
-
     fn fullscreen(&mut self, on: bool) {
-        if on == self.full {
-            return;
-        }
-        unsafe {
-            if on {
-                let mut wp = WindowPlacement { length: std::mem::size_of::<WindowPlacement>() as u32, ..Default::default() };
-                GetWindowPlacement(self.hwnd, &mut wp);
-                self.before_full = Some(wp);
-                let m = self.monitor_info();
-                let (rc, w, h) = (m.rcMonitor, m.rcMonitor.right - m.rcMonitor.left, m.rcMonitor.bottom - m.rcMonitor.top);
-                SetWindowPos(self.hwnd, HWND_TOP, rc.left, rc.top, w, h, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-                self.state.client.set((w, h));
-                self.full = true;
-                self.state.send(WinEv::Fullscreen(true));
-                self.state.send(WinEv::Size(w, h));
-            } else {
-                if let Some(mut wp) = self.before_full.take() {
-                    // Restore to the normal rect (or maximised state), not hidden/minimised.
-                    if wp.showCmd != SW_MAXIMIZE as u32 {
-                        wp.showCmd = SW_SHOWNORMAL;
-                    }
-                    SetWindowPlacement(self.hwnd, &wp);
-                }
-                self.full = false;
-                let (w, h) = self.state.client.get();
-                self.state.send(WinEv::Fullscreen(false));
-                self.state.send(WinEv::Size(w, h));
-            }
-        }
+        self.tell(DO_FULL, on as usize);
     }
-
+    fn mouse_lock(&mut self, on: bool) {
+        if on != self.locked {
+            self.locked = on;
+            self.tell(DO_LOCK, on as usize);
+        }
+        self.shown = None;
+        self.cursor(Cursor::Default, None);
+    }
     fn raise(&mut self) {
         unsafe {
             if IsIconic(self.hwnd) != 0 {
-                ShowWindow(self.hwnd, SW_RESTORE);
+                ShowWindowAsync(self.hwnd, SW_RESTORE);
             }
-            BringWindowToTop(self.hwnd);
             SetForegroundWindow(self.hwnd);
         }
     }
-
     fn grab(&mut self, e: Edge) {
-        // Windows' own modal loop moves (`HTCAPTION`) or resizes the window until button release.
-        unsafe {
-            ReleaseCapture();
-            self.state.buttons.set(0);
-            let mut p = Point::default();
-            GetCursorPos(&mut p);
-            let code = if e >= 8 { HTCAPTION } else { [13, 12, 14, 11, 17, 15, 16, 10][e as usize % 8] };
-            let l = (((p.y as u32) & 0xffff) << 16 | ((p.x as u32) & 0xffff)) as isize;
-            SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, code, l);
-        }
+        // HTTOPLEFT and so on; HTCAPTION moves the window.
+        self.tell(DO_GRAB, [13, 12, 14, 11, 17, 15, 16, 10, 2][e.min(8) as usize]);
     }
-
     fn copy(&mut self, text: &str) {
-        let u: Vec<u16> = wide(text);
-        let bytes = u.len() * 2;
+        let u = wide(text);
+        // SAFETY: the memory is as long as the text, and belongs to the clipboard once that has taken it.
         unsafe {
-            let mut opened = false;
-            for _ in 0..8 {
-                if OpenClipboard(self.hwnd) != 0 {
-                    opened = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if !opened {
+            if !open_clipboard(self.hwnd) {
                 return;
             }
             EmptyClipboard();
-            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if !mem.is_null() {
-                let dst = GlobalLock(mem);
-                if !dst.is_null() {
-                    std::ptr::copy_nonoverlapping(u.as_ptr() as *const u8, dst as *mut u8, bytes);
-                    GlobalUnlock(mem);
-                    if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
-                        GlobalFree(mem);
-                    }
-                } else {
-                    GlobalFree(mem);
-                }
+            let mem = GlobalAlloc(GMEM_MOVEABLE, u.len() * 2);
+            let to = if mem.is_null() { mem } else { GlobalLock(mem) };
+            if !to.is_null() {
+                std::ptr::copy_nonoverlapping(u.as_ptr(), to.cast(), u.len());
+                GlobalUnlock(mem);
+            }
+            if to.is_null() || SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+                GlobalFree(mem);
             }
             CloseClipboard();
         }
     }
-
     fn paste(&mut self) {
-        unsafe { read_clipboard(self.hwnd, &self.state.tx) };
+        let _ = read_clipboard(self.hwnd).map(|e| self.s.tx.send(Ev::Win(e)));
     }
 }
 
 // ---------------------------------------------------------------- clipboard
 
-unsafe fn read_clipboard(hwnd: HWND, tx: &Sender<Ev>) {
-    let mut opened = false;
-    for _ in 0..8 {
-        if OpenClipboard(hwnd) != 0 {
-            opened = true;
-            break;
+/// Another program may have it for a moment.
+unsafe fn open_clipboard(hwnd: HWND) -> bool {
+    (0..20).any(|i| {
+        std::thread::sleep(Duration::from_millis(if i == 0 { 0 } else { 5 }));
+        OpenClipboard(hwnd) != 0
+    })
+}
+
+/// The addresses of dropped or copied files.
+unsafe fn files_of(h: HDROP) -> Vec<String> {
+    (0..DragQueryFileW(h, u32::MAX, std::ptr::null_mut(), 0))
+        .filter_map(|i| {
+            let mut b = vec![0u16; DragQueryFileW(h, i, std::ptr::null_mut(), 0) as usize + 1];
+            let n = DragQueryFileW(h, i, b.as_mut_ptr(), b.len() as u32) as usize;
+            (n > 0).then(|| crate::net::url::of_windows_file(&String::from_utf16_lossy(&b[..n])))
+        })
+        .collect()
+}
+
+fn read_clipboard(hwnd: HWND) -> Option<WinEv> {
+    // SAFETY: what the clipboard gives is only used until it is closed, and not beyond its size.
+    unsafe {
+        if !open_clipboard(hwnd) {
+            return None;
         }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    if !opened {
-        return;
-    }
-    let mut text = String::new();
-    if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
-        let h = GetClipboardData(CF_UNICODETEXT);
-        if !h.is_null() {
-            let p = GlobalLock(h) as *const u16;
-            if !p.is_null() {
-                let max = GlobalSize(h) / 2;
-                let mut len = 0;
-                while len < max && *p.add(len) != 0 {
-                    len += 1;
-                }
-                text = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
-                GlobalUnlock(h);
-            }
+        let bytes = |format: u32| -> Option<Vec<u8>> {
+            let h = Some(GetClipboardData(format)).filter(|h| !h.is_null())?;
+            let p = Some(GlobalLock(h)).filter(|p| !p.is_null())?;
+            let v = std::slice::from_raw_parts(p as *const u8, GlobalSize(h).min(64 << 20)).to_vec();
+            GlobalUnlock(h);
+            Some(v)
+        };
+        let text = bytes(CF_UNICODETEXT).unwrap_or_default();
+        let text: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
+        let text = String::from_utf16_lossy(&text);
+        let uris = Some(GetClipboardData(CF_HDROP)).filter(|h| !h.is_null()).map(|h| files_of(h)).unwrap_or_default();
+        let png = bytes(RegisterClipboardFormatW(wide("PNG").as_ptr())).filter(|b| b.starts_with(b"\x89PNG"));
+        CloseClipboard();
+        if !uris.is_empty() || png.is_some() {
+            Some(WinEv::Clip { text, uris, png })
+        } else {
+            (!text.is_empty()).then_some(WinEv::Paste(text))
         }
-    }
-    let mut uris = Vec::new();
-    if IsClipboardFormatAvailable(CF_HDROP) != 0 {
-        let h = GetClipboardData(CF_HDROP) as HDROP;
-        if !h.is_null() {
-            let count = DragQueryFileW(h, u32::MAX, std::ptr::null_mut(), 0);
-            for i in 0..count {
-                let n = DragQueryFileW(h, i, std::ptr::null_mut(), 0);
-                let mut buf = vec![0u16; (n + 1) as usize];
-                let got = DragQueryFileW(h, i, buf.as_mut_ptr(), n + 1);
-                if got > 0 {
-                    uris.push(file_uri(&String::from_utf16_lossy(&buf[..got as usize])));
-                }
-            }
-        }
-    }
-    let mut png = None;
-    let png_fmt = RegisterClipboardFormatW(wide("PNG").as_ptr());
-    if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0 {
-        let h = GetClipboardData(png_fmt);
-        if !h.is_null() {
-            let p = GlobalLock(h);
-            if !p.is_null() {
-                let n = GlobalSize(h).min(64 << 20);
-                let v = std::slice::from_raw_parts(p as *const u8, n).to_vec();
-                GlobalUnlock(h);
-                if v.starts_with(b"\x89PNG") {
-                    png = Some(v);
-                }
-            }
-        }
-    }
-    CloseClipboard();
-    if !uris.is_empty() || png.is_some() {
-        let _ = tx.send(Ev::Win(WinEv::Clip { text, uris, png }));
-    } else if !text.is_empty() {
-        let _ = tx.send(Ev::Win(WinEv::Paste(text)));
     }
 }
 
 // ---------------------------------------------------------------- keyboard
 
-/// Builds the `WinEv::Key` events for a press or release, following X11's one-`Key`-per-key model:
-/// Graviton turns a single down `Key` into both DOM `keydown` and inserted text (`input.rs`).
-fn key_events(keys: &mut Keys, vk: u32, lparam: isize, down: bool) -> Vec<Key> {
-    let extended = lparam as usize & 0x0100_0000 != 0;
-    let scan = ((lparam as usize >> 16) & 0xff) as u32;
-    let repeat = down && lparam as usize & 0x4000_0000 != 0;
-    unsafe { GetKeyboardState(keys.kbd.as_mut_ptr()) };
-    if down {
-        keys.kbd[vk as usize & 255] |= 0x80;
-        if vk == VK_SHIFT {
-            let l = if scan == 0x36 { 0xa1 } else { 0xa0 };
-            keys.kbd[l] = 0x80;
-        }
-    } else {
-        keys.kbd[vk as usize & 255] &= !0x80;
-        if vk == VK_SHIFT {
-            keys.kbd[0xa0] = 0;
-            keys.kbd[0xa1] = 0;
+/// What a key writes. Windows has already put it in line behind the message for the key, with accents and
+/// AltGr taken into account. `None` for an accent that waits for its letter.
+unsafe fn typed(hwnd: HWND) -> Option<Vec<u16>> {
+    let (mut m, mut text, mut dead) = (Msg::default(), vec![], false);
+    for (from, to) in [(WM_CHAR, WM_CHAR + 1), (WM_SYSCHAR, WM_SYSCHAR + 1)] {
+        while PeekMessageW(&mut m, hwnd, from, to, PM_REMOVE) != 0 {
+            if m.message == from { text.push(m.wParam as u16) } else { dead = true }
         }
     }
-    let mut m = mods_now();
-    let numlock = keys.kbd[VK_NUMLOCK as usize] & 1 != 0;
-    let code = vk_code(vk, extended, scan).to_string();
-    let make = |key: String, m: Mods| Key { down, key, code: code.clone(), mods: m, repeat };
+    (!dead || !text.is_empty()).then_some(text)
+}
 
-    if let Some(n) = named_vk(vk, numlock) {
-        match n {
-            "Shift" => m.shift = down,
-            "Control" => m.ctrl = down,
-            "Alt" => m.alt = down,
-            "Meta" => m.meta = down,
-            _ => {}
-        }
-        return vec![make(n.to_string(), m)];
+/// One event for each character, since each writes just that.
+fn written(text: &[u16], code: &str, mods: Mods, repeat: bool) -> Vec<Key> {
+    char::decode_utf16(text.iter().copied()).filter_map(|c| c.ok()).filter(|c| !c.is_control()).map(|c| Key { down: true, key: c.into(), code: code.into(), mods, repeat }).collect()
+}
+
+fn key_events(hwnd: HWND, vk: u32, lparam: isize, down: bool) -> Vec<Key> {
+    let (mut scan, mut extended, repeat) = (lparam as u32 >> 16 & 0xff, lparam & 1 << 24 != 0, down && lparam & 1 << 30 != 0);
+    if scan == 0 {
+        // From a program that only told which key it means.
+        const VK_TO_VSC_EX: u32 = 4;
+        // SAFETY: only asks the keyboard layout.
+        let s = unsafe { MapVirtualKeyW(vk, VK_TO_VSC_EX) };
+        (scan, extended) = (s & 0xff, s >> 8 == 0xe0);
     }
-
-    // AltGr arrives as Ctrl+Alt; its symbol types text without acting as a Ctrl shortcut.
-    let altgr = m.ctrl && m.alt;
-    unsafe {
-        if vk == VK_SPACE {
-            return vec![make(" ".into(), m)];
-        }
-        let layout = GetKeyboardLayout(0);
-        if m.ctrl && !m.alt {
-            // Shortcuts want the Latin letter (`ctrl+r` etc.), not a control character.
-            let base = MapVirtualKeyW(vk, VK_MAPVK_VK_TO_CHAR) & 0xffff;
-            let c = char::from_u32(base).filter(|c| *c >= ' ' && *c != '\u{7f}');
-            if let Some(c) = c {
-                let c = if c.is_ascii_alphabetic() { c.to_ascii_lowercase() } else { c };
-                return vec![make(c.to_string(), m)];
-            }
-        }
-        if down {
-            let mut buf = [0u16; 16];
-            let n = ToUnicodeEx(vk, scan, keys.kbd.as_ptr(), buf.as_mut_ptr(), 16, 0, layout);
-            if n < 0 {
-                return vec![make("Dead".into(), m)];
-            }
-            if n > 0 {
-                if altgr {
-                    m.ctrl = false;
-                    m.alt = false;
-                }
-                // One event per scalar so each has `chars().count() == 1` and inserts cleanly.
-                return char::decode_utf16(buf[..n as usize].iter().copied()).filter_map(|r| r.ok()).map(|c| make(c.to_string(), m)).collect();
-            }
-        } else {
-            let base = MapVirtualKeyW(vk, VK_MAPVK_VK_TO_CHAR) & 0xffff;
-            if let Some(c) = char::from_u32(base).filter(|c| *c >= ' ') {
-                return vec![make(c.to_string(), m)];
-            }
-        }
-    }
-    vec![]
-}
-
-// ---------------------------------------------------------------- window procedure
-
-unsafe fn wnd_state(hwnd: HWND) -> Option<&'static WndState> {
-    let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WndState;
-    p.as_ref()
-}
-
-unsafe fn mouse_xy(lparam: isize) -> (f32, f32) {
-    (low_word(lparam) as f32, high_word(lparam) as f32)
-}
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
-    match msg {
-        WM_NCCALCSIZE => {
-            // Client area is the whole window: the interface draws its own title bar and controls.
-            if wparam != 0 {
-                return 0;
-            }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        WM_CREATE => {
-            // `CREATESTRUCTW.lpCreateParams` is the first field of `lParam`'s struct.
-            let param = *(lparam as *const *mut c_void) as isize;
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, param);
-            return 0;
-        }
-        WM_NCHITTEST => return HTCLIENT,
-        WM_ERASEBKGND => return 1,
+    let code = code_of(scan, extended);
+    let mut mods = mods_now();
+    // SAFETY: takes messages of this thread's own window.
+    let text = if down { unsafe { typed(hwnd) } } else { Some(vec![]) };
+    let one = |key: &str, mods: Mods| vec![Key { down, key: key.into(), code: code.into(), mods, repeat }];
+    match vk {
+        // An input method has it, or it is not a key at all but a character.
+        0xe5 => return vec![],
+        0xe7 => return written(&text.unwrap_or_default(), "", Mods::default(), repeat),
         _ => {}
     }
-    let Some(s) = wnd_state(hwnd) else { return DefWindowProcW(hwnd, msg, wparam, lparam) };
+    if let Some(n) = named_vk(vk) {
+        match n {
+            "Shift" => mods.shift = down,
+            "Control" => mods.ctrl = down,
+            "Alt" => mods.alt = down,
+            "Meta" => mods.meta = down,
+            _ => {}
+        }
+        return one(n, mods);
+    }
+    let Some(text) = text else { return one("Dead", mods) };
+    // The letter on the key. Shortcuts want it instead of the control character.
+    // SAFETY: as above.
+    let base = char::from_u32(unsafe { MapVirtualKeyW(vk, 2) } & 0xffff).filter(|c| !c.is_control());
+    // AltGr is Ctrl and Alt for Windows.
+    if mods.ctrl && mods.alt && text.iter().any(|c| *c >= 32) {
+        (mods.ctrl, mods.alt) = (false, false);
+    }
+    if down && !mods.ctrl {
+        let v = written(&text, code, mods, repeat);
+        if !v.is_empty() {
+            return v;
+        }
+    }
+    base.map_or(vec![], |c| one(&if mods.shift { c.to_uppercase().to_string() } else { c.to_lowercase().to_string() }, mods))
+}
 
+// ---------------------------------------------------------------- the window's thread
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> isize {
+    if msg == WM_CREATE {
+        // `CREATESTRUCTW` begins with what `CreateWindowExW` was given for this.
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, *(lparam as *const isize));
+        return 0;
+    }
+    // SAFETY: the thread that made the window keeps this until the window is gone.
+    let s = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WndState).as_ref();
+    s.and_then(|s| message(s, hwnd, msg, wparam, lparam)).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+/// `None` leaves it to the system.
+unsafe fn message(s: &WndState, hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    let (lo, hi) = (|v: isize| v as i16 as f32, |v: isize| (v >> 16) as i16 as f32);
+    // Where the mouse is; without edges if a page has it.
+    let at = |s: &WndState| s.lock.get().map_or((lo(lparam), hi(lparam)), |l| l.0);
+    let mouse = |kind, (x, y): (f32, f32), button| s.send(WinEv::Mouse { kind, x, y, button, mods: mods_now() });
     match msg {
+        // The interface draws its own title bar and edges: all of the window is for it.
+        WM_NCCALCSIZE if wparam != 0 => {}
+        WM_NCHITTEST => return Some(HTCLIENT),
+        WM_NCACTIVATE => return Some(DefWindowProcW(hwnd, msg, wparam, -1)),
+        WM_ERASEBKGND => return Some(1),
         WM_PAINT => {
             let mut ps = PaintStruct::default();
             BeginPaint(hwnd, &mut ps);
             EndPaint(hwnd, &ps);
             s.send(WinEv::Expose);
-            return 0;
         }
+        WM_DISPLAYCHANGE => s.send(WinEv::Expose),
         WM_SIZE => {
-            let (cw, ch) = (low_word(lparam) as i32, high_word(lparam) as i32);
-            if cw > 0 && ch > 0 {
-                s.client.set((cw, ch));
+            const SIZE_MINIMIZED: usize = 1;
+            let min = wparam == SIZE_MINIMIZED;
+            if !min {
+                s.send(WinEv::Size((lparam & 0xffff) as i32, (lparam >> 16 & 0xffff) as i32));
+                s.send(WinEv::Maximized(IsZoomed(hwnd) != 0));
             }
-            s.send(WinEv::Size(cw, ch));
-            s.send(WinEv::Maximized(IsZoomed(hwnd) != 0));
-            if wparam == SIZE_MINIMIZED && !s.minimized.replace(true) {
-                s.send(WinEv::Hidden(true));
-            } else if wparam != SIZE_MINIMIZED && s.minimized.replace(false) {
-                s.send(WinEv::Hidden(false));
+            if s.minimized.replace(min) != min {
+                s.send(WinEv::Hidden(min));
             }
-            return 0;
-        }
-        _ => {}
-    }
-
-    match msg {
-        WM_CLOSE => {
-            s.send(WinEv::Close);
-            return 0;
-        }
-        WM_SETFOCUS => {
-            if let Ok(mut k) = s.keys.try_borrow_mut() {
-                GetKeyboardState(k.kbd.as_mut_ptr());
-            }
-            s.send(WinEv::Focus(true));
-            return 0;
-        }
-        WM_KILLFOCUS => {
-            if s.buttons.get() != 0 && GetCapture() == hwnd {
-                ReleaseCapture();
-            }
-            s.buttons.set(0);
-            s.send(WinEv::Focus(false));
-            return 0;
-        }
-        WM_DISPLAYCHANGE => {
-            s.send(WinEv::Expose);
-            return 0;
         }
         WM_GETMINMAXINFO => {
-            // Without this a frameless window maximises over the taskbar.
-            let mut info = *(lparam as *const MinMaxInfo);
-            let m = monitor_info_for(hwnd);
-            let k = s.scale.get().max(0.5);
-            let work = m.rcWork;
-            let (ww, wh) = (work.right - work.left, work.bottom - work.top);
-            info.ptMinTrackSize = Point { x: ((640. * k) as i32).min(ww), y: ((420. * k) as i32).min(wh) };
-            info.ptMaxTrackSize = Point { x: ww, y: wh };
-            info.ptMaxSize = Point { x: ww, y: wh };
-            info.ptMaxPosition = Point { x: work.left - m.rcMonitor.left, y: work.top - m.rcMonitor.top };
-            *(lparam as *mut MinMaxInfo) = info;
-            return 0;
+            // Without a border it would cover the taskbar when it is maximised.
+            let info = &mut *(lparam as *mut MinMaxInfo);
+            let m = monitor(hwnd);
+            let (w, h) = (m.rcWork.right - m.rcWork.left, m.rcWork.bottom - m.rcWork.top);
+            let k = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+            info.ptMinTrackSize = Point { x: ((640. * k) as i32).min(w), y: ((420. * k) as i32).min(h) };
+            // One that hides itself comes back when the mouse touches the edge, so that must not be covered.
+            let hides = SHAppBarMessage(4, &mut AppBar { size: size_of::<AppBar>() as u32, ..Default::default() }) & 1 != 0;
+            info.ptMaxSize = Point { x: w, y: h - if hides { 2 } else { 0 } };
+            info.ptMaxPosition = Point { x: m.rcWork.left - m.rcMonitor.left, y: m.rcWork.top - m.rcMonitor.top };
         }
         WM_DPICHANGED => {
-            s.scale.set(GetDpiForWindow(hwnd).max(1) as f32 / 96.0);
+            if s.s.scale.is_none() {
+                s.send(WinEv::Scale((wparam & 0xffff) as f32 / 96.));
+            }
             let r = *(lparam as *const RectW);
-            SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            return 0;
+            SetWindowPos(hwnd, NULL_HWND, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        WM_CLOSE => s.send(WinEv::Close),
+        // The computer is about to be switched off, and waits only as long as this takes.
+        WM_ENDSESSION if wparam != 0 => {
+            s.send(WinEv::Close);
+            let lives = s.s.lives.lock().unwrap();
+            drop(s.s.ended.wait_timeout_while(lives, Duration::from_secs(4), |l| *l));
+        }
+        WM_SETFOCUS => s.send(WinEv::Focus(true)),
+        WM_KILLFOCUS => {
+            lock_mouse(s, hwnd, false);
+            s.buttons.set(0);
+            ReleaseCapture();
+            s.send(WinEv::Focus(false));
         }
         WM_SETCURSOR => {
-            if s.cursor.get() != std::ptr::null_mut() {
-                SetCursor(s.cursor.get());
-                return 1;
+            SetCursor(s.s.cursor.load(Ordering::Relaxed) as HCURSOR);
+            return Some(1);
+        }
+        WM_INPUT => {
+            if let (Some((at, was)), Some((dx, dy))) = (s.lock.get(), moved(s, lparam)) {
+                let to = (at.0 + dx, at.1 + dy);
+                s.lock.set(Some((to, was)));
+                mouse(MouseKind::Move, to, 0);
             }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            // The system frees it.
+            return None;
         }
         WM_MOUSEMOVE => {
             if !s.inside.replace(true) {
-                let mut t = TrackMouseEvent { cbSize: std::mem::size_of::<TrackMouseEvent>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-                TrackMouseEvent(&mut t);
+                TrackMouseEvent(&mut TrackMouseEvent { cbSize: size_of::<TrackMouseEvent>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 });
             }
-            let (x, y) = mouse_xy(lparam);
-            s.send(WinEv::Mouse { kind: MouseKind::Move, x, y, button: 0, mods: mods_now() });
-            return 0;
+            if s.lock.get().is_none() {
+                mouse(MouseKind::Move, at(s), 0);
+            }
         }
         WM_MOUSELEAVE => {
             s.inside.set(false);
-            s.send(WinEv::Mouse { kind: MouseKind::Leave, x: -1., y: -1., button: 0, mods: mods_now() });
-            return 0;
+            if s.lock.get().is_none() {
+                mouse(MouseKind::Leave, (-1., -1.), 0);
+            }
         }
-        WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN | WM_XBUTTONDOWN => {
-            let bit: u32 = match msg {
-                WM_LBUTTONDOWN => 1,
-                WM_MBUTTONDOWN => 2,
-                WM_RBUTTONDOWN => 4,
-                _ if high_word(wparam as isize) == 2 => 16,
-                _ => 8,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let (button, down) = match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => (0, msg == WM_LBUTTONDOWN),
+                WM_MBUTTONDOWN | WM_MBUTTONUP => (1, msg == WM_MBUTTONDOWN),
+                WM_RBUTTONDOWN | WM_RBUTTONUP => (2, msg == WM_RBUTTONDOWN),
+                _ => (if wparam >> 16 & 0xffff == 1 { 3 } else { 4 }, msg == WM_XBUTTONDOWN),
             };
-            let button: u8 = match msg {
-                WM_LBUTTONDOWN => 0,
-                WM_MBUTTONDOWN => 1,
-                WM_RBUTTONDOWN => 2,
-                _ if high_word(wparam as isize) == 1 => 3,
-                _ => 4,
-            };
-            s.buttons.set(s.buttons.get() | bit);
-            SetCapture(hwnd);
-            let (x, y) = mouse_xy(lparam);
-            s.send(WinEv::Mouse { kind: MouseKind::Down, x, y, button, mods: mods_now() });
-            return 0;
-        }
-        WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP => {
-            let bit: u32 = match msg {
-                WM_LBUTTONUP => 1,
-                WM_MBUTTONUP => 2,
-                WM_RBUTTONUP => 4,
-                _ if high_word(wparam as isize) == 2 => 16,
-                _ => 8,
-            };
-            let button: u8 = match msg {
-                WM_LBUTTONUP => 0,
-                WM_MBUTTONUP => 1,
-                WM_RBUTTONUP => 2,
-                _ if high_word(wparam as isize) == 1 => 3,
-                _ => 4,
-            };
-            let left = s.buttons.get() & !bit;
-            s.buttons.set(left);
-            if left == 0 && GetCapture() == hwnd {
+            let held = if down { s.buttons.get() | 1 << button } else { s.buttons.get() & !(1 << button) };
+            s.buttons.set(held);
+            // Until the last button is up, the mouse also belongs to the window outside of it.
+            if down {
+                SetCapture(hwnd);
+            } else if held == 0 {
                 ReleaseCapture();
             }
-            let (x, y) = mouse_xy(lparam);
-            s.send(WinEv::Mouse { kind: MouseKind::Up, x, y, button, mods: mods_now() });
-            return 0;
+            mouse(if down { MouseKind::Down } else { MouseKind::Up }, at(s), button);
         }
-        WM_CAPTURECHANGED => {
-            s.buttons.set(0);
-            return 0;
-        }
+        WM_CAPTURECHANGED => s.buttons.set(0),
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let delta = high_word(wparam as isize) as f32;
-            let (dx, dy) = if msg == WM_MOUSEWHEEL { (0., -(delta / WHEEL_DELTA) * 100.) } else { ((delta / WHEEL_DELTA) * 100., 0.) };
-            let mut p = Point { x: low_word(lparam) as i32, y: high_word(lparam) as i32 };
+            let by = hi(wparam as isize) / 120. * 100.;
+            let mut p = Point { x: lo(lparam) as i32, y: hi(lparam) as i32 };
             ScreenToClient(hwnd, &mut p);
+            let (dx, dy) = if msg == WM_MOUSEWHEEL { (0., -by) } else { (by, 0.) };
             s.send(WinEv::Wheel { x: p.x as f32, y: p.y as f32, dx, dy, mods: mods_now() });
-            return 0;
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            if let Ok(mut k) = s.keys.try_borrow_mut() {
-                for ev in key_events(&mut k, wparam as u32, lparam, true) {
-                    s.send(WinEv::Key(ev));
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            key_events(hwnd, wparam as u32, lparam, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)).into_iter().for_each(|k| s.send(WinEv::Key(k)));
+            // Alt and F4 close the window. Nothing else must reach a menu that does not exist.
+            if msg == WM_SYSKEYDOWN && wparam as u32 == VK_F4 {
+                return None;
+            }
+        }
+        // From input methods, the emoji window and programs that write into others.
+        WM_CHAR | WM_IME_CHAR => {
+            let c = wparam as u16;
+            if (0xd800..0xdc00).contains(&c) {
+                s.half.set(c);
+            } else {
+                let text = [s.half.take(), c];
+                for k in written(if text[0] == 0 { &text[1..] } else { &text }, "", Mods::default(), false) {
+                    s.send(WinEv::Key(k.clone()));
+                    s.send(WinEv::Key(Key { down: false, ..k }));
                 }
             }
-            // Suppress the system menu and its beep; let Alt+F4 still close the window.
-            if msg == WM_SYSKEYDOWN && wparam as u32 != VK_F4 {
-                return 0;
-            }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        WM_KEYUP | WM_SYSKEYUP => {
-            if let Ok(mut k) = s.keys.try_borrow_mut() {
-                for ev in key_events(&mut k, wparam as u32, lparam, false) {
-                    s.send(WinEv::Key(ev));
-                }
-            }
-            if msg == WM_SYSKEYUP {
-                return 0;
-            }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
-        // Text characters already arrive through `ToUnicodeEx` on `WM_KEYDOWN`; never send them twice.
-        WM_CHAR | WM_SYSCHAR => return 0,
-        WM_IME_CHAR => {
-            if let Some(c) = char::from_u32(wparam as u32).filter(|c| *c >= ' ') {
-                for down in [true, false] {
-                    s.send(WinEv::Key(Key { down, key: c.to_string(), code: String::new(), mods: Mods::default(), repeat: false }));
-                }
-            }
-            return 0;
-        }
+        WM_SYSCHAR => {}
         WM_DROPFILES => {
-            let drop = wparam as HDROP;
-            let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
-            let mut uris = Vec::new();
-            for i in 0..count {
-                let n = DragQueryFileW(drop, i, std::ptr::null_mut(), 0);
-                let mut buf = vec![0u16; (n + 1) as usize];
-                let got = DragQueryFileW(drop, i, buf.as_mut_ptr(), n + 1);
-                if got > 0 {
-                    uris.push(file_uri(&String::from_utf16_lossy(&buf[..got as usize])));
-                }
-            }
+            let (drop, mut p) = (wparam as HDROP, Point::default());
+            let uris = files_of(drop);
+            DragQueryPoint(drop, &mut p);
             DragFinish(drop);
             if !uris.is_empty() {
-                let mut p = Point::default();
-                GetCursorPos(&mut p);
-                ScreenToClient(hwnd, &mut p);
                 s.send(WinEv::Drag(Guest::Over { x: p.x as f32, y: p.y as f32, names: names(&uris) }));
                 s.send(WinEv::Drag(Guest::Drop { uris }));
             }
-            return 0;
         }
-        WM_DESTROY => return 0,
+        // Another start of the program, see `hand_over`.
+        WM_COPYDATA => {
+            let d = &*(lparam as *const CopyData);
+            if d.what != OPEN || d.len > 1 << 20 || d.at.is_null() {
+                return Some(0);
+            }
+            let l = String::from_utf8_lossy(std::slice::from_raw_parts(d.at, d.len as usize)).into_owned();
+            let _ = s.s.tx.send(Ev::Open(l.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()));
+            return Some(1);
+        }
+        DO_CURSOR => {
+            if s.inside.get() || s.lock.get().is_some() {
+                SetCursor(s.s.cursor.load(Ordering::Relaxed) as HCURSOR);
+            }
+        }
+        DO_GRAB => {
+            // The system moves or resizes the window until the button is up, and calls this meanwhile.
+            ReleaseCapture();
+            let mut p = Point::default();
+            GetCursorPos(&mut p);
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, wparam, (p.y as isize & 0xffff) << 16 | p.x as isize & 0xffff);
+            // It has not told that the button went up.
+            mouse(MouseKind::Up, (-1., -1.), 0);
+        }
+        DO_LOCK => lock_mouse(s, hwnd, wparam != 0),
+        DO_FULL => {
+            fill_screen(s, hwnd, wparam != 0);
+            s.send(WinEv::Fullscreen(wparam != 0));
+        }
+        DO_END => {
+            lock_mouse(s, hwnd, false);
+            DestroyWindow(hwnd);
+        }
+        WM_DESTROY => PostQuitMessage(0),
+        _ => return None,
+    }
+    Some(0)
+}
+
+unsafe fn fill_screen(s: &WndState, hwnd: HWND, on: bool) {
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    // With these, it would be cut to the size of a maximised window.
+    const FRAME: isize = (WS_CAPTION | WS_THICKFRAME) as isize;
+    match (on, s.before_full.take()) {
+        (true, None) => {
+            let mut p = WindowPlacement { length: size_of::<WindowPlacement>() as u32, ..Default::default() };
+            GetWindowPlacement(hwnd, &mut p);
+            s.before_full.set(Some(p));
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style & !FRAME);
+            let r = monitor(hwnd).rcMonitor;
+            SetWindowPos(hwnd, NULL_HWND, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED);
+        }
+        (false, Some(p)) => {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style | FRAME);
+            // It still counts as maximised if it was, and only comes back to that from something else.
+            if p.showCmd == SW_MAXIMIZE as u32 {
+                SetWindowPlacement(hwnd, &WindowPlacement { showCmd: SW_SHOWNORMAL, ..p });
+            }
+            SetWindowPlacement(hwnd, &p);
+            SetWindowPos(hwnd, NULL_HWND, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE);
+        }
+        (_, p) => s.before_full.set(p),
+    }
+}
+
+/// For Pointer Lock: the cursor stays in the window, and only movements of the device count.
+unsafe fn lock_mouse(s: &WndState, hwnd: HWND, on: bool) {
+    let device = |flags: u32, to: HWND| RegisterRawInputDevices(&RawDevice { page: 1, usage: 2, flags, to }, 1, size_of::<RawDevice>() as u32);
+    match (on, s.lock.get()) {
+        (true, None) => {
+            let (mut p, mut r) = (Point::default(), RectW::default());
+            GetCursorPos(&mut p);
+            GetWindowRect(hwnd, &mut r);
+            s.last.set(None);
+            s.lock.set(Some((((p.x - r.left) as f32, (p.y - r.top) as f32), p)));
+            // In the middle, and nowhere else, it cannot touch anything of the system.
+            let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            ClipCursor(&RectW { left: x, top: y, right: x + 1, bottom: y + 1 });
+            device(0, hwnd);
+        }
+        (false, Some((_, p))) => {
+            const RIDEV_REMOVE: u32 = 1;
+            s.lock.set(None);
+            device(RIDEV_REMOVE, NULL_HWND);
+            ClipCursor(std::ptr::null());
+            SetCursorPos(p.x, p.y);
+        }
         _ => {}
     }
-    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-// ---------------------------------------------------------------- opening and the loop
-
-fn set_dpi_aware() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| unsafe {
-        // Per-monitor v2 (`-4`), then per-monitor (`-2`), then Vista's process-wide call.
-        if SetProcessDpiAwarenessContext((-4isize) as *mut c_void) == 0 && SetProcessDpiAwarenessContext((-2isize) as *mut c_void) == 0 {
-            SetProcessDPIAware();
-        }
-    });
-}
-
-fn system_scale() -> f32 {
-    unsafe {
-        let dpi = GetDpiForSystem();
-        let dpi = if dpi != 0 { dpi } else {
-            let dc = GetDC(NULL_HWND);
-            let d = if dc.is_null() { 96 } else { let d = GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(NULL_HWND, dc); d };
-            if d > 0 { d as u32 } else { 96 }
-        };
-        (dpi as f32 / 96.0).clamp(0.5, 4.0)
+/// How far a mouse has moved, from what is behind `WM_INPUT`.
+unsafe fn moved(s: &WndState, input: isize) -> Option<(f32, f32)> {
+    const RID_INPUT: u32 = 0x1000_0003;
+    let (mut r, mut size) = (RawInput::default(), size_of::<RawInput>() as u32);
+    if GetRawInputData(input as *mut c_void, RID_INPUT, (&mut r as *mut RawInput).cast(), &mut size, 24) == u32::MAX || r.kind != 0 {
+        return None;
     }
+    // Remote desktops, tablets and virtual machines tell where it is, in 65536ths of the screen.
+    let (dx, dy) = if r.flags & 1 != 0 {
+        let of = |n: i32, metric: i32| (n as i64 * GetSystemMetrics(metric + if r.flags & 2 != 0 { 78 } else { 0 }) as i64 / 65536) as i32;
+        let to = (of(r.x, 0), of(r.y, 1));
+        let last = s.last.replace(Some(to)).unwrap_or(to);
+        (to.0 - last.0, to.1 - last.1)
+    } else {
+        (r.x, r.y)
+    };
+    ((dx, dy) != (0, 0)).then_some((dx as f32, dy as f32))
 }
 
-fn monitor_info_for(hwnd: HWND) -> MonitorInfo {
-    let mut m = MonitorInfo { cbSize: std::mem::size_of::<MonitorInfo>() as u32, ..Default::default() };
-    unsafe {
-        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if mon.is_null() || GetMonitorInfoW(mon, &mut m) == 0 {
-            let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
-            m.rcWork = RectW { left: 0, top: 0, right: sw, bottom: sh };
-            m.rcMonitor = m.rcWork;
-        }
-    }
+fn monitor(hwnd: HWND) -> MonitorInfo {
+    let mut m = MonitorInfo { cbSize: size_of::<MonitorInfo>() as u32, ..Default::default() };
+    // SAFETY: the structure has the size that it says.
+    unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m) };
     m
 }
 
-fn monitor_work(hwnd: HWND) -> RectW {
-    monitor_info_for(hwnd).rcWork
-}
-
-/// Opens a window and returns it with its client size in device pixels, the desktop scale, and the
-/// monitor size in device pixels — the same shape as `x11::open`.
-pub fn open(tx: Sender<Ev>) -> Result<(WinWindow, (i32, i32), f32, (i32, i32)), String> {
-    set_dpi_aware();
-    let env_scale = std::env::var("GRAVITON_SCALE").ok().and_then(|v| v.parse::<f32>().ok());
-    let scale_hint = env_scale.unwrap_or_else(system_scale).clamp(0.5, 4.0);
-    let inst = unsafe { GetModuleHandleW(std::ptr::null()) };
-    let arrow = unsafe { LoadCursorW(std::ptr::null_mut(), 32512usize as *const u16) };
-    let class_name = wide("GravitonWindow");
-    let wc = WndClassExW {
-        cbSize: std::mem::size_of::<WndClassExW>() as u32,
-        style: CS_OWNDC,
-        lpfnWndProc: Some(wndproc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: inst,
-        hIcon: std::ptr::null_mut(),
-        hCursor: arrow,
-        hbrBackground: std::ptr::null_mut(),
-        lpszMenuName: std::ptr::null(),
-        lpszClassName: class_name.as_ptr(),
-        hIconSm: std::ptr::null_mut(),
-    };
+/// Makes the window and takes care of it until it ends. The rest hears of it once it is there.
+fn window(s: Arc<Shared>, profile: usize, done: Sender<Result<Made, String>>) {
+    let class = wide(CLASS);
+    let state = WndState { s, minimized: false.into(), inside: false.into(), buttons: 0.into(), half: 0.into(), before_full: None.into(), lock: None.into(), last: None.into() };
+    // SAFETY: plain Windows calls. `state` outlives the window, which is gone when the loop ends.
     unsafe {
-        let _ = RegisterClassExW(&wc); // An already-registered class from an earlier window is fine.
-        // An invisible 32x32 monochrome cursor whose AND mask is all ones: fully transparent.
-        let and_mask = [0xffu8; 128];
-        let xor_mask = [0u8; 128];
-        let blank = CreateCursor(inst, 0, 0, 32, 32, and_mask.as_ptr().cast(), xor_mask.as_ptr().cast());
-
-        let state = Box::new(WndState {
-            tx: tx.clone(),
-            client: Cell::new((1400, 880)),
-            minimized: Cell::new(false),
-            inside: Cell::new(false),
-            buttons: Cell::new(0),
-            cursor: Cell::new(arrow),
-            scale: Cell::new(scale_hint),
-            keys: RefCell::new(Keys::default()),
+        let inst = GetModuleHandleW(std::ptr::null());
+        let icon = |wide: i32| LoadImageW(inst, 1 as *const u16, 1, GetSystemMetrics(wide), GetSystemMetrics(wide + 1), 0x8000);
+        RegisterClassExW(&WndClassExW {
+            cbSize: size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: inst,
+            hIcon: icon(11),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class.as_ptr(),
+            hIconSm: icon(49),
         });
-        let state_ptr = &*state as *const WndState as *mut c_void;
-        let title = wide("Graviton");
-        let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
-        let w0 = ((1400. * scale_hint) as i32).max(320);
-        let h0 = ((880. * scale_hint) as i32).max(240);
-        let hwnd = CreateWindowExW(WS_EX_APPWINDOW, class_name.as_ptr(), title.as_ptr(), style, 0, 0, w0, h0, NULL_HWND, std::ptr::null_mut(), inst, state_ptr);
+        const WHERE_IT_LIKES: i32 = i32::MIN;
+        let style = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("Graviton").as_ptr(), style, WHERE_IT_LIKES, 0, 800, 600, NULL_HWND, std::ptr::null_mut(), inst, &state as *const WndState as *mut c_void);
         if hwnd.is_null() {
-            if !blank.is_null() {
-                DestroyCursor(blank);
-            }
-            return Err("cannot open a window: CreateWindowEx failed".into());
+            let _ = done.send(Err(format!("cannot open a window: {}", std::io::Error::last_os_error())));
+            return;
         }
-
-        let dpi = GetDpiForWindow(hwnd);
-        let scale = env_scale.unwrap_or(if dpi == 0 { scale_hint } else { dpi as f32 / 96.0 }).clamp(0.5, 4.0);
-        state.scale.set(scale);
-        let work = monitor_work(hwnd);
-        let (ww, wh) = (work.right - work.left, work.bottom - work.top);
-        let mut w = ((1400. * scale) as i32).min(ww).max(320);
-        let mut h = ((880. * scale) as i32).min(wh).max(240);
-        let x = work.left + (ww - w) / 2;
-        let y = work.top + (wh - h) / 2;
-        SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOZORDER);
+        let scale = state.s.scale.unwrap_or(GetDpiForWindow(hwnd).max(48) as f32 / 96.);
+        let m = monitor(hwnd);
+        let (ww, wh) = (m.rcWork.right - m.rcWork.left, m.rcWork.bottom - m.rcWork.top);
+        let (w, h) = (((1400. * scale) as i32).min(ww * 19 / 20), ((880. * scale) as i32).min(wh * 19 / 20));
+        SetWindowPos(hwnd, NULL_HWND, m.rcWork.left + (ww - w) / 2, m.rcWork.top + (wh - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        // The shadow around it.
+        DwmExtendFrameIntoClientArea(hwnd, &[0, 0, 0, 1]);
         DragAcceptFiles(hwnd, 1);
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
-
+        SetPropW(hwnd, wide(CLASS).as_ptr(), profile as *mut c_void);
         let mut r = RectW::default();
         GetClientRect(hwnd, &mut r);
-        (w, h) = (r.right - r.left, r.bottom - r.top);
-        state.client.set((w, h));
-        let dc = GetDC(hwnd);
-        if dc.is_null() {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            DestroyWindow(hwnd);
-            return Err("cannot open a window: GetDC failed".into());
-        }
-        let win = WinWindow {
-            hwnd,
-            dc,
-            state,
-            px: Vec::new(),
-            bw: 0,
-            bh: 0,
-            shown: None,
-            blank,
-            full: false,
-            before_full: None,
-        };
-        Ok((win, (w, h), scale, (ww, wh)))
-    }
-}
-
-/// Dispatches all pending Win32 messages for this thread. Returns whether any were pumped.
-/// `WM_QUIT` is dropped: the loop ends when `Browser` quits.
-pub fn pump() -> bool {
-    let mut any = false;
-    unsafe {
+        let screen = (m.rcMonitor.right - m.rcMonitor.left, m.rcMonitor.bottom - m.rcMonitor.top);
+        let _ = done.send(Ok(Made { hwnd: hwnd as usize, size: (r.right, r.bottom), scale, screen }));
         let mut m = Msg::default();
-        while PeekMessageW(&mut m, NULL_HWND, 0, 0, PM_REMOVE) != 0 {
-            any = true;
-            if m.message == WM_QUIT {
-                continue;
-            }
+        while GetMessageW(&mut m, NULL_HWND, 0, 0) > 0 {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
     }
-    any
+}
+struct Made {
+    hwnd: usize,
+    size: (i32, i32),
+    scale: f32,
+    screen: (i32, i32),
 }
 
-/// Sleeps until a Win32 message arrives or `ms` elapses, so an idle window uses no CPU.
-pub fn wait_input(ms: u32) {
+/// Opens a window and returns it with its size, the scale of the desktop and the size of the screen, like
+/// `x11::open`. `dir` is the profile, by which another start finds it.
+pub fn open(dir: &Path, tx: Sender<Ev>) -> Result<(WinWindow, (i32, i32), f32, (i32, i32)), String> {
+    // SAFETY: only calls; the second one is for old versions of Windows 10.
     unsafe {
-        MsgWaitForMultipleObjectsEx(0, std::ptr::null(), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-    }
-}
-
-/// Runs `Browser` by alternating Win32 message pumps with short `Browser::run` slices. Each slice
-/// drains queued window events from `rx` at once and paints, then sleeps on the channel or in Win32.
-pub fn run_browser(b: &mut Browser) {
-    while !b.quit {
-        let busy = pump();
-        b.run(Some(Instant::now() + Duration::from_millis(if busy { 8 } else { 16 })));
-        if b.quit {
-            break;
-        }
-        if !busy {
-            wait_input(16);
+        if SetProcessDpiAwarenessContext(-4isize as *mut c_void) == 0 {
+            SetProcessDpiAwarenessContext(-3isize as *mut c_void);
         }
     }
+    let scale = std::env::var("GRAVITON_SCALE").ok().and_then(|v| v.parse::<f32>().ok()).map(|k| k.clamp(0.5, 4.));
+    let s = Arc::new(Shared { tx, cursor: AtomicUsize::new(0), lives: Mutex::new(true), ended: Condvar::new(), scale });
+    let ((done, made), its, no) = (channel(), s.clone(), number(dir));
+    let thread = std::thread::Builder::new().name("window".into()).spawn(move || window(its, no, done)).map_err(|e| e.to_string())?;
+    let m = made.recv().unwrap_or_else(|_| Err("cannot open a window".into()))?;
+    let mut w = WinWindow { hwnd: m.hwnd as HWND, s, thread: Some(thread), px: vec![], bw: 0, bh: 0, shown: None, locked: false, seen: false };
+    w.cursor(Cursor::Default, None);
+    Ok((w, m.size, m.scale, m.screen))
 }
 
-/// Runs the browser with a real window on Windows. Stage 1 runs pages in threads (`apart: false`)
-/// and without the Unix helper or sandbox lock.
-pub fn run(s: Start) -> Result<(), String> {
-    std::fs::create_dir_all(&s.dir).map_err(|e| format!("{}: {e}", s.dir.display()))?;
-    let (tx, rx) = channel();
-    let (win, size, scale, screen) = open(tx.clone())?;
-    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart: false });
-    run_browser(&mut b);
-    b.shut_down();
-    Ok(())
+// ---------------------------------------------------------------- one browser for each profile
+
+/// The name of the kind of window, and of what is noted on one: the number of its profile.
+const CLASS: &str = "GravitonWindow";
+/// Marks the addresses that another start has for the running browser.
+const OPEN: usize = 0x4772_6176;
+
+fn number(dir: &Path) -> usize {
+    let p = dir.canonicalize().unwrap_or(dir.into());
+    super::filters::hash(p.to_string_lossy().as_bytes()) as usize | 1
 }
 
-/// Opens `url` in a window for `seconds` seconds, saves a 24-bit BMP screenshot of the composed
-/// pixels, and shuts down cleanly. One-command check on a Windows machine.
-pub fn smoke(url: &str, seconds: u64, shot_bmp: &Path) -> Result<(), String> {
-    let dir = std::env::temp_dir().join(format!("graviton-win-smoke-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let (tx, rx) = channel();
-    let (win, size, scale, screen) = open(tx.clone())?;
-    let boxed = Box::new(win);
-    // The Box allocation never moves, and is read only here before `b.shut_down()` consumes `b`.
-    let back: *const WinWindow = &*boxed;
-    let mut b = Browser::new(boxed, tx, rx, Options { dir: dir.clone(), size, scale, screen, urls: vec![url.to_string()], headless: false, apart: false });
-    let end = Instant::now() + Duration::from_secs(seconds.max(1));
-    while !b.quit && Instant::now() < end {
-        let busy = pump();
-        let now = Instant::now();
-        let next = (now + Duration::from_millis(if busy { 8 } else { 16 })).min(end);
-        b.run(Some(next));
-        if !busy && !b.quit && Instant::now() < end {
-            wait_input(16);
+/// Gives the addresses to the browser that has this profile and comes to the front with them.
+pub fn hand_over(dir: &Path, urls: &[String]) -> bool {
+    let (class, no, text) = (wide(CLASS), number(dir), urls.join("\n"));
+    let mut hwnd = NULL_HWND;
+    // SAFETY: plain calls; `text` is there until the other program has read it.
+    unsafe {
+        loop {
+            hwnd = FindWindowExW(NULL_HWND, hwnd, class.as_ptr(), std::ptr::null());
+            if hwnd.is_null() {
+                return false;
+            }
+            if GetPropW(hwnd, class.as_ptr()) as usize == no {
+                break;
+            }
         }
+        let (mut pid, mut taken) = (0, 0);
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        // The user has started this one, so only this one may put a window in front of the others.
+        AllowSetForegroundWindow(pid);
+        let d = CopyData { what: OPEN, len: text.len() as u32, at: text.as_ptr() };
+        SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, &d as *const CopyData as isize, 2, 5000, &mut taken);
+        taken == 1
     }
-    let saved = unsafe { (*back).save_bmp(shot_bmp) };
-    b.shut_down();
-    saved
 }
 
 #[cfg(test)]
@@ -1394,54 +1158,50 @@ mod tests {
     }
 
     #[test]
-    fn uris_and_clip() {
-        assert_eq!(file_uri(r"C:\Users\Alice\my file.html"), "file:///C:/Users/Alice/my%20file.html");
-        assert_eq!(file_uri(r"\\NAS\share\файл.txt"), "file://NAS/share/%D1%84%D0%B0%D0%B9%D0%BB.txt");
-        assert_eq!(file_uri(r"\\?\C:\a.txt"), "file:///C:/a.txt");
-        assert_eq!(file_uri(r"\\?\UNC\NAS\share"), "file://NAS/share");
-        assert_eq!(file_uri("/tmp/a b"), "file:///tmp/a%20b");
+    fn clipped_parts() {
         let r = clip_parts(&[IRect { x0: -5, y0: 10, x1: 50, y1: 20 }, IRect { x0: 30, y0: 30, x1: 20, y1: 40 }], 40, 25);
         assert_eq!(r, vec![IRect { x0: 0, y0: 10, x1: 40, y1: 20 }]);
     }
 
     #[test]
-    fn bmp_layout() {
-        // 2x2 pixels: row 0 red then blue, row 1 green then white. Row stride = 8 (6 + 2 pad).
-        let px = [0x00ff0000u32, 0x000000ff, 0x0000ff00, 0xffffffff];
-        let b = bmp_bytes(2, 2, &px);
-        assert_eq!(&b[..2], b"BM");
-        assert_eq!(u32::from_le_bytes(b[2..6].try_into().unwrap()) as usize, b.len());
-        assert_eq!(u32::from_le_bytes(b[18..22].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(b[22..26].try_into().unwrap()), 2);
-        // Bottom row first: green then white then padding, then red then blue.
-        assert_eq!(&b[54..62], &[0, 255, 0, 255, 255, 255, 0, 0]);
-        assert_eq!(&b[62..68], &[0, 0, 255, 255, 0, 0]);
-    }
-
-    #[test]
     fn keys_and_cursors() {
-        assert_eq!(named_vk(VK_RETURN, false), Some("Enter"));
-        assert_eq!(named_vk(0x1b, false), Some("Escape"));
-        assert_eq!(named_vk(0x7a, false), Some("F11"));
-        assert_eq!(named_vk(VK_NUMPAD0 + 5, true), None);
-        assert_eq!(named_vk(VK_NUMPAD0 + 1, false), Some("End"));
-        assert_eq!(vk_code(0x54, false, 0), "KeyT");
-        assert_eq!(vk_code(VK_RETURN, true, 0x1c), "NumpadEnter");
-        assert_eq!(vk_code(VK_SHIFT, false, 0x36), "ShiftRight");
-        assert_eq!(cursor_id(Cursor::Pointer, None), 32649);
-        assert_eq!(cursor_id(Cursor::Default, Some(0)), 32642);
-        assert_eq!(cursor_id(Cursor::Default, Some(3)), 32644);
-        assert_eq!(cursor_id(Cursor::None, None), 0);
-        assert_eq!(low_word((-20isize) as usize as isize), -20);
+        assert_eq!([named_vk(VK_RETURN), named_vk(0x7a), named_vk(0x41), named_vk(0x60)], [Some("Enter"), Some("F11"), None, None]);
+        // The key right of P writes å on a Swedish keyboard, but is still that key.
+        assert_eq!([code_of(0x14, false), code_of(0x1a, false), code_of(0x27, false), code_of(0x56, false), code_of(0x58, false)], ["KeyT", "BracketLeft", "Semicolon", "IntlBackslash", "F12"]);
+        assert_eq!([code_of(0x1c, true), code_of(0x1c, false), code_of(0x47, false), code_of(0x47, true), code_of(0xff, false)], ["NumpadEnter", "Enter", "Numpad7", "Home", ""]);
+        assert_eq!([cursor_id(Cursor::Pointer, None), cursor_id(Cursor::Default, Some(0)), cursor_id(Cursor::Default, Some(3)), cursor_id(Cursor::None, None)], [32649, 32642, 32644, 0]);
+        let keys = |t: &str| written(&t.encode_utf16().collect::<Vec<_>>(), "KeyE", Mods::default(), false).into_iter().map(|k| k.key).collect::<Vec<_>>();
+        assert_eq!((keys("é"), keys("\u{8}"), keys("´x"), keys("\u{1f980}")), (vec!["é".to_string()], vec![], vec!["´".to_string(), "x".into()], vec!["\u{1f980}".to_string()]));
     }
 
-    /// On a Windows desktop: `cargo test --target x86_64-pc-windows-gnu win_smoke -- --ignored`.
-    #[cfg(windows)]
+    /// A real window: it is there with its size, another start finds it by its profile and nothing else, it
+    /// fills the screen and comes back, and it ends together with its thread.
     #[test]
-    #[ignore]
-    fn win_smoke() {
-        let p = std::env::temp_dir().join("graviton-win32-smoke.bmp");
-        smoke("data:text/html,<body style='background:%234a90d9;color:white;font-size:48px'>Graviton Win32</body>", 6, &p).unwrap();
-        assert!(std::fs::metadata(&p).unwrap().len() > 54);
+    fn a_window() {
+        let dir = std::env::temp_dir().join(format!("graviton-window-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = channel();
+        let (mut w, size, scale, screen) = open(&dir, tx).unwrap();
+        assert!(size.0 >= 640 && size.1 >= 420 && scale >= 0.5 && size.0 <= screen.0 && size.1 <= screen.1, "{size:?} {scale} {screen:?}");
+        let mut wait = |want: &dyn Fn(&Ev) -> bool| {
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let e = rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).expect("no such event");
+                if want(&e) {
+                    return e;
+                }
+            }
+        };
+        assert!(hand_over(&dir, &["https://a.example/".into(), "b".into()]) && !hand_over(&std::env::temp_dir(), &[]));
+        assert!(matches!(wait(&|e| matches!(e, Ev::Open(_))), Ev::Open(l) if l == ["https://a.example/", "b"]));
+        w.fullscreen(true);
+        wait(&|e| matches!(e, Ev::Win(WinEv::Size(x, y)) if (*x, *y) == screen));
+        wait(&|e| matches!(e, Ev::Win(WinEv::Fullscreen(true))));
+        w.fullscreen(false);
+        wait(&|e| matches!(e, Ev::Win(WinEv::Size(x, y)) if (*x, *y) == size));
+        let s = w.s.clone();
+        drop(w);
+        assert!(!*s.lives.lock().unwrap() && !hand_over(&dir, &[]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,7 +20,7 @@ use crate::util::Bytes;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::ffi::{c_char, CStr};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
@@ -31,17 +31,17 @@ use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 extern "C" {
     fn _exit(code: i32) -> !;
 }
 
 fn exit_now() -> ! {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     unsafe {
         _exit(0)
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     std::process::exit(0)
 }
 
@@ -381,7 +381,7 @@ fn settle(s: Settings) {
 ///
 /// # Safety
 /// There must not be another thread.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 unsafe fn forget_variables() {
     extern "C" {
         static mut environ: *mut *mut c_char;
@@ -407,12 +407,12 @@ unsafe fn forget_variables() {
 /// What the process of a tab does, from the beginning to the end.
 pub fn run(line: OwnedFd) -> ! {
     // SAFETY: there is only this thread so far.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     unsafe {
         forget_variables()
     }
     crate::page::statm();
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     crate::util::many_files();
     crate::lock::tab();
     let line = Line::new(line, true);

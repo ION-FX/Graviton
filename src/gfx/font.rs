@@ -109,11 +109,23 @@ fn scan_file(path: &std::path::Path, out: &mut Vec<SysFont>) -> Option<()> {
 /// Where what is known about the fonts is kept between starts: some systems have thousands of them.
 pub static LIST: OnceLock<std::path::PathBuf> = OnceLock::new();
 
+/// The folders of the system and of the user.
+fn folders() -> Vec<std::path::PathBuf> {
+    let of = |var: &str| std::env::var_os(var).map(std::path::PathBuf::from).unwrap_or_default();
+    if cfg!(windows) {
+        let system = Some(of("SystemRoot")).filter(|d| d.is_absolute()).unwrap_or("C:\\Windows".into());
+        vec![system.join("Fonts"), of("LOCALAPPDATA").join("Microsoft\\Windows\\Fonts")]
+    } else if cfg!(target_os = "macos") {
+        vec!["/System/Library/Fonts".into(), "/Library/Fonts".into(), of("HOME").join("Library/Fonts")]
+    } else {
+        vec!["/usr/share/fonts".into(), "/usr/local/share/fonts".into(), of("HOME").join(".fonts"), of("HOME").join(".local/share/fonts")]
+    }
+}
+
 pub fn system_fonts() -> &'static [SysFont] {
     static DB: OnceLock<Vec<SysFont>> = OnceLock::new();
     DB.get_or_init(|| {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let mut dirs: Vec<std::path::PathBuf> = vec!["/usr/share/fonts".into(), "/usr/local/share/fonts".into(), format!("{home}/.fonts").into(), format!("{home}/.local/share/fonts").into()];
+        let mut dirs = folders();
         let old = LIST.get().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
         if let Some(l) = known(&old, &dirs) {
             return l;
@@ -171,6 +183,24 @@ fn known(t: &str, roots: &[std::path::PathBuf]) -> Option<Vec<SysFont>> {
 
 /// Preference lists for generic names and common proprietary families.
 fn aliases(f: &str) -> &'static [&'static str] {
+    #[cfg(windows)]
+    match f {
+        "serif" | "ui-serif" | "times" => return &["Times New Roman", "Georgia", "Cambria"],
+        "monospace" | "ui-monospace" | "courier" | "menlo" | "monaco" | "sfmono-regular" | "sf mono" => return &["Consolas", "Cascadia Mono", "Courier New"],
+        "sans-serif" | "helvetica" | "helvetica neue" => return &["Arial", "Segoe UI", "Tahoma"],
+        "system-ui" | "ui-sans-serif" | "-apple-system" | "blinkmacsystemfont" | "ui-rounded" => return &["Segoe UI", "Tahoma", "Arial"],
+        "emoji" => return &["Segoe UI Emoji"],
+        _ => {}
+    }
+    #[cfg(target_os = "macos")]
+    match f {
+        "serif" | "ui-serif" | "times" => return &["Times New Roman", "Times", "Georgia"],
+        "monospace" | "ui-monospace" | "courier" | "consolas" | "sfmono-regular" | "sf mono" => return &["SF Mono", ".SF NS Mono", "Menlo", "Monaco", "Courier New"],
+        "sans-serif" | "arial" => return &["Helvetica", "Arial", "Helvetica Neue"],
+        "system-ui" | "ui-sans-serif" | "-apple-system" | "blinkmacsystemfont" | "segoe ui" | "ui-rounded" => return &["System Font", ".SF NS", "Helvetica Neue", "Helvetica", "Arial"],
+        "emoji" => return &["Apple Color Emoji"],
+        _ => {}
+    }
     match f {
         "serif" | "ui-serif" | "times" | "times new roman" | "georgia" => &["Noto Serif", "Liberation Serif", "Tinos", "DejaVu Serif", "FreeSerif"],
         "monospace" | "ui-monospace" | "courier" | "courier new" | "menlo" | "consolas" | "monaco" | "sfmono-regular" | "sf mono" => {
@@ -311,29 +341,16 @@ impl Inst {
 
     /// Whether a letter is a picture, like an emoji.
     pub fn picture(&self, id: u16) -> bool {
-        self.face.glyph_raster_image(GlyphId(id), 1).is_some()
+        self.layered(id) || self.face.glyph_raster_image(GlyphId(id), 1).is_some()
+    }
+    /// Whether it is made of coloured layers. In the newer kind of them, layers can use others so often
+    /// that drawing never ends, so web fonts only get the simple kind.
+    fn layered(&self, id: u16) -> bool {
+        self.face.tables().colr.is_some_and(|t| (self._own.is_none() || t.is_simple()) && t.contains(GlyphId(id)))
     }
     /// Outline in pixels, y down, origin on the baseline.
     pub fn outline(&self, id: u16, size: f32) -> Path {
-        struct B(Path);
-        impl ttf_parser::OutlineBuilder for B {
-            fn move_to(&mut self, x: f32, y: f32) {
-                self.0.move_to(x, y)
-            }
-            fn line_to(&mut self, x: f32, y: f32) {
-                self.0.line_to(x, y)
-            }
-            fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
-                self.0.quad_to(a, b, x, y)
-            }
-            fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
-                self.0.cubic_to(a, b, c, d, x, y)
-            }
-            fn close(&mut self) {
-                self.0.close()
-            }
-        }
-        let mut b = B(Path::new());
+        let mut b = Trace(Path::new());
         self.face.outline_glyph(GlyphId(id), &mut b);
         let s = size / self.upem;
         let sk = if self.skew { 0.21 } else { 0. };
@@ -346,6 +363,26 @@ impl Inst {
             p.extend(&q);
         }
         p
+    }
+}
+
+/// Takes down the outline of a letter.
+pub struct Trace(pub Path);
+impl ttf_parser::OutlineBuilder for Trace {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y)
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y)
+    }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        self.0.quad_to(a, b, x, y)
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        self.0.cubic_to(a, b, c, d, x, y)
+    }
+    fn close(&mut self) {
+        self.0.close()
     }
 }
 
@@ -650,8 +687,12 @@ impl Fonts {
         }
         let Some(inst) = self.insts.get(face as usize).cloned() else { return Arc::new(GlyphBm::Empty) };
         let mut bytes = 96;
-        let p = inst.outline(id, size);
-        let g = if !p.is_empty() {
+        let layers = if inst.layered(id) { super::colr::draw(&inst.face, id, size) } else { None };
+        let p = if layers.is_some() { Path::new() } else { inst.outline(id, size) };
+        let g = if let Some((b, x, y)) = layers {
+            bytes += b.px.len() * 4;
+            GlyphBm::Color(Arc::new(b), x, y)
+        } else if !p.is_empty() {
             let polys: Vec<Poly> = p.flatten(&Mat::translate(sub as f32 / 4., 0.));
             match rasterize(&polys, false, &IRect { x0: -4000, y0: -4000, x1: 4000, y1: 4000 }) {
                 Some(mut m) => {
@@ -731,6 +772,13 @@ mod tests {
         assert!(w > 25. && w < 60., "{w}");
         assert!(f.metrics(&s, 16.).asc > 10.);
         assert!(matches!(&*f.raster(g[0].face, g[0].id, 16., 0), GlyphBm::Mask(m) if m.r.h() >= 10));
+        // Both systems come with fonts for these, in very different formats.
+        if cfg!(any(windows, target_os = "macos")) {
+            let e = f.shape(&s, 32., "\u{1f600}");
+            let GlyphBm::Color(b, ..) = &*f.raster(e[0].face, e[0].id, 32., 0) else { panic!("no coloured emoji") };
+            let yellow = b.px.iter().filter(|p| **p >> 24 == 255 && **p >> 16 & 255 > 200 && **p & 255 < 120).count();
+            assert!(b.w > 20 && b.h > 20 && yellow > 100, "{} {} {yellow}", b.w, b.h);
+        }
         // Bold resolves to a different, wider face or a synthesised one.
         let b = f.set(&fam, 700, false);
         let wb: f32 = f.shape(&b, 16., "Hello").iter().map(|g| g.adv).sum();

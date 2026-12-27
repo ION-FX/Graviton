@@ -338,7 +338,22 @@ pub fn file_name(name: &str) -> String {
     while !stem.is_char_boundary(to) {
         to -= 1;
     }
-    if n.is_empty() { "download".into() } else { format!("{}{end}", &stem[..to]) }
+    let n = if n.is_empty() { "download".into() } else { format!("{}{end}", &stem[..to]) };
+    if cfg!(windows) { for_windows(&n) } else { n }
+}
+/// Windows cannot have these letters in names, nor names that end with a dot, nor those of its old devices.
+fn for_windows(n: &str) -> String {
+    let n = n.replace(['<', '>', ':', '"', '|', '?', '*'], "_");
+    let n = n.trim_end_matches(['.', ' ']);
+    let stem = n.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let port = |p: &str| stem.strip_prefix(p).is_some_and(|d| matches!(d, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"));
+    if n.is_empty() {
+        "download".into()
+    } else if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || port("COM") || port("LPT") {
+        format!("_{n}")
+    } else {
+        n.into()
+    }
 }
 /// What the names of files of a type end with, for the usual ones.
 pub fn ending(mime: &str) -> &'static str {
@@ -1767,6 +1782,34 @@ pub fn gunzip(b: &[u8]) -> Result<Vec<u8>, String> {
     let mut v = miniz_oxide::inflate::decompress_to_vec_with_limit(&b[i..], MAX_BODY).or_else(|_| pieces::part(&b[i..], false))?;
     v.shrink_to_fit();
     Ok(v)
+}
+
+/// The file with this name out of a ZIP archive, in whichever folder it is. `None` if anything about it is wrong.
+pub fn out_of_zip(b: &[u8], name: &str) -> Option<Vec<u8>> {
+    let n16 = |at: usize| Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?) as usize);
+    let n32 = |at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize);
+    // The list of files is found from the end, where there may be a comment of up to 64 KiB.
+    let end = (b.len().saturating_sub(22 + 0xffff)..=b.len().checked_sub(22)?).rev().find(|i| b[*i..].starts_with(b"PK\x05\x06"))?;
+    let mut at = n32(end + 16)?;
+    for _ in 0..n16(end + 10)? {
+        if !b.get(at..)?.starts_with(b"PK\x01\x02") {
+            return None;
+        }
+        let (method, crc, packed, size, from) = (n16(at + 10)?, n32(at + 16)?, n32(at + 20)?, n32(at + 24)?, n32(at + 42)?);
+        let next = at + 46 + n16(at + 28)?;
+        if b.get(at + 46..next)?.rsplit(|c| *c == b'/').next() == Some(name.as_bytes()) {
+            let data = from + 30 + n16(from + 26)? + n16(from + 28)?;
+            let data = b.get(data..data.checked_add(packed)?)?;
+            let out = match method {
+                0 => data.to_vec(),
+                8 if size <= MAX_BODY => miniz_oxide::inflate::decompress_to_vec_with_limit(data, size).ok()?,
+                _ => return None,
+            };
+            return (out.len() == size && crate::gfx::image::crc(&out) as usize == crc).then_some(out);
+        }
+        at = next + n16(at + 30)? + n16(at + 32)?;
+    }
+    None
 }
 
 /// Packs or unpacks for scripts: `gzip`, `deflate` (zlib) or `deflate-raw`.

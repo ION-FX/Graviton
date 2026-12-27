@@ -2,26 +2,26 @@
 //! or lists folders for the one in the interface if there is none, and sends what was chosen, open for reading.
 //! A page only gets that: contents, names, sizes and dates, never where the files are.
 use super::*;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use crate::apart::line::Line;
 use crate::given::{self, Given, Picked};
 use crate::net::url::percent_decode;
 use crate::page::drag::{Drag, Step};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use crate::shell::portal;
 use std::cell::Cell;
 use std::fs::File;
 use std::io::ErrorKind;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, OwnedFd};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 use std::sync::mpsc as ch;
 use std::time::UNIX_EPOCH;
 
@@ -64,10 +64,10 @@ struct Asked {
     inst: u32,
     ticket: u32,
     site: String,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     line: Arc<Line>,
     /// Answers of the user, for the dialog thread on Windows.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     tx: ch::Sender<Json>,
     /// The dialog is that of the interface.
     own: bool,
@@ -93,7 +93,7 @@ fn site(url: &str) -> String {
 impl Browser {
     /// A page wants files. It only gets as far as this if the user has just done something there, looks at
     /// it, and is not choosing files already. Everything else is dropped: nobody waits for an answer.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(super) fn choose(&mut self, id: u32, ticket: u32, many: bool, folder: bool, accept: &str) {
         let Some(t) = self.tab().filter(|t| t.id == id && self.visible) else { return };
         let (inst, site) = (t.inst, site(&t.url));
@@ -114,7 +114,7 @@ impl Browser {
     }
 
     /// Has the helper open what was dropped or pasted.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn bring(&mut self, uris: Vec<String>, way: Way) {
         let Some((inst, site)) = self.tab().filter(|t| t.live.is_some()).map(|t| (t.inst, site(&t.url))) else { return self.win.dropped(false) };
         let Ok(s) = helper::ask(&["give"]) else { return self.win.dropped(false) };
@@ -212,7 +212,7 @@ impl Browser {
     /// The user has decided, or does not have to any more.
     pub(super) fn give_end(&mut self, l: Option<Vec<Picked>>) {
         let Some(a) = self.give.open.take() else { return };
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         a.line.close();
         if a.own {
             self.emit("ui:files", Json::Null);
@@ -243,13 +243,13 @@ impl Browser {
     }
     /// What the user does in the dialog of the interface.
     pub(super) fn give_say(&mut self, what: &str, p: &Json) {
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         return match &self.give.open {
             Some(a) if what == "say" => _ = a.tx.send(p.clone()),
             Some(_) => self.give_end(None),
             None => {}
         };
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         match &self.give.open {
             Some(a) if what == "say" => _ = a.line.send([Line::message(), p.to_string().into_bytes()].concat(), None, None, false),
             Some(_) => self.give_end(None),
@@ -259,7 +259,7 @@ impl Browser {
 }
 
 /// Passes on what the helper sends.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn listen(line: Arc<Line>, no: u32, tx: Sender<Ev>) {
     let _ = std::thread::Builder::new().name("files".into()).stack_size(256 << 10).spawn(move || {
         let mut r = line.reader();
@@ -285,12 +285,12 @@ const SHOWN: usize = 5000;
 
 /// Opens a file for reading, however it got here. `Err` for everything that is not a plain file.
 fn open(p: &Path) -> std::io::Result<File> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     const NONBLOCK_NOCTTY: i32 = 0o4000 | 0o400;
     let f = {
         let mut o = File::options();
         o.read(true);
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         o.custom_flags(NONBLOCK_NOCTTY);
         o.open(p)?
     };
@@ -319,30 +319,32 @@ impl Rooms {
         !p.starts_with(&self.own) && !system && !hidden && !parent
     }
     /// Opens a file if it may, where it really is after all links.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn open(&self, p: &Path) -> std::io::Result<File> {
         let f = open(p)?;
         let at = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))?;
         if self.may(&at) { Ok(f) } else { Err(ErrorKind::PermissionDenied.into()) }
     }
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     fn open(&self, p: &Path) -> std::io::Result<File> {
         let at = p.canonicalize()?;
         if self.may(&at) { open(&at) } else { Err(ErrorKind::PermissionDenied.into()) }
     }
     /// Where people keep things, with an icon for each.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     fn places(&self) -> Vec<(String, &'static str, PathBuf)> {
         let mut l = vec![("Home".to_string(), "home", self.home.clone())];
-        for name in ["Desktop", "Documents", "Downloads", "Pictures", "Music", "Videos"] {
-            let p = self.home.join(name);
-            if p.is_dir() && self.may(&p) {
+        for (p, name) in helper::folders(&self.home) {
+            // The dialog knows folders by where they really are, too.
+            let p = p.canonicalize().unwrap_or_default();
+            if p.is_dir() && !l.iter().any(|x| x.2 == p) && self.may(&p) {
                 l.push((name.to_string(), "folder", p));
             }
         }
+        l.extend(helper::disks().into_iter().filter_map(|(name, p)| Some((name, "disk", p.canonicalize().ok()?))));
         l
     }
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn places(&self) -> Vec<(String, &'static str, PathBuf)> {
         let conf = std::env::var_os("XDG_CONFIG_HOME").map_or(self.home.join(".config"), PathBuf::from);
         let t = std::fs::read_to_string(conf.join("user-dirs.dirs")).unwrap_or_default();
@@ -474,7 +476,7 @@ impl Dialog<'_> {
                 }
                 "path" => {
                     let t = j.s("path");
-                    let p = t.strip_prefix('~').map_or(PathBuf::from(t), |r| self.rooms.home.join(r.trim_start_matches('/')));
+                    let p = t.strip_prefix('~').map_or(PathBuf::from(t), |r| self.rooms.home.join(r.trim_start_matches(['/', '\\'])));
                     if p.is_absolute() {
                         // The file itself is not chosen by that, but it is in sight.
                         self.go(if p.is_dir() { p } else { p.parent().unwrap_or(&p).into() });
@@ -493,23 +495,23 @@ impl Dialog<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn say(l: &Arc<Line>, j: Json, fd: Option<OwnedFd>) -> bool {
     l.send([Line::message(), j.to_string().into_bytes()].concat(), None, fd, false)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct LineTalk<'a> {
     r: crate::apart::line::Reader,
     line: &'a Arc<Line>,
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl LineTalk<'_> {
     fn new(line: &Arc<Line>) -> LineTalk<'_> {
         LineTalk { r: line.reader(), line }
     }
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Talk for LineTalk<'_> {
     fn send(&self, j: Json) -> bool {
         say(self.line, j, None)
@@ -545,7 +547,7 @@ fn walk(top: &Path) -> Vec<(PathBuf, String)> {
 }
 
 /// Sends files to the window. `rooms` is there if only the window says that the user wants them.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn hand_over(line: &Arc<Line>, l: Vec<PathBuf>, folder: bool, rooms: Option<&Rooms>) {
     let mut l: Vec<(PathBuf, String)> = if folder { l.iter().take(1).flat_map(|p| walk(p)).collect() } else { l.into_iter().map(|p| (p, String::new())).collect() };
     let trouble = |t: String| _ = say(line, obj! {"kind": "trouble", "text": t}, None);
@@ -574,7 +576,7 @@ fn hand_over(line: &Arc<Line>, l: Vec<PathBuf>, folder: bool, rooms: Option<&Roo
 }
 
 /// Names for the dialog of the desktop, from an `accept` like `image/*,.pdf`.
-#[cfg(any(unix, test))]
+#[cfg(any(target_os = "linux", test))]
 fn filter(accept: &str) -> Option<(String, Vec<String>)> {
     let l: Vec<&str> = accept.split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
     if l.is_empty() || l.iter().any(|a| matches!(*a, "*" | "*/*")) {
@@ -596,7 +598,7 @@ fn filter(accept: &str) -> Option<(String, Vec<String>)> {
 }
 
 /// Lets the user choose files, and sends them to the window: `how` is what `choose` above has asked for.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn serve(own: &Path, how: &[&str], s: UnixStream) {
     use std::ffi::OsString;
     let [window, title, many, folder, accept] = how[..] else { return };
@@ -624,14 +626,14 @@ pub fn serve(own: &Path, how: &[&str], s: UnixStream) {
     };
     let Some(l) = l else { return };
     if let Some(d) = l.first().and_then(|p| p.parent()) {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let _ = std::fs::write(last, d.as_os_str().as_bytes());
     }
     hand_over(&line, if many { l } else { l.into_iter().take(1).collect() }, folder, rooms.as_ref());
 }
 
 /// Opens files that were dropped on a page or pasted, going by their addresses.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn bring(own: &Path, s: UnixStream) {
     let line = Line::new(s.into(), true);
     let Some(j) = line.reader().next().and_then(|m| json::parse(std::str::from_utf8(&m.0).ok()?)) else { return };
@@ -643,20 +645,21 @@ pub fn bring(own: &Path, s: UnixStream) {
 
 // ---------------------------------------------------------------- Windows: dialog in this process
 
-/// A local file address as a path on Windows (`file:///C:/...` gives `C:\...`).
-#[cfg(windows)]
+/// The path of a file that the user has dropped or pasted, from its address.
+#[cfg(not(target_os = "linux"))]
 fn uri_path(u: &str) -> Option<PathBuf> {
-    let raw = String::from_utf8_lossy(&percent_decode(u.strip_prefix("file://")?)).into_owned();
-    let rest = raw.split(['#', '?']).next().unwrap_or("").to_string();
-    let b = rest.as_bytes();
-    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-        return Some(PathBuf::from(&rest[1..]));
+    let rest = u.strip_prefix("file://")?.split(['#', '?']).next()?;
+    let path = String::from_utf8_lossy(&percent_decode(rest)).into_owned();
+    if !cfg!(windows) {
+        // There may be the name of this computer in front of it.
+        return path.find('/').map(|i| path[i..].into());
     }
-    Some(PathBuf::from(rest))
+    // A share of another computer has its name first.
+    crate::net::url::windows_path(&path).or_else(|| (!path.starts_with(['/', '\\']) && !path.is_empty()).then(|| format!(r"\\{}", path.replace('/', "\\")))).map(PathBuf::from)
 }
 
 /// Opens chosen files right here, for a browser without a sandbox that keeps it from opening files.
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 fn pick_files(l: Vec<PathBuf>, folder: bool, rooms: &Rooms) -> (Vec<Picked>, Vec<String>) {
     let mut pairs: Vec<(PathBuf, String)> = if folder {
         l.iter().take(1).flat_map(|p| walk(p)).collect()
@@ -676,7 +679,7 @@ fn pick_files(l: Vec<PathBuf>, folder: bool, rooms: &Rooms) -> (Vec<Picked>, Vec
     (out, bad)
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 impl Browser {
     /// Lets a page choose files with the dialog of the interface, served by a thread of this process.
     pub(super) fn choose(&mut self, id: u32, ticket: u32, many: bool, folder: bool, accept: &str) {
@@ -751,7 +754,7 @@ impl Browser {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn what_the_window_may_have() {
         let d = std::env::temp_dir().join(format!("graviton-give-{}", std::process::id())).join("home");

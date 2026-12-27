@@ -2,52 +2,54 @@
 //! their way to the window.
 use super::line::Line;
 use crate::gfx::Bitmap;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::ffi::{c_int, c_long, c_uint, c_void};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::io::Result;
 use std::io::Error;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::fs::File;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "macos")]
+use std::os::fd::OwnedFd;
 #[cfg(windows)]
 use std::os::windows::io::OwnedHandle as OwnedFd;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 extern "C" {
     fn mmap(at: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     fn munmap(at: *mut c_void, len: usize) -> c_int;
     fn fcntl(fd: c_int, what: c_int, ...) -> c_int;
     fn syscall(n: c_long, ...) -> c_long;
 }
-#[cfg(all(unix, target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const MEMFD_CREATE: c_long = 319;
-#[cfg(all(unix, not(target_arch = "x86_64")))]
+#[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
 const MEMFD_CREATE: c_long = 279;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const ADD_SEALS: c_int = 1033;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const GET_SEALS: c_int = 1034;
 /// Its size stays as it is: whoever reads memory that is gone would be killed.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const FIXED: c_int = 1 | 2 | 4;
 
 /// A piece of memory with a descriptor by which others can get at it.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub struct Map {
     at: *mut u8,
     pub len: usize,
 }
 // SAFETY: only a place; what is in there has its own rules.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 unsafe impl Send for Map {}
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 unsafe impl Sync for Map {}
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Map {
     /// New memory, all zeros.
     pub fn new(len: usize) -> Result<(Map, OwnedFd)> {
@@ -101,7 +103,7 @@ impl Map {
         self.at.cast()
     }
 }
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 impl Drop for Map {
     fn drop(&mut self) {
         // SAFETY: whoever uses it holds it.
@@ -112,25 +114,25 @@ impl Drop for Map {
 
 /// Shared memory without a file descriptor is never handed to another process on Windows; large pictures
 /// are then plain bitmaps in the same memory as the page that drew them.
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 pub struct Map {
     at: *mut u8,
     pub len: usize,
 }
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 unsafe impl Send for Map {}
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 unsafe impl Sync for Map {}
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 impl Map {
     pub fn new(_len: usize) -> std::io::Result<(Map, OwnedFd)> {
-        Err(Error::other("no shared memory files between processes on Windows"))
+        Err(Error::other("no shared memory files between processes on this system"))
     }
     pub fn for_others(_len: usize) -> std::io::Result<(Map, OwnedFd)> {
-        Err(Error::other("no shared memory files between processes on Windows"))
+        Err(Error::other("no shared memory files between processes on this system"))
     }
     pub fn open(_fd: OwnedFd, _write: bool) -> std::io::Result<Map> {
-        Err(Error::other("no shared memory files between processes on Windows"))
+        Err(Error::other("no shared memory files between processes on this system"))
     }
     pub fn place<T>(&self) -> *mut T {
         self.at.cast()

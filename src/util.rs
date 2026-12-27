@@ -51,12 +51,15 @@ pub fn many_files() {
             fn getrlimit(what: i32, l: *mut [u64; 2]) -> i32;
             fn setrlimit(what: i32, l: *const [u64; 2]) -> i32;
         }
+        // RLIMIT_NOFILE. A Mac refuses more than OPEN_MAX, even if it says that there is no limit.
+        const WHAT: i32 = if cfg!(target_os = "linux") { 7 } else { 8 };
+        const MOST: u64 = if cfg!(target_os = "macos") { 10240 } else { 1 << 16 };
         let mut l = [0; 2];
-        // SAFETY: 7 is RLIMIT_NOFILE, and `l` is a `struct rlimit`: what counts now and the most there can be.
+        // SAFETY: `l` is a `struct rlimit`: what counts now and the most there can be.
         unsafe {
-            if getrlimit(7, &mut l) == 0 {
-                l[0] = l[1].min(1 << 16).max(l[0]);
-                setrlimit(7, &l);
+            if getrlimit(WHAT, &mut l) == 0 {
+                l[0] = l[1].min(MOST).max(l[0]);
+                setrlimit(WHAT, &l);
             }
         }
     }
@@ -76,11 +79,43 @@ extern "C" {
     fn mmap(at: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
     fn munmap(at: *mut std::ffi::c_void, len: usize) -> i32;
 }
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateFileMappingW(file: *mut std::ffi::c_void, how: *const std::ffi::c_void, prot: u32, high: u32, low: u32, name: *const u16) -> *mut std::ffi::c_void;
+    fn MapViewOfFile(map: *mut std::ffi::c_void, how: u32, high: u32, low: u32, len: usize) -> *mut std::ffi::c_void;
+    fn UnmapViewOfFile(at: *const std::ffi::c_void) -> i32;
+    fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
+}
 
 impl Bytes {
+    /// Maps a file that nobody is going to replace: Windows refuses that as long as it is mapped.
     pub fn map(file: &std::path::Path) -> Option<Bytes> {
-        Bytes::of(&std::fs::File::open(file).ok()?)
+        let f = std::fs::File::open(file).ok()?;
+        #[cfg(unix)]
+        return Bytes::of(&f);
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            let len = f.metadata().ok()?.len() as usize;
+            if len == 0 {
+                return None;
+            }
+            // SAFETY: a new read-only view of a file that is open; PAGE_READONLY=2, FILE_MAP_READ=4. The
+            // view keeps what it needs, so both handles can be closed.
+            let p = unsafe {
+                let m = CreateFileMappingW(f.as_raw_handle(), std::ptr::null(), 2, 0, 0, std::ptr::null());
+                if m.is_null() {
+                    return None;
+                }
+                let p = MapViewOfFile(m, 4, 0, 0, len);
+                CloseHandle(m);
+                p
+            };
+            (!p.is_null()).then_some(Bytes::Map(p, len))
+        }
     }
+    /// The content of an open file: mapped, or a copy on Windows.
     pub fn of(f: &std::fs::File) -> Option<Bytes> {
         let len = f.metadata().ok()?.len() as usize;
         if len == 0 {
@@ -123,10 +158,17 @@ impl std::ops::Deref for Bytes {
 }
 impl Drop for Bytes {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Bytes::Map(p, n) = self {
+        if let Bytes::Map(p, _n) = self {
             // SAFETY: nothing borrows from it any more.
-            unsafe { munmap(*p, *n) };
+            #[cfg(unix)]
+            unsafe {
+                munmap(*p, *_n)
+            };
+            // SAFETY: the same.
+            #[cfg(windows)]
+            unsafe {
+                UnmapViewOfFile(*p)
+            };
         }
     }
 }
@@ -138,18 +180,20 @@ impl Moment {
     pub fn now() -> Moment {
         #[cfg(windows)]
         {
-            // UCRT's timespec is 16 bytes (64-bit time_t, 32-bit long); use a monotonic Instant instead.
+            // The performance counter behind `Instant` goes on during sleep there.
             static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            return Moment(START.get_or_init(std::time::Instant::now).elapsed());
+            Moment(START.get_or_init(std::time::Instant::now).elapsed())
         }
         #[cfg(unix)]
         {
             extern "C" {
                 fn clock_gettime(clock: i32, to: *mut [std::ffi::c_long; 2]) -> i32;
             }
+            // CLOCK_BOOTTIME, and CLOCK_MONOTONIC on a Mac.
+            const CLOCK: i32 = if cfg!(target_os = "linux") { 7 } else { 6 };
             let mut t = [0; 2];
-            // SAFETY: a `timespec` is two of these; 7 is CLOCK_BOOTTIME.
-            unsafe { clock_gettime(7, &mut t) };
+            // SAFETY: a `timespec` is two of these.
+            unsafe { clock_gettime(CLOCK, &mut t) };
             Moment(std::time::Duration::new(t[0] as u64, t[1] as u32))
         }
     }
@@ -169,6 +213,7 @@ pub fn recode(b: &[u8], name: &str) -> Option<String> {
 #[cfg(unix)]
 fn recode_unix(b: &[u8], name: &str) -> Option<String> {
     use std::ffi::{c_char, c_void, CString};
+    #[cfg_attr(not(target_os = "linux"), link(name = "iconv"))]
     extern "C" {
         fn iconv_open(to: *const c_char, from: *const c_char) -> *mut c_void;
         fn iconv(c: *mut c_void, from: *mut *const u8, n: *mut usize, to: *mut *mut u8, room: *mut usize) -> usize;
@@ -221,18 +266,29 @@ fn recode_win(b: &[u8], name: &str) -> Option<String> {
     extern "system" {
         fn MultiByteToWideChar(cp: u32, flags: u32, src: *const u8, len: i32, dst: *mut u16, cap: i32) -> i32;
     }
-    let lower = name.trim().to_ascii_lowercase();
-    let n = lower.as_str();
-    let cp: u32 = match n {
-        "utf-8" | "utf8" => 65001,
-        "utf-16" | "utf-16le" => 1200,
-        "iso-8859-1" | "latin1" | "latin-1" | "l1" => 28591,
-        "windows-1252" | "cp1252" => 1252,
-        "shift-jis" | "shift_jis" | "sjis" => 932,
-        "gbk" | "gb2312" => 936,
-        "big5" => 950,
-        "euc-kr" | "euc_kr" => 949,
-        _ => n.strip_prefix("windows-").or_else(|| n.strip_prefix("cp")).and_then(|d| d.parse().ok()).unwrap_or(1252),
+    // The names are those of `old_name` in `net`.
+    if let "UTF-16LE" | "UTF-16BE" = name {
+        // There is no code page for these.
+        let read = if name.ends_with("LE") { u16::from_le_bytes } else { u16::from_be_bytes };
+        let mut s = String::from_utf16_lossy(&b.chunks_exact(2).map(|c| read([c[0], c[1]])).collect::<Vec<_>>());
+        s.extend((b.len() % 2 == 1).then_some('\u{fffd}'));
+        return Some(s);
+    }
+    let cp: u32 = match name {
+        "GB18030" => 54936,
+        "BIG5-HKSCS" => 950,
+        "EUC-JP-MS" => 20932,
+        "ISO-2022-JP" => 50220,
+        "KOI8-R" => 20866,
+        "KOI8-U" => 21866,
+        "MACINTOSH" => 10000,
+        "MAC-CYRILLIC" => 10007,
+        // Windows has no 10, 14 and 16.
+        _ => match (name.strip_prefix("CP"), name.strip_prefix("ISO-8859-")) {
+            (Some(n), _) => n.parse().ok()?,
+            (_, Some(n)) => 28590 + n.parse::<u32>().ok().filter(|n| (1..=15).contains(n))?,
+            _ => return None,
+        },
     };
     if b.is_empty() {
         return Some(String::new());
@@ -255,13 +311,31 @@ fn recode_win(b: &[u8], name: &str) -> Option<String> {
 
 /// Lets other threads go first from now on. For work that nobody waits for.
 pub fn step_back() {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         extern "C" {
             fn setpriority(which: i32, who: u32, prio: i32) -> i32;
         }
         // SAFETY: only changes a number; 0, 0 stands for the calling thread on Linux.
         unsafe { setpriority(0, 0, 10) };
+    }
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn pthread_set_qos_class_self_np(class: u32, less: i32) -> i32;
+        }
+        // SAFETY: only changes the calling thread; 0x11 is QOS_CLASS_UTILITY.
+        unsafe { pthread_set_qos_class_self_np(0x11, 0) };
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(t: *mut std::ffi::c_void, prio: i32) -> i32;
+        }
+        // SAFETY: only changes the calling thread; -1 is THREAD_PRIORITY_BELOW_NORMAL.
+        unsafe { SetThreadPriority(GetCurrentThread(), -1) };
     }
 }
 

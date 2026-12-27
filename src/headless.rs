@@ -104,7 +104,9 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
         eprintln!("--headless needs an address");
         return 2;
     };
-    let url = if url.contains(':') { url } else { format!("file://{}", std::fs::canonicalize(&url).map_or(url.clone(), |p| p.display().to_string())) };
+    let file = |p: &str| std::fs::canonicalize(p).ok().map(|p| crate::net::url::of_file(&p.to_string_lossy()));
+    // The colon after the letter of a drive does not make it an address.
+    let url = if cfg!(windows) && url.as_bytes().get(1) == Some(&b':') || !url.contains(':') { file(&url).unwrap_or(url) } else { url };
     if start.locked {
         // It opens and saves what the command line names, and has nothing to do with the user's profile.
         let folder = |f: &str| Some(std::path::absolute(f).ok()?.parent()?.to_path_buf());

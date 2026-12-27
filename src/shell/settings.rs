@@ -288,7 +288,7 @@ pub fn address(text: &str, s: &Settings) -> String {
     if ["http://", "https://", "file://", "graviton://", "about:", "data:"].iter().any(|p| lower.starts_with(p)) {
         return t.into();
     }
-    if t.starts_with('/') && Path::new(t).exists() {
+    if (t.starts_with('/') || crate::net::url::windows_path(t).is_some_and(|_| cfg!(windows))) && Path::new(t).exists() {
         return crate::net::url::of_file(t);
     }
     let host_part = &t[..t.find(['/', '?', '#']).unwrap_or(t.len())];
@@ -356,7 +356,7 @@ mod tests {
             ("example.com:443", "https://example.com:443"),
             ("app.localhost:3000", "http://app.localhost:3000"),
             ("printer.local", "http://printer.local"),
-            ("/etc/passwd", "file:///etc/passwd"),
+            if cfg!(windows) { ("C:\\Windows\\win.ini", "file:///C:/Windows/win.ini") } else { ("/etc/passwd", "file:///etc/passwd") },
             ("", "graviton://newtab/"),
         ] {
             assert_eq!(address(t, &s), u, "{t:?}");

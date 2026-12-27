@@ -16,7 +16,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Where the releases are. Only `tools/release.sh` sets it: who builds Graviton from the source gets new versions
+/// Where the releases are. Only the scripts that make them set it: who builds Graviton from the source gets new versions
 /// from there, too, and would not want to have the program replaced.
 const FROM: Option<&str> = option_env!("GRAVITON_UPDATES");
 /// The public half of the key for releases, as hexadecimal digits.
@@ -462,7 +462,9 @@ impl Browser {
                 if let Ok(exe) = std::env::current_exe() {
                     mark_restart(&exe);
                 }
-                #[cfg(unix)]
+                #[cfg(target_os = "macos")]
+                helper::restart();
+                #[cfg(target_os = "linux")]
                 let _ = helper::ask(&["update", "restart"]);
                 self.quit = true;
             }
