@@ -971,6 +971,18 @@ test('detached same-origin window globals and proxy edges', async () => {
   const xw = x.contentWindow, no = fn => { try { fn(); return 'none'; } catch (e) { return e.name; } };
   ok('cross-origin window proxy edges', [no(() => xw.Error), no(() => xw.frameElement), xw.then === undefined, Object.keys(xw).length, w.closed && typeof w.Error === 'function'], ['SecurityError', 'SecurityError', true, 0, true]);
   x.remove();
+  // Proxies made with a frame's constructor work here, with traps that get the proxy itself.
+  const k = document.createElement('iframe'); document.body.append(k); const kw = k.contentWindow, seen = [], px = new kw.Proxy({ a: 1 }, { get(o, n, r) { if (r === px) seen.push(n); return kw.Reflect.get(o, n, r); } });
+  ok('proxies of a frame', [px.a, px.b, seen, new kw.Proxy(function () { }, { apply: (o, me, l) => l.length })(1, 2), new kw.Proxy(kw.Array.isArray, {})([]), kw.Reflect.apply(function () { return this; }, px, []) === px, kw.Object.freeze(px) === px, no(() => kw.Proxy({}, {}))], [1, undefined, ['a', 'b'], 2, true, true, true, 'TypeError']);
+  // So do the functions of the language that many scripts take from an empty frame, on the objects of this page.
+  const un = x => kw.Function.prototype.bind.call(kw.Function.prototype.call, x), a = [1], m = new kw.Map(), wm = new kw.WeakMap(), y = kw.Symbol('s'), at = {}, A = class extends kw.Array { two() { return 2; } };
+  un(kw.Array.prototype.push)(a, at, 3); un(kw.Map.prototype.set)(m, at, 5); un(kw.WeakMap.prototype.set)(wm, at, 6);
+  ok('functions of a frame', [a[1] === at, a.length, un(kw.Array.prototype.splice)(a, 0, 1), a.length, un(kw.Map.prototype.get)(m, at), wm.get(at), typeof y, kw.Symbol.iterator === Symbol.iterator, kw.Object.assign(at, { q: 1 }) === at, at.q, kw.JSON.stringify({ toJSON: () => 8 }), new A().two(), un(kw.Uint8Array.prototype.set)(new Uint8Array(2), [1]), kw.Array.from(new Set([4])), new kw.Date(5).getTime(), kw.Math.max(1, 2)], [true, 3, [1], 2, 5, 6, 'symbol', true, true, 1, '8', 2, undefined, [4], 5, 2]);
+  const keys = Object.keys, text = Function.prototype.toString, clean = [kw.Object.keys, kw.Function.prototype.toString]; Object.keys = o => clean[0](o); Function.prototype.toString = function () { return clean[1].call(this); };
+  const u = document.createElement('iframe'); document.body.append(u); const got = [Object.keys({ z: 1 }), [].map.toString().includes('native'), u.contentWindow.Object.keys({ z: 1 }), u.contentWindow.Object.keys !== Object.keys]; Object.keys = keys; Function.prototype.toString = text; u.remove();
+  ok('in the place of its own', got, [['z'], true, ['z'], true]);
+  ok('of the frame itself', [new kw.Function('return window')() === kw, kw.Function('return this')() === kw, kw.eval('[] instanceof Array'), kw.Object.getOwnPropertyNames(kw.document).length >= 0], [true, true, true, true]);
+  k.remove();
   // A window that is still held outlives many that are not.
   for (let i = 0; i < 14; i++) { const u = document.createElement('iframe'); document.body.append(u); void u.contentWindow; u.remove(); await new Promise(r => setTimeout(r, 5)); }
   ok('held among many', [w.detachedKeep, typeof w.Error, w.closed], [41, 'function', true]);
