@@ -39,9 +39,17 @@ Heavy web apps remain the expensive case, as most of their memory belongs to the
 
 ## Get it
 
-Take `graviton-…-linux-x86_64.tar.gz` from the [releases](https://github.com/ION-FX/Graviton/releases/latest),
-unpack it into a folder of your own and start `graviton`. It needs 64-bit Linux with X11 or XWayland, and FFmpeg
-from your system for most videos.
+From the [releases](https://github.com/ION-FX/Graviton/releases/latest):
+
+- **Windows**, 10 (1903) or newer, 64-bit: `graviton-…-windows-x86_64-setup.exe` installs it for you alone, without
+  administrator rights, and has Windows offer it as a browser. `graviton-…-windows-x86_64-portable.zip` only needs to be
+  unpacked. Neither is signed with a certificate that Windows knows, so that it warns: "More info", then "Run anyway".
+  Most videos need FFmpeg: `winget install Gyan.FFmpeg.Shared`.
+- **Linux**, 64-bit with X11 or XWayland: `graviton-…-linux-x86_64.tar.gz`. Unpack it into a folder of your own and start
+  `graviton`. Most videos need FFmpeg from your system.
+
+If there is a folder `Graviton-Data` next to the program, everything that it saves is in there, and you can take both along.
+The portable version for Windows comes with that folder; make one yourself anywhere else.
 
 From then on it updates itself: twice a day it asks GitHub for the newest release, puts that in the place of the old
 program, and tells you to start it again when you like. GitHub sees your address and nothing else. The switch is in
@@ -265,6 +273,8 @@ with changes), `ttf-parser` (font outlines),
 | `ui`         | the interface, plain HTML, CSS and JavaScript            |
 | `third_party` | the JavaScript engine with our changes, see its README  |
 | `tests/pages`, `tests/train` | pages that check the engine, and one that makes it work |
+
+`tools/build-windows.sh` and `tools/package-windows.sh` make the installer and the portable version for Windows.
 
 Tests:
 

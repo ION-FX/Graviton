@@ -37,12 +37,22 @@ fn main() {
     let mut group = [0u16, 1, sizes.len() as u16].map(u16::to_le_bytes).concat();
     // Kind of resource, its number and what is in it, in order.
     let mut l: Vec<(u32, u32, Vec<u8>)> = vec![];
+    // The same as a file, for the installer.
+    let (mut file, mut rest) = (group.clone(), vec![]);
     for (i, n) in sizes.into_iter().enumerate() {
         let b = picture(n);
         group.extend([n as u8, n as u8, 0, 0, 1, 0, 32, 0]);
         group.extend((b.len() as u32).to_le_bytes());
+        file.extend(&group[group.len() - 12..]);
+        file.extend(((6 + 16 * sizes.len() + rest.len()) as u32).to_le_bytes());
+        rest.extend(&b);
         group.extend((i as u16 + 1).to_le_bytes());
         l.push((3, i as u32 + 1, b));
+    }
+    println!("cargo:rerun-if-env-changed=GRAVITON_ICON");
+    if let Ok(to) = std::env::var("GRAVITON_ICON") {
+        println!("cargo:rerun-if-changed={to}");
+        std::fs::write(&to, [file, rest].concat()).unwrap();
     }
     l.push((14, 1, group));
     l.push((16, 1, version(&var("CARGO_PKG_VERSION"))));

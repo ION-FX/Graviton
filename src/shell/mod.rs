@@ -2512,13 +2512,21 @@ impl Browser {
     }
 }
 
-#[cfg(unix)]
+/// Where settings, tabs, cookies and the cache are. If there is a folder `Graviton-Data` next to the program, that is
+/// the place, so that everything can be carried around together.
 pub fn profile_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|e| beside_program(&e)).unwrap_or_else(usual_dir)
+}
+fn beside_program(exe: &std::path::Path) -> Option<PathBuf> {
+    Some(exe.with_file_name("Graviton-Data")).filter(|d| d.is_dir())
+}
+#[cfg(unix)]
+fn usual_dir() -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or(home.join(".local/share")).join("graviton")
 }
 #[cfg(windows)]
-pub fn profile_dir() -> PathBuf {
+fn usual_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("LOCALAPPDATA")).or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
     PathBuf::from(base).join("Graviton")
 }
