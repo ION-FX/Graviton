@@ -130,8 +130,8 @@ function cvSource(s) {
 }
 for (const k in cvOps) {
   const args = cvArgs(k);
-  if (cvOps[k] < 11) { if (k !== 'beginPath') hide(Path2D.prototype, k, function (...a) { this._o.push([k, ...args(a)]); }); hide(CanvasRenderingContext2D.prototype, k, function (...a) { N.cvOp(this._i, cvOps[k], args(a)); }); }
-  else if (cvOps[k] >= 30) hide(CanvasRenderingContext2D.prototype, k, function (...a) { if (k === 'setTransform' && a.length < 6) { if (a.length > 1) throw new TypeError('6 arguments required.'); a = cvMat(a[0] || {}); } N.cvOp(this._i, cvOps[k], args(a)); });
+  if (cvOps[k] < 11) { if (k !== 'beginPath') hide(Path2D.prototype, k, { [k](...a) { this._o.push([k, ...args(a)]); } }[k]); hide(CanvasRenderingContext2D.prototype, k, { [k](...a) { N.cvOp(this._i, cvOps[k], args(a)); } }[k]); }
+  else if (cvOps[k] >= 30) hide(CanvasRenderingContext2D.prototype, k, { [k](...a) { if (k === 'setTransform' && a.length < 6) { if (a.length > 1) throw new TypeError('6 arguments required.'); a = cvMat(a[0] || {}); } N.cvOp(this._i, cvOps[k], args(a)); } }[k]);
 }
 for (const k in cvProps) {
   const d = cvProps[k], ok = cvOk[k], paint = k.endsWith('Style');

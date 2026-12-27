@@ -76,6 +76,8 @@ Changes to the C code are marked with `graviton:`:
 - An array that cannot get another element keeps its length.
 - The `stack` of an error begins with what the error says, as in Chrome, and can be set to anything. The first line
   is added when `stack` is read (`js_error_stack_text`).
+- A function of another window that runs in this one is one line in the `stack`, not all that leads there
+  (`js_frame_kind`).
 - A `FinalizationRegistry` does not keep an object alive that is registered as its own token.
 
 `tests/props.js` checks that none of these shortcuts can be noticed.

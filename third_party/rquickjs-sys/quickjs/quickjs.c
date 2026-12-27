@@ -9473,6 +9473,25 @@ static JSValue js_error_stack_text(JSContext *ctx, JSValueConst obj, JSValue cal
 
 /* if filename != NULL, an additional level is added with the filename
    and line number information (used for parse error). */
+/* graviton: 0 for a function of the page, 1 for one of the browser's own script, 2 for the one there that
+   calls a function of another window. */
+static int js_frame_kind(JSContext *ctx, JSValueConst func, JSFunctionBytecode *b)
+{
+    const char *file, *name;
+    int kind = 0;
+
+    if (!b->filename)
+        return 0;
+    file = JS_AtomToCString(ctx, b->filename);
+    if (file && !strcmp(file, "graviton:dom")) {
+        name = get_func_name(ctx, func);
+        kind = name && !strcmp(name, "winFnCall") ? 2 : 1;
+        JS_FreeCString(ctx, name);
+    }
+    JS_FreeCString(ctx, file);
+    return kind;
+}
+
 static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
@@ -9490,6 +9509,10 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     uint32_t i;
     double d;
     int stack_trace_limit;
+    /* graviton: what has been noted when the last call was that the page has made itself. */
+    bool page, handed = false;
+    size_t page_size = 0;
+    uint32_t page_i = 0;
 
     rt = ctx->rt;
     if (rt->in_build_stack_trace)
@@ -9570,10 +9593,34 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         p = JS_VALUE_GET_OBJ(sf->cur_func);
         b = NULL;
         backtrace_barrier = false;
+        /* What it was called through is in the stack next. */
+        page = handed;
+        handed = false;
 
         if (js_class_has_bytecode(p->class_id)) {
             b = p->u.func.function_bytecode;
             backtrace_barrier = b->backtrace_barrier;
+            /* graviton: a function of another window that runs in this one is a single call, however
+               it gets there (winFnCall() in dom.js). */
+            switch (js_frame_kind(ctx, sf->cur_func, b)) {
+            case 2:
+                if (has_prepare) {
+                    while (i > page_i) {
+                        i--;
+                        JS_FreeValue(ctx, csd[i].filename);
+                        JS_FreeValue(ctx, csd[i].func);
+                        JS_FreeValue(ctx, csd[i].func_name);
+                    }
+                } else {
+                    dbuf.size = page_size;
+                    i = page_i;
+                }
+                handed = true;
+                continue;
+            case 0:
+                page = true;
+                break;
+            }
         }
 
         if (has_prepare) {
@@ -9612,6 +9659,10 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             dbuf_putc(&dbuf, '\n');
         }
         i++;
+        if (page) {
+            page_size = has_prepare ? 0 : dbuf.size;
+            page_i = i;
+        }
 
         /* stop backtrace if JS_EVAL_FLAG_BACKTRACE_BARRIER was used */
         if (backtrace_barrier)
@@ -50034,7 +50085,7 @@ static JSValue js_string_constructor(JSContext *ctx, JSValueConst new_target,
     }
 }
 
-static JSValue js_thisStringValue(JSContext *ctx, JSValueConst this_val)
+static JSValue js_thisStringValue(JSContext *ctx, JSValueConst this_val, int magic)
 {
     if (tag_is_string(JS_VALUE_GET_TAG(this_val)))
         return js_dup(this_val);
@@ -50046,7 +50097,8 @@ static JSValue js_thisStringValue(JSContext *ctx, JSValueConst this_val)
                 return js_dup(p->u.object_data);
         }
     }
-    return JS_ThrowTypeError(ctx, "not a string");
+    /* graviton: in the words of Chrome and Firefox. */
+    return JS_ThrowTypeError(ctx, "String.prototype.%s requires that 'this' be a String", magic ? "valueOf" : "toString");
 }
 
 static JSValue js_string_fromCharCode(JSContext *ctx, JSValueConst this_val,
@@ -51495,9 +51547,9 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
 
 /* also used for String.prototype.valueOf */
 static JSValue js_string_toString(JSContext *ctx, JSValueConst this_val,
-                                  int argc, JSValueConst *argv)
+                                  int argc, JSValueConst *argv, int magic)
 {
-    return js_thisStringValue(ctx, this_val);
+    return js_thisStringValue(ctx, this_val, magic);
 }
 
 /* String Iterator */
@@ -51646,8 +51698,8 @@ static const JSCFunctionListEntry js_string_proto_funcs[] = {
     JS_ALIAS_DEF("trimRight", "trimEnd" ),
     JS_CFUNC_MAGIC_DEF("trimStart", 0, js_string_trim, 1 ),
     JS_ALIAS_DEF("trimLeft", "trimStart" ),
-    JS_CFUNC_DEF("toString", 0, js_string_toString ),
-    JS_CFUNC_DEF("valueOf", 0, js_string_toString ),
+    JS_CFUNC_MAGIC_DEF("toString", 0, js_string_toString, 0 ),
+    JS_CFUNC_MAGIC_DEF("valueOf", 0, js_string_toString, 1 ),
     JS_CFUNC_DEF("localeCompare", 1, js_string_localeCompare ),
     JS_CFUNC_DEF("normalize", 0, js_string_normalize ),
     JS_CFUNC_MAGIC_DEF("toLowerCase", 0, js_string_toLowerCase, 1 ),
