@@ -865,9 +865,11 @@ test('srcdoc renders, inherits base, updates', async () => {
   ok('srcdoc html and script', [d.URL, d.baseURI === base, d.getElementById('p').textContent, d.body.getAttribute('data-script'), d.defaultView.origin], ['about:srcdoc', true, 'alpha', 'ran', location.origin]);
   ok('srcdoc relative urls', [d.querySelector('#a').getAttribute('href'), d.querySelector('#a').href, d.querySelector('#im').src], ['sub/page.html', new URL('sub/page.html', base).href, new URL('assets/pic.png', base).href]);
   ok('srcdoc contentWindow document', [f.contentWindow.document === d, d.defaultView === f.contentWindow], [true, true]);
+  const first = f.contentWindow.Function;
   f.srcdoc = '<h2 id="two">beta</h2>';
   const changed = await frameUntil(() => f.contentDocument && f.contentDocument.URL === 'about:srcdoc' && f.contentDocument.getElementById('two') && !f.contentDocument.getElementById('p'));
   ok('srcdoc changed', [changed, f.contentDocument.getElementById('two') && f.contentDocument.getElementById('two').textContent, f.contentDocument.getElementById('p')], [true, 'beta', null]);
+  ok('frame constructors stay with their document', [first !== f.contentWindow.Function, first.prototype !== f.contentWindow.Function.prototype], [true, true]);
   f.setAttribute('srcdoc', '<u id="three">gamma</u>');
   const setAttr = await frameUntil(() => { const q = f.contentDocument && f.contentDocument.getElementById('three'); return q && q.textContent === 'gamma'; });
   ok('srcdoc setAttribute', [setAttr, f.contentDocument.getElementById('three') && f.contentDocument.getElementById('three').textContent, f.srcdoc], [true, 'gamma', '<u id="three">gamma</u>']);
@@ -932,6 +934,16 @@ test('srcdoc clean window intrinsics', async () => {
   const native = fn => Function.prototype.toString.call(fn);
   ok('clean eval shape', [ev === w.eval, ev !== eval, ev.name, ev.length, native(ev), w.eval('this === window'), w.eval('document.URL')], [true, true, 'eval', 1, 'function eval() {\n    [native code]\n}', true, 'about:blank']);
   ok('clean constructors', [new w.Uint8Array(3).length, w.Uint8Array.prototype !== Uint8Array.prototype, new w.Map([[1, 2]]).get(1), new w.Function('return 5')(), native(w.Uint8Array).includes('[native code]')], [3, true, 2, 5, true]);
+  const fp = w.Function.prototype, text = fp.toString;
+  ok('frame Function prototype', [typeof fp, fp !== Function.prototype, fp === w.Function.prototype, fp.constructor === w.Function, text === fp.toString, text !== Function.prototype.toString], ['function', true, true, true, true, true]);
+  ok('frame toString on caller and frame functions', [text.call(native), text.call(w.eval), text.call(w.Function)], [native(native), native(w.eval), native(w.Function)]);
+  const C = w.eval('window.reads = 0; window.C = class C { static get x() { return ++reads } }');
+  ok('frame constructor properties', [typeof w.String.prototype.anchor, w.Object.keys({ a: 1 }), C.prototype.constructor === C, w.reads, C.x, C.x], ['function', ['a'], true, 0, 1, 2]);
+  C.prototype.extra = 'hello';
+  ok('frame prototype is live', [w.eval('new C().extra'), C.prototype === C.prototype, w.eval('x => x === C')(C)], ['hello', true, true]);
+  const obj = { get count() { throw Error('unexpected getter'); } }, fn = () => 6, other = w.Object;
+  ok('frame reflection uses original objects', [other.keys(obj), other.getOwnPropertyDescriptor(obj, 'count').get === Object.getOwnPropertyDescriptor(obj, 'count').get, other.setPrototypeOf(fn, C.prototype) === fn, fn.extra, fn()], [['count'], true, true, 'hello', 6]);
+  ok('frame reflection preserves target identity', [other.getPrototypeOf(fn) === C.prototype, other.setPrototypeOf(fn, Function.prototype) === fn, fn.call(null)], [true, true, 6]);
   ok('window namespaces and sets', [w.Math.sin(0), w.Math.PI > 3.14 && w.Math.PI < 3.15, (w.someExpando = 77, w.someExpando), w.eval('window.someExpando'), 'someExpando' in w], [0, true, 77, 77, true]);
   ok('window postMessage 0 args', (() => { try { w.postMessage(); return 'no throw'; } catch (e) { return e.name; } })(), 'TypeError');
   f.remove();
