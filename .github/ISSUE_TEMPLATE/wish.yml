@@ -1,0 +1,28 @@
+name: A wish
+description: Something that Graviton cannot do yet, or could do better
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Some things are already [known to be missing](https://github.com/ION-FX/Graviton#what-is-missing).
+  - type: textarea
+    id: what
+    attributes:
+      label: What would you like to do?
+      description: What you want to get done says more than how it should look, and why it matters to you helps too.
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: How do you do it now?
+      description: In Graviton, or in another browser that does it well.
+  - type: dropdown
+    id: help
+    attributes:
+      label: Would you like to build it yourself?
+      options:
+        - 'No'
+        - 'Yes'
+        - Yes, with some help

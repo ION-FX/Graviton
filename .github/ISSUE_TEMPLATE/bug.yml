@@ -1,0 +1,70 @@
+name: Something does not work
+description: A website that looks or works wrong, a crash, or a problem with Graviton itself
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Everybody can read this.** Leave out passwords, private addresses and what only you should see.
+        A security hole does not belong here: [report it privately](https://github.com/ION-FX/Graviton/security/policy).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what should happen?
+      description: A picture says a lot; you can paste one in here.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to get there
+      placeholder: |
+        1. Open …
+        2. Click on …
+        3. …
+    validations:
+      required: true
+  - type: input
+    id: page
+    attributes:
+      label: Address of the page
+      description: Only if it happens on a certain page, and if everybody may know the address.
+      placeholder: https://
+  - type: input
+    id: version
+    attributes:
+      label: Version of Graviton
+      description: "It is in Settings → Updates & About, and `graviton --version` says it too."
+      placeholder: 0.2.4
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Windows 11, or Ubuntu 24.04 with GNOME on Wayland
+    validations:
+      required: true
+  - type: dropdown
+    id: installed
+    attributes:
+      label: How did you install it?
+      options:
+        - Windows, setup.exe
+        - Windows, portable.zip
+        - Linux, .deb
+        - Linux, .rpm
+        - Linux, AppImage
+        - Linux, .tar.gz
+        - Built from the source
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Problem report
+      description: |
+        "Copy a problem report" in the menu of the page puts failed requests and script errors on the clipboard. Cookies, texts
+        of the page and the values in addresses are not in it, but the address of the page is. Look through it before you
+        paste it here.
+      render: text

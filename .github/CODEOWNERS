@@ -1,0 +1,5 @@
+# What is in these files reaches everybody who has Graviton: they decide what gets built, and which updates are taken.
+/src/shell/update.rs    @ION-FX
+/src/shell/release.pub  @ION-FX
+/tools/                 @ION-FX
+/.github/               @ION-FX

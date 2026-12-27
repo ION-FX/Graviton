@@ -1,0 +1,30 @@
+# At most two pull requests a month: one for the actions of the workflow, one for the crates.
+#
+# Not in here, as Dependabot does not see them: the versions at the top of workflows/build.yml.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # A bad version is mostly found and taken back within days.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ['*']
+
+  # Only what is in Cargo.toml. THIRD-PARTY-LICENSES.txt names the versions too, and has to be changed by hand.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    groups:
+      crates:
+        patterns: ['*']
+    ignore:
+      # Belongs to our changed copy in third_party. With another version of rquickjs, [patch] in Cargo.toml would no longer
+      # fit, and cargo would only warn and take the engine from crates.io, without the changes. So both go together, by hand.
+      - dependency-name: 'rquickjs*'
