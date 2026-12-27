@@ -188,8 +188,19 @@ pub fn mail_came(cx: &Ctx, h: &Host, from: u32, origin: String, to: &str, data: 
     }
 }
 
+/// Protocol links for another program (such as `roblox-player:`) are offered to the desktop of the page,
+/// only within `EXTERNAL_WINDOW` after the user did something here. Never made into a frame or a tab.
+fn external_protocol(h: &Host, url: &str) {
+    if h.ui.borrow().last_input.is_some_and(|t| t.elapsed() < crate::page::tab::EXTERNAL_WINDOW) {
+        h.send(Out::OpenExternal(url.to_string()));
+    }
+}
+
 /// Sends a window to another address. Script may do that with its own frames and what is around it.
 pub fn go(h: &Host, id: u32, url: String) {
+    if crate::page::tab::external_url_ok(&url) {
+        return external_protocol(h, &url);
+    }
     let nav = Nav { url, ..Default::default() };
     if let Some(k) = h.frames.borrow().kids.values().find(|k| k.win == id) {
         return k.handle.send(Cmd::Open(Box::new(Open { nav, from: h.site(), text: None })));
@@ -379,6 +390,19 @@ pub fn look(h: &Host) {
     for (n, new) in news {
         let has = h.frames.borrow().kids.contains_key(&n);
         if !h.doc.borrow().d.connected(n) {
+            continue;
+        }
+        // Roblox and others launch their desktop client through a hidden iframe's `src`. Hand that
+        // address up to the page's confirmation dialog once, rather than trying to frame a protocol.
+        let ext = {
+            let d = h.doc.borrow();
+            d.d.attr(n, "src").map(str::trim).filter(|s| !s.is_empty()).and_then(|raw| d.resolve(raw)).map(|u| u.to_string()).filter(|u| crate::page::tab::external_url_ok(u))
+        };
+        if let Some(u) = ext {
+            external_protocol(h, &u);
+            if has {
+                drop_kid(h, n);
+            }
             continue;
         }
         if has && new {
@@ -590,7 +614,7 @@ pub fn news(cx: &Ctx, h: &Host, n: NodeId, win: u32, ev: Out) {
         }
         // The policy that counts is that of the page around.
         Out::OpenWin { no, win, name, nav, from, .. } => h.send(Out::OpenWin { no, win, name, nav, from, policy: h.policy() }),
-        Out::OpenTab { .. } | Out::Ask { .. } | Out::Load(_) | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
+        Out::OpenTab { .. } | Out::OpenExternal(_) | Out::Ask { .. } | Out::Load(_) | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
         _ => {}
     }
 }
@@ -613,6 +637,9 @@ pub fn by_name(h: &Host, name: &str) -> Option<NodeId> {
 /// Sends the frame of an element somewhere, also if it was empty so far.
 pub fn send(h: &Host, n: NodeId, nav: Nav) {
     let nav = Nav { target: String::new(), ..nav };
+    if crate::page::tab::external_url_ok(&nav.url) {
+        return external_protocol(h, &nav.url);
+    }
     if let Some(k) = h.frames.borrow().kids.get(&n) {
         return k.handle.send(Cmd::Open(Box::new(Open { nav, from: h.site(), text: None })));
     }
