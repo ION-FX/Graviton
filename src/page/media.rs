@@ -430,7 +430,7 @@ pub fn append(h: &Host, n: NodeId, id: u32, data: &[u8], a: &Append) -> Result<(
             match f {
                 Found::Init(t, d) => {
                     if let Some(t) = t.iter().find(|t| !av::plays(t.codec)) {
-                        return Err(if !av::any() { av::MISSING.to_string() } else { format!("There is no decoder for {:?}.", t.codec) });
+                        return Err(av::why_not(t.codec));
                     }
                     (b.video, b.audio) = (t.iter().any(|t| t.codec.video()), t.iter().any(|t| !t.codec.video()));
                     (b.tracks, b.dur, new) = (t, d, true);

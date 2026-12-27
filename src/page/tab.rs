@@ -2011,7 +2011,7 @@ impl Tab {
 fn films(e: &Early) {
     if e.film() {
         crate::pool::run(|| {
-            crate::media::av::any();
+            crate::media::av::plays(crate::media::Codec::Vp9);
         });
     }
 }

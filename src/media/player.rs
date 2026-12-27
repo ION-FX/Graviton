@@ -1093,7 +1093,7 @@ impl Loop {
                 if l.is_empty() {
                     let c = st.tracks[0].codec;
                     drop(st);
-                    self.fail(if !av::any() { av::MISSING.into() } else { format!("There is no decoder for {c:?} on this system.") });
+                    self.fail(av::why_not(c));
                     return Duration::ZERO;
                 }
                 st.tracks = l;

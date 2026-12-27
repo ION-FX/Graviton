@@ -3,9 +3,12 @@ Name:           graviton
 Version:        %{version}
 Release:        1
 Summary:        A small web browser with its own engine
-License:        Apache-2.0
+# The second and the third one are for graviton-media.so.
+License:        Apache-2.0 AND LGPL-2.1-or-later AND BSD-2-Clause
 URL:            https://github.com/ION-FX/Graviton
-# Graviton loads these when a page needs them, and runs without them.
+# Only Graviton uses what is in its own folder.
+%global __provides_exclude_from ^/usr/lib/graviton/.*$
+# Graviton loads these when a page needs them, and runs without them. Of FFmpeg it only wants H.264 and AAC.
 Recommends:     xdg-utils
 Recommends:     libasound.so.2()(64bit)
 Recommends:     libEGL.so.1()(64bit)
@@ -21,6 +24,8 @@ cp -a %{from}/. %{buildroot}
 
 %files
 %{_bindir}/graviton
+%dir /usr/lib/graviton
+/usr/lib/graviton/graviton-media.so
 %{_datadir}/applications/graviton.desktop
 %{_datadir}/icons/hicolor/*/apps/graviton.*
 %{_datadir}/doc/graviton

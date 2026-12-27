@@ -29,4 +29,13 @@ following terms:
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-Licenses of the linked libraries are in THIRD-PARTY-LICENSES.txt.
+The packages come with graviton-media.so or graviton-media.dll. These are parts of
+FFmpeg (https://ffmpeg.org), Copyright (c) 2000-2026 the FFmpeg developers, under the
+GNU Lesser General Public License, version 2.1 or later, and of dav1d
+(https://code.videolan.org/videolan/dav1d), Copyright (c) 2018-2025, VideoLAN and
+dav1d authors, under the BSD 2-Clause License. Both are unchanged. Graviton only loads
+that file, and you can put your own in its place. Its complete source, with the script
+that builds it, is on the page where Graviton is, as graviton-VERSION-media-source.tar.xz:
+https://github.com/ION-FX/Graviton/releases
+
+Licenses of these and of the linked libraries are in THIRD-PARTY-LICENSES.txt.

@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Waiting</title>
+<!-- Whether a video plays to its end with the decoders that are there. Needs tests/media/small.webm next to it. -->
+<video src="small.webm" muted autoplay></video>
+<script>
+const v = document.querySelector('video'), c = document.createElement('canvas');
+v.onerror = () => document.title = 'Failed: ' + v.error.message;
+v.onended = () => {
+  const g = c.getContext('2d');
+  [c.width, c.height] = [v.videoWidth, v.videoHeight];
+  g.drawImage(v, 0, 0);
+  // The last picture is full of colours, not grey or green.
+  const all = new Set(g.getImageData(0, 0, c.width, c.height).data).size;
+  document.title = c.width === 64 && v.currentTime >= 1 && all > 40 ? 'Played' : `Wrong: ${c.width} ${v.currentTime} ${all}`;
+};
+</script>

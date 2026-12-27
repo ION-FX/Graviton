@@ -5,17 +5,19 @@
 #   graviton-V-windows-x86_64-portable.zip   to unpack anywhere; keeps settings and tabs in its own folder
 #   graviton-V-windows-x86_64.tar.gz         what src/shell/update.rs fetches
 #   update-windows-x86_64.txt                the signed list for that, if the key for releases is there
-# Never uploads anything and never touches the release on GitHub. The release key is GRAVITON_KEY, or
+# They have the decoders with them that tools/build-media.sh has built, or that are in MEDIA. Their source has to be where
+# they are: tools/package-linux.sh puts it there. Never uploads anything and never touches the release on GitHub. The release key is GRAVITON_KEY, or
 # ~/.config/graviton-release/key.pem, and its public half must be src/shell/release.pub. Optional env: STRIP (strip tool).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 KEY=${GRAVITON_KEY:-$HOME/.config/graviton-release/key.pem}
 BIN=${1:-target/windows/graviton.exe}; ICON=target/windows/graviton.ico
 V=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-FOR=windows-x86_64
+FOR=windows-x86_64; MEDIA=${MEDIA:-target/media/graviton-media.dll}
 no() { echo "$*" >&2; exit 1; }
 
 [ -f "$BIN" ] || no "No Windows binary at $BIN. Run tools/build-windows.sh first or pass the path."
+[ -f "$MEDIA" ] || no "The decoders for videos are not at $MEDIA. They come from tools/build-media.sh, which runs on Linux."
 [ "$(head -c 2 "$BIN")" = "MZ" ] || no "$BIN is not a PE executable (missing MZ header)."
 [ -z "$(find src ui filters third_party build.rs Cargo.toml Cargo.lock -newer "$BIN" -type f | head -1)" ] || no "The source has changed since $BIN was built."
 if [ -f "$KEY" ]; then
@@ -38,9 +40,9 @@ D=$W/graviton-$V; F=graviton-$V-$FOR.tar.gz; L=update-$FOR.txt; Z=graviton-$V-$F
 mkdir -p "$D" "$W/out" "$W/portable/Graviton/Graviton-Data"
 cp "$BIN" "$D/graviton.exe"
 [ -z "$STRIP" ] || "$STRIP" "$D/graviton.exe"
-cp LICENSE NOTICE README.md THIRD-PARTY-LICENSES.txt "$D"
+cp "$MEDIA" "$D/graviton-media.dll"; cp LICENSE NOTICE README.md THIRD-PARTY-LICENSES.txt "$D"
 chmod 755 "$D/graviton.exe"
-chmod 644 "$D/LICENSE" "$D/NOTICE" "$D/README.md" "$D/THIRD-PARTY-LICENSES.txt"
+chmod 644 "$D/graviton-media.dll" "$D/LICENSE" "$D/NOTICE" "$D/README.md" "$D/THIRD-PARTY-LICENSES.txt"
 tar --sort=name --format=gnu --owner=0 --group=0 --mtime='UTC 1970-01-01' -cf - -C "$W" "graviton-$V" | gzip -n -9 > "$W/out/$F"
 
 # The same files, and the folder that makes Graviton keep everything next to itself.

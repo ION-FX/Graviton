@@ -65,6 +65,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 ; A newer program stays: Graviton may have updated itself since.
 Source: "{#From}\graviton.exe"; DestDir: "{app}"; Flags: replacesameversion
+Source: "{#From}\graviton-media.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#From}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#From}\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#From}\README.md"; DestDir: "{app}"; Flags: ignoreversion

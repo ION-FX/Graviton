@@ -92,6 +92,7 @@ mod imp {
         let home = home();
         l.extend([home.join(".fonts"), from_env("XDG_DATA_HOME", home.join(".local/share")).join("fonts"), home.join(".local/share/fonts")].map(|p| (p, READ)));
         l.extend(std::env::var_os("LD_LIBRARY_PATH").iter().flat_map(std::env::split_paths).filter(|p| p.is_absolute()).map(|p| (p, READ)));
+        l.extend(crate::media::av::ours_at().map(|p| (p.into(), READ_FILE)));
         l
     }
 
@@ -114,6 +115,7 @@ mod imp {
             l.push((home.join(p), READ));
         }
         l.extend([data.join("fonts"), data.join("icons"), conf.join("alsa"), conf.join("pipewire"), conf.join("pulse")].map(|p| (p, READ)));
+        l.extend(crate::media::av::ours_at().map(|p| (p.into(), READ_FILE)));
         // Only the user can set these.
         let lists = ["XCURSOR_PATH", "LD_LIBRARY_PATH", "ALSA_CONFIG_PATH", "ALSA_CONFIG_DIR", "ALSA_PLUGIN_DIR", "PIPEWIRE_CONFIG_DIR", "PIPEWIRE_MODULE_DIR", "SPA_PLUGIN_DIR"].map(std::env::var_os);
         l.extend(lists.iter().flatten().flat_map(std::env::split_paths).filter(|p| p.is_absolute()).map(|p| (p, READ)));
