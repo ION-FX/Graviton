@@ -129,8 +129,8 @@ pub enum Ev {
     Load,
     /// From the dialog for files with this number.
     Give(u32, give::Note),
-    /// Whether `xdg-open` could open a confirmed link for another program.
-    ExtOpened(bool),
+    /// Whether `xdg-open` could open a confirmed link for another program, and its scheme for a failure hint.
+    ExtOpened(bool, String),
 }
 
 /// What runs the page of a tab: a process of its own, or a thread if Graviton is not locked in.
@@ -1853,8 +1853,9 @@ impl Browser {
             Ev::Login(l) => self.some_server_asks(l),
             Ev::Load => self.loads.news(),
             Ev::Give(no, n) => self.give_note(no, n),
-            Ev::ExtOpened(false) => self.toast("toast", "No program for this link was found on this computer"),
-            Ev::ExtOpened(true) => {}
+            Ev::ExtOpened(false, scheme) if scheme.starts_with("roblox") => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links. For Roblox on Linux, install Sober or Vinegar and associate x-scheme-handler/{scheme}")),
+            Ev::ExtOpened(false, scheme) => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links on this computer")),
+            Ev::ExtOpened(true, _) => {}
         }
     }
 

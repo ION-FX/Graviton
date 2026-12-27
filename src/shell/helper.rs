@@ -462,7 +462,8 @@ fn ext_open(url: &str) -> bool {
     }
     let child = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     let Ok(mut child) = child else { return false };
-    let until = Instant::now() + Duration::from_secs(15);
+    // A desktop handler started cold (a Flatpak or D-Bus service such as Sober) can take a while to start.
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         match child.try_wait() {
             Ok(Some(s)) => return s.success(),

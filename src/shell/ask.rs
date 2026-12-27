@@ -121,10 +121,10 @@ impl Browser {
         }
     }
 
-    /// Offers to open a link for another program. Only just after the user did something, only one at a
-    /// time per tab, and never on its own. Escape, closing or cancelling runs nothing.
+    /// Offers to open a link for another program. Only within a bounded time after the user did something,
+    /// only one at a time per tab, and never on its own. Escape, closing or cancelling runs nothing.
     pub(super) fn ask_external(&mut self, id: u32, url: &str) {
-        if !crate::page::tab::external_url_ok(url) || self.touched.elapsed() >= Duration::from_secs(5) {
+        if !crate::page::tab::external_url_ok(url) || self.touched.elapsed() >= crate::page::tab::EXTERNAL_WINDOW {
             return;
         }
         if self.get(id).is_none_or(|t| t.coming.is_some() || t.told.leaving.is_some()) {
@@ -146,13 +146,14 @@ impl Browser {
             return;
         }
         let tx = self.tx.clone();
+        let scheme = Url::parse(&url).map_or_else(String::new, |u| u.scheme);
         let _ = std::thread::Builder::new().name("ext-open".into()).stack_size(256 << 10).spawn(move || {
             use std::io::Read;
             let ok = helper::ask(&["ext-open", &url]).and_then(|mut s| {
                 let mut b = [0u8; 1];
                 s.read_exact(&mut b).map(|_| b[0] == b'y')
             }).unwrap_or(false);
-            let _ = tx.send(Ev::ExtOpened(ok));
+            let _ = tx.send(Ev::ExtOpened(ok, scheme));
         });
     }
 

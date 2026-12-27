@@ -1495,8 +1495,10 @@ impl Tab {
     }
 
     /// Offers a link for another program to the window, which asks the user. The page stays as it is.
+    /// Pages that mint an auth ticket first (like Roblox's several sequential fetches) can take more
+    /// than 5 s after the click; the window's confirmation dialog is the boundary before anything runs.
     fn open_external(&self, u: &Url, from_page: bool) {
-        let recent = self.page.as_ref().is_some_and(|p| p.host.ui.borrow().last_input.is_some_and(|t| t.elapsed() < Duration::from_secs(5)));
+        let recent = self.page.as_ref().is_some_and(|p| p.host.ui.borrow().last_input.is_some_and(|t| t.elapsed() < EXTERNAL_WINDOW));
         // `cfg.headless` is also set in `--ui` tests, which do have a window; real headless ignores this.
         if !from_page || recent {
             (self.out)(Out::OpenExternal(u.to_string()));
@@ -2074,11 +2076,18 @@ pub fn scroll_to_fragment(d: &mut Doc, u: &Url) {
     }
 }
 
+/// Long enough for Roblox's percent-encoded ticket and launch URL, and well inside the helper's
+/// 64 KiB packet limit.
+pub const EXTERNAL_URL_MAX: usize = 32 << 10;
+/// How long after a real input in a page or window an external protocol link may still be offered.
+/// Also keeps unsolicited timers from asking long after the user left.
+pub const EXTERNAL_WINDOW: Duration = Duration::from_secs(30);
+
 /// Whether an address belongs to another program on this computer (such as `roblox-player:`, `steam:` or
 /// `mailto:`) and may be offered to the desktop after the user agrees. Never web, local files, scripts,
 /// or pages of our own. Also checks the text itself so nothing hidden is cleaned up by the URL parser.
 pub fn external_url_ok(s: &str) -> bool {
-    if s.is_empty() || s.len() > 2048 || s.chars().any(char::is_control) || s.trim() != s {
+    if s.is_empty() || s.len() > EXTERNAL_URL_MAX || s.chars().any(char::is_control) || s.trim() != s {
         return false;
     }
     let Some((scheme, rest)) = s.split_once(':') else { return false };
@@ -2125,7 +2134,7 @@ fn error_page(e: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::external_url_ok;
+    use super::{EXTERNAL_URL_MAX, external_url_ok};
 
     #[test]
     fn external_links_are_only_for_other_programs() {
@@ -2168,12 +2177,30 @@ mod tests {
             "steam:run ",
             "steam:run\0",
             "steam:\u{7f}",
-            &format!("steam://{}", "x".repeat(2041)),
+            &format!("steam://{}", "x".repeat(EXTERNAL_URL_MAX - 7)),
         ] {
             assert!(!external_url_ok(bad), "{bad:?}");
         }
-        assert!(external_url_ok(&format!("steam://{}", "x".repeat(2048 - 8))));
+        assert!(external_url_ok(&format!("steam://{}", "x".repeat(EXTERNAL_URL_MAX - 8))));
         assert!(external_url_ok("roblox-player://1/places/123?a=1&b=2;touch_X"));
         assert!(external_url_ok("mailto:me@example.com?body='; rm -rf ~ & $HOME"));
+    }
+
+    #[test]
+    fn external_links_fit_real_roblox_protocol_urls() {
+        use crate::net::url::Url;
+        // What Roblox's GameLaunch.js builds: `roblox-player:1+launchmode:play+gameinfo:<ticket>+...`.
+        let ticket = format!("{}{}", "A".repeat(2400), "%2B%2F%3D".repeat(80));
+        let launch = "https://www.roblox.com/Game/PlaceLauncher.ashx?requestType=RequestGame&placeId=2753915549";
+        let pl = launch.bytes().map(|b| format!("%{b:02X}")).collect::<String>();
+        let opaque = format!("roblox-player:1+launchmode:play+gameinfo:{ticket}+launchtime:1798359000000+placelauncherurl:{pl}+robloxLocale:en_us");
+        let hier = format!("roblox-player://1/places/2753915549?ticket={ticket}");
+        for s in [opaque, hier, format!("roblox-studio:1+launchmode:edit+gameinfo:{ticket}")] {
+            assert!(s.len() > 2048 && s.len() < 32768);
+            assert!(external_url_ok(&s), "len {}", s.len());
+            let u = Url::parse(&s).unwrap();
+            assert_eq!(u.scheme.as_str(), if s.starts_with("roblox-studio") { "roblox-studio" } else { "roblox-player" });
+            assert_eq!(u.to_string(), s, "round-trip must not change the link passed to xdg-open");
+        }
     }
 }
