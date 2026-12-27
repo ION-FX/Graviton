@@ -245,6 +245,7 @@ pub struct Tab {
     /// When freed memory was last given back.
     trimmed: Trim,
     closing: bool,
+    detached: bool,
     /// The page before, until there is time to take it apart.
     old: Option<Page>,
     /// The page that has been asked for, if a script engine for it is still to be made, and the engine.
@@ -330,7 +331,7 @@ impl Tab {
         super::frame_doc::register(win, above, &bridge_tx, &tx);
         let focused = cfg.within.is_none();
         let calm = Calm { since: Instant::now(), ran: (0, 0), hold: Instant::now(), pause: Instant::now(), spent: Duration::ZERO, packed: 0 };
-        Tab { win, bridge_rx, bridge_tx, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![] }
+        Tab { win, bridge_rx, bridge_tx, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![] }
     }
 
     fn run(mut self) {
@@ -372,8 +373,35 @@ impl Tab {
                     }
                 }
             }
+            if self.detached && self.page.is_some() {
+                return self.retire();
+            }
             more = self.step();
             inside::me().inspect(|t| t.sweep());
+        }
+    }
+
+    /// A removed frame has no event loop of its own. Stop loads and timers, but answer
+    /// synchronous requests from a page holding the old window, even during startup.
+    fn retire(&mut self) {
+        self.halt();
+        self.clear_up();
+        let Some(p) = &self.page else { return };
+        p.host.asks.mute.set(true);
+        {
+            let mut d = p.host.doc.borrow_mut();
+            d.cancel_all();
+            d.visible = false;
+            d.stage.clear();
+        }
+        p.host.close();
+        self.message(Msg::Bridge);
+        while let Ok(m) = self.rx.recv() {
+            match m {
+                Msg::Bridge => self.message(m),
+                Msg::Cmd(Cmd::Close) => break,
+                _ => {}
+            }
         }
     }
 
@@ -600,6 +628,14 @@ impl Tab {
         self.films();
         if let Some(p) = &self.page {
             frames::look(&p.host);
+            if p.host.frames.borrow().crowded() {
+                p.js.rt.run_gc();
+                p.js.cx.with(|cx| {
+                    p.host.arm();
+                    js::checkpoint(&cx, &p.host);
+                });
+                p.host.frames.borrow_mut().counted();
+            }
         }
         // Going through a long text for every frame would cost something.
         let look = !self.cfg.visible || self.looked.elapsed() > Duration::from_secs(1);
@@ -1061,17 +1097,21 @@ impl Tab {
                 }
             }
             Msg::Post(_) => {}
+            Msg::Detached => self.detached = true,
             Msg::Bridge => {
                 if let Some(p) = &self.page {
                     p.js.cx.with(|cx| {
-                        super::frame_doc::pump(&cx, &p.host);
                         p.host.arm();
+                        super::frame_doc::pump(&cx, &p.host);
                         js::checkpoint(&cx, &p.host);
                     });
                 }
             }
             Msg::Kid { gen, node, win, ev } => {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
+                if p.host.frames.borrow().kids.get(&node).is_none_or(|k| k.win != win) {
+                    return;
+                }
                 match ev {
                     Out::Leave { nav, top: true } if self.cfg.within.is_some() => (self.out)(Out::Leave { nav, top: true }),
                     // For a frame with that name here or further out, or a new tab.

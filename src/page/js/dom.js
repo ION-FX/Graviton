@@ -2522,16 +2522,16 @@ function brUnpack(v) {
   if (v.__err !== undefined) { const C = G[v.__err[0]]; const e = new (typeof C === 'function' && C.prototype instanceof Error ? C : Error)(v.__err[1]); if (e.name !== v.__err[0]) try { e.name = v.__err[0]; } catch { } return e; }
   if (v.__fn !== undefined) {
     const key = brFnKey(v.__w, v.__i, v.__fn);
-    let f = brWinFns.get(key);
+    let f = brWinFns.get(key)?.deref();
     if (!f) {
       f = N.frameFn(v.__w, v.__fn, v.name || '', v.len || 0, !!v.ctor, v.__i || '');
-      const st = { win: v.__w, inst: v.__i, id: v.__fn, reflect: v.reflect }, spec = { o: st.id };
+      const st = { win: v.__w, owner: windowOf(v.__w), inst: v.__i, id: v.__fn, reflect: v.reflect }, spec = { o: st.id };
       brRefs.set(f, st);
       for (const k of v.keys || []) {
         if (Object.hasOwn(f, k) || k === 'arguments' || k === 'caller') continue;
         Object.defineProperty(f, k, { configurable: k !== 'prototype', get: () => brGetProp(st, spec, k), set: x => brSetProp(st, spec, k, x) });
       }
-      brWinFns.set(key, f);
+      brWinFns.set(key, new WeakRef(f));
       if (brWinFns.size > 8000) brWinFns.delete(brWinFns.keys().next().value);
     }
     return f;
@@ -2596,18 +2596,18 @@ function brMakeProxy(st, spec, isArr, isFn) {
   return p;
 }
 function brState(win, inst) {
-  let st = brStates.get(win);
+  let st = brStates.get(win)?.deref();
   if (!st || (inst !== undefined && st.inst !== inst)) {
-    st = { win, inst, doc: null, objs: new Map() };
+    st = { win, owner: windowOf(win), inst, doc: null, objs: new Map() };
     st.doc = brMakeProxy(st, 'doc', false, false);
-    brStates.set(win, st);
+    brStates.set(win, new WeakRef(st));
   }
   return st;
 }
 // Runs a native bridge function in its owner window's realm.
 function winFnCall(win, id, isNew, thisVal, argsArr, inst) {
   const req = { op: 'winFn', i: inst || undefined, fn: { o: id }, isNew: !!isNew };
-  const reflect = brRefs.get(brWinFns.get(brFnKey(win, inst, id)))?.reflect;
+  const reflect = brRefs.get(brWinFns.get(brFnKey(win, inst, id))?.deref())?.reflect;
   if (Number.isInteger(reflect) && reflect >= 0 && reflect < brReflect.length && !brRefs.has(reflect === 0 ? thisVal : argsArr[0])) {
     // The owner still checks origin, document instance and intrinsic identity.
     const r = N.frameBridge(win, { ...req, reflect });
@@ -2682,7 +2682,12 @@ function winDocState(win) {
 // object that stands for it here. Cross-origin ones follow cross-origin Window rules; same-origin
 // child frames also give their document and window properties through the bridge.
 const winds = new Map(), denied = () => new DOMException(`Blocked a frame with origin "${N.origin()}" from accessing a cross-origin frame.`, 'SecurityError');
-const frRetire = typeof FinalizationRegistry === 'function' ? new FinalizationRegistry(id => { try { N.dropRetired(id); } catch { } }) : null;
+// Documents and functions retain their window. The identity caches themselves must not
+// keep an unused frame's thread alive, or discard a new proxy in an old finalizer.
+const nearWins = new Map(), frRetire = new FinalizationRegistry(id => {
+  if (nearWins.get(id)?.deref()) return;
+  nearWins.delete(id); brStates.delete(id); N.holdFrame(id, false);
+});
 const XWIN = ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage'];
 const abs = u => new URL(String(u), document.baseURI).href;
 const mailTo = (o, x) => {
@@ -2692,6 +2697,7 @@ const mailTo = (o, x) => {
 };
 function windowOf(id) {
   if (id === N.win) return G; if (winds.has(id)) return winds.get(id); if (N.winAt(id) !== null) { const w = farWindow(id); winds.set(id, w); return w; }
+  const cached = nearWins.get(id)?.deref(); if (cached) return cached;
   const go = u => N.winGo(id, abs(u)), away = f => new Proxy({}, { get: (t, k) => typeof k === 'symbol' || k === 'then' ? undefined : f(k), getPrototypeOf: () => null, getOwnPropertyDescriptor: () => undefined, ownKeys() { throw denied(); }, defineProperty() { throw denied(); }, deleteProperty() { throw denied(); }, setPrototypeOf: () => false, has: (t, k) => { if (typeof k === 'symbol' || k === 'then') return false; throw denied(); }, set(t, k, v) { if (k !== 'href' && k !== 'location') throw denied(); go(v); return true; } });
   const loc = away(k => { if (k === 'replace' || k === 'assign') return go; throw denied(); }), i = N.above.indexOf(id);
   const own = { postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { if (!N.kidWin(id)) return 0; const st = winDocState(id); return st && st.doc ? brGetProp(st, 'win', 'length') || 0 : 0; } };
@@ -2733,9 +2739,9 @@ function windowOf(id) {
     getOwnPropertyDescriptor(t, k) { if (XWIN.includes(k)) return { configurable: true, enumerable: false, writable: true, value: undefined }; return undefined; },
   });
   if (winds.size > 40) for (const k of [...winds.keys()]) if (!N.winAlive(k)) winds.delete(k);
-  frRetire && frRetire.register(w, id);
+  N.holdFrame(id, true); frRetire.register(w, id);
   brRefs.set(w, { win: id });
-  winds.set(id, w); return w;
+  nearWins.set(id, new WeakRef(w)); return w;
 }
 __WINDOWS__
 const frameNamed = k => { for (const f of document.getElementsByTagName('iframe')) if (f.getAttribute('name') === k) return f; };

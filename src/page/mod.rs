@@ -77,6 +77,8 @@ pub enum Msg {
     Mail { from: u32, origin: String, to: String, data: Vec<u8> },
     /// A same-origin window left a request in this engine's bridge inbox, or wants a callback run.
     Bridge,
+    /// The frame was removed, but some script still has its window.
+    Detached,
     Cmd(Cmd),
 }
 

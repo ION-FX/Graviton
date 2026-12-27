@@ -19,10 +19,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Frames that one page may have, and how deep they may be within each other.
 const MAX: usize = 60;
+/// Frames that have left the page but not its scripts: that many at most, and from how many on it is worth
+/// looking whether the scripts still have them.
 const MAX_RETIRED: usize = 64;
+const FEW_RETIRED: usize = 8;
 const DEEP: usize = 8;
 
 /// What `sandbox` leaves a frame.
@@ -100,6 +104,7 @@ pub struct Open {
 pub struct Kid {
     handle: Handle,
     pub win: u32,
+    referenced: bool,
     size: (f32, f32, f32),
     seen: bool,
     loading: bool,
@@ -126,6 +131,9 @@ pub struct Frames {
     /// Windows of frames that left the page, kept alive briefly so a script still holding their
     /// `contentWindow` can read their globals. They are closed (`closed` is true, not in `WINDOWS`).
     retired: Vec<Kid>,
+    /// So many of them were in use when scripts were asked last, and when that was.
+    in_use: usize,
+    asked: Option<Instant>,
     pub look: Look,
     /// The page is a frame that is out of sight itself.
     pub hidden: bool,
@@ -321,7 +329,7 @@ fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Body)>) -> u32 {
     o.nav.post = post;
     handle.send(Cmd::Open(Box::new(o)));
     d.imgs.frames.insert(n, Arc::new(Bitmap::new(0, 0)));
-    fr.kids.insert(n, Kid { handle, win, size: (r.w / z, r.h / z, d.scale), seen: true, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false });
+    fr.kids.insert(n, Kid { handle, win, referenced: false, size: (r.w / z, r.h / z, d.scale), seen: true, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false });
     win
 }
 fn open(s: Source, from: Url, d: &Doc) -> Open {
@@ -342,20 +350,17 @@ fn drop_kid(h: &Host, n: NodeId) {
     // The page may have waited for it.
     let _ = d.tx.send(Msg::More { gen: d.gen });
     drop(d);
-    if let Some(k) = k {
+    if let Some(k) = k.filter(|k| k.referenced) {
         // Removing an iframe closes its browsing context, but the window object stays alive for
         // anyone still holding it. Keep its engine reachable over the bridge (the bridge still
         // checks origins on every call), and close the oldest when too many build up.
         windows(|w| w.remove(&k.win));
-        let mut old = Vec::new();
-        {
-            let mut fr = h.frames.borrow_mut();
-            fr.retired.push(k);
-            while fr.retired.len() > MAX_RETIRED {
-                old.push(fr.retired.remove(0));
-            }
+        let _ = k.handle.tx.send(Msg::Detached);
+        let mut fr = h.frames.borrow_mut();
+        fr.retired.push(k);
+        if fr.retired.len() > MAX_RETIRED {
+            fr.retired.remove(0);
         }
-        drop(old);
     }
     let f = &mut *h.frames.borrow_mut();
     for x in [&mut f.held, &mut f.inside] {
@@ -365,13 +370,14 @@ fn drop_kid(h: &Host, n: NodeId) {
     }
 }
 
-/// Releases the kept-alive engine of a removed frame once nothing in script holds its window.
-pub fn drop_retired(h: &Host, win: u32) {
-    let k = {
-        let mut fr = h.frames.borrow_mut();
-        fr.retired.iter().position(|k| k.win == win).map(|i| fr.retired.remove(i))
-    };
-    drop(k);
+/// Retain a detached engine only while its parent has a reference to its window.
+pub fn hold_frame(h: &Host, win: u32, held: bool) {
+    let mut fr = h.frames.borrow_mut();
+    if let Some(k) = fr.kids.values_mut().find(|k| k.win == win) {
+        k.referenced = held;
+    } else if !held {
+        fr.retired.retain(|k| k.win != win);
+    }
 }
 
 /// Whether the page still has to wait for one before it is complete itself.
@@ -748,6 +754,16 @@ pub fn node_of_win(h: &Host, win: u32) -> NodeId {
     h.frames.borrow().kids.iter().find(|(_, k)| k.win == win).map_or(0, |(&n, _)| n)
 }
 impl Frames {
+    /// Whether there are so many that some have probably been forgotten. Scripts let go of a window when
+    /// their memory is cleaned up, which does not happen by itself while little of it is new.
+    pub fn crowded(&self) -> bool {
+        // That stops a large page for a moment, so not again at once unless it gets tight.
+        let n = self.retired.len();
+        n > FEW_RETIRED.max(self.in_use * 2).min(MAX_RETIRED - FEW_RETIRED) && (n > MAX_RETIRED / 2 || self.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)))
+    }
+    pub fn counted(&mut self) {
+        (self.in_use, self.asked) = (self.retired.len(), Some(Instant::now()));
+    }
     pub fn is_retired(&self, win: u32) -> bool {
         self.retired.iter().any(|k| k.win == win)
     }

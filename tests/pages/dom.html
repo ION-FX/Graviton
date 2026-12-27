@@ -971,6 +971,9 @@ test('detached same-origin window globals and proxy edges', async () => {
   const xw = x.contentWindow, no = fn => { try { fn(); return 'none'; } catch (e) { return e.name; } };
   ok('cross-origin window proxy edges', [no(() => xw.Error), no(() => xw.frameElement), xw.then === undefined, Object.keys(xw).length, w.closed && typeof w.Error === 'function'], ['SecurityError', 'SecurityError', true, 0, true]);
   x.remove();
+  // A window that is still held outlives many that are not.
+  for (let i = 0; i < 14; i++) { const u = document.createElement('iframe'); document.body.append(u); void u.contentWindow; u.remove(); await new Promise(r => setTimeout(r, 5)); }
+  ok('held among many', [w.detachedKeep, typeof w.Error, w.closed], [41, 'function', true]);
 });
 test('links for other programs', async () => {
   const before = location.href, l = document.createElement('a');
