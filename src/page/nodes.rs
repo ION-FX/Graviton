@@ -155,7 +155,7 @@ impl Home {
             let d = &self.h.doc.borrow().d;
             !d.defined.is_empty() && d.el(n).is_some_and(|e| d.defined.contains(&e.tag))
         };
-        if self.h.askers(n, ATTRS).is_some() || k.starts_with("on") || k == "open" || !named_well(k) || custom() || matches!(k, "width" | "height") && self.h.s.borrow().canvases.contains_key(&n) {
+        if self.world != 0 || self.h.worlds.ask(ATTRS) || self.h.askers(n, ATTRS).is_some() || k.starts_with("on") || k == "open" || !named_well(k) || custom() || matches!(k, "width" | "height") && self.h.s.borrow().canvases.contains_key(&n) {
             let (k, v) = (k.ret(&self.cx)?, v.ret(&self.cx)?);
             // SAFETY: the texts are ours, and `this` belongs to the caller.
             unsafe {
@@ -398,7 +398,7 @@ fn around(d: &Dom, n: NodeId, mut p: NodeId) -> bool {
 /// closer look: it is wrong, somebody observes it, or custom elements leave the document. Otherwise
 /// the custom elements that have come, with whether there are scripts to run in front.
 pub fn put(h: &Host, p: NodeId, n: NodeId, b: NodeId) -> std::result::Result<Vec<u32>, i32> {
-    if n == b {
+    if n == b || h.worlds.ask(KIDS) {
         return Err(-1);
     }
     let l: Vec<NodeId> = {

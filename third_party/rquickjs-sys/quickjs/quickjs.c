@@ -9471,6 +9471,17 @@ static JSValue js_error_stack_text(JSContext *ctx, JSValueConst obj, JSValue cal
     return JS_ConcatString(ctx, head, calls);
 }
 
+/* graviton: whether a function belongs to another context. Those of extensions share a runtime with the
+   page, and neither must get at the functions of the other. */
+static bool js_frame_elsewhere(JSContext *ctx, JSObject *p)
+{
+    if (js_class_has_bytecode(p->class_id))
+        return p->u.func.function_bytecode->realm != ctx;
+    if (p->class_id == JS_CLASS_C_FUNCTION)
+        return p->u.cfunc.realm != ctx;
+    return p->shape->proto != JS_VALUE_GET_OBJ(ctx->function_proto);
+}
+
 /* if filename != NULL, an additional level is added with the filename
    and line number information (used for parse error). */
 /* graviton: 0 for a function of the page, 1 for one of the browser's own script, 2 for the one there that
@@ -9591,6 +9602,8 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         }
 
         p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (js_frame_elsewhere(ctx, p))
+            continue;
         b = NULL;
         backtrace_barrier = false;
         /* What it was called through is in the stack next. */

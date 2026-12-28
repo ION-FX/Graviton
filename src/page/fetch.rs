@@ -319,6 +319,7 @@ fn flow(tx: Sender<Msg>, gen: u32, id: u32, from: Url, info: Info) -> Arc<Pieces
     })
 }
 pub fn part(cx: &Ctx, h: &Host, id: u32, p: Part) {
+    let cx = &h.worlds.whose(cx, id);
     match p {
         Part::Head(d) => {
             if let Ok(v) = d.into_values(cx) {
@@ -403,6 +404,7 @@ pub fn open_socket(h: &Host, id: u32, url: &str, protocols: Vec<String>) {
 
 /// Passes on what a WebSocket has to say.
 pub fn socket(cx: &Ctx, h: &Host, id: u32, ev: Ev) {
+    let cx = &h.worlds.whose(cx, id);
     match ev {
         Ev::Open(p) => call::<_, ()>(cx, h, "socket", (id, "open", p)),
         Ev::Text(t) => {

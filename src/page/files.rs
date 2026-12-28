@@ -114,6 +114,8 @@ pub fn values<'js>(cx: &Ctx<'js>, h: &Host, l: &[Picked]) -> rquickjs::Result<Ve
 }
 
 pub fn news(cx: &Ctx, h: &Host, ev: Ev) {
+    let (Ev::Read(id, _) | Ev::Sent(id, _)) = ev;
+    let cx = &h.worlds.whose(cx, id);
     match ev {
         Ev::Read(id, r) => call::<_, ()>(cx, h, "blobRead", (id, Nul(r.ok().map(Buf)))),
         Ev::Sent(id, n) => call::<_, ()>(cx, h, "sent", (id, n as f64)),

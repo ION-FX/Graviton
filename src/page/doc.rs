@@ -136,7 +136,8 @@ pub struct Doc {
     loose: HashSet<NodeId>,
     /// New elements come from the parser at the moment.
     pub parsing: bool,
-    pub adopted: HashMap<NodeId, Vec<Rc<Vec<Rule>>>>,
+    /// By the world of the scripts that have put them there.
+    pub adopted: HashMap<NodeId, Vec<(u32, Vec<Rc<Vec<Rule>>>)>>,
     /// Rules in use by a hash of their text.
     parsed: HashMap<u64, std::rc::Weak<Vec<Rule>>>,
     parsed_max: usize,
@@ -792,7 +793,7 @@ impl Doc {
             }
             n = self.d.next_in(n, root);
         }
-        for r in self.adopted.get(&scope).cloned().unwrap_or_default() {
+        for r in self.adopted.get(&scope).cloned().unwrap_or_default().into_iter().flat_map(|a| a.1) {
             r.iter().for_each(|r| self.st.name_layers(r));
             out.push(Sheet { scope, rules: r, media: vec![] });
         }

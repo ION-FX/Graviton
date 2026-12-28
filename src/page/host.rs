@@ -46,6 +46,7 @@ struct Timer {
     nest: u8,
     /// Not a timer in truth, but a message to the page itself.
     task: bool,
+    world: u32,
 }
 
 /// Which timers may run in a page that nobody sees.
@@ -165,7 +166,10 @@ pub struct Host {
     pub entry: RefCell<Option<Persistent<Object<'static>>>>,
     /// The last errors and warnings, for reports.
     pub said: RefCell<std::collections::VecDeque<String>>,
-    pub rejections: RefCell<Vec<(Persistent<Value<'static>>, Persistent<Value<'static>>)>>,
+    /// The world as well.
+    pub rejections: RefCell<Vec<(u32, Persistent<Value<'static>>, Persistent<Value<'static>>)>>,
+    /// Those of the extensions.
+    pub worlds: super::worlds::Worlds,
     /// The nodes that a `MutationObserver` looks at: a bit each for children, attributes and
     /// texts, and three more if that is meant for everything below as well.
     observed: RefCell<crate::util::HashMap<NodeId, u8>>,
@@ -224,18 +228,20 @@ pub fn script_request(u: Url, module: bool, site: &Url) -> Request {
 }
 
 impl Host {
-    pub fn observe(&self, n: NodeId, what: u8) {
+    pub fn observe(&self, n: NodeId, what: u8, world: u32) {
         // Pointer lock bridge: script uses bits above MutationObserver's (1..=63) for it.
         if what >= 128 {
             super::input::plock_signal(self, n, what == 128);
             return;
         }
-        let mut l = self.observed.borrow_mut();
-        if what == 0 { l.remove(&n) } else { l.insert(n, what) };
+        let put = |l: &mut crate::util::HashMap<NodeId, u8>| if what == 0 { l.remove(&n) } else { l.insert(n, what) };
+        if world == 0 { put(&mut self.observed.borrow_mut()) } else { self.worlds.list().iter().find(|w| w.no == world).and_then(|w| put(&mut w.observed.borrow_mut())) };
     }
     /// The nodes where somebody asked about a change of `n`, for the change with that number.
     pub fn askers(&self, n: NodeId, what: u32) -> Option<Vec<NodeId>> {
-        let l = self.observed.borrow();
+        self.askers_in(&self.observed.borrow(), n, what)
+    }
+    pub fn askers_in(&self, l: &crate::util::HashMap<NodeId, u8>, n: NodeId, what: u32) -> Option<Vec<NodeId>> {
         if l.is_empty() || n == 0 {
             return None;
         }
@@ -299,6 +305,7 @@ impl Host {
             entry: RefCell::new(None),
             said: Default::default(),
             rejections: RefCell::new(vec![]),
+            worlds: Default::default(),
             observed: Default::default(),
             fetches: Default::default(),
             sockets: Default::default(),
@@ -451,7 +458,7 @@ impl Host {
         self.start.elapsed().as_micros() as u64
     }
     /// A negative time makes a task, which goes ahead even where timers have to wait.
-    pub fn add_timer(&self, ms: f64, rep: bool) -> u32 {
+    pub fn add_timer(&self, ms: f64, rep: bool, world: u32) -> u32 {
         let mut s = self.s.borrow_mut();
         let id = s.next_timer;
         s.next_timer += 1;
@@ -460,7 +467,7 @@ impl Host {
         let ms = if nest > 5 { ms.max(4.) } else { ms };
         let every = (ms.clamp(0., 2147483647.) * 1000.) as u64;
         let due = self.us() + every;
-        s.timers.insert(id, Timer { due, every: rep.then_some(every.max(4000)), nest, task });
+        s.timers.insert(id, Timer { due, every: rep.then_some(every.max(4000)), nest, task, world });
         s.due.insert((due, id));
         id
     }
@@ -479,7 +486,7 @@ impl Host {
     pub fn run_timers(&self, cx: &Ctx, which: Due) -> bool {
         let (now, t0) = (self.us(), Instant::now());
         loop {
-            let id = {
+            let (id, world) = {
                 let mut s = self.s.borrow_mut();
                 let Some((due, id)) = s.next(which).filter(|d| d.0 <= now) else { return false };
                 if t0.elapsed() > Duration::from_millis(12) {
@@ -488,7 +495,7 @@ impl Host {
                 s.due.remove(&(due, id));
                 let us = self.us();
                 let Some(t) = s.timers.get_mut(&id) else { continue };
-                let nest = t.nest;
+                let (nest, world) = (t.nest, t.world);
                 if let Some(e) = t.every {
                     t.due = us + e;
                     let d = t.due;
@@ -497,10 +504,10 @@ impl Host {
                     s.timers.remove(&id);
                 }
                 s.nest = nest;
-                id
+                (id, world)
             };
             self.arm();
-            call::<_, ()>(cx, self, "timer", (id,));
+            call::<_, ()>(&self.worlds.at(cx, world), self, "timer", (id,));
             js::checkpoint(cx, self);
             self.s.borrow_mut().nest = 0;
             if self.stop.load(Ordering::Relaxed) {
@@ -888,6 +895,7 @@ impl Host {
                 }
             }
             What::Import(id, url) => {
+                let cx = &self.worlds.whose(cx, id);
                 let none = Value::new_null(cx.clone());
                 if self.graph(&url).1 {
                     call::<_, ()>(cx, self, "imported", (id, none, format!("Failed to fetch dynamically imported module: {url}")));
@@ -1004,6 +1012,8 @@ impl Host {
     /// Scripts that were just inserted by script.
     pub fn run_inserted(&self, cx: &Ctx) {
         let l = std::mem::take(&mut self.s.borrow_mut().inserted);
+        // Whoever puts a script into the page, it is one of the page.
+        let cx = &self.worlds.at(cx, 0);
         for n in l {
             let Some(j) = self.prepare(n, false) else { continue };
             if let What::Inline(t) = &j.what {
@@ -1258,6 +1268,24 @@ impl Host {
         }
     }
 
+    /// Those of the trees that nobody has any more, not in this world nor in one of those after it.
+    fn loose(&self, cx: &Ctx, world: u32, l: &[NodeId]) -> Option<Vec<NodeId>> {
+        let Some(h) = super::bind::home(cx.as_raw().as_ptr()).map(|x| x.h.clone()) else { return Some(vec![]) };
+        let next = self.worlds.list().into_iter().map(|w| w.no).find(|w| *w > world);
+        let (roots, others) = (l.to_vec(), Rc::new(RefCell::new(None)));
+        let o = others.clone();
+        // All worlds let go of their trees before one garbage collection for all of them.
+        let gc = rquickjs::Function::new(cx.clone(), move |c: Ctx| match next {
+            Some(w) => *o.borrow_mut() = Some(h.loose(&h.worlds.at(&c, w), w, &roots)),
+            None => c.run_gc(),
+        }).ok()?;
+        let mut dead = call::<_, Vec<u32>>(cx, self, "sweep", (l.to_vec(), gc))?;
+        if let Some(o) = others.take() {
+            let o = o.unwrap_or_default();
+            dead.retain(|n| o.contains(n));
+        }
+        Some(dead)
+    }
     /// Frees detached trees that script can no longer reach. Returns whether that included a
     /// garbage collection.
     pub fn sweep(&self, cx: &Ctx) -> bool {
@@ -1276,8 +1304,7 @@ impl Host {
         if l.is_empty() {
             return false;
         }
-        let gc = rquickjs::Function::new(cx.clone(), |c: Ctx| c.run_gc()).unwrap();
-        let Some(dead) = call::<_, Vec<u32>>(cx, self, "sweep", (l.clone(), gc)) else { return true };
+        let Some(dead) = self.loose(cx, 0, &l) else { return true };
         let set: HashSet<u32> = dead.iter().copied().collect();
         let mut d = self.doc.borrow_mut();
         let mut s = self.s.borrow_mut();

@@ -270,6 +270,7 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
             match w {
                 Some((Want::Js(id), _)) => {
                     let d = fetch::finish(h, id, res);
+                    let cx = &h.worlds.whose(cx, id);
                     h.arm();
                     if let Ok(v) = d.into_values(cx) {
                         call::<_, ()>(cx, h, "fetched", (id, Rest(v)));
@@ -295,7 +296,7 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
         Msg::Crypto { id, res, .. } => {
             h.arm();
             let r = js::Nul(res.map(|r| r.into_iter().map(js::Buf).collect::<Vec<_>>()));
-            call::<_, ()>(cx, h, "crypted", (id, r));
+            call::<_, ()>(&h.worlds.whose(cx, id), h, "crypted", (id, r));
         }
         Msg::Stored { session, key, old, new, url, .. } => {
             h.arm();

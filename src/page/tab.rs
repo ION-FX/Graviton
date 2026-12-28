@@ -965,7 +965,7 @@ impl Tab {
             fire(cx, h, -1, "UIEvent", "resize", false, false, None);
         }
         if media {
-            call::<_, ()>(cx, h, "media", ());
+            h.worlds.each(cx, |cx| drop(call::<_, ()>(cx, h, "media", ())));
         }
         let lost = {
             let d = h.doc.borrow();
@@ -997,18 +997,20 @@ impl Tab {
                 let _ = o.set("pseudoElement", e.pseudo.map_or(String::new(), |p| format!("::{}", format!("{p:?}").to_lowercase())));
                 fire(cx, h, e.node as i64, if tr { "TransitionEvent" } else { "AnimationEvent" }, e.kind, true, false, Some(o));
             } else {
-                call::<_, ()>(cx, h, "anim", (e.id,));
+                h.worlds.each(cx, |cx| drop(call::<_, ()>(cx, h, "anim", (e.id,))));
                 js::checkpoint(cx, h);
             }
         }
         if std::mem::take(&mut h.s.borrow_mut().raf) {
-            if call::<_, bool>(cx, h, "raf", (now,)) == Some(true) {
-                h.s.borrow_mut().raf = true;
-            }
+            h.worlds.each(cx, |cx| {
+                if call::<_, bool>(cx, h, "raf", (now,)) == Some(true) {
+                    h.s.borrow_mut().raf = true;
+                }
+            });
             js::checkpoint(cx, h);
         }
         if std::mem::take(&mut h.s.borrow_mut().show) {
-            call::<_, ()>(cx, h, "glShow", ());
+            h.worlds.each(cx, |cx| drop(call::<_, ()>(cx, h, "glShow", ())));
         }
         for _ in 0..4 {
             // Boxes only move when something needs painting: frames without that have nothing to observe.
@@ -1017,7 +1019,12 @@ impl Tab {
                 d.flush();
                 !d.need_paint && !d.animating() && !moved && !resized
             };
-            if !std::mem::take(&mut h.s.borrow_mut().watch) && same || call::<_, bool>(cx, h, "observe", ()) != Some(true) {
+            if !std::mem::take(&mut h.s.borrow_mut().watch) && same {
+                break;
+            }
+            let mut more = false;
+            h.worlds.each(cx, |cx| more |= call::<_, bool>(cx, h, "observe", ()) == Some(true));
+            if !more {
                 break;
             }
             js::checkpoint(cx, h);

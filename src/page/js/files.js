@@ -15,7 +15,7 @@ function blobFill(b, l) {
 // What the native side takes for a blob, or for bytes.
 const blobWire = b => !(b instanceof Blob) ? copyBuf(b) : b._b ? copyBuf(b._b) : b._p.map(p => p.f ? [p.f.no, p.at, p.n] : copyBuf(p));
 const unreadable = () => new DOMException('The requested file could not be read, typically due to permission problems that have occurred after a reference to a file was acquired.', 'NotReadableError');
-const blobReads = new Map(); let blobReadId = 0;
+const blobReads = new Map(); let blobReadId = BASE;
 const blobRead = (b, at, n) => new Promise((ok, no) => { blobReads.set(++blobReadId, [ok, no]); N.blobRead(blobReadId, blobWire(b.slice(at, at + n))); });
 // All bytes, for reading only.
 const blobAll = b => b._b ? Promise.resolve(b._b) : blobRead(b, 0, b._n);

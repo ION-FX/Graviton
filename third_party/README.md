@@ -79,6 +79,8 @@ Changes to the C code are marked with `graviton:`:
   is added when `stack` is read (`js_error_stack_text`).
 - A function of another window that runs in this one is one line in the `stack`, not all that leads there
   (`js_frame_kind`).
+- Functions of another context of the same runtime are not in the `stack`: the scripts of a page must not get at
+  those of an extension that way (`js_frame_elsewhere`).
 - A `FinalizationRegistry` does not keep an object alive that is registered as its own token.
 
 `tests/props.js` checks that none of these shortcuts can be noticed.

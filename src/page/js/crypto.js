@@ -67,7 +67,7 @@ const someUse = (l, type) => { if (type !== 'public' && !l.length) throw cryptoE
 const keyFor = (o, a, use) => { const k = keyOf(o); if (k.name !== a.name) throw cryptoError('InvalidAccessError', 'key.algorithm does not match that of operation'); if (!k.uses.includes(use)) throw cryptoError('InvalidAccessError', 'key.usages does not permit this operation'); return k; };
 
 // Long work goes to another thread, and its answer comes later. Answers are lists, or nothing if it went wrong.
-const works = new Map(); let workNo = 0;
+const works = new Map(); let workNo = BASE;
 const answered = (id, r) => { const f = works.get(id); works.delete(id); if (f) f(r && bare(r, null)); };
 const work = (op, name, hash, n, a, b, c, d) => { const id = ++workNo, u = v => v === undefined || v instanceof ArrayBuffer ? v : bytes(v), r = N.crypt(id, op, name, hash || '', n, a, u(b), u(c), u(d)); return r && r.length === 0 ? new Promise(ok => works.set(id, ok)) : r && bare(r, null); };
 const worked = (r, e = failed) => { if (!r) throw e(); return r[0]; };
