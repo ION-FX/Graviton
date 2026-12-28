@@ -84,9 +84,10 @@ async function own(tab) {
     l.push(await run('typeof kept', { world: 'MAIN' }), await run('chrome.runtime.sendMessage("hi")'), await heard); await u.unregister(); l.push((await u.getScripts()).length); return l.join();
   });
   await is('downloads', async () => {
+    // The file of a run before may still be there, and the new one is called “… (1).txt” then.
     const d = chrome.downloads, news = [], end = new Promise(ok => d.onChanged.addListener(function f(c) { if (c.state) { news.push(c.state.current); d.onChanged.removeListener(f); ok(); } })), made = new Promise(ok => d.onCreated.addListener(function f(x) { d.onCreated.removeListener(f); ok(x.byExtensionId === chrome.runtime.id); }));
     const id = await d.download({ url: URL.createObjectURL(new Blob(['from a blob'])), filename: 'checks/of extensions.txt' }); await end;
-    const [x] = await d.search({ id }); news.push(await made, x.filename.split(/[/\\]/).pop(), x.bytesReceived, x.exists);
+    const [x] = await d.search({ id }); news.push(await made, x.filename.split(/[/\\]/).pop().replace(/ \(\d+\)(?=\.txt$)/, ''), x.bytesReceived, x.exists);
     try { await d.download({ url: 'file:///etc/passwd' }); } catch (e) { news.push(e.message); }
     news.push((await d.erase({ id })).length, (await d.search({ id })).length); return news.join();
   });
