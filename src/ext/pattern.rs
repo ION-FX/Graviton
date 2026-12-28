@@ -108,6 +108,10 @@ impl Pattern {
     pub fn reaches(&self, u: &Url) -> bool {
         self.host(u)
     }
+    /// Whether it is about nothing but pages from the disk.
+    pub fn only_files(&self) -> bool {
+        self.schemes == ["file"]
+    }
     /// Whether it means all websites.
     pub fn all(&self) -> bool {
         self.host == Host::Any && self.schemes.iter().any(|s| s == "https" || s == "http")
@@ -125,7 +129,7 @@ impl Pattern {
     /// The website, to tell people.
     pub fn site(&self) -> String {
         match &self.host {
-            Host::Any if self.schemes == ["file"] => "files on this computer".into(),
+            Host::Any if self.only_files() => "files on this computer".into(),
             Host::Any => "all websites".into(),
             Host::One(h, true) => format!("{h} and everything below it"),
             Host::One(h, false) => h.clone(),

@@ -1135,7 +1135,7 @@ impl Hub {
     /// Whether an extension may read and change a page.
     pub(super) fn reaches(&self, i: usize, t: &Tab) -> bool {
         let x = &self.items[i];
-        Url::parse(&t.url).is_some_and(|u| (u.is_http() || u.scheme == "file") && self.live(i).reaches(&u)) || self.lent.iter().any(|l| l.0 == x.e.id && l.1 == t.id && l.2 == origin(&t.url))
+        Url::parse(&t.url).is_some_and(|u| u.is_http() && self.live(i).reaches(&u)) || self.lent.iter().any(|l| l.0 == x.e.id && l.1 == t.id && l.2 == origin(&t.url))
     }
     fn scripting(&mut self, i: usize, who: Who, id: f64, name: &str, a: &[Json], env: &mut dyn Env) -> Res<Got> {
         let o = first(a);

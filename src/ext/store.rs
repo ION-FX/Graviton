@@ -155,8 +155,9 @@ pub fn puts(u: &Url, framed: bool, blank: bool) -> Vec<Put> {
     if u.scheme == SCHEME {
         return by_id(&u.host).map(|l| Put { id: l.id.clone(), about: l.about.clone(), parts: vec![] }).into_iter().collect();
     }
-    // Nobody but the browser itself writes the others.
-    if !u.is_http() && u.scheme != "file" {
+    // Nobody but the browser itself writes the others, and what is on the disk is not for extensions either: `<all_urls>`
+    // would include it, and Chrome has a switch for that, which is off.
+    if !u.is_http() {
         return vec![];
     }
     live().iter().filter_map(|l| l.put(u, framed, blank)).collect()
@@ -370,6 +371,8 @@ pub(crate) mod tests {
         assert!(get(super::super::hub::BACK, None, true).is_ok());
         // The user can open a page of it, but only as a page.
         assert!(get("page.html", None, true).is_ok() && get("page.html", None, false).is_err());
+        // Pages from the disk get nothing, whatever a manifest says.
+        assert!(puts(&u("file:///home/a.html"), false, false).is_empty());
         // Others get what the manifest lends them.
         for (path, from, ok) in [("img/x.png", "https://c.example/y", true), ("img/x.png", "https://d.example/", false), ("page.html", "https://c.example/", false), ("bg.js", "https://c.example/", false), ("img/../bg.js", "https://c.example/", false), ("img/%2e%2e/bg.js", "https://c.example/", false), ("img%2f..%2fbg.js", "https://c.example/", false), ("..%5c..%5clist.json", &own, false), ("img/x.png", "about:blank", false), (super::super::hub::BACK, "https://c.example/", false)] {
             let r = get(path, Some(from), false);

@@ -372,13 +372,16 @@ impl Manifest {
         let ((rights, _), (more_rights, mut more_hosts)) = (rights("permissions")?, rights("optional_permissions")?);
         more_hosts.extend(p.patterns("optional_host_permissions")?);
         let hosts = p.patterns("host_permissions")?;
+        let scripts: Vec<Script> = p.list("content_scripts")?.iter().map(Script::read).collect::<Res<_>>()?;
         missing.extend(NO_PART.iter().filter(|n| p.get(n.0).is_some()).map(|(k, what)| format!("It wants {what} (\u{201c}{k}\u{201d}), which Graviton does not have")));
+        if hosts.iter().chain(&more_hosts).any(|h| h.only_files()) || scripts.iter().any(|s| s.matches.iter().any(|h| h.only_files())) {
+            missing.push("It wants to read pages from your disk (\u{201c}file:\u{201d}), which Graviton does not let extensions do".into());
+        }
         let web = p.list("web_accessible_resources")?.iter().map(|w| {
             let files = w.texts("resources")?.iter().map(|f| f.trim_start_matches('/').to_string()).collect();
             Ok(Web { files, matches: w.patterns("matches")?, ids: w.texts("extension_ids")? })
         }).collect::<Res<Vec<Web>>>()?;
         let policy = p.part("content_security_policy")?.map_or(Ok(""), |c| c.text("extension_pages"))?.to_string();
-        let scripts = p.list("content_scripts")?.iter().map(Script::read).collect::<Res<_>>()?;
         let icon = p.icon("icons")?;
         let about = p.text("description")?.into();
         Ok(Manifest { name, version, about, icon, scripts, worker, action, options, rights, hosts, more_rights, more_hosts, web, locale, policy, missing, json: j })
@@ -399,7 +402,7 @@ impl Manifest {
     /// What it may do, for the user to decide: the first part is about websites.
     pub fn wants(&self) -> Vec<String> {
         let mut l = vec![];
-        let hosts: Vec<&Pattern> = self.hosts.iter().chain(self.scripts.iter().flat_map(|s| &s.matches)).collect();
+        let hosts: Vec<&Pattern> = self.hosts.iter().chain(self.scripts.iter().flat_map(|s| &s.matches)).filter(|p| !p.only_files()).collect();
         if hosts.iter().any(|p| p.all()) {
             l.push("Read and change everything on all websites, also what you type there".to_string());
         } else {
@@ -471,6 +474,9 @@ mod tests {
         assert!(m.missing[0].contains("cookies") && m.missing[1].contains("frobnicate") && m.missing[2].contains("shortcuts"));
         assert_eq!(m.json.s("name"), "Hello");
         assert_eq!(m.files().len(), 6);
+        // Nobody is asked about what it does not get.
+        let files = with(r#""host_permissions": ["file:///home/*"]"#).unwrap();
+        assert!(files.wants().is_empty() && files.missing[0].contains("disk"), "{:?}", files.missing);
         assert_eq!(m.wants(), ["Read and change everything on a.example, a.example and everything below it", "See the addresses and titles of all your tabs"]);
         let s = &m.scripts[0];
         assert!(s.at == At::Start && s.frames && !s.main && !s.blank);
