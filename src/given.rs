@@ -239,7 +239,7 @@ pub fn mime(name: &str) -> &'static str {
     KINDS.iter().find(|m| m.1.split(' ').any(|e| e == end)).map_or("", |m| m.0)
 }
 /// The ends of the names of such files: `kind` is like `image/png` or `image/*`.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 pub fn endings(kind: &str) -> Vec<&'static str> {
     let k = kind.to_ascii_lowercase();
     KINDS.iter().filter(|m| k.strip_suffix('*').map_or(m.0 == k || k == "image/jpg" && m.0 == "image/jpeg", |k| m.0.starts_with(k))).flat_map(|m| m.1.split(' ')).collect()

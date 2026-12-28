@@ -24,6 +24,8 @@ pub mod update;
 #[cfg(target_os = "linux")]
 pub mod x11;
 #[cfg(windows)]
+mod choose;
+#[cfg(windows)]
 pub mod win32;
 
 use crate::apart::outside::{self, Peer};
@@ -98,6 +100,11 @@ pub trait Window {
     #[cfg(target_os = "linux")]
     fn name(&self) -> String {
         String::new()
+    }
+    /// The same on Windows; 0 if there is no real one.
+    #[cfg(windows)]
+    fn handle(&self) -> usize {
+        0
     }
     fn cursor(&mut self, c: Cursor, edge: Option<Edge>);
     fn minimize(&mut self);
