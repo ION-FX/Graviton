@@ -45,9 +45,13 @@
 
   function build() {
     const what = dir.folder ? 'a folder' : dir.many ? 'files' : 'a file';
+    const [head, sub] = {
+      load: ['Choose the folder of an extension', 'It is the one with manifest.json in it.'],
+      example: ['Choose a folder to put the example in', 'It gets a new folder in there, called my-extension.'],
+    }[dir.ext] || [`Choose ${what} for <b>${window.NT.escapeHtml(dir.site)}</b>`, dir.folder ? 'The site gets all files that are in the folder, but not where it is.' : 'The site gets what you choose here, but not where it is.'];
     box().innerHTML = `<div class="fp-card" data-over role="dialog" aria-label="Choose ${what}">
-      <h2>Choose ${what} for <b>${window.NT.escapeHtml(dir.site)}</b></h2>
-      <div class="fp-sub">${dir.folder ? 'The site gets all files that are in the folder, but not where it is.' : `The site gets what you choose here, but not where it is.`}</div>
+      <h2>${head}</h2>
+      <div class="fp-sub">${sub}</div>
       <div class="fp-top"><div class="fp-crumbs"></div><input class="fp-filter" spellcheck="false" placeholder="Filter, or a folder like ~/Pictures"></div>
       <div class="fp-mid"><div class="fp-places"></div><div class="fp-right">
         <div class="fp-head"><button data-by="name">Name</button><button data-by="size">Size</button><button data-by="date">Changed</button></div>

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "My extension",
+  "description": "Marks the headings of a page. Change whatever you like: Graviton loads it again when you save.",
+  "version": "1.0",
+  "icons": { "48": "icon.png" },
+  "permissions": ["activeTab", "contextMenus", "scripting", "storage"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Mark the headings of this page" },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "content_scripts": [
+    {
+      "matches": ["https://example.com/*"],
+      "js": ["content.js"],
+      "css": ["content.css"]
+    }
+  ]
+}

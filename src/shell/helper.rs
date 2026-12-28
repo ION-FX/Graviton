@@ -1,7 +1,7 @@
 //! A small second process that stays outside of the lock (`lock.rs`) and does the few things that the
 //! browser itself may not: it creates new files in the downloads folder, opens the files that the user
 //! named when starting Graviton, opens folders, runs Proton's program for passwords, lets the user choose files for a page (`give.rs`), and starts the one that fetches a new
-//! version of Graviton (`update.rs`). The processes
+//! version of Graviton (`update.rs`). It reads the folders of extensions that the user has chosen (`unpacked.rs`). The processes
 //! of tabs are copies of it (`apart/`), which lock themselves in before they see anything of a page.
 //!
 //! It does not trust the browser. Each request is one of those below, and none of them names a program,
@@ -310,11 +310,14 @@ pub struct Setup {
     pub urls: Vec<String>,
     /// Folders with files that may be read.
     pub folders: Vec<PathBuf>,
+    /// Folders with extensions that may be read.
+    pub exts: Vec<PathBuf>,
     /// Takes the addresses of further starts.
     pub listen: bool,
 }
 struct Helper {
     dir: PathBuf,
+    exts: Vec<PathBuf>,
     /// The files that the processes of tabs may read, and folders with such files.
     #[cfg(any(target_os = "linux", windows))]
     files: Mutex<Vec<PathBuf>>,
@@ -373,7 +376,7 @@ pub fn start(s: Setup, apart: bool) -> Result<()> {
 #[cfg(target_os = "linux")]
 fn start_inner(s: Setup, apart: bool) -> Result<()> {
     let (mine, yours) = pair()?;
-    let h = Helper { files: Mutex::new([s.folders, s.urls.iter().filter_map(|u| room(u)).collect()].concat()), dir: s.dir, line: yours, apart, kids: Default::default(), exe: std::env::current_exe().unwrap_or_default(), parts: Default::default() };
+    let h = Helper { files: Mutex::new([s.folders, s.urls.iter().filter_map(|u| room(u)).collect()].concat()), dir: s.dir, exts: s.exts, line: yours, apart, kids: Default::default(), exe: std::env::current_exe().unwrap_or_default(), parts: Default::default() };
     if apart {
         // SAFETY: there is only this thread, so the copy is complete.
         match unsafe { fork() } {
@@ -400,19 +403,19 @@ fn start_inner(s: Setup, apart: bool) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 static HERE: OnceLock<Arc<Helper>> = OnceLock::new();
 #[cfg(not(target_os = "linux"))]
-fn helper(dir: PathBuf) -> Arc<Helper> {
-    Arc::new(Helper { dir, #[cfg(windows)] files: Default::default(), exe: std::env::current_exe().unwrap_or_default(), parts: Default::default() })
+fn helper(dir: PathBuf, exts: Vec<PathBuf>) -> Arc<Helper> {
+    Arc::new(Helper { dir, exts, #[cfg(windows)] files: Default::default(), exe: std::env::current_exe().unwrap_or_default(), parts: Default::default() })
 }
 /// The one that was started, or one without a profile for a browser without a window.
 #[cfg(not(target_os = "linux"))]
 fn here() -> &'static Arc<Helper> {
     static BARE: OnceLock<Arc<Helper>> = OnceLock::new();
-    HERE.get().unwrap_or_else(|| BARE.get_or_init(|| helper(PathBuf::new())))
+    HERE.get().unwrap_or_else(|| BARE.get_or_init(|| helper(PathBuf::new(), vec![])))
 }
 #[cfg(not(target_os = "linux"))]
 fn start_inner(s: Setup, _apart: bool) -> Result<()> {
     let _ = (s.listen, s.urls);
-    let _ = HERE.set(helper(s.dir));
+    let _ = HERE.set(helper(s.dir, s.exts));
     #[cfg(windows)]
     here().files.lock().unwrap().extend(s.folders);
     Ok(())
@@ -506,7 +509,7 @@ fn create(dir: &Path, name: &str, size: i64) -> Result<(File, String)> {
 }
 
 /// Opens a folder or an address with the program that the desktop has for it.
-fn show(what: impl AsRef<std::ffi::OsStr>) {
+pub fn show(what: impl AsRef<std::ffi::OsStr>) {
     #[cfg(unix)]
     // Waits for it, or it would stay behind as a zombie.
     let _ = Command::new(OPENER).arg(what).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
@@ -763,6 +766,8 @@ impl Helper {
             }
             ["choose", how @ ..] => super::give::serve(&self.dir, how, s),
             ["give"] => super::give::bring(&self.dir, s),
+            ["extension", "choose", how @ ..] => super::give::serve_folder(&self.dir, how, s),
+            ["extension", how @ ..] => super::unpacked::serve(&self.dir, &self.exts, how, s),
             _ => reply(s, Err(ErrorKind::Unsupported.into())),
         }
     }
@@ -849,6 +854,7 @@ impl Helper {
             ["show", l] if l.starts_with(pass::SIGN_IN) => Ok(show(l)).map(|_| String::new()),
             ["ext-open", u] => ext_open(u).then(String::new).ok_or(ErrorKind::NotFound.into()),
             ["pass", how @ ..] => return pass::serve(&self.dir, how, s),
+            ["extension", how @ ..] => return super::unpacked::serve(&self.dir, &self.exts, how, s),
             _ => Err(ErrorKind::Unsupported.into()),
         };
         let _ = std::io::Write::write_all(&mut s, r.map_or_else(|e| format!("n{e}"), |t| format!("y{t}")).as_bytes());
@@ -1148,7 +1154,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(d.join("other/c"), d.join("site/link")).unwrap();
         let (_mine, line) = pair().unwrap();
-        let h = Helper { dir: d.join("profile"), files: Mutex::new(vec![room(&format!("file://{}/site/a%20page.html", d.display())).unwrap()]), line, apart: false, kids: Default::default(), exe: PathBuf::new(), parts: Default::default() };
+        let h = Helper { dir: d.join("profile"), exts: vec![], files: Mutex::new(vec![room(&format!("file://{}/site/a%20page.html", d.display())).unwrap()]), line, apart: false, kids: Default::default(), exe: PathBuf::new(), parts: Default::default() };
         let text = |p: &str| h.read(d.join(p).to_str().unwrap()).and_then(|mut f| { let mut t = String::new(); f.read_to_string(&mut t).map(|_| t) });
         assert_eq!(text("site/a page.html").unwrap(), "site/a page.html");
         assert_eq!(text("site/pictures/b").unwrap(), "site/pictures/b");
@@ -1211,7 +1217,7 @@ mod tests {
         }
         let url = |p: &str| crate::net::url::of_file(d.join(p).to_str().unwrap());
         let text = |h: &Helper, p: &str| h.read(d.join(p).to_str().unwrap()).and_then(std::io::read_to_string);
-        let mut h = Helper { dir: PathBuf::new(), files: Default::default(), exe: PathBuf::new(), parts: Default::default() };
+        let mut h = Helper { dir: PathBuf::new(), exts: vec![], files: Default::default(), exe: PathBuf::new(), parts: Default::default() };
         assert!(text(&h, "site\\a page.html").is_err());
         h.files = Mutex::new(vec![room(&url("site\\a page.html")).unwrap()]);
         for p in ["site\\a page.html", "SITE\\A Page.HTML", "site\\pictures\\b"] {
@@ -1247,7 +1253,7 @@ mod tests {
         use std::io::Write;
         let d = std::env::temp_dir().join(format!("graviton-win-helper-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let h = Helper { dir: d.clone(), #[cfg(windows)] files: Default::default(), exe: PathBuf::new(), parts: Default::default() };
+        let h = Helper { dir: d.clone(), exts: vec![], #[cfg(windows)] files: Default::default(), exe: PathBuf::new(), parts: Default::default() };
         let dir = d.join("dl");
         let (mut f, p) = h.part(&dir, "a.tar", 0).unwrap();
         f.write_all(b"abc").unwrap();

@@ -153,7 +153,6 @@ pub(super) struct Item {
     pub extra: Vec<Json>,
     pub notes: Vec<String>,
     pub log: VecDeque<Line>,
-    pub stamp: u64,
 }
 struct Ask {
     from: Who,
@@ -326,19 +325,28 @@ impl Hub {
         };
         let x = &mut self.items[i];
         let first = x.e.agreed.is_none();
-        x.e.from = from.into();
-        if guest && first {
-            (x.e.agreed, x.e.on) = (Some(Agreed::to(&m)), true);
+        (x.e.from, x.e.sum) = (from.into(), folder::sum(l));
+        // Whoever has named it on the command line is still working on it.
+        if guest && first || x.e.guest && !x.e.agreed.as_ref().is_some_and(|a| a.covers(&m)) {
+            let old = x.e.agreed.take().unwrap_or_default();
+            x.e.agreed = Some(Agreed { more_rights: old.more_rights, more_hosts: old.more_hosts, ..Agreed::to(&m) });
+            x.e.on |= first;
         }
         if x.e.agreed.as_ref().is_some_and(|a| !a.covers(&m)) {
             x.e.on = false;
             x.trouble.clear();
         }
         self.leave(i, env);
+        // Those of the old version. The new one makes its own when it hears that it is there.
+        let _ = std::fs::remove_file(self.shelf.place(&id, "kept.json"));
         self.renew(i);
         self.publish();
         self.save();
         self.first(i, false, env);
+        // With a `key` in the manifest the extension in this folder has got another name.
+        let old: Vec<String> = self.items.iter().filter(|x| x.e.from == from && x.e.id != id).map(|x| x.e.id.clone()).collect();
+        old.iter().for_each(|o| self.remove(o, env));
+        self.pages(&id, TabDo::Reload(false), env);
         Ok(id)
     }
     /// Whether it wants something that the user has not agreed to.
@@ -371,6 +379,13 @@ impl Hub {
         self.publish();
         self.save();
         self.first(i, on, env);
+        self.pages(id, TabDo::Close, env);
+    }
+    /// The tabs that have a page of an extension. They are of no use without it.
+    fn pages(&self, id: &str, what: TabDo, env: &mut dyn Env) {
+        let what = if self.find(id).is_some_and(|i| self.items[i].live.is_some()) { what } else { TabDo::Close };
+        let at = format!("{SCHEME}://{id}/");
+        env.tabs().iter().filter(|t| t.url.starts_with(&at)).for_each(|t| env.act(t.id, what.clone()));
     }
     pub fn remove(&mut self, id: &str, env: &mut dyn Env) {
         let Some(i) = self.find(id) else { return };
@@ -379,6 +394,7 @@ impl Hub {
         self.shelf.remove(id);
         self.publish();
         self.save();
+        self.pages(id, TabDo::Close, env);
     }
     /// Everything of it that is there is over.
     fn leave(&mut self, i: usize, env: &mut dyn Env) {
@@ -436,11 +452,9 @@ impl Hub {
     pub fn folders(&self) -> Vec<(String, String)> {
         self.items.iter().filter(|x| store::is_folder(&x.e.from)).map(|x| (x.e.id.clone(), x.e.from.clone())).collect()
     }
-    /// Whether the files of an extension are others than when this was asked before.
-    pub fn is_new(&mut self, id: &str, stamp: u64) -> bool {
-        let Some(i) = self.find(id).filter(|_| stamp != 0) else { return false };
-        let old = std::mem::replace(&mut self.items[i].stamp, stamp);
-        old != 0 && old != stamp
+    /// Whether an extension has these files already.
+    pub fn has(&self, id: &str, sum: &str) -> bool {
+        self.find(id).is_some_and(|i| self.items[i].e.sum == sum)
     }
     pub fn options(&self, id: &str) -> Option<String> {
         let l = self.items[self.find(id)?].live.as_ref()?;
@@ -457,8 +471,11 @@ impl Hub {
     }
     /// Something that whoever has made the extension has to know.
     pub fn warn(&mut self, id: &str, text: &str) {
+        self.say(id, "warn", text);
+    }
+    pub fn say(&mut self, id: &str, level: &str, text: &str) {
         if let Some(i) = self.find(id) {
-            self.note_line(i, "warn", text.into(), "");
+            self.note_line(i, level, text.into(), "");
         }
     }
     pub fn name_of(&self, id: &str) -> String {
@@ -472,7 +489,7 @@ impl Hub {
 }
 impl Item {
     fn new(e: Entry) -> Item {
-        Item { e, live: None, m: None, trouble: String::new(), back: Back::default(), queue: vec![], areas: HashMap::new(), wide: false, alarms: vec![], menus: vec![], face: Face::default(), faces: HashMap::new(), extra: vec![], notes: vec![], log: VecDeque::new(), stamp: 0 }
+        Item { e, live: None, m: None, trouble: String::new(), back: Back::default(), queue: vec![], areas: HashMap::new(), wide: false, alarms: vec![], menus: vec![], face: Face::default(), faces: HashMap::new(), extra: vec![], notes: vec![], log: VecDeque::new() }
     }
     /// Something is for the background script, and that is not there to hear it.
     fn sleeps(&self, name: &str) -> bool {
@@ -1887,17 +1904,30 @@ pub(super) mod tests {
         let id = s.2.clone();
         let files = |m: &str| -> Files { vec![("manifest.json".into(), format!(r#"{{"manifest_version": 3, "name": "T", "version": "2", {m}}}"#).into_bytes())] };
         let on = |s: &Set| s.0.items[0].live.is_some();
-        s.0.add("somewhere", &files(r#""permissions": ["storage"]"#), false, &mut s.1).unwrap();
+        let more = files(r#""permissions": ["storage"], "host_permissions": ["<all_urls>"]"#);
+        // Whoever named it on the command line has agreed to whatever they write into it.
+        s.0.add("somewhere", &more, false, &mut s.1).unwrap();
         assert!(on(&s) && !s.0.asks(0));
-        s.0.add("somewhere", &files(r#""permissions": ["storage"], "host_permissions": ["<all_urls>"]"#), false, &mut s.1).unwrap();
-        assert!(!on(&s) && s.0.asks(0));
+        s.0.remove(&id, &mut s.1);
+        s.0.add("somewhere", &files(r#""permissions": ["storage"]"#), false, &mut s.1).unwrap();
+        assert!(!on(&s) && s.0.asks(0) && s.0.is_strange(&id));
+        s.0.agree(&id, &mut s.1);
+        // Its menus and the tabs with its pages belong to the old files.
+        s.0.items[0].extra = vec![Json::Null];
+        s.0.keep(0);
+        let mine = s.1.open(&format!("{SCHEME}://{id}/a.html"), true, None, None).unwrap();
+        s.0.add("somewhere", &files(r#""permissions": ["storage"]"#), false, &mut s.1).unwrap();
+        assert!(on(&s) && !s.0.asks(0) && s.0.items[0].extra.is_empty());
+        assert_eq!(std::mem::take(&mut s.1.did), [(mine, TabDo::Reload(false))]);
+        s.0.add("somewhere", &more, false, &mut s.1).unwrap();
+        assert!(!on(&s) && s.0.asks(0) && !s.0.is_strange(&id));
+        assert_eq!(std::mem::take(&mut s.1.did), [(mine, TabDo::Close)]);
         s.0.switch(&id, true, &mut s.1);
         assert!(!on(&s), "it cannot be turned on without an answer");
         s.0.agree(&id, &mut s.1);
         assert!(on(&s));
         // What it was stays, and so does that it is off.
         s.0.switch(&id, false, &mut s.1);
-        s.0.items[0].e.guest = false;
         s.0.finish();
         let h = Hub::open(s.0.shelf.0.clone(), &mut s.1);
         assert!(h.items.len() == 1 && h.items[0].live.is_none() && !h.asks(0));

@@ -733,7 +733,7 @@ mod tests {
         ONCE.call_once(|| {
             let d = helper::downloads_dir().join("profile");
             std::fs::create_dir_all(&d).unwrap();
-            helper::start(helper::Setup { dir: d, urls: vec![], folders: vec![], listen: false }, false).unwrap();
+            helper::start(helper::Setup { dir: d, urls: vec![], folders: vec![], exts: vec![], listen: false }, false).unwrap();
         });
     }
     fn load(url: &str) -> Arc<Load> {

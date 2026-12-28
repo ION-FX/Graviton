@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>My extension</title>
+  <!-- The window of the popup is as large as what is in it. -->
+  <style>
+    body { width: 220px; margin: 14px; font: 14px sans-serif; }
+    button { width: 100%; padding: 8px; }
+    p { margin: 10px 0 0; color: #555; }
+  </style>
+</head>
+<body>
+  <button id="mark">Mark the headings</button>
+  <p id="says">Opens nothing and sends nothing.</p>
+  <!-- Scripts have to be in files of their own. Those written into the page do not run in extensions. -->
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -177,6 +177,8 @@ pub struct Entry {
     pub hears: Vec<String>,
     /// The version that ran last.
     pub ran: String,
+    /// What its files add up to (`folder::sum`).
+    pub sum: String,
     /// Only for as long as the browser runs, as somebody wanted it on the command line.
     pub guest: bool,
 }
@@ -213,7 +215,7 @@ fn texts(j: &Json, k: &str) -> Vec<String> {
 }
 impl Entry {
     fn write(&self) -> Json {
-        let mut o = vec![("id".to_string(), Json::from(self.id.as_str())), ("from".into(), self.from.as_str().into()), ("on".into(), self.on.into()), ("ran".into(), self.ran.as_str().into()), ("hears".into(), list(&self.hears))];
+        let mut o = vec![("id".to_string(), Json::from(self.id.as_str())), ("from".into(), self.from.as_str().into()), ("on".into(), self.on.into()), ("ran".into(), self.ran.as_str().into()), ("hears".into(), list(&self.hears)), ("sum".into(), self.sum.as_str().into())];
         if let Some(a) = &self.agreed {
             o.push(("agreed".into(), Json::Obj(vec![("rights".into(), list(&a.rights)), ("hosts".into(), list(&a.hosts)), ("more_rights".into(), list(&a.more_rights)), ("more_hosts".into(), list(&a.more_hosts))])));
         }
@@ -221,7 +223,7 @@ impl Entry {
     }
     fn read(j: &Json) -> Option<Entry> {
         let agreed = j.get("agreed").map(|a| Agreed { rights: texts(a, "rights"), hosts: texts(a, "hosts"), more_rights: texts(a, "more_rights"), more_hosts: texts(a, "more_hosts") });
-        let e = Entry { id: j.s("id").into(), from: j.s("from").into(), on: j.b("on") && agreed.is_some(), agreed, hears: texts(j, "hears"), ran: j.s("ran").into(), guest: false };
+        let e = Entry { id: j.s("id").into(), from: j.s("from").into(), on: j.b("on") && agreed.is_some(), agreed, hears: texts(j, "hears"), ran: j.s("ran").into(), sum: j.s("sum").into(), guest: false };
         folder::is_id(&e.id).then_some(e)
     }
 }
@@ -310,7 +312,7 @@ pub(crate) mod tests {
         let s = Shelf(dir.clone());
         s.keep(&id, &files(M)).unwrap();
         let (m, _) = s.manifest(&id).unwrap();
-        let e = Entry { id: id.clone(), from: "/x".into(), on: true, agreed: Some(Agreed::to(&m)), hears: vec!["tabs.onUpdated".into()], ran: "1".into(), guest: false };
+        let e = Entry { id: id.clone(), from: "/x".into(), on: true, agreed: Some(Agreed::to(&m)), hears: vec!["tabs.onUpdated".into()], ran: "1".into(), sum: "2".into(), guest: false };
         s.save(&[e.clone(), Entry { guest: true, ..e.clone() }]);
         assert_eq!(s.load(), [e.clone()]);
         let l = s.start(&e, vec![]).unwrap();

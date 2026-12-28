@@ -6,6 +6,7 @@ use crate::ext::face::Spot;
 use crate::ext::hub::{self, Env, Hub, TabDo, Who};
 use crate::ext::store::SCHEME;
 use crate::page::ext::Shot;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 /// So soon after something has become of a tab extensions hear of it. Most of the time more follows at once.
@@ -19,7 +20,22 @@ const NEWS: Duration = Duration::from_millis(150);
 pub type Guest = (String, Result<Files, String>);
 /// They are read before this process is locked in.
 pub fn guests(l: &[PathBuf]) -> Vec<Guest> {
-    l.iter().map(|p| (p.to_string_lossy().into_owned(), folder::read(p))).collect()
+    l.iter().map(|p| (unpacked::name(p), folder::read(p))).collect()
+}
+/// From the folder of an extension, where the helper looks.
+pub enum Note {
+    /// What is in there, and what it adds up to.
+    Files { from: String, files: Result<Files, String>, sum: String, why: Why },
+    /// Something has changed in there.
+    Changed(String),
+}
+#[derive(Clone, Copy, PartialEq)]
+pub enum Why {
+    /// The user has chosen the folder.
+    Add,
+    /// The user wants the files read again.
+    Again,
+    Changed,
 }
 
 #[derive(Default)]
@@ -46,6 +62,11 @@ pub struct Exts {
     tab: u32,
     /// The buttons that it knows.
     buttons: String,
+    /// The folders that are being watched, and the line that ends that.
+    watched: Vec<String>,
+    watch: Option<helper::HelperStream>,
+    /// The folder that could not be used last, and why.
+    failed: Option<(String, String)>,
 }
 pub enum Said {
     Granted(u32, bool),
@@ -82,6 +103,77 @@ impl Browser {
     pub(super) fn exts_end(&mut self) {
         self.exts.hub.finish();
         (self.exts.backs, self.exts.pop) = (vec![], None);
+        self.exts.watch.take().into_iter().for_each(|s| _ = s.shutdown(std::net::Shutdown::Both));
+    }
+
+    // ---- folders that somebody works in
+
+    /// Has the files in a folder read, on the side.
+    pub(super) fn exts_fetch(&self, from: String, why: Why) {
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new().name("extension".into()).spawn(move || {
+            let files = unpacked::read(&from);
+            let sum = files.as_ref().map_or(String::new(), folder::sum);
+            let _ = tx.send(Ev::Exts(Note::Files { from, files, sum, why }));
+        });
+    }
+    /// Sees to it that somebody looks into the folders of the extensions that are there now.
+    fn exts_watch(&mut self) {
+        let l: Vec<String> = self.exts.hub.folders().into_iter().map(|f| f.1).collect();
+        if l == self.exts.watched {
+            return;
+        }
+        self.exts.watch.take().into_iter().for_each(|s| _ = s.shutdown(std::net::Shutdown::Both));
+        self.exts.watched = l;
+        let words: Vec<&str> = ["extension", "watch"].into_iter().chain(self.exts.watched.iter().map(String::as_str)).collect();
+        let Some(s) = (words.len() > 2).then(|| helper::ask(&words).ok()).flatten() else { return };
+        self.exts.watch = s.try_clone().ok();
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new().name("extensions".into()).stack_size(256 << 10).spawn(move || {
+            BufReader::new(s).lines().map_while(Result::ok).for_each(|p| _ = tx.send(Ev::Exts(Note::Changed(p))));
+        });
+    }
+    fn ext_from(&self, from: &str) -> Option<String> {
+        self.exts.hub.folders().into_iter().find(|f| f.1 == from).map(|f| f.0)
+    }
+    fn ext_item(&self, id: &str) -> Option<Json> {
+        self.exts.hub.list().as_arr().iter().find(|x| x.s("id") == id).cloned()
+    }
+    pub(super) fn exts_note(&mut self, n: Note) {
+        let (from, files, sum, why) = match n {
+            Note::Changed(p) => return if self.ext_from(&p).is_some() { self.exts_fetch(p, Why::Changed) },
+            Note::Files { from, files, sum, why } => (from, files, sum, why),
+        };
+        let old = self.ext_from(&from);
+        if why != Why::Add && old.is_none() || why == Why::Changed && old.as_ref().is_some_and(|id| self.exts.hub.has(id, &sum)) {
+            return;
+        }
+        self.exts.failed.take_if(|f| f.0 == from);
+        match files.and_then(|l| self.exts(|h, b| h.add(&from, &l, false, b))) {
+            Ok(id) => {
+                let Some(x) = self.ext_item(&id) else { return };
+                if old.is_some() {
+                    self.exts.hub.say(&id, "info", &format!("Version {} is loaded from its folder", x.s("version")));
+                }
+                match why {
+                    Why::Changed if x.b("asks") => self.toast("toast", &format!("{} wants more than before. It is off until you allow that in the settings.", x.s("name"))),
+                    Why::Changed => {}
+                    _ if x.b("asks") => self.ask_extension(&x),
+                    Why::Add => self.exts(|h, b| h.switch(&id, true, b)),
+                    Why::Again => self.toast("toast", &format!("{} is loaded again.", x.s("name"))),
+                }
+            }
+            Err(e) => {
+                // One that was there goes on with the files that it had.
+                if let Some(id) = old {
+                    self.exts.hub.say(&id, "error", &format!("The files in its folder cannot be used, so it goes on with those from before. {e}"));
+                }
+                if why != Why::Changed {
+                    self.toast("error", &e);
+                }
+                (self.exts.failed, self.exts.hub.changed) = (Some((from, e)), true);
+            }
+        }
     }
 
     /// The page of an instance, whatever it is in.
@@ -164,6 +256,7 @@ impl Browser {
     fn exts_news(&mut self) {
         if std::mem::take(&mut self.exts.hub.changed) {
             outside::exts(!crate::ext::store::live().is_empty());
+            self.exts_watch();
             self.exts.news = true;
         }
         self.exts.news |= std::mem::replace(&mut self.exts.tab, self.active) != self.active;
@@ -190,7 +283,20 @@ impl Browser {
         let id = p.s("id").to_string();
         match what {
             "buttons" => return Ok(self.exts.hub.buttons(self.active)),
-            "list" => return Ok(self.exts.hub.list()),
+            "list" => {
+                let failed = self.exts.failed.as_ref().map_or(Json::Null, |f| obj! {"from": f.0.as_str(), "why": f.1.as_str()});
+                return Ok(obj! {"list": self.exts.hub.list(), "failed": failed});
+            }
+            "load" => self.choose_folder(false),
+            "example" => self.choose_folder(true),
+            "reload" => {
+                let from = self.exts.hub.folders().into_iter().find(|f| f.0 == id).ok_or("It has no folder")?.1;
+                self.exts_fetch(from, Why::Again);
+            }
+            "folder" => {
+                let from = self.exts.hub.folders().into_iter().find(|f| f.0 == id).ok_or("It has no folder")?.1;
+                let _ = helper::ask(&["extension", "show", &from]);
+            }
             "log" => return Ok(self.exts.hub.lines(&id)),
             "clear" => self.exts.hub.forget_lines(&id),
             "click" => {
@@ -212,15 +318,18 @@ impl Browser {
                 }
             }
             "on" => {
-                let l = self.exts.hub.list();
-                let x = l.as_arr().iter().find(|x| x.s("id") == id).ok_or("There is no such extension")?;
+                let x = self.ext_item(&id).ok_or("There is no such extension")?;
                 if p.b("on") && x.b("asks") {
-                    self.ask_extension(x);
+                    self.ask_extension(&x);
                 } else {
                     self.exts(|h, b| h.switch(&id, p.b("on"), b));
                 }
             }
-            "remove" => self.exts(|h, b| h.remove(&id, b)),
+            "remove" => {
+                let from = self.exts.hub.folders().into_iter().find(|f| f.0 == id);
+                self.exts(|h, b| h.remove(&id, b));
+                from.into_iter().for_each(|f| _ = helper::ask(&["extension", "forget", &f.1]));
+            }
             _ => return Err(format!("Unknown channel ext:{what}")),
         }
         Ok(true.into())

@@ -29,6 +29,7 @@
     { ic: 'zoom', title: 'Zoom out', kind: 'command', fn: () => NT.invoke('nav:action', { action: 'zoomOut' }) },
     { ic: 'zoom', title: 'Reset zoom', kind: 'command', fn: () => NT.invoke('nav:action', { action: 'zoomReset' }) },
     { ic: 'folder', title: 'Copy a report about problems on this page', kind: 'command', fn: () => NT.invoke('page:report') },
+    { ic: 'puzzle', title: 'Extensions', kind: 'command', fn: () => NT.openSettings('extensions') },
     { ic: 'gear', title: 'Settings', kind: 'command', fn: () => NT.openSettings() },
     { ic: 'cmd', title: 'Keyboard shortcuts (F1)', kind: 'command', fn: () => window.NTSHORTCUTS.open() },
     { ic: 'close', title: 'Quit Graviton', kind: 'command', fn: () => NT.invoke('app:quit') },

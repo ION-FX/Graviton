@@ -61,6 +61,7 @@
       if (had || document.activeElement === document.body) window.NT?.giveBack();
       return;
     }
+    settle();
     const [title, text, small, no, yes] = words(a);
     const card = make('form', 'ask-card ' + a.kind);
     card.dataset.over = '';
@@ -92,6 +93,12 @@
     const t = card.querySelector('.ask-text');
     if (t && t.scrollHeight > t.clientHeight + 1) t.tabIndex = 0;
     focus(true);
+  }
+
+  /** What somebody does in the settings can lead to a question. That is asked right there, as they cover the page. */
+  function settle() {
+    const there = window.NTSETTINGS?.isOpen() && ['extension', 'grant'].includes(now?.kind) ? $('#settings-drawer') : $('#content');
+    if ($('#ask').parentNode !== there) there.append($('#ask'));
   }
 
   function focus(anew) {
@@ -129,5 +136,5 @@
   });
 
   window.graviton.on('ui:ask', show);
-  window.NTASK = { isOpen: () => !!now, focus };
+  window.NTASK = { isOpen: () => !!now, focus, settle };
 })();

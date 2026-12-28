@@ -30,8 +30,8 @@
       });
       b.addEventListener('contextmenu', (e) => {
         e.preventDefault();
-        const items = [{ ic: 'gear', label: 'Extensions', fn: () => window.NT.openSettings('extensions') }];
-        if (x.options) items.unshift({ ic: 'sparkle', label: 'Options', fn: () => invoke('ext:options', { id: x.id }) });
+        const items = [{ ic: 'puzzle', label: 'Extensions', fn: () => window.NT.openSettings('extensions') }];
+        if (x.options) items.unshift({ ic: 'gear', label: 'Options', fn: () => invoke('ext:options', { id: x.id }) });
         items.push({ sep: true }, { ic: 'close', label: `Turn off ${x.name}`, fn: () => invoke('ext:on', { id: x.id, on: false }) });
         window.NT.showMenu(e.clientX, e.clientY, items);
       });
@@ -43,12 +43,12 @@
   function menu(list) {
     const of = (id, l) => l.map(m => {
       if (m.kind === 'separator') return { sep: true };
-      const it = { ic: m.checked ? 'check' : 'sparkle', label: m.title, off: !m.on };
+      const it = { ic: m.checked ? 'check' : 'puzzle', label: m.title, off: !m.on };
       if (m.items.length) it.items = of(id, m.items);
       else it.fn = () => invoke('ext:menu', { id, item: m.id });
       return it;
     });
-    const items = (list || []).map(x => x.items.length === 1 ? of(x.id, x.items)[0] : { ic: 'sparkle', label: x.name, items: of(x.id, x.items) });
+    const items = (list || []).map(x => x.items.length === 1 ? of(x.id, x.items)[0] : { ic: 'puzzle', label: x.name, items: of(x.id, x.items) });
     return items.length ? [{ sep: true }, ...items] : [];
   }
 

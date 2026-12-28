@@ -7,6 +7,7 @@ mod ask;
 pub mod downloads;
 pub mod exts;
 mod pop;
+mod unpacked;
 mod filters;
 mod give;
 pub mod helper;
@@ -144,6 +145,8 @@ pub enum Ev {
     Load,
     /// From the dialog for files with this number.
     Give(u32, give::Note),
+    /// From the folder of an extension.
+    Exts(exts::Note),
     /// Whether `xdg-open` could open a confirmed link for another program, and its scheme for a failure hint.
     ExtOpened(bool, String),
 }
@@ -1891,6 +1894,7 @@ impl Browser {
             Ev::Login(l) => self.some_server_asks(l),
             Ev::Load => self.loads.news(),
             Ev::Give(no, n) => self.give_note(no, n),
+            Ev::Exts(n) => self.exts_note(n),
             Ev::ExtOpened(false, scheme) if scheme.starts_with("roblox") => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links. For Roblox on Linux, install Sober or Vinegar and associate x-scheme-handler/{scheme}")),
             Ev::ExtOpened(false, scheme) => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links on this computer")),
             Ev::ExtOpened(true, _) => {}
@@ -2622,7 +2626,7 @@ pub struct Start {
 /// Starts the helper and locks everything else in. `open` comes in between: it gets what is out of reach
 /// afterwards. Nothing before the end of this may start a thread.
 fn close_in<T>(s: &Start, listen: bool, write: Vec<PathBuf>, open: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let t = helper::Setup { dir: s.dir.clone(), urls: s.urls.clone(), folders: s.allow.clone(), listen };
+    let t = helper::Setup { dir: s.dir.clone(), urls: s.urls.clone(), folders: s.allow.clone(), exts: s.exts.clone(), listen };
     helper::start(t, s.locked).map_err(|e| format!("cannot start the helper: {e}"))?;
     #[cfg(unix)]
     crate::util::many_files();

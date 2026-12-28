@@ -53,6 +53,37 @@ pub fn read(top: &Path) -> Result<Files, String> {
     l.sort();
     Ok(l)
 }
+/// The files on their way from one process to another: each name and each contents behind its length.
+pub fn pack(l: &Files) -> Vec<u8> {
+    let mut o = Vec::with_capacity(l.iter().map(|f| f.0.len() + f.1.len() + 16).sum());
+    for b in l.iter().flat_map(|(n, b)| [n.as_bytes(), b]) {
+        o.extend((b.len() as u64).to_le_bytes());
+        o.extend(b);
+    }
+    o
+}
+pub fn unpack(mut b: &[u8]) -> Option<Files> {
+    let mut next = || {
+        let (n, rest) = b.split_first_chunk()?;
+        let (x, rest) = rest.split_at_checked(usize::try_from(u64::from_le_bytes(*n)).ok()?)?;
+        b = rest;
+        Some(x)
+    };
+    let mut l = vec![];
+    while let Some(n) = next() {
+        l.push((String::from_utf8(n.to_vec()).ok()?, next()?.to_vec()));
+    }
+    b.is_empty().then_some(l)
+}
+/// The same for the same files.
+pub fn sum(l: &Files) -> String {
+    let mut h = ring::digest::Context::new(&ring::digest::SHA256);
+    for b in l.iter().flat_map(|(n, b)| [n.as_bytes(), b]) {
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+    }
+    h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
 /// A number that is another one once something in the folder has changed.
 pub fn stamp(top: &Path) -> u64 {
     let (mut all, mut n) = (0u64, 0);
