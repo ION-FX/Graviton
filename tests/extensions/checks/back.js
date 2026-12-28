@@ -56,7 +56,7 @@ async function own(tab) {
   await is('aside', async () => {
     const o = chrome.offscreen; await o.createDocument({ url: 'aside.html', reasons: ['DOM_PARSER'], justification: 'Reads HTML' });
     const r = await chrome.runtime.sendMessage({ to: 'aside', html: '<p>a<b>bold</b>' }), l = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
-    const b = await chrome.runtime.sendMessage({ to: 'aside', box: '6 * 7' }); await o.closeDocument(); return [r, l.length, b, await o.hasDocument()].join();
+    const b = await chrome.runtime.sendMessage({ to: 'aside', box: '6 * 7' }), c = await chrome.runtime.sendMessage({ to: 'aside', copy: 'å copied' }); await o.closeDocument(); return [r, l.length, b, c, await o.hasDocument()].join();
   });
   await is('login', async () => {
     const end = chrome.identity.getRedirectURL('done'), url = `${new URL(tab.url).origin}/leave.html?${encodeURIComponent(end + '?code=5#x')}`;

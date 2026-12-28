@@ -735,6 +735,22 @@ mod tests {
         assert_eq!(l, ["overwritetrue2", "explicitfalse7"]);
     }
     #[test]
+    fn the_clipboard() {
+        let mut s = set(r#""permissions": ["clipboardWrite", "offscreen"]"#);
+        assert!(s.call(PAGE, "clipboard.read", "[]").unwrap_err().contains("clipboardRead"));
+        s.say(PAGE, r#"{"id":8,"do":"offscreen.createDocument","args":[{"url":"a.html","reasons":["CLIPBOARD"],"justification":"x"}]}"#);
+        // Another page that nobody sees may not write, and neither may any if the extension has not asked for it.
+        assert_eq!([s.0.copies(901), s.0.copies(900)], [true, false]);
+        drop(s);
+        let mut s = set(r#""permissions": ["clipboardRead", "offscreen"]"#);
+        assert_eq!(s.call(PAGE, "clipboard.read", "[]").unwrap().as_str(), Some("copied"));
+        s.page((10, 1), "https://a.hub.test/x", Kind::Content);
+        assert!(s.call((10, 1), "clipboard.read", "[]").unwrap_err().starts_with("Only the extension itself"));
+        s.say(PAGE, r#"{"id":8,"do":"offscreen.createDocument","args":[{"url":"a.html","reasons":["CLIPBOARD"],"justification":"x"}]}"#);
+        assert!(!s.0.copies(901));
+    }
+
+    #[test]
     fn nothing_without_the_right() {
         let mut s = set(r#""permissions": ["storage"], "host_permissions": ["<all_urls>"]"#);
         for what in ["cookies.getAll", "history.search", "history.deleteAll", "topSites.get", "sessions.getRecentlyClosed", "search.query", "bookmarks.getTree", "management.getAll", "idle.queryState", "browsingData.removeHistory", "identity.launchWebAuthFlow", "offscreen.createDocument", "sidePanel.open"] {

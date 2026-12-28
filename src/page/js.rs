@@ -1697,7 +1697,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             super::ask::ask(&h, kind, &text.0, &default.0).filter(|a| a.0).map(|a| a.1)
         });
         // What the user has copied is not lost to a page, or an ad in it, that nobody has clicked.
-        copy |s: S| { let ok = { let u = h.ui.borrow(); u.touched || u.last_input.is_some() }; if ok { h.send(Out::Copy(s.0)); } ok };
+        copy |s: S| { let ok = { let u = h.ui.borrow(); u.touched || u.last_input.is_some() || h.ext.borrow().copies }; if ok { h.send(Out::Copy(s.0)); } ok };
         log |c: Ctx<'js>, l: S, s: S| super::ext::log(&c, &h, &l.0, s.0);
         langs | | vec!["en-US", "en"];
         stGet |k: u32, p: T| Nul(stored(&h, k, |m| m.get(p.0).cloned()));

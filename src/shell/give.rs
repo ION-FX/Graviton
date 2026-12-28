@@ -74,8 +74,8 @@ struct Asked {
     tx: ch::Sender<Json>,
     /// The dialog is that of the interface.
     own: bool,
-    /// The folder is not for a page but for an extension: whether the example shall be made in there.
-    ext: Option<bool>,
+    /// It is not for a page but for an extension: `load` its folder or its `zip`, or a folder for the `example`.
+    ext: Option<&'static str>,
 }
 pub enum Note {
     /// Something for the dialog in the interface.
@@ -97,9 +97,13 @@ fn site(url: &str) -> String {
     }
 }
 
-/// What the dialog for the folder of an extension is called.
-fn title(example: bool) -> &'static str {
-    if example { "Choose a folder to put the example in" } else { "Choose the folder of an extension" }
+/// What the dialog for an extension is called, and which files it shows.
+fn title(what: &str) -> (&'static str, &'static str) {
+    match what {
+        "example" => ("Choose a folder to put the example in", ""),
+        "zip" => ("Choose the .zip file of an extension", ".zip"),
+        _ => ("Choose the folder of an extension", ""),
+    }
 }
 
 impl Browser {
@@ -119,16 +123,16 @@ impl Browser {
         let s = helper::ask(&["choose", &self.win.name(), &format!("Choose {what} for {site}"), on(many), on(folder), &accept]);
         self.choosing(s, inst, ticket, site, None);
     }
-    /// Lets the user choose the folder of an extension, or one to make the example in.
+    /// Lets the user choose an extension, or a folder to make the example in.
     #[cfg(target_os = "linux")]
-    pub(super) fn choose_folder(&mut self, example: bool) {
+    pub(super) fn choose_ext(&mut self, what: &'static str) {
         if self.give.open.is_none() {
-            let s = helper::ask(&["extension", "choose", &self.win.name(), title(example), if example { "1" } else { "" }]);
-            self.choosing(s, 0, 0, String::new(), Some(example));
+            let s = helper::ask(&["extension", "choose", &self.win.name(), what]);
+            self.choosing(s, 0, 0, String::new(), Some(what));
         }
     }
     #[cfg(target_os = "linux")]
-    fn choosing(&mut self, s: std::io::Result<helper::HelperStream>, inst: u32, ticket: u32, site: String, ext: Option<bool>) {
+    fn choosing(&mut self, s: std::io::Result<helper::HelperStream>, inst: u32, ticket: u32, site: String, ext: Option<&'static str>) {
         let Ok(s) = s else { return self.toast("error", "Graviton cannot ask for files: its helper does not answer.") };
         self.give.next += 1;
         let (no, line, tx) = (self.give.next, Line::new(s.into(), true), self.tx.clone());
@@ -221,7 +225,7 @@ impl Browser {
         match n {
             Note::Show(mut j) => {
                 j.set("site", a.site.as_str().into());
-                a.ext.into_iter().for_each(|e| j.set("ext", if e { "example" } else { "load" }.into()));
+                a.ext.into_iter().for_each(|e| j.set("ext", e.into()));
                 if !std::mem::replace(&mut a.own, true) {
                     // It must be possible to see it.
                     self.full.tab = None;
@@ -658,10 +662,11 @@ pub fn serve(own: &Path, how: &[&str], s: UnixStream) {
 /// The same for the folder of an extension. The window only gets its name, and may have it read from then on.
 #[cfg(target_os = "linux")]
 pub fn serve_folder(own: &Path, how: &[&str], s: UnixStream) {
-    let [window, title, example] = how[..] else { return };
-    let Some((line, l, _)) = asked(own, window, title, false, true, "", s) else { return };
+    let [window, what] = how[..] else { return };
+    let (title, accept) = title(what);
+    let Some((line, l, _)) = asked(own, window, title, false, accept.is_empty(), accept, s) else { return };
     let Some(p) = l.first() else { return };
-    let r = super::unpacked::choose(own, p, !example.is_empty());
+    let r = super::unpacked::choose(own, p, what);
     say(&line, r.map_or_else(|e| obj! {"kind": "trouble", "text": e}, |p| obj! {"kind": "folder", "path": p}), None);
     say(&line, obj! {"kind": "end"}, None);
 }
@@ -754,11 +759,12 @@ impl Browser {
         let asked = |no, tx| Asked { no, inst, ticket, site, tx, own: false, ext: None };
         self.choosing(title, many, folder, accept.chars().filter(|c| !c.is_control()).take(2000).collect(), asked);
     }
-    /// Lets the user choose the folder of an extension, or one to make the example in.
-    pub(super) fn choose_folder(&mut self, example: bool) {
+    /// Lets the user choose an extension, or a folder to make the example in.
+    pub(super) fn choose_ext(&mut self, what: &'static str) {
         if self.give.open.is_none() {
-            let asked = |no, tx| Asked { no, inst: 0, ticket: 0, site: String::new(), tx, own: false, ext: Some(example) };
-            self.choosing(title(example).into(), false, true, String::new(), asked);
+            let asked = |no, tx| Asked { no, inst: 0, ticket: 0, site: String::new(), tx, own: false, ext: Some(what) };
+            let (title, accept) = title(what);
+            self.choosing(title.into(), false, accept.is_empty(), accept.into(), asked);
         }
     }
     #[cfg_attr(not(windows), allow(unused_variables))] // `title`: only Windows has a dialog of its own
@@ -817,8 +823,8 @@ impl Browser {
             if let Some(dir) = l.first().and_then(|p| p.parent()) {
                 let _ = std::fs::write(&last, dir.to_string_lossy().as_bytes());
             }
-            if let Some(example) = ext {
-                let r = l.first().map(|p| super::unpacked::choose(&own, p, example));
+            if let Some(what) = ext {
+                let r = l.first().map(|p| super::unpacked::choose(&own, p, what));
                 r.into_iter().for_each(|r| _ = talk.ev.send(Ev::Give(no, r.map_or_else(Note::Trouble, Note::Folder))));
                 let _ = talk.ev.send(Ev::Give(no, Note::Done(None)));
                 return;

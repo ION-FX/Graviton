@@ -182,6 +182,9 @@ const chrome = { runtime, i18n, extension };
 // Parts that need a right can be granted later, too.
 let rights = new Set(about.rights);
 const parts = [], there = new Set();
+if (kind === 'content' || kind === 'page') chrome.dom = { openOrClosedShadowRoot: e => N.shade(e) };
+// Only in the pages of the extension: scripts in web pages have to send a message.
+if (kind === 'page') G.navigator.clipboard.readText = () => ask('clipboard.read', []).then(t => t || '', e => { throw new G.DOMException(e.message, 'NotAllowedError'); });
 // `as`: what it is called, if not like the right.
 const part = (name, make, as = name) => parts.push([name, make, as]);
 const grow = () => { for (const [right, make, k] of parts) if (rights.has(right) && !there.has(k === 'system' ? right : k)) { there.add(k === 'system' ? right : k); Object.defineProperty(chrome, k, { value: make(), writable: true, enumerable: true, configurable: true }); } };
@@ -374,7 +377,7 @@ missing('storage alarms notifications contextMenus scripting webNavigation cooki
 missing('commands', () => inside ? 'chrome.commands needs "commands" in manifest.json.' : 'chrome.commands is not there for content scripts. Send a message to the background script, which can use it.');
 missing('action', () => inside ? 'chrome.action needs "action" in manifest.json.' : 'chrome.action is not there for content scripts. Send a message to the background script, which can use it.');
 if (!inside) missing('tabs windows permissions management', k => `chrome.${k} is not there for content scripts. Send a message to the background script, which can use it.`);
-missing('accessibilityFeatures audio browserAction certificateProvider contentSettings debugger desktopCapture devtools dns dom enterprise favicon fontSettings gcm input instanceID mdns_responder omnibox pageAction pageCapture printerProvider privacy processes proxy readingList tabCapture tabGroups tts ttsEngine types vpnProvider wallpaper webAuthenticationProxy webRequest', k => `chrome.${k} does not exist in Graviton.`);
+missing('accessibilityFeatures audio browserAction certificateProvider contentSettings debugger desktopCapture devtools dns enterprise favicon fontSettings gcm input instanceID mdns_responder omnibox pageAction pageCapture printerProvider privacy processes proxy readingList tabCapture tabGroups tts ttsEngine types vpnProvider wallpaper webAuthenticationProxy webRequest', k => `chrome.${k} does not exist in Graviton.`);
 
 Object.defineProperty(G, 'chrome', { value: chrome, writable: true, enumerable: true, configurable: true });
 // What Chrome's own rules for extensions say as well: only files of the extension are run, no texts.

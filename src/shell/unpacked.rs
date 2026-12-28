@@ -44,10 +44,10 @@ fn write(own: &Path, l: &[String]) -> Result<(), String> {
     std::fs::write(place(own), l.join("\n")).map_err(|e| format!("The choice could not be stored: {e}"))
 }
 
-/// The user has chosen a folder: that of an extension, or one where the example is wanted. Returns the folder that
-/// the extension is in.
-pub fn choose(own: &Path, p: &Path, example: bool) -> Result<String, String> {
-    let p = if example { make(p)? } else { p.into() };
+/// The user has chosen the folder or the .zip file of an extension, or a folder where the example is wanted. Returns
+/// what the extension is in.
+pub fn choose(own: &Path, p: &Path, what: &str) -> Result<String, String> {
+    let p = if what == "example" { make(p)? } else { p.into() };
     let n = name(&p);
     if !p.is_absolute() || p.to_str().is_none() || n.contains(['\n', '\r', '\0']) {
         return Err("Graviton cannot use a folder with such a name".into());
@@ -85,7 +85,7 @@ pub fn serve(own: &Path, given: &[PathBuf], words: &[&str], mut s: HelperStream)
     let r = match words {
         ["read", p] => may(p).and_then(folder::read).map(|l| folder::pack(&l)),
         ["show", p] => may(p).map(|p| {
-            helper::show(p);
+            helper::show(if p.is_file() { p.parent().unwrap_or(p) } else { p });
             vec![]
         }),
         ["forget", p] => write(own, &l.iter().filter(|k| k != p).cloned().collect::<Vec<_>>()).map(|_| vec![]),
@@ -159,8 +159,8 @@ mod tests {
         }
         std::fs::write(top.join("other/manifest.json"), "{}").unwrap();
         // The example gets a folder of its own each time, and is an extension that Graviton takes.
-        let a = choose(&own, &top.join("work"), true).unwrap();
-        let b = choose(&own, &top.join("work"), true).unwrap();
+        let a = choose(&own, &top.join("work"), "example").unwrap();
+        let b = choose(&own, &top.join("work"), "example").unwrap();
         assert!(a.ends_with("my-extension") && b.ends_with("my-extension-2"));
         let l = folder::unpack(&{
             let (mut mine, yours) = helper::lines().unwrap();
@@ -180,7 +180,7 @@ mod tests {
         assert!(ask(&own, &[], &["read", &other]).starts_with("nGraviton has not been told"));
         assert!(ask(&own, &[], &["read", &format!("{a}/../../other")]).starts_with('n'));
         assert!(ask(&own, &[top.join("other")], &["read", &other]).starts_with('y'));
-        choose(&own, &top.join("other"), false).unwrap();
+        choose(&own, &top.join("other"), "load").unwrap();
         assert!(ask(&own, &[], &["read", &other]).starts_with('y'));
         // And not any more once the extension is gone.
         assert_eq!(ask(&own, &[], &["forget", &other]), "y");

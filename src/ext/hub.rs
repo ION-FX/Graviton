@@ -104,6 +104,8 @@ pub trait Env {
     fn picture(&mut self) -> Option<Arc<Bitmap>>;
     /// Does something that takes a while on the side. What comes of it is the answer to a call.
     fn later(&mut self, who: Who, id: f64, f: Box<dyn FnOnce() -> Json + Send>);
+    /// Answers a call with the text in the clipboard.
+    fn clip(&mut self, who: Who, id: f64);
     /// Suggestions for the address bar, for the question with this number.
     fn suggest(&mut self, no: u32, l: Json);
     /// The size of the screen in CSS pixels, and how many real ones each of them has.
@@ -849,6 +851,10 @@ impl Hub {
             }
         }
     }
+    /// Whether a page that nobody sees may put something into the clipboard.
+    pub fn copies(&self, inst: u32) -> bool {
+        self.items.iter().filter(|x| x.back.inst == Some(inst) || x.aside.as_ref().is_some_and(|a| a.inst == inst)).any(|x| x.live.as_ref().is_some_and(|l| l.may("clipboardWrite")))
+    }
     /// The page of an instance is gone, with everything that was in there.
     pub fn gone(&mut self, inst: u32, env: &mut dyn Env) {
         let l: Vec<Who> = self.ends.range((inst, 0)..=(inst, u32::MAX)).map(|e| *e.0).collect();
@@ -1136,6 +1142,9 @@ impl Hub {
         if right && !self.live(i).may(group) {
             return Err(format!("This needs \"{group}\" in \"permissions\" of manifest.json"));
         }
+        if group == "clipboard" && !self.live(i).may("clipboardRead") {
+            return Err("This needs \"clipboardRead\" in \"permissions\" of manifest.json".into());
+        }
         if group == "storage" {
             let (n, what) = name.split_once('.').unwrap_or((name, ""));
             return self.storage(i, who, n, what, a, env);
@@ -1163,6 +1172,10 @@ impl Hub {
             "tabs" if name == "captureVisibleTab" => self.picture(i, who, id, env),
             "downloads" | "notifications" | "omnibox" | "declarativeContent" | "system" | "power" => self.desk(i, group, name, a, env),
             "scripting" => self.scripting(i, who, id, name, a, env),
+            "clipboard" => {
+                env.clip(who, id);
+                Ok(Later)
+            }
             "userScripts" => self.user_scripts(i, who, id, name, a, env),
             "webNavigation" => self.navigation(i, name, a, env),
             "declarativeNetRequest" => self.net_rules(i, name, a, env),
@@ -1859,6 +1872,9 @@ pub(super) mod tests {
         fn later(&mut self, who: Who, id: f64, f: Box<dyn FnOnce() -> Json + Send>) {
             let text = format!(r#"{{"id":{id},"ok":{}}}"#, f());
             self.said.push((who, text));
+        }
+        fn clip(&mut self, who: Who, id: f64) {
+            self.said.push((who, format!(r#"{{"id":{id},"ok":"copied"}}"#)));
         }
         fn suggest(&mut self, no: u32, l: Json) {
             self.words.push((no, l.to_string()));

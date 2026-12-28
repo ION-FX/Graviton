@@ -36,8 +36,71 @@ fn walk(top: &Path, f: &mut dyn FnMut(String, &Path, &std::fs::Metadata) -> Resu
     Ok(())
 }
 
-/// Everything in the folder of an extension.
+/// The files in a .zip. What wrote it may have put them all into one folder, as GitHub does; that is left out.
+pub fn unzip(b: &[u8]) -> Result<Files, String> {
+    const BROKEN: &str = "This is no .zip file that Graviton can read";
+    if b.starts_with(b"Cr24") {
+        return Err("This is a .crx file. Graviton takes extensions as a folder or a .zip file, as many makers offer them themselves".into());
+    }
+    let two = |at: usize| b.get(at..at + 2).map(|x| x[0] as usize | (x[1] as usize) << 8);
+    let four = |at: usize| two(at).zip(two(at + 2)).map(|(a, b)| a | b << 16);
+    // The list of all files is at the end, and behind it only a comment.
+    let last = b.len().checked_sub(22).ok_or(BROKEN)?;
+    let end = (last.saturating_sub(0xffff)..=last).rev().find(|&i| b[i..].starts_with(b"PK\x05\x06")).ok_or(BROKEN)?;
+    let (count, mut at) = two(end + 10).zip(four(end + 16)).ok_or(BROKEN)?;
+    let (mut l, mut size) = (Files::new(), 0u64);
+    for _ in 0..count {
+        let part = |o, n: usize| b.get(at + o..at + o + n);
+        if part(0, 4) != Some(b"PK\x01\x02") {
+            return Err(BROKEN.into());
+        }
+        let [flags, how, name, more, note] = [8, 10, 28, 30, 32].map(|o| two(at + o).unwrap_or(0));
+        let [crc, packed, whole, system, from] = [16, 20, 24, 38, 42].map(|o| four(at + o).unwrap_or(0));
+        let path = String::from_utf8_lossy(part(46, name).ok_or(BROKEN)?).replace('\\', "/");
+        at += 46 + name + more + note;
+        // Links, and what is left out of folders as well.
+        if path.ends_with('/') || system >> 28 == 0o12 || path.split('/').any(|p| p.starts_with('.') || p == "__MACOSX") {
+            continue;
+        }
+        size += whole as u64;
+        if l.len() >= MOST || size > SIZE {
+            return Err(format!("There are more than {MOST} files or {} MB in this file. That is too much for an extension", SIZE >> 20));
+        }
+        if flags & 1 != 0 {
+            return Err("This .zip file is locked with a password".into());
+        }
+        let start = from + 30 + two(from + 26).zip(two(from + 28)).map(|(a, b)| a + b).ok_or(BROKEN)?;
+        let data = b.get(start..start + packed).filter(|_| b[from..].starts_with(b"PK\x03\x04")).ok_or(BROKEN)?;
+        let data = match how {
+            0 => data.to_vec(),
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(data, whole).map_err(|_| format!("{path} in the .zip file is broken"))?,
+            _ => return Err(format!("{path} is packed in a way that Graviton does not know")),
+        };
+        if data.len() != whole || crate::gfx::image::crc(&data) as usize != crc {
+            return Err(format!("{path} in the .zip file is broken"));
+        }
+        l.push((path, data));
+    }
+    let top = l.iter().map(|f| &f.0[..]).filter(|p| *p == "manifest.json" || p.ends_with("/manifest.json")).min_by_key(|p| (p.matches('/').count(), p.len()));
+    let top = top.ok_or("There is no manifest.json in this .zip file. It may have the source of an extension that has to be built first")?;
+    let top = top[..top.len() - "manifest.json".len()].to_string();
+    let mut l: Files = l.into_iter().filter_map(|(p, b)| Some((p.strip_prefix(&top)?.to_string(), b))).collect();
+    l.sort();
+    if l.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err("The .zip file has two files with the same name".into());
+    }
+    Ok(l)
+}
+
+/// Everything in the folder of an extension, or in its .zip file.
 pub fn read(top: &Path) -> Result<Files, String> {
+    if top.is_file() {
+        let fail = |e: std::io::Error| format!("The file cannot be read: {e}");
+        if top.metadata().map_err(fail)?.len() > SIZE {
+            return Err(format!("The file has more than {} MB. That is too much for an extension", SIZE >> 20));
+        }
+        return unzip(&std::fs::read(top).map_err(fail)?);
+    }
     if !top.join("manifest.json").is_file() {
         return Err("There is no manifest.json in this folder. Choose the folder that has it".into());
     }
@@ -84,10 +147,10 @@ pub fn sum(l: &Files) -> String {
     }
     h.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
-/// A number that is another one once something in the folder has changed.
+/// A number that is another one once something in the folder has changed, or the .zip file.
 pub fn stamp(top: &Path) -> u64 {
     let (mut all, mut n) = (0u64, 0);
-    let r = walk(top, &mut |path, _, m| {
+    let mut note = |path: String, _: &Path, m: &std::fs::Metadata| {
         let mut h = DefaultHasher::new();
         let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
         (path, t, m.len()).hash(&mut h);
@@ -95,7 +158,11 @@ pub fn stamp(top: &Path) -> u64 {
         all = all.wrapping_add(h.finish());
         n += 1;
         if n > MOST { Err(String::new()) } else { Ok(()) }
-    });
+    };
+    let r = match top.metadata() {
+        Ok(m) if m.is_file() => note(String::new(), top, &m),
+        _ => walk(top, &mut note),
+    };
     if r.is_err() { 0 } else { all.max(1) }
 }
 
@@ -187,6 +254,58 @@ pub mod tests {
         std::fs::write(p, t).unwrap();
     }
 
+    /// A .zip with these files, every second one packed.
+    fn zip(l: &[(&str, &[u8])]) -> Vec<u8> {
+        let (mut o, mut list) = (vec![], vec![]);
+        for (i, (n, b)) in l.iter().enumerate() {
+            let (how, data) = if i % 2 == 1 { (8u16, miniz_oxide::deflate::compress_to_vec(b, 6)) } else { (0, b.to_vec()) };
+            let at = o.len() as u32;
+            let mut about = [&0u16.to_le_bytes()[..], &how.to_le_bytes(), &[0; 4]].concat();
+            about.extend([crate::gfx::image::crc(b), data.len() as u32, b.len() as u32].iter().flat_map(|n| n.to_le_bytes()));
+            about.extend([n.len() as u16, 0].iter().flat_map(|n| n.to_le_bytes()));
+            o.extend([b"PK\x03\x04\x14\0", &about[..], n.as_bytes(), &data].concat());
+            list.extend([b"PK\x01\x02\x14\0\x14\0", &about[..], &[0; 10], &at.to_le_bytes(), n.as_bytes()].concat());
+        }
+        let n = (l.len() as u16).to_le_bytes();
+        let end = [b"PK\x05\x06\0\0\0\0", &n[..], &n, &(list.len() as u32).to_le_bytes(), &(o.len() as u32).to_le_bytes(), &[2, 0], b"hi"].concat();
+        [o, list, end].concat()
+    }
+
+    #[test]
+    fn a_zip_file_is_like_a_folder() {
+        let names = |l: &Files| l.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+        let long = "all the same ".repeat(500);
+        let b = zip(&[("ext-1.2/", b""), ("ext-1.2/manifest.json", b"{}"), ("ext-1.2/js/a.js", b"1"), ("ext-1.2/b.js", long.as_bytes()), ("ext-1.2/.git/config", b"x"), ("ext-1.2/test/manifest.json", b"{}"), ("README", b"y")]);
+        let l = unzip(&b).unwrap();
+        assert_eq!(names(&l), ["b.js", "js/a.js", "manifest.json", "test/manifest.json"]);
+        assert_eq!(get(&l, "b.js"), Some(long.as_bytes()));
+        // It is read from the disk like a folder, and another file in its place is noticed.
+        let top = place("zip");
+        std::fs::write(top.join("a.zip"), &b).unwrap();
+        assert_eq!(read(&top.join("a.zip")).unwrap(), l);
+        let was = stamp(&top.join("a.zip"));
+        std::fs::write(top.join("a.zip"), zip(&[("manifest.json", b"{}")])).unwrap();
+        assert!(was != 0 && was != stamp(&top.join("a.zip")));
+        // Nothing gets out of the folder that it is for, and nothing broken is taken.
+        let out = unzip(&zip(&[("manifest.json", b"{}"), ("../../x.js", b"1")])).unwrap();
+        assert!(keep(&top.join("kept"), &out).is_err() || names(&out) == ["manifest.json"]);
+        assert!(!top.join("x.js").exists() && !top.join("kept/x.js").exists());
+        for (b, why) in [(zip(&[("a.js", b"1")]), "no manifest.json"), (zip(&[("manifest.json", b"{}"), ("a", b"1"), ("a", b"2")]), "same name"), (b"Cr24\x03\0\0\0".to_vec(), ".crx"), (vec![], "no .zip")] {
+            assert!(unzip(&b).unwrap_err().contains(why), "{why}");
+        }
+        // Whatever is wrong with it, there is an answer.
+        for i in 0..b.len() {
+            let mut x = b.clone();
+            x[i] ^= 0xff;
+            let _ = unzip(&x);
+            let _ = unzip(&b[..i]);
+        }
+        let mut x = b.clone();
+        let at = x.windows(3).position(|w| w == b"all").unwrap_or(60);
+        x[at] ^= 1;
+        assert!(unzip(&x).is_err() || at == 60);
+        gone(&top).unwrap();
+    }
     #[test]
     fn a_folder_is_read_and_kept() {
         let top = place("read");

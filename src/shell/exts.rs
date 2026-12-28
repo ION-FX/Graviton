@@ -18,6 +18,8 @@ const SOON: Duration = Duration::from_millis(20);
 const ASKS: Duration = Duration::from_secs(10);
 /// How often the interface hears what is new about them at most.
 const NEWS: Duration = Duration::from_millis(150);
+/// How long the clipboard may take.
+const CLIP: Duration = Duration::from_secs(1);
 
 /// An extension from the command line: its folder, and what is in there.
 pub type Guest = (String, Result<Files, String>);
@@ -37,6 +39,8 @@ pub enum Note {
     Traffic,
     /// Something that took a while is the answer to a call.
     Late(Who, f64, Json),
+    /// The clipboard has had long enough to answer.
+    Clip,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Why {
@@ -56,6 +60,8 @@ pub struct Exts {
     due: Option<Instant>,
     /// When it looks what has become of the tabs.
     look: Option<Instant>,
+    /// Who waits for the text in the clipboard, for which call, and since when.
+    pub(super) clips: Vec<(Who, f64, Instant)>,
     /// The page that a button has opened, and where that button is.
     pub(super) pop: Option<super::pop::Pop>,
     pub(super) at: Option<(f32, f32)>,
@@ -154,6 +160,14 @@ impl Browser {
             BufReader::new(s).lines().map_while(Result::ok).for_each(|p| _ = tx.send(Ev::Exts(Note::Changed(p))));
         });
     }
+    /// The text of the clipboard has come, for an extension that has asked first. An empty one never comes.
+    pub(super) fn clip(&mut self, text: Option<&str>) {
+        let l = &mut self.exts.clips;
+        let ready: Vec<_> = if text.is_some() { l.drain(..1).collect() } else { l.extract_if(.., |c| c.2.elapsed() >= CLIP).collect() };
+        for (who, id, _) in ready {
+            self.exts(|h, b| h.late(who, id, text.unwrap_or("").into(), b));
+        }
+    }
     fn ext_from(&self, from: &str) -> Option<String> {
         self.exts.hub.folders().into_iter().find(|f| f.1 == from).map(|f| f.0)
     }
@@ -164,6 +178,7 @@ impl Browser {
         let (from, files, sum, why) = match n {
             Note::Crumbs => return self.exts(|h, b| h.crumbs(b)),
             Note::Traffic => return self.exts(|h, b| h.traffic(b)),
+            Note::Clip => return self.clip(None),
             Note::Late(who, id, j) => return self.exts(|h, b| h.late(who, id, j, b)),
             Note::Changed(p) => return if self.ext_from(&p).is_some() { self.exts_fetch(p, Why::Changed) },
             Note::Files { from, files, sum, why } => (from, files, sum, why),
@@ -227,6 +242,7 @@ impl Browser {
                 eprintln!("graviton: a background script crashed: {e}");
                 self.exts(|h, b| h.gone(inst, b));
             }
+            Out::Copy(t) if self.exts.hub.copies(inst) => self.win.copy(&t),
             Out::Loading(false) => self.exts(|h, b| h.loaded(inst, b)),
             // Nobody sees who asks.
             Out::Ask { ticket, .. } => self.page_of(inst).into_iter().for_each(|p| p.send(Cmd::Answer { ticket, ok: false, text: String::new(), hush: false })),
@@ -337,8 +353,9 @@ impl Browser {
                 let failed = self.exts.failed.as_ref().map_or(Json::Null, |f| obj! {"from": f.0.as_str(), "why": f.1.as_str()});
                 return Ok(obj! {"list": self.exts.hub.list(), "failed": failed});
             }
-            "load" => self.choose_folder(false),
-            "example" => self.choose_folder(true),
+            "load" => self.choose_ext("load"),
+            "zip" => self.choose_ext("zip"),
+            "example" => self.choose_ext("example"),
             "reload" => {
                 let from = self.exts.hub.folders().into_iter().find(|f| f.0 == id).ok_or("It has no folder")?.1;
                 self.exts_fetch(from, Why::Again);
@@ -506,6 +523,15 @@ impl Env for Browser {
     fn later(&mut self, who: Who, id: f64, f: Box<dyn FnOnce() -> Json + Send>) {
         let tx = self.tx.clone();
         let _ = std::thread::Builder::new().name("extension".into()).spawn(move || tx.send(Ev::Exts(Note::Late(who, id, f()))));
+    }
+    fn clip(&mut self, who: Who, id: f64) {
+        self.exts.clips.push((who, id, Instant::now()));
+        self.win.paste();
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new().name("clipboard".into()).stack_size(256 << 10).spawn(move || {
+            std::thread::sleep(CLIP);
+            tx.send(Ev::Exts(Note::Clip))
+        });
     }
     fn suggest(&mut self, no: u32, l: Json) {
         self.emit("ui:omni", obj! {"no": no as f64, "items": l});

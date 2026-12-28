@@ -3165,6 +3165,8 @@ return {
   mediaEvent(id, what, v, text) { const el = wrap(id), m = el && med(el); if (!m) return; mRun(); if (m.open || what === 'gone') mNews[what](el, m, v, text); },
   mediaDo(id, what, v) { const el = wrap(id); mActs[what](el, med(el), v); },
   report,
+  // For extensions, which may look into what a page has closed.
+  shade(e) { return e instanceof Element ? wrap(N.shadow(e[I])) : null; },
   // ---- between worlds
   apart() { apart = true; mended(); }, farAsks(bits) { farAsks = bits; },
   hears: l => fromEvents.hears(l), open: l => fromEvents.open(l), step: l => fromEvents.step(l), shut: l => fromEvents.shut(l),

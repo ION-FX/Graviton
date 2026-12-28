@@ -103,7 +103,7 @@ pub struct Manifest {
 
 /// Rights that do something here, or that need nothing.
 pub const RIGHTS: &[&str] = &[
-    "activeTab", "alarms", "bookmarks", "browsingData", "clipboardWrite", "contextMenus", "cookies", "declarativeContent", "declarativeNetRequest", "declarativeNetRequestFeedback", "declarativeNetRequestWithHostAccess", "downloads", "downloads.open", "downloads.shelf", "downloads.ui", "favicon", "history", "identity", "identity.email", "idle", "management", "notifications", "offscreen", "power", "scripting",
+    "activeTab", "alarms", "bookmarks", "browsingData", "clipboardRead", "clipboardWrite", "contextMenus", "cookies", "declarativeContent", "declarativeNetRequest", "declarativeNetRequestFeedback", "declarativeNetRequestWithHostAccess", "downloads", "downloads.open", "downloads.shelf", "downloads.ui", "favicon", "history", "identity", "identity.email", "idle", "management", "notifications", "offscreen", "power", "scripting",
     "search", "sessions", "sidePanel", "storage", "system.cpu", "system.display", "system.memory", "tabs", "topSites", "unlimitedStorage", "userScripts", "webNavigation", "webRequest",
 ];
 /// Rights of Chrome for something that is not here, and what that is.
@@ -112,7 +112,6 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("accessibilityFeatures.read", "settings for accessibility"),
     ("audio", "sound devices"),
     ("background", "staying open without a window"),
-    ("clipboardRead", "reading the clipboard"),
     ("contentSettings", "settings for single websites"),
     ("debugger", "the debugger"),
     ("desktopCapture", "recording the screen"),
@@ -478,6 +477,7 @@ pub fn words(right: &str) -> Option<&'static str> {
         "tabs" => "See the addresses and titles of all your tabs",
         "webNavigation" => "See the addresses of all pages that you open",
         "activeTab" => "Read and change the page you are on, when you click its button",
+        "clipboardRead" => "Read what you have copied, at any time",
         "clipboardWrite" => "Put something into the clipboard",
         "notifications" => "Show messages",
         "cookies" => "Read and change the cookies of the websites that it may read, also those that keep you signed in",

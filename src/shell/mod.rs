@@ -2304,6 +2304,9 @@ impl Browser {
     }
 
     fn window(&mut self, e: WinEv) {
+        if let (WinEv::Paste(text) | WinEv::Clip { text, .. }, false) = (&e, self.exts.clips.is_empty()) {
+            return self.clip(Some(text));
+        }
         if matches!(e, WinEv::Key(_) | WinEv::Mouse { kind: MouseKind::Down, .. }) {
             self.opened = 0;
             self.exts.input = Some(Instant::now());

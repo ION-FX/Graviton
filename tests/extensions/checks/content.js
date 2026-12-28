@@ -20,6 +20,7 @@
   await is('changed', () => new Promise(ok => { chrome.storage.onChanged.addListener((c, area) => c.n && ok(area + JSON.stringify(c.n))); chrome.storage.sync.set({ n: 1 }); }));
   await is('installed', async () => (await chrome.storage.local.get('installed')).installed);
   await is('not here', () => [typeof chrome.tabs, typeof chrome.scripting, typeof chrome.action, typeof chrome.permissions].join());
+  await is('closed tree', () => { const e = document.createElement('p'); document.body.append(e); e.attachShadow({ mode: 'closed' }).innerHTML = '<b>in</b>'; const r = [e.shadowRoot, chrome.dom.openOrClosedShadowRoot(e).firstChild.textContent, chrome.dom.openOrClosedShadowRoot(document.body)].map(String).join(); e.remove(); return r; });
   await is('module', async () => (await import(chrome.runtime.getURL('mod.js'))).word);
   // What comes later has to find its way back into this world.
   await is('own frame', () => new Promise(ok => {

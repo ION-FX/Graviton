@@ -617,6 +617,7 @@
       build.appendChild(row);
     };
     buildRow('Load an extension from a folder', 'The one with manifest.json in it. Graviton keeps a copy, and takes the new files whenever something changes there', 'Choose the folder', () => NT.invoke('ext:load'), 'primary');
+    buildRow('Load an extension from a .zip file', 'As many who make extensions offer it, for example with their releases on GitHub. Graviton keeps a copy', 'Choose the file', () => NT.invoke('ext:zip'));
     buildRow('Begin with an example', 'Puts a small extension into a new folder, for you to change', 'Make an example', () => NT.invoke('ext:example'));
     buildRow('How it is done', 'What extensions can do in Graviton, and what they cannot do yet', 'Open the guide', () => { closeDrawer(); NT.invoke('tabs:create', { url: 'https://github.com/ION-FX/Graviton/blob/main/docs/extensions.md' }); });
     secs.build = build;

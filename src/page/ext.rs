@@ -110,6 +110,8 @@ pub struct Here {
     boxed: bool,
     /// The websites that a page of an extension may read, which the browser looks at as well.
     pub free: Arc<Vec<Pattern>>,
+    /// Whether such a page may copy something without a click.
+    pub copies: bool,
 }
 #[derive(Clone)]
 struct End {
@@ -380,6 +382,8 @@ pub fn chrome(cx: &Ctx, h: &Rc<Host>, id: &str, about: &str, kind: Kind) -> Resu
                 log(&cx, &h, &l.0, t.0);
             }
         })?)?;
+        let own = h.worlds.entry(h, cx, "shade").ok_or(rquickjs::Error::Unknown)?;
+        n.set("shade", own.get::<_, Function>("shade")?)?;
         let k = match kind {
             Kind::Content => "content",
             Kind::Page => "page",
@@ -408,9 +412,13 @@ pub fn chrome(cx: &Ctx, h: &Rc<Host>, id: &str, about: &str, kind: Kind) -> Resu
 fn frame(h: &Host) -> u32 {
     if h.within.is_some() { h.win } else { 0 }
 }
-/// Takes in which websites it may read, out of something that says so.
+/// Takes in what a page of an extension may do, out of something that says so.
 fn free(h: &Host, t: &str) {
-    if let Some(l) = json::parse(t).as_ref().and_then(|j| j.get("hosts")) {
+    let Some(j) = json::parse(t) else { return };
+    if let Some(l) = j.get("rights") {
+        h.ext.borrow_mut().copies = l.as_arr().iter().any(|r| r.as_str() == Some("clipboardWrite"));
+    }
+    if let Some(l) = j.get("hosts") {
         h.ext.borrow_mut().free = Arc::new(l.as_arr().iter().filter_map(|p| Pattern::parse(p.as_str()?).ok()).collect());
     }
 }

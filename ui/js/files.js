@@ -47,6 +47,7 @@
     const what = dir.folder ? 'a folder' : dir.many ? 'files' : 'a file';
     const [head, sub] = {
       load: ['Choose the folder of an extension', 'It is the one with manifest.json in it.'],
+      zip: ['Choose the .zip file of an extension', 'It has manifest.json in it.'],
       example: ['Choose a folder to put the example in', 'It gets a new folder in there, called my-extension.'],
     }[dir.ext] || [`Choose ${what} for <b>${window.NT.escapeHtml(dir.site)}</b>`, dir.folder ? 'The site gets all files that are in the folder, but not where it is.' : 'The site gets what you choose here, but not where it is.'];
     box().innerHTML = `<div class="fp-card" data-over role="dialog" aria-label="Choose ${what}">
