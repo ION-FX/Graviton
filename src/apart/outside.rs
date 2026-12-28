@@ -3,7 +3,7 @@
 //! a page may have taken it over.
 #[cfg(windows)]
 use super::cage;
-use super::line::{End, Line};
+use super::line::Line;
 use super::shared::{Map, Piece};
 use super::wire::Wire;
 use super::{Beyond, Down, Lent, Part, Settings, Sound, Start, Up, ELSEWHERE, SAVED};
@@ -237,7 +237,7 @@ pub fn spawn(start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer
     }
 }
 #[cfg(any(target_os = "linux", windows))]
-fn adopt(end: End, start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
+fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
     let line = Line::new(end, false);
     let k = Arc::new(Kid { line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default() });
 
@@ -687,6 +687,13 @@ impl Kid {
                     Err(e) => self.reply(ask, e.to_string().into_bytes(), None),
                 }
             }
+            #[cfg(windows)]
+            Up::Draws(ask) => self.reply(ask, vec![super::cage::draws() as u8], None),
+            #[cfg(windows)]
+            Up::Font { ask, no } => self.reply(ask, vec![], crate::gfx::font::nth(no as usize).map(Into::into)),
+            // Elsewhere the lock leaves the folders with fonts open, and the driver runs all the same.
+            #[cfg(not(windows))]
+            Up::Font { ask, .. } | Up::Draws(ask) => self.reply(ask, vec![], None),
             Up::Socket { id, url, page, protocols } => self.socket(id, &url, page.as_ref(), protocols),
             Up::Say { id, text } => self.with(id, |w| w.send(text, tail)),
             Up::Seen { id, n } => self.with(id, |w| w.seen(n)),
@@ -878,7 +885,7 @@ mod tests {
     impl Bad {
         fn new(site: Option<&str>) -> Bad {
             #[cfg(unix)]
-            let [a, b] = <[_; 2]>::from(std::os::unix::net::UnixStream::pair().unwrap()).map(End::from);
+            let [a, b] = <[_; 2]>::from(std::os::unix::net::UnixStream::pair().unwrap()).map(crate::apart::line::End::from);
             #[cfg(windows)]
             let [a, b] = super::super::pipe::tests::ends();
             let (tx, rx) = channel();
@@ -944,6 +951,12 @@ mod tests {
         b.say(Up::Store { origin: "https://bank.example^evil.example".into(), key: Some("k".into()), value: Some("v".into()) });
         assert_eq!(b.stored("https://bank.example^evil.example").len(), 1);
         assert!(b.text(Up::File { ask: 1, path: "/etc/passwd".into() }).contains("cannot open files"));
+        // Fonts have numbers, and there are only those from the list.
+        for no in [1 << 20, u32::MAX] {
+            assert_eq!(b.text(Up::Font { ask: 1, no }), "");
+        }
+        #[cfg(windows)]
+        assert!(crate::gfx::font::nth(0).is_some() && crate::gfx::font::nth(1 << 20).is_none());
 
         // It cannot show another address, or ask for logins there.
         b.say(Up::Out(Out::Url("https://bank.example/".into())));

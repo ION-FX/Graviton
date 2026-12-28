@@ -252,6 +252,14 @@ impl Me {
             (e, None) => Err(std::io::Error::other(String::from_utf8(e).unwrap_or_default())),
         }
     }
+    #[cfg(windows)]
+    pub fn draws(&self) -> bool {
+        self.ask(Up::Draws).0 == [1]
+    }
+    #[cfg(windows)]
+    pub fn font(&self, no: usize) -> Option<File> {
+        self.ask(|ask| Up::Font { ask, no: no as u32 }).1.map(Into::into)
+    }
     /// The content blocker has stopped something here.
     pub fn blocked(&self) {
         self.say(&Up::Blocked);

@@ -338,6 +338,11 @@ unsafe fn sym_or_proc<T: Copy>(lib: &Lib, getp: EglGetProcAddress, name: &CStr) 
     if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
 }
 
+/// Whether there is any here.
+#[cfg(windows)]
+pub fn works() -> bool {
+    backend().is_some()
+}
 #[cfg(windows)]
 fn backend() -> Option<&'static Backend> {
     static B: OnceLock<Option<Backend>> = OnceLock::new();

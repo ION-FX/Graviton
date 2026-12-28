@@ -24,7 +24,17 @@ pub struct SysFont {
 impl SysFont {
     fn data(&self) -> &'static [u8] {
         // Kept for good.
-        self.data.get_or_init(|| crate::util::Bytes::map(&self.path).map_or(&[], |b| Box::leak(Box::new(b))))
+        self.data.get_or_init(|| crate::util::Bytes::map(&self.path).or_else(|| self.lent()).map_or(&[], |b| Box::leak(Box::new(b))))
+    }
+    /// A tab cannot open the fonts that only this user has. The browser lends it those from its list.
+    #[cfg(windows)]
+    fn lent(&self) -> Option<crate::util::Bytes> {
+        let (me, no) = (crate::apart::inside::me()?, system_fonts().iter().position(|f| std::ptr::eq(f, self))?);
+        crate::util::Bytes::keep(&me.font(no)?)
+    }
+    #[cfg(not(windows))]
+    fn lent(&self) -> Option<crate::util::Bytes> {
+        None
     }
 }
 
@@ -169,6 +179,11 @@ pub fn listed(l: String) {
 #[cfg(windows)]
 pub fn list() -> String {
     system_fonts().iter().filter_map(line_of).collect()
+}
+/// The file of the one on this line of the list.
+#[cfg(windows)]
+pub fn nth(no: usize) -> Option<std::fs::File> {
+    std::fs::File::open(&system_fonts().iter().filter(|f| line_of(f).is_some()).nth(no)?.path).ok()
 }
 
 /// A folder and when something was last added to it or removed.

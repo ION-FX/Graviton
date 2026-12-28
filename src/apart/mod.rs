@@ -128,6 +128,10 @@ pub enum Up {
     Keep(String),
     Trouble { ask: u32, origin: String },
     File { ask: u32, path: String },
+    /// The font with this number in the list that the tab has got.
+    Font { ask: u32, no: u32 },
+    /// Whether WebGL works in a process like this one.
+    Draws(u32),
     Socket { id: u32, url: Url, page: Option<Url>, protocols: Vec<String> },
     /// With the message as its tail.
     Say { id: u32, text: bool },
@@ -206,7 +210,7 @@ choices!(Sound { 1 Add, 2 Seam, 3 Play(a), 4 Pause { ask }, 5 End, 6 Cut, 7 Drop
 choices!(Up {
     1 Hello(a), 2 Out(a), 3 Frame { size, full, moved, parts, film }, 4 Memory(a), 5 Forget(a), 6 Fetch { id, req, flows, lasts }, 7 Cancel(a), 8 Warm { url, page }, 9 Cookies { ask, url, reach, part },
     10 Cookie { url, text, reach, part }, 11 Storage { ask, origin }, 12 Store { origin, key, value }, 13 Code { ask, key }, 14 Keep(a), 15 Trouble { ask, origin }, 16 File { ask, path },
-    17 Socket { id, url, page, protocols }, 18 Say { id, text }, 19 Seen { id, n }, 20 Hang { id, code, reason }, 21 Unsent { ask, id }, 22 Drop(a), 23 Voice { ask, id, hz }, 24 Sound { id, what }, 25 Blocked, 26 Cast { origin, name },
+    17 Socket { id, url, page, protocols }, 18 Say { id, text }, 19 Seen { id, n }, 20 Hang { id, code, reason }, 21 Unsent { ask, id }, 22 Drop(a), 23 Voice { ask, id, hz }, 24 Sound { id, what }, 25 Blocked, 26 Cast { origin, name }, 27 Font { ask, no }, 28 Draws(a),
     65 Bases { id, origin }, 66 BasesDo(a), 67 BasesEnd(a),
     75 Save(a),
     55 Lend(a),
