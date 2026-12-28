@@ -738,9 +738,9 @@ impl Hub {
         slow.into_iter().for_each(|n| self.shot_done(n, env));
         next
     }
-    /// Whether a background script is in there.
-    pub fn back(&self, inst: u32) -> bool {
-        self.items.iter().any(|x| x.back.inst == Some(inst))
+    /// The instances that have something of an extension.
+    pub fn insts(&self) -> BTreeSet<u32> {
+        self.ends.keys().map(|w| w.0).chain(self.items.iter().filter_map(|x| x.back.inst)).chain(self.shots.values().map(|s| s.inst)).collect()
     }
 }
 
@@ -1495,7 +1495,12 @@ impl Hub {
             }
             for (k, t) in new.iter().enumerate() {
                 let Some(o) = was.get(&t.id) else {
-                    self.fire(i, "tabs.onCreated", &format!("[{}]", self.tab(i, &new, k)), env);
+                    let j = self.tab(i, &new, k);
+                    self.fire(i, "tabs.onCreated", &format!("[{j}]"), env);
+                    if t.awake && !t.loading {
+                        // Its page was there faster than this looks.
+                        self.updated(i, t.id, vec![("status".into(), "complete".into())], &j, env);
+                    }
                     continue;
                 };
                 let (a, b) = (self.tab(i, &old, old.iter().position(|x| x.id == t.id).unwrap()), self.tab(i, &new, k));
@@ -1504,9 +1509,11 @@ impl Hub {
                 if t.loading && !o.loading && self.sees(i, t) && !diff.iter().any(|d| d.0 == "url") {
                     diff.push(("url".into(), t.url.as_str().into()));
                 }
+                if t.url != o.url && !t.loading && !o.loading && t.awake {
+                    diff.push(("status".into(), "complete".into()));
+                }
                 if !diff.is_empty() {
-                    let text = format!(r#"{{"event":"tabs.onUpdated","filter":true,"args":[{},{},{b}]}}"#, t.id, Json::Obj(diff));
-                    self.fire_to(i, "tabs.onUpdated", text, &|_, _| true, env);
+                    self.updated(i, t.id, diff, &b, env);
                 }
                 if t.active && !o.active {
                     self.shown(i, t.id, env);
@@ -1527,6 +1534,10 @@ impl Hub {
             }
         }
         self.changed = true;
+    }
+    fn updated(&mut self, i: usize, id: u32, diff: Vec<(String, Json)>, tab: &Json, env: &mut dyn Env) {
+        let text = format!(r#"{{"event":"tabs.onUpdated","filter":true,"args":[{id},{},{tab}]}}"#, Json::Obj(diff));
+        self.fire_to(i, "tabs.onUpdated", text, &|_, _| true, env);
     }
     fn shown(&mut self, i: usize, id: u32, env: &mut dyn Env) {
         self.fire(i, "tabs.onActivated", &format!(r#"[{{"tabId":{id},"windowId":1}}]"#), env);

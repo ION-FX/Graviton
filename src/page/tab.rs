@@ -1202,7 +1202,7 @@ impl Tab {
         if let Cmd::Inject(s) = c {
             return match &self.page {
                 Some(p) => super::ext::inject(&p.js, *s),
-                None => (self.out)(Out::Ran { no: s.no, frame: self.win, kids: 0, what: None }),
+                None => (self.out)(Out::Ran { no: s.no, frame: 0, kids: 0, what: None }),
             };
         }
         if let Cmd::Kin { win, .. } | Cmd::Said { win, .. } = c {

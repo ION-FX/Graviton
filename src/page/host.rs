@@ -566,13 +566,11 @@ impl Host {
         }
         self.s.borrow_mut().src.insert(url.into(), Src::Loading);
         let (site, name, from) = (self.site(), url.to_string(), self.origin());
-        let mut d = self.doc.borrow_mut();
         let Some(u) = Url::parse(url).filter(|_| self.trusts(url)) else {
-            drop(d);
             self.s.borrow_mut().src.insert(url.into(), Src::Failed);
             return;
         };
-        d.request_as(script_request(u, module, &site), Want::Module(url.into()), move |gen, id, r| Msg::Script { gen, id, res: Loaded::new(r, &name, module, &from).map(Box::new) });
+        self.doc.borrow_mut().request_as(script_request(u, module, &site), Want::Module(url.into()), move |gen, id, r| Msg::Script { gen, id, res: Loaded::new(r, &name, module, &from).map(Box::new) });
     }
     /// What imports of a script are relative to.
     fn base_of(&self, url: &str) -> String {

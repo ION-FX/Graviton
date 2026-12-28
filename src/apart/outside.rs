@@ -126,6 +126,11 @@ pub fn settings(s: Settings) {
         l.iter().for_each(|k| k.say(&Down::Settings(s.clone())));
     }
 }
+/// Whether there are extensions, so that pages have to ask for what those put into them.
+pub fn exts(on: bool) {
+    let s = ALL.lock().unwrap().settings.clone();
+    settings(Settings { exts: on, ..s });
+}
 /// There are new filter rules, in this file.
 pub fn rules(f: File, stamp: u64) {
     // It could not be replaced there as long as a tab has it, so they all get the same copy.
@@ -524,7 +529,8 @@ impl Kid {
         let page = req.kind == Kind::Document;
         // Only an extension itself gets all of its files. A page of it in a frame is in the process of the page around it.
         if req.url.is_ext() && *req.url.site() != *self.site() && self.bound.get().is_some() {
-            let known = self.exts.lock().unwrap().contains(&req.url.host);
+            // One that lends nothing has no pages in frames either.
+            let known = self.exts.lock().unwrap().contains(&req.url.host) && store::by_id(&req.url.host).is_some_and(|l| !l.m.web.is_empty());
             req.initiator = match req.initiator.take() {
                 Some(i) if !page && (!i.is_ext() || i.host == req.url.host && known) => Some(i),
                 Some(i) if i.is_http() => Some(self.speaker(i)),
@@ -1008,6 +1014,67 @@ mod tests {
         let Out::Beyond(away) = b.3.recv().unwrap() else { panic!() };
         assert_eq!((away.nav.url.as_str(), away.from.unwrap().site()), ("https://bank.example/pay", "evil.example".into()));
         assert_eq!(&away.nav.post.unwrap().1.whole().unwrap()[..], b"to=me");
+    }
+
+    /// Scripts of extensions are in the same process as the page. Whoever takes that over is one of those scripts, and
+    /// no more.
+    #[test]
+    fn a_tab_is_no_extension() {
+        use crate::ext::{folder, store::tests::alone, store::Agreed, store::Entry, store::Shelf};
+        let _alone = alone();
+        let shelf = Shelf(folder::tests::place("tab"));
+        let (here, away, open) = ("d".repeat(32), "e".repeat(32), "f".repeat(32));
+        let live = |id: &str, site: &str, more: &str| {
+            let m = format!(r#"{{"manifest_version": 3, "name": "x", "version": "1", "content_scripts": [{{"matches": ["https://{site}/*"], "js": ["a.js"]}}] {more}}}"#);
+            shelf.keep(id, &vec![("manifest.json".into(), m.into_bytes()), ("a.js".into(), b"1".to_vec()), ("in/b.js".into(), b"2".to_vec())]).unwrap();
+            let e = Entry { id: id.into(), on: true, agreed: Some(Agreed::to(&shelf.manifest(id).unwrap().0)), ..Default::default() };
+            Arc::new(shelf.start(&e, vec![]).unwrap())
+        };
+        store::set_live(vec![live(&here, "*.evil.example", ""), live(&away, "bank.example", ""), live(&open, "evil.example", r#", "web_accessible_resources": [{"resources": ["in/*"], "matches": ["https://evil.example/*"]}]"#)]);
+
+        let mut b = Bad::new(Some("https://evil.example/"));
+        let word = |ext: &str, kind| Up::Out(Out::Ext(crate::page::ext::Word { end: 1, ext: ext.into(), what: Say::Open { url: format!("chrome-extension://{ext}/_graviton_background.html"), frame: 0, kind } }));
+        // It has not asked for the scripts of any yet.
+        b.say(word(&here, Script::Worker));
+        let puts = |b: &mut Bad, url: &str| -> Vec<String> {
+            b.say(Up::Puts { ask: 1, url: Url::parse(url).unwrap(), framed: false, blank: false });
+            let l: Vec<store::Put> = b.hear(|d, tail| matches!(d, Down::Reply(1)).then(|| Vec::get(&mut &tail[..]).unwrap()));
+            l.into_iter().map(|p| p.id).collect()
+        };
+        assert!(puts(&mut b, "https://bank.example/").is_empty());
+        assert_eq!(puts(&mut b, "https://evil.example/"), [here.clone(), open.clone()]);
+        for (ext, kind) in [(&away, Script::Content), (&here, Script::Worker), (&open, Script::Page)] {
+            b.say(word(ext, kind));
+        }
+        for ext in [&here, &open] {
+            let Out::Ext(w) = b.3.recv().unwrap() else { panic!() };
+            assert!(w.ext == *ext && matches!(w.what, Say::Open { kind: Script::Content, .. }));
+        }
+
+        // Files are lent, not given. Only one with pages for frames has to be believed what is in there.
+        let get = |b: &mut Bad, url: &str, from: Option<&str>, kind| {
+            b.say(Up::Fetch { id: 7, req: Box::new(Request::get(Url::parse(url).unwrap(), kind, from.map(|f| Url::parse(f).unwrap()))), flows: false, lasts: false });
+            b.hear(|d, _| if let Down::Answer { id: 7, res } = d { Some(res.map(|r| r.text())) } else { None })
+        };
+        let u = |id: &str, f: &str| format!("chrome-extension://{id}/{f}");
+        for (id, file, ok) in [(&here, "a.js", [false; 3]), (&away, "a.js", [false; 3]), (&open, "a.js", [false, true, false]), (&open, "in/b.js", [true, true, false]), (&open, "manifest.json", [false, true, false])] {
+            for (from, ok) in ["https://evil.example/", &u(id, "in/x.html"), &u(&"a".repeat(32), "")].into_iter().zip(ok) {
+                for kind in [Kind::Fetch, Kind::Script, Kind::Frame] {
+                    assert_eq!(get(&mut b, &u(id, file), Some(from), kind).is_ok(), ok, "{file} for {from}");
+                }
+            }
+            assert!(get(&mut b, &u(id, file), None, Kind::Fetch).is_err());
+        }
+        // It cannot say that the user wants a page of one either.
+        for from in [None, Some(u(&open, "in/x.html")), Some(u(&here, ""))] {
+            assert_eq!(get(&mut b, &u(&open, "a.js"), from.as_deref(), Kind::Document).unwrap_err(), ELSEWHERE);
+            let Out::Beyond(x) = b.3.recv().unwrap() else { panic!() };
+            assert_eq!(x.from.unwrap().to_string(), "about:blank");
+        }
+        // Nor have what an extension has stored, or the rights that it has on other sites.
+        b.say(Up::Store { origin: format!("chrome-extension://{open}"), key: Some("k".into()), value: Some("v".into()) });
+        assert!(b.stored(&format!("chrome-extension://{open}")).is_empty());
+        store::set_live(vec![]);
     }
 
     /// What can be sent like a file, but is none that could be read like one.

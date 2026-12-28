@@ -5,6 +5,7 @@
 pub mod adblock;
 mod ask;
 pub mod downloads;
+pub mod exts;
 mod filters;
 mod give;
 pub mod helper;
@@ -439,6 +440,7 @@ pub struct Browser {
     veil: Option<Instant>,
     asks: ask::Asks,
     loads: downloads::Loads,
+    exts: exts::Exts,
 }
 
 pub struct Options {
@@ -451,6 +453,7 @@ pub struct Options {
     pub headless: bool,
     /// Every tab gets a process.
     pub apart: bool,
+    pub guests: Vec<exts::Guest>,
 }
 
 /// Memory of Graviton and its tabs.
@@ -545,6 +548,7 @@ impl Browser {
             veil: None,
             asks: Default::default(),
             loads: Default::default(),
+            exts: Default::default(),
             films: crate::util::logs("film").then(Vec::new),
         };
         if !b.apart {
@@ -555,6 +559,8 @@ impl Browser {
         b.apply_settings();
         b.pass_start();
         b.load_lists(false, None);
+        // The pages that were open have to have their scripts in them.
+        b.exts_start(o.guests);
         b.restore();
         o.urls.iter().for_each(|u| b.from_outside(u));
         b.focus_side(if b.tab().is_some_and(|t| t.url == NEW_TAB) { Side::Ui } else { Side::Page });
@@ -574,7 +580,7 @@ impl Browser {
             if self.scr.ui.0 > 0 && adblock::BLOCKED.load(Ordering::Relaxed) != self.blocked {
                 wait = wait.min(COUNT.saturating_sub(self.counted.elapsed()).max(Duration::from_millis(20)));
             }
-            for t in [self.blank, end, self.veil, self.report, self.ask_due(), self.loads.due(), self.full.since.map(|t| self.full.heard.map_or(t + PATIENCE, |h| h + PATIENCE / 4))].into_iter().flatten() {
+            for t in [self.blank, end, self.veil, self.report, self.ask_due(), self.loads.due(), self.exts_due(), self.full.since.map(|t| self.full.heard.map_or(t + PATIENCE, |h| h + PATIENCE / 4))].into_iter().flatten() {
                 wait = wait.min(t.saturating_duration_since(Instant::now()));
             }
             match self.rx.recv_timeout(wait) {
@@ -615,6 +621,7 @@ impl Browser {
             text.into_iter().for_each(|t| self.reported(t));
         }
         self.loads_turn();
+        self.exts_turn();
         self.ask_turn();
         if self.ticked.elapsed() >= Duration::from_secs(5) {
             self.tick();
@@ -1366,14 +1373,16 @@ impl Browser {
     /// Starts what runs a page for a tab, with a new number. `home`: it shows the new-tab page.
     fn start(&mut self, id: u32, visible: bool, home: bool, sessions: Option<HashMap<String, Map>>) -> Option<(u32, Page)> {
         let (_, _, w, h) = self.hole();
+        let k = self.scale * self.get(id)?.zoom;
+        self.start_sized((w as f32 / k, h as f32 / k, k), visible, home, sessions)
+    }
+    fn start_sized(&mut self, size: (f32, f32, f32), visible: bool, home: bool, sessions: Option<HashMap<String, Map>>) -> Option<(u32, Page)> {
         let inst = self.next;
         self.next += 1;
         let (screen, headless, look, tx) = ((self.screen.0 as f32 / self.scale, self.screen.1 as f32 / self.scale), self.headless, self.look(), self.tx.clone());
-        let k = self.scale * self.get(id)?.zoom;
-        let size = (w as f32 / k, h as f32 / k, k);
         let out: Sink = Arc::new(move |x| drop(tx.send(Ev::Page(inst, x))));
         if !self.apart {
-            let cfg = Config { w: size.0, h: size.1, scale: k, look, visible, screen, privileged: false, headless, within: None, around: (0, 0), sessions: Default::default() };
+            let cfg = Config { w: size.0, h: size.1, scale: size.2, look, visible, screen, privileged: false, headless, within: None, around: (0, 0), sessions: Default::default() };
             return Some((inst, Page::Thread(spawn(cfg, out))));
         }
         let home = home.then(|| crate::page::NEW_TAB.lock().unwrap().clone());
@@ -1726,7 +1735,9 @@ impl Browser {
     // ---------------------------------------------------------------- navigation
 
     fn goto(&mut self, url: &str) {
-        let id = self.active;
+        self.goto_in(self.active, url);
+    }
+    fn goto_in(&mut self, id: u32, url: &str) {
         let Some(t) = self.get_mut(id) else { return };
         let to = Url::parse(url).map(|u| outside::site(&u));
         // Somebody who goes somewhere else has done with what the page before was there for.
@@ -1754,25 +1765,27 @@ impl Browser {
             Some(h) if !t.crashed => h.send(Cmd::Navigate(url.into())),
             _ => {
                 t.live = None;
-                self.wake(id, true);
+                self.wake(id, self.visible && id == self.active);
             }
         }
         self.changed();
     }
 
+    fn reload(&mut self, id: u32, hard: bool) {
+        let Some(t) = self.get(id) else { return };
+        if t.crashed {
+            let u = t.url.clone();
+            return self.goto_in(id, &u);
+        }
+        self.unask(id);
+        self.get(id).and_then(|t| t.live.as_ref()).into_iter().for_each(|h| h.send(Cmd::Reload(hard)));
+    }
     fn action(&mut self, a: &str) {
         let id = self.active;
         match a {
             "back" => self.step(-1),
             "forward" | "fwd" => self.step(1),
-            "reload" | "reloadHard" => {
-                if self.tab().is_some_and(|t| t.crashed) {
-                    let u = self.tab().unwrap().url.clone();
-                    return self.goto(&u);
-                }
-                self.unask(id);
-                self.send(Cmd::Reload(a == "reloadHard"))
-            }
+            "reload" | "reloadHard" => self.reload(id, a == "reloadHard"),
             "stop" => {
                 self.unask(id);
                 self.stay(id);
@@ -1835,6 +1848,7 @@ impl Browser {
         match e {
             Ev::Page(UI, o) => self.ui_out(o),
             Ev::Page(i, o) => {
+                let Some(o) = self.exts_out(i, o) else { return };
                 if let Some(id) = self.tabs.iter().find(|t| t.inst == i && t.live.is_some()).map(|t| (t.live.iter().for_each(Page::heard), t.id).1) {
                     self.page_out(id, o);
                 } else if let Some(id) = self.tabs.iter().find(|t| t.coming.as_ref().filter(|c| c.inst == i).map(|c| c.page.heard()).is_some()).map(|t| t.id) {
@@ -1978,6 +1992,7 @@ impl Browser {
                 if self.full.tab == Some(id) {
                     self.full.tab = None;
                 }
+                self.exts_moved(inst);
                 self.new_page(id);
                 self.unsaved = true;
                 self.give_left(inst);
@@ -2116,7 +2131,7 @@ impl Browser {
             Out::Choose { ticket, many, folder, accept } => self.choose(id, ticket, many, folder, &accept),
             // Pages may only close what a page has opened, or what holds nothing else.
             Out::Closed if t.by.is_some() || !t.back && !t.forward => self.close_for(id),
-            Out::Console(l, t) if quiet && l == "eval" => println!("{t}"),
+            Out::Console(l, t) if quiet && (l == "eval" || crate::util::logs("console")) => println!("{t}"),
             Out::Crashed(_) if t.coming.is_some() => {
                 (t.live, t.media) = (None, 0);
                 hand_on(&t.sessions, &t.coming.as_ref().unwrap().page);
@@ -2517,6 +2532,7 @@ impl Browser {
         let _ = std::fs::remove_file(self.dir.join("socket"));
         self.save_session();
         self.loads_end();
+        self.exts_end();
         let on = |k: &str| self.set.group("clearOnExit", k);
         let (a, b, c) = (on("cache"), on("cookies"), on("history"));
         self.tabs.iter_mut().for_each(|t| (t.live, t.coming) = (None, None));
@@ -2565,6 +2581,8 @@ pub struct Start {
     pub urls: Vec<String>,
     /// Folders with files that pages may be opened from.
     pub allow: Vec<PathBuf>,
+    /// Folders with extensions that are only there this time.
+    pub exts: Vec<PathBuf>,
     pub locked: bool,
 }
 
@@ -2609,12 +2627,13 @@ pub fn run(s: Start) -> Result<(), String> {
             _ => break,
         }
     }
+    let guests = exts::guests(&s.exts);
     let display = close_in(&s, true, vec![], x11::connect)?;
     let (tx, rx) = channel();
     let t = tx.clone();
     helper::watch(move |l| drop(t.send(Ev::Open(l))));
     let (win, size, scale, screen) = x11::open(display, tx.clone())?;
-    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart: s.locked });
+    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart: s.locked, guests });
     b.run(None);
     b.shut_down();
     if !s.locked {
@@ -2642,11 +2661,12 @@ pub fn run(s: Start) -> Result<(), String> {
     if update::finish() {
         return Ok(());
     }
+    let guests = exts::guests(&s.exts);
     close_in(&s, false, vec![], || Ok(()))?;
     let apart = s.locked && outside::works();
     let (tx, rx) = channel();
     let (win, size, scale, screen) = win32::open(&s.dir, tx.clone())?;
-    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart });
+    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart, guests });
     b.run(None);
     b.shut_down();
     // The next start would only wait for this one as long as it has the profile.

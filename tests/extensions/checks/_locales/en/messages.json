@@ -1,0 +1,1 @@
+{ "name": { "message": "Graviton checks" }, "press": { "message": "Press here" }, "hi": { "message": "Hi $WHO$, $2", "placeholders": { "who": { "content": "$1" } } } }

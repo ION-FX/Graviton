@@ -285,7 +285,7 @@ pub fn is_folder(p: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::super::folder::tests::place;
     use super::*;
 

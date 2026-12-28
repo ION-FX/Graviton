@@ -201,8 +201,8 @@ pub fn inject(js: &Js, s: Shot) {
     } else {
         0
     };
-    let say = |what| h.send(Out::Ran { no: s.no, frame: h.win, kids, what });
-    if !s.frames.as_ref().map_or(s.all || h.within.is_none(), |l| l.contains(&h.win)) {
+    let say = |what| h.send(Out::Ran { no: s.no, frame: frame(h), kids, what });
+    if !s.frames.as_ref().map_or(s.all || h.within.is_none(), |l| l.contains(&frame(h))) {
         return say(None);
     }
     let site = h.site();
@@ -231,15 +231,20 @@ pub fn inject(js: &Js, s: Shot) {
 /// Waits for what a script has promised, and says it.
 fn result<'js>(cx: &Ctx<'js>, h: &Rc<Host>, no: u32, v: Option<Value<'js>>) {
     static CODE: OnceLock<Option<Code>> = OnceLock::new();
-    const TEXT: &str = "(function (v, say) { const text = e => String(e && e.message || e), out = v => { let t; try { t = JSON.stringify(v); } catch (e) { return say(false, text(e)); } say(true, t === undefined ? 'null' : t); }; if (v && typeof v.then === 'function') v.then(out, e => say(false, text(e))); else out(v); })";
+    // The page may have changed what this world has. `await` does not go through anything of that.
+    const TEXT: &str = "(async (v, say) => { try { v = await v; } catch (e) { return say(false, '' + (e && e.message || e)); } say(true, v); })";
     // An error has been told about already.
     let Some(v) = v else { return ran(h, no, Some(Ok("null".into()))) };
     let me = Rc::downgrade(h);
     let go = || {
-        let say = Function::new(cx.clone(), move |ok: bool, t: S| {
-            if let Some(h) = me.upgrade() {
-                ran(&h, no, Some(if ok { Ok(t.0) } else { Err(t.0) }));
-            }
+        let say = Function::new(cx.clone(), move |cx: Ctx<'js>, ok: bool, v: Value<'js>| {
+            let Some(h) = me.upgrade() else { return };
+            let t = if ok { cx.json_stringify(v) } else { Ok(v.into_string()) };
+            let t = t.unwrap_or_else(|_| {
+                cx.catch();
+                None
+            }).and_then(|t| t.to_string().ok());
+            ran(&h, no, Some(if ok { Ok(t.unwrap_or("null".into())) } else { Err(t.unwrap_or_default()) }));
         })?;
         compile::builtin(cx, &CODE, || TEXT.into(), "graviton:result")?.call::<_, ()>((v, say))
     };
@@ -253,7 +258,7 @@ fn ran(h: &Host, no: u32, what: Option<Result<String, String>>) {
     let Some(i) = e.open.iter().position(|s| s.0 == no) else { return };
     let (no, kids) = e.open.swap_remove(i);
     drop(e);
-    h.send(Out::Ran { no, frame: h.win, kids, what });
+    h.send(Out::Ran { no, frame: frame(h), kids, what });
 }
 /// A page of an extension gets its `chrome`. In a frame of a web page it is no more than a script in there, as
 /// that shares its process with the page around it.
@@ -327,10 +332,14 @@ pub fn chrome(cx: &Ctx, h: &Rc<Host>, id: &str, about: &str, kind: Kind) -> Resu
         ENDS.lock().unwrap().get_or_insert_default().insert(no, (d.tx.clone(), d.gen));
     }
     let url = h.site().without_fragment().to_string();
-    h.send(Out::Ext(Word { end: no, ext: id.into(), what: Do::Open { url, frame: h.win, kind } }));
+    h.send(Out::Ext(Word { end: no, ext: id.into(), what: Do::Open { url, frame: frame(h), kind } }));
     make().map_err(|e| js::error_text(cx, e))
 }
 
+/// What extensions call the frame of a document. The page itself is 0, whatever its window is.
+fn frame(h: &Host) -> u32 {
+    if h.within.is_some() { h.win } else { 0 }
+}
 /// Takes in which websites it may read, out of something that says so.
 fn free(h: &Host, t: &str) {
     if let Some(l) = json::parse(t).as_ref().and_then(|j| j.get("hosts")) {
@@ -375,7 +384,7 @@ pub fn came(cx: &Ctx, h: &Host, end: u32, text: String) {
 pub fn close(h: &Host) {
     let l = std::mem::take(&mut *h.ext.borrow_mut());
     for (no, kids) in l.left.iter().filter_map(|l| l.2).chain(l.open) {
-        h.send(Out::Ran { no, frame: h.win, kids, what: None });
+        h.send(Out::Ran { no, frame: frame(h), kids, what: None });
     }
     for e in l.ends {
         if let Some(m) = ENDS.lock().unwrap().as_mut() {
