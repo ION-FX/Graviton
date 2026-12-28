@@ -2235,16 +2235,18 @@ impl Browser {
 
     /// Which page is at a point of the window.
     fn side_at(&self, x: f32, y: f32) -> Side {
+        let k = self.scale;
+        let over = self.geo.2 > 0. || self.geo.1.iter().any(|(r, _)| r.contains(x / k, y / k));
         if self.pop_rect().is_some_and(|r| x >= r.x0 as f32 && y >= r.y0 as f32 && x < r.x1 as f32 && y < r.y1 as f32) {
-            return Side::Pop;
+            // The interface can lie above one at the side.
+            return if over && self.exts.pop.as_ref().is_some_and(|p| p.panel) { Side::Ui } else { Side::Pop };
         }
         let (hx, hy, hw, hh) = self.hole();
         let (dx, dy) = (x - hx as f32, y - hy as f32);
         if dx < 0. || dy < 0. || dx >= hw as f32 || dy >= hh as f32 {
             return Side::Ui;
         }
-        let k = self.scale;
-        if self.geo.2 > 0. || self.geo.1.iter().any(|(r, _)| r.contains(x / k, y / k)) { Side::Ui } else { Side::Page }
+        if over { Side::Ui } else { Side::Page }
     }
     fn edge_at(&self, x: f32, y: f32) -> Option<Edge> {
         if self.maximized || self.full.is || self.full.bare {
@@ -2577,8 +2579,8 @@ impl Browser {
     }
     /// Tells the screen about the size of the window and the place of the page.
     fn sync(&mut self) {
-        let (x, y, w, h) = self.hole();
-        if self.scr.at(&mut *self.win, self.size, IRect { x0: x, y0: y, x1: x + w, y1: y + h }) {
+        let [hole, open] = [self.hole(), self.room()].map(|(x, y, w, h)| IRect { x0: x, y0: y, x1: x + w, y1: y + h });
+        if self.scr.at(&mut *self.win, self.size, hole, open) {
             self.damage_all();
         }
     }

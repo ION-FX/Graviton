@@ -12,6 +12,8 @@ const GAP: f32 = 8.;
 const SIDE: f32 = 360.;
 /// The card around it in the interface has a line of 1 and these corners, see `#ext-pop`.
 const ROUND: f32 = 10.;
+/// Between a page at the side and that of the tab.
+const LINE: f32 = 1.;
 
 pub struct Pop {
     /// Of which extension.
@@ -81,7 +83,7 @@ impl Browser {
     }
     /// How much room it takes from the page of the tab, which has `w` without it.
     pub(super) fn pop_takes(&self, w: i32) -> i32 {
-        self.exts.pop.as_ref().filter(|p| p.panel).map_or(0, |_| side(w, self.scale) + (GAP * self.scale).ceil() as i32)
+        self.exts.pop.as_ref().filter(|p| p.panel).map_or(0, |_| side(w, self.scale) + (LINE * self.scale).ceil() as i32)
     }
     /// Where it can be seen in the window.
     pub(super) fn pop_rect(&self) -> Option<IRect> {
@@ -95,6 +97,14 @@ impl Browser {
         let right = self.set.v.s("sidebarSide") == "right";
         let Some(p) = &mut self.exts.pop else { return };
         let Some(needs) = p.needs else { return };
+        // Something fills the whole screen, and what stands at the side comes back after that.
+        if p.panel && self.full.bare {
+            if p.place.take().is_some() {
+                let v = self.scr.pop(&mut *self.win, Some((IRect::default(), 0., true)));
+                v.into_iter().for_each(|r| self.damage(r));
+            }
+            return;
+        }
         let fit = |v: f32, most: f32, room: i32| ((v.clamp(LEAST, most) * k).ceil() as i32).min(room - 2 * gap).max(1);
         let size = if p.panel { (side(hw, k), hh.max(1)) } else { (fit(needs.0, MOST.0, hw), fit(needs.1, MOST.1, hh)) };
         if size != p.size {
@@ -114,9 +124,13 @@ impl Browser {
             return;
         }
         p.place = Some(r);
+        let panel = p.panel;
         self.sync();
-        let v = self.scr.pop(&mut *self.win, Some((r, (ROUND - 1.) * k)));
+        let v = self.scr.pop(&mut *self.win, Some((r, if panel { 0. } else { (ROUND - 1.) * k }, panel)));
         v.into_iter().for_each(|r| self.damage(r));
+        if panel {
+            return;
+        }
         let u = |v: i32| (v as f32 / k) as f64;
         self.emit("ui:pop", obj! {"x": u(x), "y": u(y), "w": u(size.0), "h": u(size.1)});
     }

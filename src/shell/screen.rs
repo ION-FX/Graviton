@@ -7,6 +7,8 @@ use crate::page::{above, shift, Frame};
 use std::sync::Arc;
 
 const BACKDROP: u32 = 0xff0b_0e14;
+/// Between the page and what stands next to it.
+const LINE: u32 = 0xff5c_6370;
 
 #[derive(Default)]
 enum Page {
@@ -22,6 +24,8 @@ pub struct Screen {
     /// The window as it was drawn last, and where the page is in there.
     size: (i32, i32),
     hole: IRect,
+    /// What the interface leaves open: that place, and the one of an extension's page at the side.
+    open: IRect,
     page: Page,
     /// Shows in the place of the page.
     veil: Option<Arc<Bitmap>>,
@@ -33,8 +37,9 @@ pub struct Screen {
     scale: f32,
     /// What it shows there. The rest is not kept up to date.
     top: Bitmap,
-    /// The page of an extension above everything else, with its place and the radius of its corners.
-    pop: Option<(IRect, f32, Arc<Bitmap>)>,
+    /// The page of an extension above everything else, with its place and the radius of its corners. One at the
+    /// side has the interface above it.
+    pop: Option<((IRect, f32, bool), Arc<Bitmap>)>,
 }
 
 fn whole(size: (i32, i32)) -> IRect {
@@ -42,14 +47,14 @@ fn whole(size: (i32, i32)) -> IRect {
 }
 
 impl Screen {
-    /// Gets ready for a window of this size with the page in `hole`. Returns whether something is
-    /// different, so that all of it has to be shown again.
-    pub fn at(&mut self, win: &mut dyn Window, size: (i32, i32), hole: IRect) -> bool {
-        if (self.size, self.hole) == (size, hole) {
+    /// Gets ready for a window of this size with the page in `hole`, which is a part of `open`. Returns whether
+    /// something is different, so that all of it has to be shown again.
+    pub fn at(&mut self, win: &mut dyn Window, size: (i32, i32), hole: IRect, open: IRect) -> bool {
+        if (self.size, self.hole, self.open) == (size, hole, open) {
             return false;
         }
         self.lift(win);
-        self.hole = hole;
+        (self.hole, self.open) = (hole, open);
         if self.size != size {
             let old = std::mem::replace(&mut self.size, size);
             let mut b = Bitmap::default();
@@ -95,7 +100,7 @@ impl Screen {
     }
 
     fn plain(&self) -> bool {
-        self.over.is_empty() && self.dim <= 0. && self.veil.is_none() && self.pop.is_none() && whole(self.size).and(&self.hole) == self.hole
+        self.over.is_empty() && self.dim <= 0. && self.veil.is_none() && self.pop.is_none() && self.open == self.hole && whole(self.size).and(&self.hole) == self.hole
     }
 
     /// Takes over a frame of the page and returns what changed in the window.
@@ -118,20 +123,21 @@ impl Screen {
         v.iter().map(|r| r.shift(hole.x0, hole.y0).and(&hole)).collect()
     }
 
-    /// Shows the page of an extension at this place inside that of the page, or takes it away. Returns what changed.
-    pub fn pop(&mut self, win: &mut dyn Window, at: Option<(IRect, f32)>) -> Vec<IRect> {
+    /// Shows the page of an extension at this place inside what is open, or takes it away. `true`: it is at the side.
+    /// Returns what changed.
+    pub fn pop(&mut self, win: &mut dyn Window, at: Option<(IRect, f32, bool)>) -> Vec<IRect> {
         let old = self.pop.take();
         if at.is_none() && old.is_none() {
             return vec![];
         }
         self.lift(win);
-        let was = old.as_ref().map(|o| o.0);
-        self.pop = at.map(|(r, k)| (r, k, old.map_or_else(Arc::default, |o| o.2)));
+        let was = old.as_ref().map(|o| o.0.0);
+        self.pop = at.map(|a| (a, old.map_or_else(Arc::default, |o| o.1)));
         was.into_iter().chain(at.map(|a| a.0)).collect()
     }
     /// Takes over a frame of it.
     pub fn popped(&mut self, f: Frame) -> Vec<IRect> {
-        let Some((r, _, b)) = &mut self.pop else { return vec![] };
+        let Some(((r, ..), b)) = &mut self.pop else { return vec![] };
         f.apply(b).unwrap_or_default().iter().map(|p| p.shift(r.x0, r.y0).and(r)).collect()
     }
 
@@ -141,12 +147,12 @@ impl Screen {
         self.scale = scale;
         let mut out = vec![];
         let (mut over, dim) = (std::mem::take(&mut f.over), f.dim);
-        over.retain(|o| !above(&o.0, scale).and(&self.hole).is_empty());
+        over.retain(|o| !above(&o.0, scale).and(&self.open).is_empty());
         if (&over, dim) != (&self.over, self.dim) {
             self.lift(win);
             out.extend(self.over.iter().chain(&over).filter(|o| !self.over.contains(o) || !over.contains(o)).map(|o| above(&o.0, scale)));
             if dim != self.dim {
-                out.push(self.hole);
+                out.push(self.open);
             }
             (self.over, self.dim) = (over, dim);
         }
@@ -156,13 +162,13 @@ impl Screen {
             self.top = Bitmap::new(f.size.0, f.size.1);
         }
         let all = whole(self.size);
-        let around = all.minus(&self.hole);
+        let around = all.minus(&self.open);
         let (w, buf) = (self.size.0, win.buffer(self.size.0, self.size.1));
         if let Some((r, d)) = f.moved {
             if !self.top.is_empty() {
                 shift(&mut self.top.px, self.top.w, &r, d);
             }
-            if all.and(&r) == r && r.and(&self.hole).is_empty() {
+            if all.and(&r) == r && r.and(&self.open).is_empty() {
                 shift(buf, w, &r, d);
             } else if !self.top.is_empty() {
                 // It lies above the page as a whole.
@@ -208,9 +214,15 @@ impl Screen {
         let (hole, none, k) = (self.hole, Arc::default(), self.scale);
         let page = self.veil.as_ref().unwrap_or(if let Page::Own(b) = &self.page { b } else { &none });
         let (w, buf, ui) = (self.size.0, win.buffer(self.size.0, self.size.1), &self.top);
-        for i in dirty.iter().map(|r| r.and(&hole).and(&whole(self.size))).filter(|i| !i.is_empty()) {
-            copy(buf, w, &i, page, (hole.x0, hole.y0));
+        for i in dirty.iter().map(|r| r.and(&self.open).and(&whole(self.size))).filter(|i| !i.is_empty()) {
             let row = |y: i32, x0: i32, x1: i32| (y * w + x0) as usize..(y * w + x1) as usize;
+            let there = i.and(&hole);
+            if !there.is_empty() {
+                copy(buf, w, &there, page, (hole.x0, hole.y0));
+            }
+            for r in i.minus(&hole).iter().filter(|r| !r.is_empty()) {
+                (r.y0..r.y1).for_each(|y| buf[row(y, r.x0, r.x1)].fill(LINE));
+            }
             if self.dim > 0. {
                 let k = (256. * (1. - self.dim)) as u32;
                 for y in i.y0..i.y1 {
@@ -220,8 +232,8 @@ impl Screen {
                 }
             }
             let over = self.over.iter().map(|(r, rad)| ((r.x * k, r.y * k, r.right() * k, r.bottom() * k), rad * k, above(r, k).and(&whole((ui.w, ui.h))), ui, (0, 0)));
-            let pop = self.pop.iter().map(|(r, rad, b)| ((r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32), *rad, r.and(&IRect { x0: r.x0, y0: r.y0, x1: r.x0 + b.w, y1: r.y0 + b.h }), &**b, (r.x0, r.y0)));
-            for ((rx, ry, rr, rb), rad, all, ui, at) in over.chain(pop) {
+            let pop = |low: bool| self.pop.iter().filter(move |p| p.0.2 == low).map(|((r, rad, _), b)| ((r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32), *rad, r.and(&IRect { x0: r.x0, y0: r.y0, x1: r.x0 + b.w, y1: r.y0 + b.h }), &**b, (r.x0, r.y0)));
+            for ((rx, ry, rr, rb), rad, all, ui, at) in pop(true).chain(over).chain(pop(false)) {
                 let rad = rad.min((rr - rx) / 2.).min((rb - ry) / 2.).max(0.);
                 let o = i.and(&all);
                 if o.is_empty() {
@@ -316,8 +328,8 @@ mod tests {
         let (mut ui, mut page) = (Bitmap::default(), Bitmap::default());
         let mut geo = (Some(Rect::new(5., 5., 20., 15.)), vec![], 0.);
         let mut pop: Option<(IRect, Bitmap)> = None;
-        let mut hole = IRect::default();
-        let mut on = false;
+        let (mut hole, mut open, mut side) = (IRect::default(), IRect::default(), 0);
+        let (mut on, mut low) = (false, false);
         let mut ink = 1;
         let mut paint = |b: &mut Bitmap, r: &IRect| {
             ink += 1;
@@ -331,7 +343,7 @@ mod tests {
         let frame = |size, full, parts| Frame { size, full, moved: None, parts, hole: None, over: vec![], dim: 0., film: None };
         for step in 0..3000 {
             let mut dirty = vec![];
-            let old = geo.clone();
+            let (old, beside) = (geo.clone(), side);
             let mut full = step == 0;
             match rnd(12) {
                 0 => {
@@ -346,6 +358,7 @@ mod tests {
                     s.drop_page();
                     dirty.push(hole);
                 }
+                7 => side = rnd(2) * (2 + rnd(6)),
                 _ => {}
             }
             if full {
@@ -357,13 +370,13 @@ mod tests {
                 let (x, y) = (r(a.w()), r(a.h()));
                 IRect { x0: x, y0: y, x1: x + 1 + r(a.w() - x), y1: y + 1 + r(a.h() - y) }
             };
-            if full || old != geo || rnd(2) == 0 {
+            if full || old != geo || beside != side || rnd(2) == 0 {
                 let r = if full { all } else { some(&mut rnd, &all) };
                 paint(&mut ui, &r);
-                let open = Open::new(&old, &geo, size, 1., false);
-                let parts = open.limit(vec![r]).iter().map(|r| cut(&ui, r)).collect();
-                hole = device(&geo.0.unwrap(), 1.);
-                if s.at(&mut win, size, hole) {
+                let parts = Open::new(&old, &geo, size, 1., false).limit(vec![r]).iter().map(|r| cut(&ui, r)).collect();
+                open = device(&geo.0.unwrap(), 1.);
+                hole = IRect { x1: open.x1 - side, ..open };
+                if s.at(&mut win, size, hole, open) {
                     dirty.push(all);
                 }
                 dirty.extend(s.ui(&mut win, Frame { over: geo.1.clone(), dim: geo.2, ..frame(size, full, parts) }, 1.));
@@ -385,10 +398,12 @@ mod tests {
                     dirty.extend(s.pop(&mut win, None));
                 }
                 1 | 2 => {
-                    let r = some(&mut rnd, &whole((hole.w(), hole.h()))).shift(hole.x0, hole.y0);
+                    // Next to the page if there is room, or above it.
+                    let r = if side > 0 { IRect { x0: hole.x1 + 1, ..open } } else { some(&mut rnd, &whole((hole.w(), hole.h()))).shift(hole.x0, hole.y0) };
                     let mut b = Bitmap::new(r.w(), r.h());
                     paint(&mut b, &whole((r.w(), r.h())));
-                    dirty.extend(s.pop(&mut win, Some((r, 0.))));
+                    dirty.extend(s.pop(&mut win, Some((r, 0., side > 0))));
+                    low = side > 0;
                     dirty.extend(s.popped(frame((b.w, b.h), true, vec![cut(&b, &whole((b.w, b.h)))])));
                     pop = Some((r, b));
                 }
@@ -399,10 +414,12 @@ mod tests {
             for y in 0..size.1 {
                 for x in 0..size.0 {
                     let mut want = ui.px[(y * size.0 + x) as usize];
-                    if x >= hole.x0 && y >= hole.y0 && x < hole.x1 && y < hole.y1 {
+                    if x >= open.x0 && y >= open.y0 && x < open.x1 && y < open.y1 {
                         let (i, j) = ((x - hole.x0), (y - hole.y0));
-                        let under = if on && j < page.h { page.px[(j * page.w + i.min(page.w - 1)) as usize] } else { BACKDROP };
+                        let under = if x >= hole.x1 { LINE } else if on && j < page.h { page.px[(j * page.w + i.min(page.w - 1)) as usize] } else { BACKDROP };
                         let under = if geo.2 > 0. { 0xff00_0000 | under >> 1 & 0x7f7f7f } else { under };
+                        let ours = pop.as_ref().filter(|(r, _)| x >= r.x0 && y >= r.y0 && x < r.x1 && y < r.y1).map(|(r, b)| b.px[((y - r.y0) * b.w + x - r.x0) as usize]);
+                        let under = ours.filter(|_| low).unwrap_or(under);
                         let d = |(r, rad): &(Rect, f32)| {
                             let rad = rad.min(r.w / 2.).min(r.h / 2.);
                             let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -414,9 +431,7 @@ mod tests {
                             let mix = |m: u32| ((want & m) * a + (p & m) * (256 - a)) >> 8 & m;
                             if *a == 256 { want } else { 0xff00_0000 | mix(0xff00ff) | mix(0xff00) }
                         });
-                        if let Some((r, b)) = pop.as_ref().filter(|(r, _)| x >= r.x0 && y >= r.y0 && x < r.x1 && y < r.y1) {
-                            want = b.px[((y - r.y0) * b.w + x - r.x0) as usize];
-                        }
+                        want = ours.filter(|_| !low).unwrap_or(want);
                     }
                     assert_eq!(win.0.px[(y * size.0 + x) as usize], want, "step {step} at {x},{y} hole {hole:?} geo {geo:?} size {size:?}");
                 }
