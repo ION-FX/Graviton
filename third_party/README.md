@@ -53,7 +53,8 @@ Changes to the C code are marked with `graviton:`:
   (`js_proto_changed`); code that changes such an object in another way than `add_property`,
   `js_shape_prepare_update` or `js_change_shape` has to call it. What a new property or prototype
   does to a shape is remembered too (`js_next_shape`), until the next garbage collection.
-- The interpreter calls functions that are not written in JavaScript without a frame of its own.
+- The interpreter calls functions that are not written in JavaScript without a frame of its own. With Clang on
+  x86-64 it always begins at the same place in a line of the cache, as simple loops are slower at others.
 - The garbage collector fetches objects into the cache before it looks at them, and
   `JS_FreeRuntime` does not look for garbage first: everything is.
 - `RegExp.$1` to `$9`, `lastMatch` and the others that all browsers have (`js_regexp_remember`). Scripts of the

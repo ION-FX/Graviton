@@ -115,10 +115,11 @@ that you have built yourself finds them if `graviton-media.so` or `graviton-medi
 - Files for websites: buttons and fields for uploads, files dropped on a page, and pictures pasted
   into one. The desktop's own dialog shows up where there is one (`xdg-desktop-portal`, or that of Windows), else one of
   ours. Files are sent straight from the disk, however large they are
-- Extensions in the format that Chrome uses (Manifest V3), loaded from a folder: scripts and styles in
-  websites, a script in the background, a button with a popup, options, storage, messages, tabs and menus. Each may do what
-  you have agreed to and no more. The settings make an example to begin with, load it again when you change something, and
-  show its log. [What is supported and what is not](docs/extensions.md)
+- Extensions in the format that Chrome uses (Manifest V3), loaded from a folder or a `.zip`: scripts and styles in
+  websites, a script in the background, a button with a popup, options, storage, messages, tabs, menus, rules that block
+  requests, scripts of the user, cookies, history, bookmarks, downloads, keyboard shortcuts, a page at the side and more.
+  Each may do what you have agreed to and no more. The settings make an example to begin with, load it again when you
+  change something, and show its log. [What is supported and what is not](docs/extensions.md)
 - Windows that a page opens (`window.open`, "sign in with …"): messages between them, `opener`, and
   a blocker for those that no click asked for. Page questions (`alert`, `confirm`, `prompt`,
   `beforeunload`) and server password prompts (`Basic`)
@@ -218,11 +219,10 @@ are already there. A tab with nothing to do uses next to no CPU.
 - Input methods for Chinese, Japanese, Korean
 - Right-to-left and complex scripts (Arabic, Indic), AVIF
 - `Intl` is mostly English
-- Colouring parts of a text with `CSS.highlights`
 - Logins of servers other than `Basic` (`Digest`, `Negotiate`)
 - GPU rendering, developer tools
-- Much of what extensions can use in Chrome, above all blocking requests, and installing them from a store: see
-  [the list](docs/extensions.md#what-is-not)
+- Some of what extensions can use in Chrome, above all other programs, proxies and developer tools, and installing them from
+  a store: see [the list](docs/extensions.md#what-is-not)
 - macOS
 
 ## Security

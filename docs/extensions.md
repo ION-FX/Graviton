@@ -59,6 +59,9 @@ nearly all of it goes for Graviton as well.
 **Load an extension from a folder** in the settings takes the folder with `manifest.json` in it. If the project has to be built
 first, that is usually a folder called `dist` or `build`.
 
+**Load an extension from a .zip file** takes what many authors offer with their releases, so there is nothing to unpack. If all
+files are in one folder in there, as GitHub does it, that makes no difference.
+
 Graviton keeps a copy of the files and runs that. When something changes in the folder, it takes the new files. If they have a
 mistake, it goes on with the old ones and says what is wrong. **Load again** does the same by hand.
 
@@ -68,10 +71,21 @@ Links in the folder are left out, and so is what begins with a dot, like `.git`.
 `graviton --extension DIR` runs one until Graviton ends, without adding it. As you have named it yourself, there is no
 question about what it may do.
 
+### Which ones you may use
+
 There is no way to install from the Chrome Web Store. Its
 [terms](https://ssl.gstatic.com/chrome/webstore/intl/en/gallery_tos.html) allow access only through what Google provides for
-that, and offer what is in there for use with Google Chrome. Many extensions have their source on GitHub or elsewhere, under a
-license that lets you load them here.
+that, and offer what is in there for use with Google Chrome. So Graviton neither fetches anything from there nor takes the
+`.crx` files that it hands out.
+
+That is about the store, not about the extensions themselves. Their authors decide what else may be done with them:
+
+- **Your own** you can use as you like.
+- **Those with an open license** (MIT, Apache, GPL, MPL, …) can be loaded here. Take them from where the author publishes them,
+  mostly GitHub.
+- **All others** only if their author allows it, for example by offering a `.zip` for other browsers.
+
+This is how the terms read in December 2026, and no legal advice.
 
 ## What an extension may do
 
@@ -108,11 +122,12 @@ If the manifest has a mistake, the settings say which one, for example:
 **In `manifest.json`:** `name`, `version`, `description`, `icons`, `default_locale` with `_locales`, `key`, `background`
 (`service_worker`, also with `"type": "module"`), `content_scripts` (`matches`, `exclude_matches`, `include_globs`,
 `exclude_globs`, `js`, `css`, `run_at`, `all_frames`, `match_about_blank`, `match_origin_as_fallback`, `world`), `action`,
-`options_ui`, `options_page`, `permissions`, `host_permissions`, `optional_permissions`, `optional_host_permissions` and
-`web_accessible_resources`. Of `externally_connectable`, only `ids` is looked at.
+`options_ui`, `options_page`, `permissions`, `host_permissions`, `optional_permissions`, `optional_host_permissions`,
+`web_accessible_resources`, `declarative_net_request`, `commands`, `omnibox`, `side_panel`, `chrome_url_overrides` (`newtab`),
+`externally_connectable` (`ids`, `matches`) and `sandbox`.
 
-**Permissions:** `activeTab`, `alarms`, `clipboardWrite`, `contextMenus`, `notifications`, `scripting`, `storage`, `tabs`,
-`unlimitedStorage`, `webNavigation`.
+**Permissions:** those of the parts below, and `activeTab`, `clipboardRead`, `clipboardWrite`, `favicon`, `tabs` and
+`unlimitedStorage`.
 
 All calls return promises, or take a callback with `chrome.runtime.lastError`.
 
@@ -126,13 +141,29 @@ All calls return promises, or take a callback with `chrome.runtime.lastError`.
 | `chrome.scripting`     | `executeScript` (also with `world: 'MAIN'`), `insertCSS`, `removeCSS`, and content scripts that are registered later |
 | `chrome.action`        | popup, icon, title, badge, `enable`, `disable`, `openPopup`, `onClicked`                         |
 | `chrome.contextMenus`  | all kinds of entries, also below each other                                                      |
-| `chrome.alarms`        | everything, for as long as Graviton runs                                                         |
-| `chrome.notifications` | `create`, `update`, `clear`, `getAll`: a short message in the window of Graviton                 |
+| `chrome.alarms`        | everything. They are kept when Graviton ends                                                     |
+| `chrome.notifications` | a message in the window of Graviton, with buttons and all events                                 |
 | `chrome.permissions`   | `contains`, `getAll`, `request`, `remove` and both events                                        |
 | `chrome.webNavigation` | `getFrame`, `getAllFrames`, and the events for the page itself                                   |
+| `chrome.declarativeNetRequest` | rules from files, dynamic ones and those of a session: `block`, `allow`, `allowAllRequests`, `redirect`, `upgradeScheme`, `modifyHeaders` |
+| `chrome.webRequest`    | all events, to watch. Blocking with them is only for companies in Chrome, too: use rules instead |
+| `chrome.userScripts`   | everything, in worlds of their own or in that of the page                                        |
+| `chrome.cookies`       | everything, for the websites in `host_permissions`                                               |
+| `chrome.history`, `chrome.topSites`, `chrome.sessions` | visited pages, and closed tabs, also to open them again          |
+| `chrome.bookmarks`     | everything, with the pages that are marked in Graviton                                           |
+| `chrome.downloads`     | everything but `getFileIcon`, `open` and `removeFile`: only the user opens and deletes files     |
+| `chrome.commands`      | keyboard shortcuts, also for the button and the side panel                                       |
+| `chrome.omnibox`       | a word in the address bar after which the extension makes the suggestions                        |
+| `chrome.sidePanel`     | a page at the side, for all tabs or for some                                                     |
+| `chrome.offscreen`     | a page that nobody sees, for what a background script cannot do                                  |
+| `chrome.identity`      | `launchWebAuthFlow` and `getRedirectURL`. There is no Google account that `getAuthToken` could use |
+| `chrome.declarativeContent` | on which pages the button is of use                                                         |
+| `chrome.browsingData`, `chrome.idle`, `chrome.management`, `chrome.power`, `chrome.search` | everything that there is in Graviton |
+| `chrome.system`        | `cpu`, `memory` and `display`                                                                    |
+| `chrome.dom`           | `openOrClosedShadowRoot`                                                                         |
 
 As in Chrome, the background script ends after 30 seconds without anything to do, and is started again when something happens
-that it listens for. Content scripts have `runtime`, `i18n` and `storage`. Extensions can `fetch` from the websites in their
+that it listens for. Content scripts have `runtime`, `i18n`, `storage` and `dom`. Extensions can `fetch` from the websites in their
 `host_permissions` without the usual limits between websites.
 
 ## What is not
@@ -140,23 +171,29 @@ that it listens for. Content scripts have `runtime`, `i18n` and `storage`. Exten
 Asking for one of these does not stop an extension from loading. The settings name what is missing, `chrome.…` is `undefined`
 there, and the log says so once somebody looks for it.
 
-- **Blocking or watching requests:** `declarativeNetRequest`, `webRequest`. So ad blockers do little here; Graviton has one
-  [of its own](../README.md#what-is-there).
-- `bookmarks`, `browsingData`, `commands` (keyboard shortcuts), `contentSettings`, `cookies`, `debugger`, `declarativeContent`,
-  `downloads`, `history`, `identity`, `idle`, `management`, `nativeMessaging`, `offscreen`, `omnibox`, `privacy`, `proxy`,
-  `sessions`, `sidePanel`, `tabGroups`, `topSites`, `userScripts`, `clipboardRead`, developer tools, a new-tab
-  page of its own, sandboxed pages
+- **What needs Google:** signing in with the Google account of the browser (`identity.getAuthToken`), and messages by `gcm`.
+- **What needs other programs or the whole computer:** `nativeMessaging`, `debugger`, `desktopCapture`, `tabCapture`,
+  `pageCapture`, `tts`, `system.storage`, `printing`.
+- `proxy`: Graviton connects directly, so extensions for a VPN do not work.
+- Pages for the developer tools (`devtools_page`). Graviton has no developer tools.
+- Changing the search engine or the start page (`chrome_settings_overrides`), and replacing the pages with the history or the
+  bookmarks. A page for new tabs is possible.
 - **Manifest V2.** Chrome does not run those extensions any more either.
-- Files that end with `.crx` or `.zip`: unpack them, and load the folder
+- Files that end with `.crx`
 - Updates by themselves, and `chrome.storage.sync` between computers
 
 What is there, but not as in Chrome:
 
-- Alarms are gone when Graviton ends. Set them again in `runtime.onStartup`.
+- `privacy`, `contentSettings` and `fontSettings` only tell what is set. Changing it answers with an error.
+- `tabGroups` and `readingList` are always empty, as Graviton has neither.
 - `webNavigation` has no events for frames, and `getAllFrames` only knows those in which the extension has a script.
-- Notifications cannot be clicked, and `onClicked`, `onClosed` and `onButtonClicked` never come.
+- Rules cannot look at the headers of an answer (`responseHeaders`), and `webRequest` cannot answer `onAuthRequired`.
+- Neither rules nor `webRequest` see what Graviton loads for itself, such as its updates and filter lists.
+- `browsingData` deletes everything of a kind, or nothing: it cannot be done for single websites.
+- The clipboard can be read with `navigator.clipboard.readText()` in the pages of an extension, not in its content scripts, and
+  not with `document.execCommand('paste')`.
 - `alert`, `confirm`, `prompt` and choosing files do not work in a popup. The options page can do all of them.
-- `tabs.captureVisibleTab`, `tabs.detectLanguage` and `tabs.group` answer with an error. `runtime.setUninstallURL` does nothing.
+- `tabs.detectLanguage` and `tabs.group` answer with an error. `runtime.setUninstallURL` does nothing.
 - Scripts written into an HTML file (`<script>…</script>`, `onclick="…"`), `eval` and `new Function` do not run in the pages of
   an extension, and scripts from the network neither, nor `javascript:` addresses. That is as in Chrome.
   `content_security_policy` cannot loosen it, and stricter rules in there are not applied either.
@@ -174,13 +211,15 @@ Graviton does not pretend to be Chrome. An extension that looks for the name of 
 
 Two well-known ones were tried, as their authors publish them on GitHub. Both have the MIT license.
 
-- **[Dark Reader](https://github.com/darkreader/darkreader)** 4.9.138 makes websites dark, and its popup changes how. Its keyboard
-  shortcuts are missing. A page with thousands of CSS rules takes a second or so until it is dark.
-- **[Vimium](https://github.com/philc/vimium)** 2.4.2 scrolls, marks links with letters, searches the open tabs, and shows its help.
-  `o` opens the address that is typed, but suggests none, as there are no `bookmarks` and no `history`. Its search within a page
-  (`/`) shows nothing, as it needs `CSS.highlights`; Ctrl+F does. It cannot bring back closed tabs.
+- **[Dark Reader](https://github.com/darkreader/darkreader)** 4.9.138 makes websites dark, and its popup changes how. A page with
+  thousands of CSS rules takes a second or so until it is dark.
+- **[Vimium](https://github.com/philc/vimium)** 2.4.2 scrolls, marks links with letters, finds text (`/`), searches the open tabs,
+  the history and the bookmarks, and brings back closed tabs.
 
-Take the folder with `manifest.json` in it. Some projects have to be built first; their description says how.
+Take the folder or the `.zip` with `manifest.json` in it. Some projects have to be built first; their description says how.
+
+Others that keep to the parts above should run as well, but nobody has tried them all. If one does not, its log says what it has
+looked for in vain.
 
 ## How it is kept apart
 
@@ -194,6 +233,10 @@ Take the folder with `manifest.json` in it. Some projects have to be built first
   browser has seen, whatever the website makes of it.
 - Websites can only load the files of an extension that `web_accessible_resources` names for them. They cannot open any
   other page of it.
+- Ordinary websites have no `chrome`. Only those that an extension names in `externally_connectable` can send it messages, and
+  nothing else.
+- Pages in `sandbox` have an origin of their own and no `chrome`. They may use `eval`, and talk with `postMessage`.
+- Cookies, requests, pictures of a tab and its address are only there for the websites that the extension may read.
 
 What you should know: **an extension that may read a website can read everything there**, also what you type, and can send it
 elsewhere. That is what the question is for. Nobody has checked an extension that you load from a folder. And a website that

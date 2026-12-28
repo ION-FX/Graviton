@@ -640,10 +640,6 @@ struct JSContext {
     JSValue function_ctor;
     JSValue array_ctor;
     JSValue regexp_ctor;
-    /* graviton: the last match, see js_regexp_remember(); JS_UNDEFINED if there is none */
-    JSValue regexp_last_str;
-    JSValue regexp_last_code;
-    int64_t regexp_last_pos;
     JSValue import_func; /* graviton: see JS_SetImportFunction() */
     JSValue promise_ctor;
     JSValue native_error_proto[JS_NATIVE_ERROR_COUNT];
@@ -680,6 +676,10 @@ struct JSContext {
                              const char *input, size_t input_len,
                              const char *filename, int line, int flags, int scope_idx);
     void *user_opaque;
+    /* graviton: the last match, see js_regexp_remember(); JS_UNDEFINED if there is none */
+    JSValue regexp_last_str;
+    JSValue regexp_last_code;
+    int64_t regexp_last_pos;
 };
 
 typedef union JSFloat64Union {
@@ -19931,6 +19931,13 @@ static force_inline void js_fill(void *p, int n, uint64_t v)
 }
 
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
+/* graviton: where this begins decides whether simple loops are a quarter
+   slower, as measured on Zen 4: the handlers of the opcodes have to fit into
+   the lines of the instruction cache. So it does not depend on what comes
+   before. The 48 bytes in front of it are never run. */
+#if defined(__clang__) && defined(__x86_64__)
+__attribute__((aligned(64), patchable_function_entry(48, 48)))
+#endif
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
                                int argc, JSValueConst *argv, int flags)

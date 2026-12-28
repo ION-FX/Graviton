@@ -5,7 +5,6 @@ use crate::json::Json;
 use crate::net::url::Url;
 use crate::shell::regex::Regex;
 use crate::obj;
-use crate::page::ext::Kind;
 
 /// Which addresses something is about: an `UrlFilter`.
 #[derive(Default)]
@@ -141,6 +140,7 @@ impl Hub {
 mod tests {
     use super::super::hub::tests::Set;
     use super::*;
+    use crate::page::ext::Kind;
 
     #[test]
     fn where_tabs_go() {
