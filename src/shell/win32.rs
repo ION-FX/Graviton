@@ -9,7 +9,7 @@
 use super::give::{names, Guest};
 use super::{Edge, Ev, WinEv, Window};
 use crate::css::style::Cursor;
-use crate::gfx::IRect;
+use crate::gfx::{image::encode_png, Bitmap, IRect};
 use crate::page::input::{Key, Mods, MouseKind};
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -244,6 +244,7 @@ extern "system" {
 extern "system" {
     fn StretchDIBits(dc: HDC, dx: i32, dy: i32, dw: i32, dh: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: *const c_void, bmi: *const BitmapInfoHeader, usage: u32, rop: u32) -> i32;
     fn GdiFlush() -> i32;
+    fn GetDIBits(dc: HDC, bitmap: *mut c_void, from: u32, rows: u32, bits: *mut c_void, bmi: *mut BitmapInfoHeader, usage: u32) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -341,6 +342,7 @@ const PM_REMOVE: u32 = 1;
 const TME_LEAVE: u32 = 2;
 
 // Clipboard and pictures.
+const CF_BITMAP: u32 = 2;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 const GMEM_MOVEABLE: u32 = 2;
@@ -568,6 +570,9 @@ impl Window for WinWindow {
             ReleaseDC(self.hwnd, dc);
         }
     }
+    fn handle(&self) -> usize {
+        self.hwnd as usize
+    }
     fn title(&mut self, t: &str) {
         // SAFETY: the text ends with a zero.
         unsafe { SetWindowTextW(self.hwnd, wide(t).as_ptr()) };
@@ -636,7 +641,15 @@ impl Window for WinWindow {
         }
     }
     fn paste(&mut self) {
-        let _ = read_clipboard(self.hwnd).map(|e| self.s.tx.send(Ev::Win(e)));
+        match read_clipboard(self.hwnd) {
+            Some(Copied::Is(e)) => _ = self.s.tx.send(Ev::Win(e)),
+            Some(Copied::Picture(b)) => {
+                // That takes a moment for a whole screen.
+                let tx = self.s.tx.clone();
+                let _ = std::thread::Builder::new().name("clipboard".into()).spawn(move || tx.send(Ev::Win(WinEv::Clip { text: String::new(), uris: vec![], png: Some(encode_png(&b)) })));
+            }
+            None => {}
+        }
     }
 }
 
@@ -661,7 +674,35 @@ unsafe fn files_of(h: HDROP) -> Vec<String> {
         .collect()
 }
 
-fn read_clipboard(hwnd: HWND) -> Option<WinEv> {
+/// What was copied.
+enum Copied {
+    Is(WinEv),
+    /// Only the pixels of a picture, as the key for a picture of the screen copies them.
+    Picture(Bitmap),
+}
+/// The pixels of a picture in the clipboard. Windows makes them from whatever way of writing them another program has
+/// chosen, and does not say which of them can be seen through: here, none.
+unsafe fn pixels_of(h: *mut c_void) -> Option<Bitmap> {
+    let mut how = BitmapInfoHeader { biSize: size_of::<BitmapInfoHeader>() as u32, ..Default::default() };
+    let dc = Some(GetDC(NULL_HWND)).filter(|d| !d.is_null())?;
+    // Without a place for the pixels, it only fills in the size. Room for colours that would be behind the header:
+    let mut info = [how; 32];
+    let ok = GetDIBits(dc, h, 0, 0, std::ptr::null_mut(), info.as_mut_ptr(), 0) != 0;
+    (how.biWidth, how.biHeight) = (info[0].biWidth, info[0].biHeight.saturating_abs());
+    let (w, rows) = (how.biWidth, how.biHeight);
+    let b = (ok && w > 0 && rows > 0 && w < 32768 && rows < 32768 && w as u64 * (rows as u64) < 64_000_000).then(|| {
+        let mut px = vec![0u32; w as usize * rows as usize];
+        (how.biHeight, how.biPlanes, how.biBitCount) = (-rows, 1, 32);
+        info[0] = how;
+        let n = GetDIBits(dc, h, 0, rows as u32, px.as_mut_ptr().cast(), info.as_mut_ptr(), 0);
+        px.iter_mut().for_each(|p| *p |= 0xff00_0000);
+        (n == rows).then(|| Bitmap { w, h: rows, px: px.into(), solid: true })
+    });
+    ReleaseDC(NULL_HWND, dc);
+    b.flatten()
+}
+
+fn read_clipboard(hwnd: HWND) -> Option<Copied> {
     // SAFETY: what the clipboard gives is only used until it is closed, and not beyond its size.
     unsafe {
         if !open_clipboard(hwnd) {
@@ -679,11 +720,16 @@ fn read_clipboard(hwnd: HWND) -> Option<WinEv> {
         let text = String::from_utf16_lossy(&text);
         let uris = Some(GetClipboardData(CF_HDROP)).filter(|h| !h.is_null()).map(|h| files_of(h)).unwrap_or_default();
         let png = bytes(RegisterClipboardFormatW(wide("PNG").as_ptr())).filter(|b| b.starts_with(b"\x89PNG"));
+        // Spreadsheets have a picture of the copied text with it, which nobody means who pastes that.
+        let only = text.is_empty() && uris.is_empty() && png.is_none();
+        let picture = Some(GetClipboardData(if only { CF_BITMAP } else { 0 })).filter(|h| !h.is_null()).and_then(|h| pixels_of(h));
         CloseClipboard();
-        if !uris.is_empty() || png.is_some() {
-            Some(WinEv::Clip { text, uris, png })
+        if let Some(b) = picture {
+            Some(Copied::Picture(b))
+        } else if !uris.is_empty() || png.is_some() {
+            Some(Copied::Is(WinEv::Clip { text, uris, png }))
         } else {
-            (!text.is_empty()).then_some(WinEv::Paste(text))
+            (!text.is_empty()).then_some(Copied::Is(WinEv::Paste(text)))
         }
     }
 }
@@ -1184,6 +1230,77 @@ mod tests {
         assert_eq!((keys("é"), keys("\u{8}"), keys("´x"), keys("\u{1f980}")), (vec!["é".to_string()], vec![], vec!["´".to_string(), "x".into()], vec!["\u{1f980}".to_string()]));
     }
 
+    /// The pixels of a copied picture: from top to bottom, and none that can be seen through.
+    #[test]
+    fn a_copied_picture() {
+        #[link(name = "gdi32")]
+        extern "system" {
+            fn CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, px: *const c_void) -> *mut c_void;
+            fn DeleteObject(h: *mut c_void) -> i32;
+        }
+        let px = [0x0011_2233u32, 0xff44_5566, 0x8000_00ff, 0, 0x00ff_ffff, 0x0000_ff00];
+        // SAFETY: the bitmap has as many pixels as it says, and is given back once.
+        unsafe {
+            let h = CreateBitmap(3, 2, 1, 32, px.as_ptr().cast());
+            let b = pixels_of(h).unwrap();
+            assert!(DeleteObject(h) != 0);
+            assert_eq!((b.w, b.h, b.px.to_vec()), (3, 2, px.iter().map(|p| p | 0xff00_0000).collect()));
+            assert!(pixels_of(NULL_HWND).is_none());
+        }
+        assert_eq!(crate::gfx::image::decode_png(&encode_png(&Bitmap { w: 3, h: 2, px: px.map(|p| p | 0xff00_0000).to_vec().into(), solid: true })).unwrap().px[1], 0xff44_5566);
+    }
+
+    /// What there is of a picture of the screen in the clipboard, and of a table. This test starts itself in a place with a
+    /// clipboard of its own, as nobody wants to lose what they have copied.
+    #[test]
+    fn a_picture_in_the_clipboard() {
+        const ME: &str = "GRAVITON_TEST_CLIPBOARD";
+        #[link(name = "user32")]
+        extern "system" {
+            fn CreateWindowStationW(name: *const u16, flags: u32, access: u32, who: *mut c_void) -> *mut c_void;
+            fn SetProcessWindowStation(h: *mut c_void) -> i32;
+            fn CreateDesktopW(name: *const u16, device: *const u16, mode: *mut c_void, flags: u32, access: u32, who: *mut c_void) -> *mut c_void;
+            fn SetThreadDesktop(h: *mut c_void) -> i32;
+        }
+        if std::env::var_os(ME).is_none() {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            let o = c.args(["--exact", "shell::win32::tests::a_picture_in_the_clipboard", "--nocapture"]).env(ME, "1").stdin(std::process::Stdio::null()).output().unwrap();
+            return assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        }
+        // SAFETY: the memory is as long as what is put there, and belongs to the clipboard then.
+        unsafe {
+            let there = CreateWindowStationW(std::ptr::null(), 0, 0x37f, std::ptr::null_mut());
+            if there.is_null() || SetProcessWindowStation(there) == 0 {
+                return println!("no place of its own for a clipboard");
+            }
+            let d = CreateDesktopW(wide("test").as_ptr(), std::ptr::null(), std::ptr::null_mut(), 0, 0x1000_0000, std::ptr::null_mut());
+            assert!(!d.is_null() && SetThreadDesktop(d) != 0);
+            let hwnd = CreateWindowExW(0, wide("Static").as_ptr(), std::ptr::null(), 0, 0, 0, 1, 1, NULL_HWND, NULL_HWND, NULL_HWND, std::ptr::null_mut());
+            let set = |format: u32, b: &[u8]| {
+                let mem = GlobalAlloc(GMEM_MOVEABLE, b.len());
+                std::ptr::copy_nonoverlapping(b.as_ptr(), GlobalLock(mem).cast(), b.len());
+                GlobalUnlock(mem);
+                assert!(!SetClipboardData(format, mem).is_null());
+            };
+            // `CF_DIB`: 2 x 2 pixels from bottom to top, with nothing in the fourth byte.
+            let mut dib: Vec<u8> = [40u32, 2, 2, 1 | 32 << 16, 0, 0, 0, 0, 0, 0].iter().flat_map(|n| n.to_le_bytes()).collect();
+            dib.extend([0x0000_00ffu32, 0x0000_ff00, 0x00ff_0000, 0x0012_3456].iter().flat_map(|n| n.to_le_bytes()));
+            assert!(open_clipboard(hwnd));
+            EmptyClipboard();
+            set(8, &dib);
+            CloseClipboard();
+            let Some(Copied::Picture(b)) = read_clipboard(hwnd) else { panic!("no picture") };
+            assert_eq!((b.w, b.h, b.px.to_vec()), (2, 2, vec![0xffff_0000, 0xff12_3456, 0xff00_00ff, 0xff00_ff00]));
+            assert!(open_clipboard(hwnd));
+            EmptyClipboard();
+            set(8, &dib);
+            set(CF_UNICODETEXT, &wide("å 1").iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<_>>());
+            CloseClipboard();
+            assert!(matches!(read_clipboard(hwnd), Some(Copied::Is(WinEv::Paste(t))) if t == "å 1"));
+            println!("it works");
+        }
+    }
+
     /// A real window: it is there with its size, another start finds it by its profile and nothing else, it
     /// fills the screen and comes back, and it ends together with its thread.
     #[test]
@@ -1193,7 +1310,7 @@ mod tests {
         let (tx, rx) = channel();
         let (mut w, size, scale, screen) = open(&dir, tx).unwrap();
         assert!(size.0 >= 640 && size.1 >= 420 && scale >= 0.5 && size.0 <= screen.0 && size.1 <= screen.1, "{size:?} {scale} {screen:?}");
-        let mut wait = |want: &dyn Fn(&Ev) -> bool| {
+        let wait = |want: &dyn Fn(&Ev) -> bool| {
             let end = std::time::Instant::now() + Duration::from_secs(10);
             loop {
                 let e = rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())).expect("no such event");

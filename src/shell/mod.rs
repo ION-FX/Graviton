@@ -24,6 +24,8 @@ pub mod update;
 #[cfg(target_os = "linux")]
 pub mod x11;
 #[cfg(windows)]
+mod choose;
+#[cfg(windows)]
 pub mod win32;
 
 use crate::apart::outside::{self, Peer};
@@ -98,6 +100,11 @@ pub trait Window {
     #[cfg(target_os = "linux")]
     fn name(&self) -> String {
         String::new()
+    }
+    /// The same on Windows; 0 if there is no real one.
+    #[cfg(windows)]
+    fn handle(&self) -> usize {
+        0
     }
     fn cursor(&mut self, c: Cursor, edge: Option<Edge>);
     fn minimize(&mut self);
@@ -2620,11 +2627,17 @@ pub fn run(s: Start) -> Result<(), String> {
             _ => return Err(format!("another Graviton uses {} and does not answer", s.dir.display())),
         }
     }
+    if update::finish() {
+        return Ok(());
+    }
     close_in(&s, false, vec![], || Ok(()))?;
     let (tx, rx) = channel();
     let (win, size, scale, screen) = win32::open(&s.dir, tx.clone())?;
     let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart: false });
     b.run(None);
     b.shut_down();
+    // The next start would only wait for this one as long as it has the profile.
+    drop(own);
+    helper::again();
     Ok(())
 }

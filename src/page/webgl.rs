@@ -1,5 +1,6 @@
 //! Native WebGL backend: OpenGL ES 3 contexts on EGL pbuffer surfaces, loaded at runtime from
-//! the system's `libEGL` and `libGLESv2` (no link-time dependency, like `media/av.rs`). Calls
+//! the system's `libEGL` and `libGLESv2` (no link-time dependency, like `media/av.rs`), or on
+//! Windows from the graphics driver, see `wgl`. Calls
 //! run synchronously on the page's JS thread, where the context is made current; finished
 //! frames are read back into a `Ctx2d` kept in `h.s.canvases` so layout painting, `drawImage`
 //! and `toDataURL` display them like any other canvas image.
@@ -50,22 +51,17 @@ impl Lib {
     }
 }
 
-/// No EGL shared libraries are loaded by name on Windows yet: WebGL contexts report unavailable.
-#[cfg(windows)]
-struct Lib;
-#[cfg(windows)]
-impl Lib {
-    fn open(_names: &[&str]) -> Option<Lib> { None }
-    fn sym(&self, _name: &CStr) -> *mut c_void { std::ptr::null_mut() }
-}
-
-type EglDisplay = *mut c_void;
-type EglConfig = *mut c_void;
-type EglSurface = *mut c_void;
-type EglContext = *mut c_void;
+pub type EglDisplay = *mut c_void;
+pub type EglConfig = *mut c_void;
+pub type EglSurface = *mut c_void;
+pub type EglContext = *mut c_void;
+#[cfg(unix)]
 type EglGetPlatformDisplay = unsafe extern "C" fn(u32, *mut c_void, *const i32) -> EglDisplay;
+#[cfg(unix)]
 type EglGetDisplay = unsafe extern "C" fn(*mut c_void) -> EglDisplay;
+#[cfg(unix)]
 type EglInitialize = unsafe extern "C" fn(EglDisplay, *mut i32, *mut i32) -> u32;
+#[cfg(unix)]
 type EglBindApi = unsafe extern "C" fn(u32) -> u32;
 type EglChooseConfig = unsafe extern "C" fn(EglDisplay, *const i32, *mut EglConfig, i32, *mut i32) -> u32;
 type EglCreatePbufferSurface = unsafe extern "C" fn(EglDisplay, EglConfig, *const i32) -> EglSurface;
@@ -81,10 +77,10 @@ macro_rules! gl_fns {
         struct GlFns { $( $f: unsafe extern "C" fn($($a),*) $(-> $r)?, )* }
         impl GlFns {
             #[allow(non_snake_case)]
-            unsafe fn load(lib: &Lib, getp: EglGetProcAddress) -> Option<GlFns> {
+            unsafe fn load(lib: impl Fn(&CStr) -> *mut c_void, getp: EglGetProcAddress) -> Option<GlFns> {
                 $(let $f = {
                     let nm = CStr::from_bytes_with_nul(concat!(stringify!($f), "\0").as_bytes()).ok()?;
-                    let mut p = lib.sym(nm);
+                    let mut p = lib(nm);
                     if p.is_null() { p = getp(nm.as_ptr()); }
                     if p.is_null() { return None; }
                     std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($a),*) $(-> $r)?>(p)
@@ -304,9 +300,13 @@ gl_fns! {
 }
 
 struct Egl {
+    #[cfg(unix)]
     get_platform_display: Option<EglGetPlatformDisplay>,
+    #[cfg(unix)]
     get_display: EglGetDisplay,
+    #[cfg(unix)]
     initialize: EglInitialize,
+    #[cfg(unix)]
     bind_api: EglBindApi,
     choose_config: EglChooseConfig,
     create_surface: EglCreatePbufferSurface,
@@ -319,6 +319,7 @@ struct Egl {
 
 struct Backend {
     // Kept so the library handles never close while function pointers are in use.
+    #[cfg(unix)]
     _libs: (Lib, Lib),
     dpy: EglDisplay,
     egl: Egl,
@@ -328,6 +329,7 @@ struct Backend {
 unsafe impl Send for Backend {}
 unsafe impl Sync for Backend {}
 
+#[cfg(unix)]
 unsafe fn sym_or_proc<T: Copy>(lib: &Lib, getp: EglGetProcAddress, name: &CStr) -> Option<T> {
     let mut p = lib.sym(name);
     if p.is_null() {
@@ -336,6 +338,18 @@ unsafe fn sym_or_proc<T: Copy>(lib: &Lib, getp: EglGetProcAddress, name: &CStr) 
     if p.is_null() { None } else { Some(std::mem::transmute_copy(&p)) }
 }
 
+#[cfg(windows)]
+fn backend() -> Option<&'static Backend> {
+    static B: OnceLock<Option<Backend>> = OnceLock::new();
+    B.get_or_init(|| super::wgl::start(|dpy| {
+        use super::wgl::*;
+        let egl = Egl { choose_config, create_surface, destroy_surface, create_context, destroy_context, make_current, get_proc };
+        // SAFETY: there is a context while this runs, and the functions are those of OpenGL ES.
+        let gl = unsafe { GlFns::load(|_| null_mut(), egl.get_proc) }?;
+        Some(Backend { dpy, egl, gl })
+    })).as_ref()
+}
+#[cfg(unix)]
 fn backend() -> Option<&'static Backend> {
     static B: OnceLock<Option<Backend>> = OnceLock::new();
     B.get_or_init(|| unsafe {
@@ -391,7 +405,7 @@ fn backend() -> Option<&'static Backend> {
             if (egl.choose_config)(dpy, attrs.as_ptr(), &mut cfg, 1, &mut n) == 0 || n < 1 {
                 continue;
             }
-            if let Some(gl) = GlFns::load(&gl_lib, egl.get_proc) {
+            if let Some(gl) = GlFns::load(|n| gl_lib.sym(n), egl.get_proc) {
                 return Some(Backend { _libs: (egl_lib, gl_lib), dpy, egl, gl });
             }
         }
@@ -712,6 +726,11 @@ fn comps(ty: u32) -> usize {
     }
 }
 
+/// The page's thread ends. Windows would otherwise only take the contexts away when hardly anything works any more there.
+pub fn end() {
+    let l = CONTEXTS.with(|m| std::mem::take(&mut *m.borrow_mut()));
+    drop(l);
+}
 pub fn drop_node(node: u32) {
     CONTEXTS.with(|m| {
         let mut m = m.borrow_mut();
@@ -1370,6 +1389,30 @@ mod tests {
             (gl.glReadPixels)(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.as_mut_ptr() as *mut c_void);
             assert_eq!(px, [0, 255, 0, 255], "{px:?}");
         }
+    }
+
+    /// Several tabs begin with it at the same moment, draw, and go away.
+    #[test]
+    fn many_at_once() {
+        if backend().is_none() {
+            return;
+        }
+        let l: Vec<_> = (0..6u8).map(|i| std::thread::spawn(move || {
+            let b = backend().unwrap();
+            for n in 0..12u8 {
+                let g = create_native(0, 20 + i as i32, 20, &[1., 1., 1., 0.], true).expect("a context");
+                let other = create_native(0, 8, 8, &[1., 1., 0., 0.], true).expect("another");
+                assert!(other.make_current(b) && g.make_current(b));
+                let mut px = [0u8; 4];
+                unsafe {
+                    (b.gl.glClearColor)(i as f32 / 255., n as f32 / 255., 1., 1.);
+                    (b.gl.glClear)(GL_COLOR_BUFFER_BIT);
+                    (b.gl.glReadPixels)(19, 19, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px.as_mut_ptr() as *mut c_void);
+                }
+                assert_eq!(px, [i, n, 255, 255]);
+            }
+        })).collect();
+        l.into_iter().for_each(|t| t.join().unwrap());
     }
 
     #[test]
