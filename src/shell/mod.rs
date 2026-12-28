@@ -183,6 +183,12 @@ struct Tab {
     /// Changes whenever the page thread is replaced, so that late output is ignored.
     inst: u32,
     url: String,
+    /// The address of the page that is there. `url` is already that of the next one while it is on its way.
+    here: String,
+    /// What the process has said last about its address, and whether that is where it wants to go.
+    said: (String, bool),
+    /// Of which document there is a whole picture, as `docs` counts them.
+    drawn: Option<u32>,
     title: String,
     icon: String,
     /// Hash of the icon that the interface knows.
@@ -1252,6 +1258,9 @@ impl Browser {
             id,
             inst: 0,
             url: url.into(),
+            here: url.into(),
+            said: Default::default(),
+            drawn: None,
             title: String::new(),
             icon: String::new(),
             shown: None,
@@ -1983,6 +1992,26 @@ impl Browser {
         let cat = self.get(id).unwrap().category.clone();
         let (menu, quiet) = (self.set.v.b("contextMenu"), self.headless);
         let t = self.get_mut(id).unwrap();
+        // A process says where it goes after `Loading(true)`, and where it is after `Committed`.
+        match &o {
+            Out::Loading(true) => t.said.1 = true,
+            Out::Loading(false) => if std::mem::take(&mut t.said.1) && crate::ext::hub::origin(&t.said.0) == crate::ext::hub::origin(&t.here) {
+                // It stays, and has said so before.
+                t.here.clone_from(&t.said.0);
+            }
+            Out::Committed => {
+                t.here.clear();
+                t.said.1 = false;
+            }
+            Out::Url(u) => {
+                t.said.0.clone_from(u);
+                if !t.said.1 {
+                    t.here.clone_from(u);
+                }
+            }
+            Out::Frame(f) if f.full => t.drawn = Some(t.docs),
+            _ => {}
+        }
         match o {
             Out::Frame(f) => {
                 if active {
@@ -2306,19 +2335,26 @@ impl Browser {
     }
 
     fn window(&mut self, e: WinEv) {
-        if let (WinEv::Paste(text) | WinEv::Clip { text, .. }, false) = (&e, self.exts.clips.is_empty()) {
-            return self.clip(Some(text));
+        if let WinEv::Paste(text) | WinEv::Clip { text, .. } = &e {
+            if !self.exts.clips.is_empty() {
+                return self.clip(Some(text));
+            }
+            // An extension has asked for it and does not wait any more. It is not for the page.
+            if self.exts.late.take().is_some_and(|t| t.elapsed() < exts::LATE) {
+                return;
+            }
         }
         if matches!(e, WinEv::Key(_) | WinEv::Mouse { kind: MouseKind::Down, .. }) {
             self.opened = 0;
             self.exts.input = Some(Instant::now());
+            self.exts.typed = matches!(e, WinEv::Key(_));
             let side = if let WinEv::Mouse { x, y, .. } = &e { self.side_at(*x, *y) } else { self.focus };
             if side == Side::Page {
                 self.touched(self.active);
             }
             let of = match side {
                 Side::Ui => None,
-                Side::Page => self.tab().and_then(|t| Url::parse(&t.url)).filter(|u| u.is_ext()).map(|u| u.host),
+                Side::Page => self.tab().and_then(|t| Url::parse(&t.here)).filter(|u| u.is_ext()).map(|u| u.host),
                 Side::Pop => self.exts.pop.as_ref().map(|p| p.id.clone()),
             };
             of.into_iter().for_each(|id| self.exts_used(id));

@@ -3,6 +3,7 @@
 use super::locale::{self, Texts};
 use super::manifest::{self, Manifest};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -225,7 +226,10 @@ pub fn keep(dir: &Path, l: &Files) -> Result<(), String> {
         let Some(p) = manifest::path(path).filter(|p| p == path) else { return Err(format!("{path} is no name for a file")) };
         let p: PathBuf = new.join(p);
         std::fs::create_dir_all(p.parent().unwrap_or(&new)).map_err(fail)?;
-        std::fs::write(&p, b).map_err(fail)?;
+        // On many systems `A.js` and `a.js` are the same, and some names have a second, short one. Nothing takes the place of
+        // what has been looked at.
+        let mut f = std::fs::File::options().write(true).create_new(true).open(&p).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { format!("{path} is there twice, with small and with capital letters") } else { fail(e) })?;
+        f.write_all(b).map_err(fail)?;
     }
     gone(&now).map_err(fail)?;
     std::fs::rename(&new, &now).map_err(fail)
@@ -304,6 +308,20 @@ pub mod tests {
         let at = x.windows(3).position(|w| w == b"all").unwrap_or(60);
         x[at] ^= 1;
         assert!(unzip(&x).is_err() || at == 60);
+        gone(&top).unwrap();
+    }
+    /// Windows takes these names for that of the manifest. What has been looked at has to be what is stored.
+    #[test]
+    fn nothing_takes_the_place_of_the_manifest() {
+        let top = place("twice");
+        let l = |n: &str| -> Files { vec![("manifest.json".into(), b"{}".to_vec()), (n.into(), b"[]".to_vec())] };
+        for n in ["manifest.json.", "manifest.json ", "manifest.json. .", "a./b.js", "manifest.json::$DATA", "manifest.json"] {
+            assert!(keep(&top, &l(n)).is_err(), "{n}");
+        }
+        for n in ["Manifest.json", "MANIFE~1.JSO"] {
+            let kept = keep(&top, &l(n));
+            assert!(kept.is_err() || std::fs::read(top.join("files/manifest.json")).unwrap() == b"{}", "{n}");
+        }
         gone(&top).unwrap();
     }
     #[test]

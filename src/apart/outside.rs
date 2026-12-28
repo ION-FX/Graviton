@@ -59,6 +59,8 @@ pub struct Peer(Arc<Kid>);
 #[derive(Clone, Copy, Default)]
 struct In {
     scripts: bool,
+    /// Those of the user, which may do less.
+    user: bool,
     /// A page there may send messages to it.
     outer: bool,
 }
@@ -480,7 +482,9 @@ impl Kid {
     fn fit(&self, c: Cmd) -> Option<Cmd> {
         match &c {
             Cmd::Inject(s) => {
-                self.exts.lock().unwrap().entry(s.ext.clone()).or_default().scripts = true;
+                let mut l = self.exts.lock().unwrap();
+                let has = l.entry(s.ext.clone()).or_default();
+                *if s.user.is_some() { &mut has.user } else { &mut has.scripts } = true;
                 Some(c)
             }
             Cmd::Said { to, .. } => (self.bound.get().is_some() && (to == "*" || self.own(to))).then_some(c),
@@ -725,7 +729,9 @@ impl Kid {
                 let mut known = self.exts.lock().unwrap();
                 l.iter().for_each(|p| {
                     let k = known.entry(p.id.clone()).or_default();
-                    (k.scripts, k.outer) = (k.scripts || !p.parts.is_empty(), k.outer || p.outer);
+                    k.scripts |= p.parts.iter().any(|x| x.user.is_none());
+                    k.user |= p.parts.iter().any(|x| x.user.is_some());
+                    k.outer |= p.outer;
                 });
                 drop(known);
                 let mut b = vec![];
@@ -880,7 +886,12 @@ impl Kid {
                 let at = format!("{}://{}", store::SCHEME, w.ext);
                 if let (Say::Open { kind, url, .. }, true) = (&mut w.what, *at != *self.site()) {
                     // In web pages there is nothing of them but scripts, pages that they lend, and what the page itself says.
-                    if *kind == Script::Outer && !has.outer || *kind != Script::Outer && !has.scripts && url.strip_prefix(&at).is_none_or(|r| !r.starts_with('/')) {
+                    let there = match kind {
+                        Script::Outer => has.outer,
+                        Script::User => has.user,
+                        _ => has.scripts || url.strip_prefix(&at).is_some_and(|r| r.starts_with('/')) && self.borrows(&w.ext),
+                    };
+                    if !there {
                         return;
                     }
                     // Scripts of the user and the page may do even less, so that can be believed.
@@ -1150,6 +1161,45 @@ mod tests {
         open(&b, &ids[1], "https://evil.example/");
         open(&b, &ids[2], "https://evil.example/");
         assert_eq!(next(&b), (ids[2].clone(), "https://evil.example/".into()));
+        store::set_live(vec![]);
+    }
+
+    /// Scripts of the user and pages that may send messages are no scripts of the extension.
+    #[test]
+    fn a_tab_has_only_what_is_in_there() {
+        use crate::ext::{folder, manifest::User, store::tests::alone, store::Agreed, store::Entry, store::Shelf};
+        let _alone = alone();
+        let shelf = Shelf(folder::tests::place("inside"));
+        let live = |c: char, more: &str, user: bool| {
+            let id = c.to_string().repeat(32);
+            let m = format!(r#"{{"manifest_version": 3, "name": "x", "version": "1", "host_permissions": ["https://evil.example/*"], "content_scripts": [{{"matches": ["https://bank.example/*"], "js": ["a.js"]}}] {more}}}"#);
+            shelf.keep(&id, &vec![("manifest.json".into(), m.into_bytes()), ("a.js".into(), b"1".to_vec())]).unwrap();
+            let m = shelf.manifest(&id).unwrap().0;
+            let own = crate::ext::manifest::Script { matches: m.hosts.clone(), user: Some(User { world: String::new(), messages: true, code: vec![("u".into(), Some("1".into()))] }), ..m.scripts[0].clone() };
+            let e = Entry { id: id.clone(), on: true, agreed: Some(Agreed::to(&m)), ..Default::default() };
+            (Arc::new(shelf.start(&e, if user { vec![own] } else { vec![] }).unwrap()), id)
+        };
+        let l = [live('d', "", true), live('e', r#", "externally_connectable": {"matches": ["https://evil.example/*"]}"#, false)];
+        store::set_live(l.iter().map(|x| x.0.clone()).collect());
+        let ids = l.map(|x| x.1);
+        let mut b = Bad::new(Some("https://evil.example/"));
+        b.say(Up::Puts { ask: 1, url: Url::parse("https://evil.example/").unwrap(), framed: false, blank: false });
+        assert_eq!(b.hear(|d, tail| matches!(d, Down::Reply(1)).then(|| Vec::<store::Put>::get(&mut &tail[..]).unwrap())).len(), 2);
+        for id in &ids {
+            for kind in [Script::Content, Script::Page, Script::Worker, Script::User, Script::Outer] {
+                for url in ["https://evil.example/".to_string(), format!("chrome-extension://{id}/x.html")] {
+                    b.say(Up::Out(Out::Ext(crate::page::ext::Word { end: 1, ext: id.clone(), what: Say::Open { url, frame: 0, kind } })));
+                }
+            }
+        }
+        b.say(Up::Out(Out::Title("end".into())));
+        let mut got = vec![];
+        while let Out::Ext(w) = b.3.recv().unwrap() {
+            let Say::Open { kind, .. } = w.what else { panic!() };
+            got.push((w.ext, kind));
+        }
+        let [user, outer] = ids;
+        assert_eq!(got, [(user.clone(), Script::User), (user, Script::User), (outer.clone(), Script::Outer), (outer, Script::Outer)]);
         store::set_live(vec![]);
     }
 

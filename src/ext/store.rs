@@ -109,6 +109,10 @@ impl Live {
     pub fn reaches(&self, u: &Url) -> bool {
         self.hosts.iter().any(|h| h.reaches(u))
     }
+    /// Whether it gets what follows its word in the address bar.
+    pub fn answers(&self) -> bool {
+        !self.m.keyword.is_empty() && self.may(&super::manifest::by_word(&self.m.keyword))
+    }
     pub fn may(&self, right: &str) -> bool {
         self.rights.iter().any(|r| r == right)
     }
@@ -311,6 +315,9 @@ impl Shelf {
     pub fn start(&self, e: &Entry, extra: Vec<Script>) -> Result<Live, String> {
         let (m, texts) = self.manifest(&e.id)?;
         let a = e.agreed.clone().unwrap_or_default();
+        if !a.covers(&m) {
+            return Err("It wants more than you have agreed to".into());
+        }
         let (rights, hosts) = granted(&m, &a);
         Ok(Live { stamp: e.sum.clone(), ..Live::new(&e.id, m, texts, self.dir(&e.id).join("files"), hosts, rights, extra) })
     }

@@ -531,6 +531,9 @@ impl Hub {
                 let on = o.get("enabled").and_then(Json::as_bool);
                 let p = &mut self.items[i].panel;
                 if let Some(t) = tab {
+                    if !env.tabs().iter().any(|x| x.id == t) {
+                        return Err(format!("No tab with id: {t}."));
+                    }
                     let had = p.tabs.entry(t).or_insert((None, p.off));
                     *had = (path.or(had.0.take()), on.map_or(had.1, |o| !o));
                 } else {
@@ -556,7 +559,9 @@ impl Hub {
                 if path.is_empty() || off {
                     return Err("No active side panel for this tab.".into());
                 }
-                env.panel(&self.items[i].e.id, &path);
+                if !env.panel(&self.items[i].e.id, &path) {
+                    return Err("`sidePanel.open()` may only be called in response to a user gesture.".into());
+                }
                 DONE
             }
             "close" => {
@@ -859,6 +864,10 @@ mod tests {
         s.0.click(&id, &mut s.1);
         s.call(PAGE, "sidePanel.setOptions", r#"[{"tabId":1,"path":"b.html"}]"#).unwrap();
         s.call(PAGE, "sidePanel.open", r#"[{"tabId":1}]"#).unwrap();
+        s.1.calm = true;
+        assert!(s.call(PAGE, "sidePanel.open", r#"[{"tabId":1}]"#).unwrap_err().contains("gesture"));
+        (s.1.calm, _) = (false, s.1.panels.pop());
+        assert!(s.call(PAGE, "sidePanel.setOptions", r#"[{"tabId":77,"path":"b.html"}]"#).is_err());
         assert_eq!((s.1.pops.len(), s.1.panels.clone()), (1, vec!["a.html".to_string(), "b.html".into()]));
         s.call(PAGE, "sidePanel.setOptions", r#"[{"enabled":false}]"#).unwrap();
         assert!(s.call(PAGE, "sidePanel.open", r#"[{"tabId":2}]"#).is_err());

@@ -20,6 +20,10 @@ const ASKS: Duration = Duration::from_secs(10);
 const NEWS: Duration = Duration::from_millis(150);
 /// How long the clipboard may take.
 const CLIP: Duration = Duration::from_secs(1);
+/// So long after that it may still come.
+pub(super) const LATE: Duration = Duration::from_secs(5);
+/// So soon after a click something may open that has to do with it.
+const CLICK: Duration = Duration::from_secs(2);
 
 /// An extension from the command line: its folder, and what is in there.
 pub type Guest = (String, Result<Files, String>);
@@ -62,6 +66,8 @@ pub struct Exts {
     look: Option<Instant>,
     /// Who waits for the text in the clipboard, for which call, and since when.
     pub(super) clips: Vec<(Who, f64, Instant)>,
+    /// Since when the text is missing that somebody has waited for in vain.
+    pub(super) late: Option<Instant>,
     /// The page that a button has opened, and where that button is.
     pub(super) pop: Option<super::pop::Pop>,
     pub(super) at: Option<(f32, f32)>,
@@ -88,6 +94,8 @@ pub struct Exts {
     pub(super) closed: Vec<Closed>,
     /// When the user has pressed a key or a button here last.
     pub(super) input: Option<Instant>,
+    /// That was a key, not a click.
+    pub(super) typed: bool,
     /// What new tabs show, if an extension has something else for them.
     pub(super) new_tab: Option<String>,
 }
@@ -164,6 +172,9 @@ impl Browser {
     pub(super) fn clip(&mut self, text: Option<&str>) {
         let l = &mut self.exts.clips;
         let ready: Vec<_> = if text.is_some() { l.drain(..1).collect() } else { l.extract_if(.., |c| c.2.elapsed() >= CLIP).collect() };
+        if text.is_none() && !ready.is_empty() {
+            self.exts.late = Some(Instant::now());
+        }
         for (who, id, _) in ready {
             self.exts(|h, b| h.late(who, id, text.unwrap_or("").into(), b));
         }
@@ -333,6 +344,10 @@ impl Browser {
         }
         true
     }
+    /// Whether the user has done something with it a moment ago.
+    fn exts_meant(&self, id: &str) -> bool {
+        self.exts.used.as_ref().is_some_and(|u| u.0 == id && u.1.elapsed() < ASKS)
+    }
     pub(super) fn exts_used(&mut self, id: String) {
         self.exts.used = Some((id, Instant::now()));
     }
@@ -421,7 +436,7 @@ impl Browser {
 impl Env for Browser {
     fn tabs(&self) -> Vec<hub::Tab> {
         self.tabs.iter().map(|t| hub::Tab {
-            id: t.id, inst: if t.live.is_some() { t.inst } else { 0 }, url: t.url.clone(), title: t.title.clone(), icon: t.icon.clone(), active: t.id == self.active,
+            id: t.id, inst: if t.live.is_some() { t.inst } else { 0 }, url: t.url.clone(), here: t.here.clone(), title: t.title.clone(), icon: t.icon.clone(), active: t.id == self.active,
             loading: t.loading, awake: t.live.is_some(), heard: t.media & rest::HEARD != 0, by: t.by.map(|b| b.0), zoom: t.zoom, docs: t.docs,
         }).collect()
     }
@@ -487,16 +502,30 @@ impl Env for Browser {
     fn rest(&mut self, inst: u32) {
         self.exts.backs.retain(|b| b.0 != inst);
     }
-    fn pop(&mut self, id: &str, path: &str) {
-        self.pop_open(id, path, false);
+    fn pop(&mut self, id: &str, path: &str) -> bool {
+        // It gets the keys, so it must not come while somebody types something for another page.
+        let ok = self.exts_meant(id) || !(self.exts.typed && self.exts.input.is_some_and(|t| t.elapsed() < CLICK));
+        if ok {
+            self.pop_open(id, path, false);
+        }
+        ok
     }
-    fn panel(&mut self, id: &str, path: &str) {
-        let is = self.exts.pop.as_ref().is_some_and(|p| p.panel && p.id == id);
+    fn panel(&mut self, id: &str, path: &str) -> bool {
+        // Somebody has done something with the extension, or has just clicked on something that it has put into a page.
+        let meant = self.exts_meant(id);
+        if !(path.is_empty() || meant || !self.exts.typed && self.exts.input.is_some_and(|t| t.elapsed() < CLICK)) {
+            return false;
+        }
+        let (is, was) = (self.exts.pop.as_ref().is_some_and(|p| p.panel && p.id == id), self.focus);
         if path.is_empty() && is {
             self.pop_close();
         } else if !path.is_empty() && !(is && self.exts.pop.as_ref().is_some_and(|p| p.path == path)) {
             self.pop_open(id, path, true);
+            if !meant {
+                self.focus_side(was);
+            }
         }
+        true
     }
     fn note(&mut self, n: Notice) {
         let l = n.buttons.iter().map(|b| Json::from(b.as_str())).collect::<Vec<_>>();
@@ -518,7 +547,9 @@ impl Env for Browser {
         }
     }
     fn picture(&mut self) -> Option<Arc<Bitmap>> {
-        if self.page == Some(self.active) { self.scr.picture(&mut *self.win) } else { None }
+        // Not that of the page before.
+        let drawn = self.tab().is_some_and(|t| t.drawn == Some(t.docs));
+        if self.page == Some(self.active) && drawn { self.scr.picture(&mut *self.win) } else { None }
     }
     fn later(&mut self, who: Who, id: f64, f: Box<dyn FnOnce() -> Json + Send>) {
         let tx = self.tx.clone();

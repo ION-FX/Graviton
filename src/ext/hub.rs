@@ -33,6 +33,9 @@ pub struct Tab {
     pub id: u32,
     pub inst: u32,
     pub url: String,
+    /// The address of what is there now, while `url` may still be on its way. Rights are about this one. It is empty for the
+    /// moment in which nobody knows.
+    pub here: String,
     pub title: String,
     pub icon: String,
     pub active: bool,
@@ -75,7 +78,8 @@ pub trait Env {
     fn wake(&mut self, url: &str) -> Option<u32>;
     /// Ends it.
     fn rest(&mut self, inst: u32);
-    fn pop(&mut self, id: &str, path: &str);
+    /// `false`: not now, as nobody has asked for it.
+    fn pop(&mut self, id: &str, path: &str) -> bool;
     fn note(&mut self, n: Notice);
     fn unnote(&mut self, id: &str, no: &str);
     /// Asks the user whether the extension with this name may do more than before. The answer goes to `granted`.
@@ -94,7 +98,7 @@ pub trait Env {
     /// For how long nobody has done anything.
     fn idle(&self) -> Duration;
     /// Opens a page of an extension at the side, or closes what is there.
-    fn panel(&mut self, id: &str, path: &str);
+    fn panel(&mut self, id: &str, path: &str) -> bool;
     /// All that is being saved, or has been since the start.
     fn loads(&self) -> Vec<Loaded>;
     /// Saves something, and returns its number.
@@ -289,7 +293,7 @@ impl Default for Hub {
 pub fn now() -> f64 {
     crate::shell::settings::now_ms().floor()
 }
-pub(super) fn origin(u: &str) -> String {
+pub fn origin(u: &str) -> String {
     Url::parse(u).map_or(String::new(), |u| u.origin())
 }
 pub(super) fn quoted(t: &str) -> String {
@@ -423,6 +427,8 @@ impl Hub {
         let id = folder::id(l, from);
         let m = folder::check(l, &id)?;
         self.shelf.keep(&id, l)?;
+        // What counts is what is there now, as that is what runs.
+        let m = self.shelf.manifest(&id).map_or(m, |x| x.0);
         let i = match self.find(&id) {
             Some(i) => i,
             None => {
@@ -658,18 +664,18 @@ impl Hub {
         if let (true, Some(f)) = (e.kind.web(), file) {
             // A page of the extension in a frame of a website, or something in there that says so. It can only be a page that is
             // lent to that site, and gets what is stored only where scripts of the extension would get it, too.
-            let (l, at) = (self.live(i), tab.as_ref().and_then(|t| Url::parse(&t.url)));
+            let (l, at) = (self.live(i), tab.as_ref().and_then(|t| Url::parse(&t.here)));
             let f = f.split(['?', '#']).next().and_then(|f| super::manifest::path(&String::from_utf8_lossy(&crate::net::url::percent_decode(f))));
             let lent = f.zip(at.as_ref()).is_some_and(|(f, at)| l.lends(&f, at));
             e.shy = !(at.is_some_and(|u| l.writes(&u)) || tab.as_ref().is_some_and(|t| self.reaches(i, t)));
-            e.origin = tab.as_ref().map_or(String::new(), |t| origin(&t.url));
+            e.origin = tab.as_ref().map_or(String::new(), |t| origin(&t.here));
             if !lent {
-                e.url = tab.map_or(String::new(), |t| t.url);
+                e.url = tab.map_or(String::new(), |t| t.here);
             }
         } else if let (true, 0, Some(t)) = (e.kind.web(), e.frame, tab) {
             // A frame can be of any site, but where the page itself is the window knows better.
-            if origin(&t.url) != e.origin {
-                (e.origin, e.url) = (origin(&t.url), t.url);
+            if origin(&t.here) != e.origin {
+                (e.origin, e.url) = (origin(&t.here), t.here);
             }
         }
         self.ends.insert(who, e);
@@ -1329,9 +1335,13 @@ impl Hub {
     // ---- scripts
 
     /// Whether an extension may read and change a page.
+    /// Whether it may get at the page that is in a tab.
     pub(super) fn reaches(&self, i: usize, t: &Tab) -> bool {
+        self.reaches_at(i, t.id, &t.here)
+    }
+    fn reaches_at(&self, i: usize, tab: u32, u: &str) -> bool {
         let x = &self.items[i];
-        Url::parse(&t.url).is_some_and(|u| u.is_http() && self.live(i).reaches(&u)) || self.lent.iter().any(|l| l.0 == x.e.id && l.1 == t.id && l.2 == origin(&t.url))
+        Url::parse(u).is_some_and(|u| u.is_http() && self.live(i).reaches(&u)) || self.lent.iter().any(|l| l.0 == x.e.id && l.1 == tab && l.2 == origin(u))
     }
     fn scripting(&mut self, i: usize, who: Who, id: f64, name: &str, a: &[Json], env: &mut dyn Env) -> Res<Got> {
         let o = first(a);
@@ -1467,7 +1477,7 @@ impl Hub {
             "contains" => Ok(Now((rights.iter().all(|r| l.may(r)) && pats.iter().all(has)).into())),
             "getAll" => {
                 let texts = |l: Vec<String>| Json::from(l.into_iter().map(Json::from).collect::<Vec<_>>());
-                Ok(Now(obj! {"permissions": texts(l.rights.clone()), "origins": texts(l.hosts.iter().map(|h| h.text.clone()).collect())}))
+                Ok(Now(obj! {"permissions": texts(l.rights.iter().filter(|r| super::manifest::RIGHTS.contains(&&***r)).cloned().collect()), "origins": texts(l.hosts.iter().map(|h| h.text.clone()).collect())}))
             }
             "request" => {
                 if let Some(r) = rights.iter().find(|r| !l.may(r) && !l.m.more_rights.contains(r)) {
@@ -1483,7 +1493,7 @@ impl Hub {
                 } else if !hosts.is_empty() {
                     wants.push(format!("Read and change everything on {}", hosts.iter().map(|h| h.site()).collect::<Vec<_>>().join(", ")));
                 }
-                wants.extend(rights.iter().filter_map(|r| super::manifest::words(r)).map(String::from));
+                wants.extend(rights.iter().filter_map(|r| super::manifest::words(r)));
                 let w = Wish { ext: l.id.clone(), from: who, id, rights, hosts: hosts.iter().map(|h| h.text.clone()).collect() };
                 if w.rights.is_empty() && w.hosts.is_empty() {
                     return Ok(Now(true.into()));
@@ -1562,17 +1572,24 @@ impl Hub {
             "audible": t.heard, "mutedInfo": obj! {"muted": false}, "discarded": !t.awake, "autoDiscardable": true, "frozen": false, "status": if t.loading { "loading" } else if t.awake { "complete" } else { "unloaded" },
         };
         t.by.into_iter().for_each(|b| j.set("openerTabId", (b as f64).into()));
-        if self.sees(i, t) {
+        // The title and the icon are still those of the page before while the next one is on its way.
+        let (to, here) = (self.sees(i, t, &t.url), self.sees(i, t, &t.here));
+        if to {
             j.set("url", t.url.as_str().into());
-            j.set("title", if t.title.is_empty() { t.url.as_str() } else { t.title.as_str() }.into());
-            if !t.icon.is_empty() {
-                j.set("favIconUrl", t.icon.as_str().into());
-            }
+        }
+        if here && !t.title.is_empty() {
+            j.set("title", t.title.as_str().into());
+        } else if to {
+            j.set("title", t.url.as_str().into());
+        }
+        if here && !t.icon.is_empty() {
+            j.set("favIconUrl", t.icon.as_str().into());
         }
         j
     }
-    fn sees(&self, i: usize, t: &Tab) -> bool {
-        self.live(i).may("tabs") || self.reaches(i, t) || t.url.starts_with(&format!("{SCHEME}://{}/", self.items[i].e.id))
+    /// Whether it may know what a tab has at `u`, one of its two addresses.
+    fn sees(&self, i: usize, t: &Tab, u: &str) -> bool {
+        self.live(i).may("tabs") || self.reaches_at(i, t.id, u) || u.starts_with(&format!("{SCHEME}://{}/", self.items[i].e.id))
     }
     /// The addresses that an extension may open: web pages, and its own.
     fn address(&self, i: usize, u: &str) -> Res<String> {
@@ -1606,8 +1623,8 @@ impl Hub {
                     ["active", "highlighted", "pinned", "audible", "discarded", "autoDiscardable", "status", "index", "groupId"].iter().all(|k| f.get(k).is_none_or(|v| *v == Json::Null || j.get(k) == Some(v)))
                         && f.get("windowId").and_then(Json::as_f64).is_none_or(|w| w == 1. || w == -2.) && f.get("currentWindow") != Some(&Json::Bool(false)) && f.get("lastFocusedWindow") != Some(&Json::Bool(false)) && f.get("muted") != Some(&Json::Bool(true))
                         && f.get("windowType").is_none_or(|w| w.as_str() == Some("normal"))
-                        && pats.as_ref().is_none_or(|p| self.sees(i, t) && Url::parse(&t.url).is_some_and(|u| super::pattern::any(p, &u)))
-                        && f.get("title").and_then(Json::as_str).is_none_or(|g| self.sees(i, t) && super::pattern::glob(g, &t.title, false))
+                        && pats.as_ref().is_none_or(|p| self.sees(i, t, &t.url) && Url::parse(&t.url).is_some_and(|u| super::pattern::any(p, &u)))
+                        && f.get("title").and_then(Json::as_str).is_none_or(|g| self.sees(i, t, &t.here) && super::pattern::glob(g, &t.title, false))
                 };
                 Ok(Now((0..l.len()).filter(|k| fits(*k, &l[*k])).map(|k| self.tab(i, &l, k)).collect::<Vec<_>>().into()))
             }
@@ -1725,7 +1742,7 @@ impl Hub {
             return;
         }
         let old = std::mem::replace(&mut self.seen, new.clone());
-        self.lent.retain(|l| new.iter().any(|t| t.id == l.1 && origin(&t.url) == l.2));
+        self.lent.retain(|l| new.iter().any(|t| t.id == l.1 && (t.here.is_empty() || origin(&t.here) == l.2)));
         self.desks(&new);
         let was: HashMap<u32, &Tab> = old.iter().map(|t| (t.id, t)).collect();
         for x in &mut self.items {
@@ -1753,7 +1770,7 @@ impl Hub {
                 let (a, b) = (self.tab(i, &old, old.iter().position(|x| x.id == t.id).unwrap()), self.tab(i, &new, k));
                 let mut diff: Vec<(String, Json)> = ["status", "url", "title", "favIconUrl", "audible", "discarded"].iter().filter(|f| a.get(f) != b.get(f)).filter_map(|f| Some((f.to_string(), b.get(f)?.clone()))).collect();
                 // The address belongs to the news that something is loading.
-                if t.loading && !o.loading && self.sees(i, t) && !diff.iter().any(|d| d.0 == "url") {
+                if t.loading && !o.loading && self.sees(i, t, &t.url) && !diff.iter().any(|d| d.0 == "url") {
                     diff.push(("url".into(), t.url.as_str().into()));
                 }
                 if t.url != o.url && !t.loading && !o.loading && t.awake {
@@ -1817,11 +1834,14 @@ pub(super) mod tests {
         pub closed: Vec<Closed>,
         pub cleared: Vec<(bool, bool, bool)>,
         pub panels: Vec<String>,
+        /// Nobody has done anything.
+        pub calm: bool,
         pub still: u64,
     }
     impl Env for Fake {
         fn tabs(&self) -> Vec<Tab> {
-            self.tabs.clone()
+            // Without another address the page is there.
+            self.tabs.iter().map(|t| Tab { here: if t.here.is_empty() { t.url.clone() } else { t.here.clone() }, ..t.clone() }).collect()
         }
         fn window(&self) -> Win {
             Win { w: 800, h: 600, focused: true, state: "normal" }
@@ -1847,8 +1867,9 @@ pub(super) mod tests {
         fn rest(&mut self, inst: u32) {
             self.rests.push(inst);
         }
-        fn pop(&mut self, _: &str, path: &str) {
+        fn pop(&mut self, _: &str, path: &str) -> bool {
             self.pops.push(path.into());
+            true
         }
         fn note(&mut self, n: Notice) {
             self.notes.push(n);
@@ -1910,8 +1931,9 @@ pub(super) mod tests {
         fn idle(&self) -> Duration {
             Duration::from_secs(self.still)
         }
-        fn panel(&mut self, _: &str, path: &str) {
+        fn panel(&mut self, _: &str, path: &str) -> bool {
             self.panels.push(path.into());
+            !self.calm
         }
     }
     impl Fake {
@@ -1935,6 +1957,11 @@ pub(super) mod tests {
             let mut h = Hub::open(dir, &mut env);
             let id = h.add("somewhere", &l, true, &mut env).unwrap();
             Set(h, env, id, alone)
+        }
+        /// Of which site an end is, and its address.
+        pub fn end(&self, who: Who) -> (String, String) {
+            let e = &self.0.ends[&who];
+            (e.origin.clone(), e.url.clone())
         }
         fn word(&mut self, who: Who, what: Say) {
             self.0.hear(who.0, Word { end: who.1, ext: self.2.clone(), what }, &mut self.1);
@@ -2264,6 +2291,10 @@ pub(super) mod tests {
         assert_eq!(std::mem::take(&mut s.1.did), [(mine, TabDo::Close)]);
         s.0.switch(&id, true, &mut s.1);
         assert!(!on(&s), "it cannot be turned on without an answer");
+        // Nor by a list that says so.
+        s.0.items[0].e.on = true;
+        assert!(s.0.shelf.start(&s.0.items[0].e, vec![]).is_err());
+        s.0.items[0].e.on = false;
         s.0.agree(&id, &mut s.1);
         assert!(on(&s));
         // What it was stays, and so does that it is off.

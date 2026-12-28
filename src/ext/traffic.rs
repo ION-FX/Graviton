@@ -655,6 +655,9 @@ impl Hub {
                     self.rule(i);
                 }
                 if let Some(t) = o.get("tabUpdate") {
+                    if !env.tabs().iter().any(|x| x.id as f64 == t.n("tabId")) {
+                        return Err(format!("No tab with id: {}.", t.n("tabId")));
+                    }
                     let n = self.items[i].ruled.counts.entry(t.n("tabId") as i32).or_default();
                     *n = n.saturating_add_signed(t.n("increment") as i32);
                     self.changed = true;

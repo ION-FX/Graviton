@@ -153,8 +153,8 @@ All calls return promises, or take a callback with `chrome.runtime.lastError`.
 | `chrome.bookmarks`     | everything, with the pages that are marked in Graviton                                           |
 | `chrome.downloads`     | everything but `getFileIcon`, `open` and `removeFile`: only the user opens and deletes files     |
 | `chrome.commands`      | keyboard shortcuts, also for the button and the side panel                                       |
-| `chrome.omnibox`       | a word in the address bar after which the extension makes the suggestions                        |
-| `chrome.sidePanel`     | a page at the side, for all tabs or for some                                                     |
+| `chrome.omnibox`       | a word in the address bar after which the extension makes the suggestions. The question names it  |
+| `chrome.sidePanel`     | a page at the side, for all tabs or for some. `open` needs a click, as in Chrome                 |
 | `chrome.offscreen`     | a page that nobody sees, for what a background script cannot do                                  |
 | `chrome.identity`      | `launchWebAuthFlow` and `getRedirectURL`. There is no Google account that `getAuthToken` could use |
 | `chrome.declarativeContent` | on which pages the button is of use                                                         |
@@ -236,7 +236,8 @@ looked for in vain.
 - Ordinary websites have no `chrome`. Only those that an extension names in `externally_connectable` can send it messages, and
   nothing else.
 - Pages in `sandbox` have an origin of their own and no `chrome`. They may use `eval`, and talk with `postMessage`.
-- Cookies, requests, pictures of a tab and its address are only there for the websites that the extension may read.
+- Cookies, requests, pictures of a tab and its address are only there for the websites that the extension may read. What counts
+  is the page that is there, not the one that is still on its way.
 
 What you should know: **an extension that may read a website can read everything there**, also what you type, and can send it
 elsewhere. That is what the question is for. Nobody has checked an extension that you load from a folder. And a website that

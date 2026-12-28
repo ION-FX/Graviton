@@ -157,7 +157,7 @@ impl Hub {
                             }
                         }
                         let all: Vec<Json> = had.into_iter().chain(l.iter().cloned()).collect();
-                        if all.len() > 1000 {
+                        if all.len() > 1000 || all.iter().map(|r| r.to_string().len()).sum::<usize>() > 1 << 20 {
                             return Err("There are too many rules".into());
                         }
                         self.items[i].desk.pages = all;
@@ -322,6 +322,9 @@ impl Hub {
 
     fn notes(&mut self, i: usize, name: &str, a: &[Json], env: &mut dyn Env) -> Res<Got> {
         let which = first(a).as_str().unwrap_or("").to_string();
+        if which.len() > 500 {
+            return Err("The notification's ID should not be longer than 500 characters.".into());
+        }
         Ok(Now(match name {
             "create" | "update" => {
                 let o = a.get(1).unwrap_or(&Json::Null);
@@ -385,14 +388,14 @@ impl Hub {
     /// The words that hand what follows to an extension, for the address bar.
     pub fn words(&self) -> Json {
         self.items.iter().filter_map(|x| {
-            let l = x.live.as_ref().filter(|l| !l.m.keyword.is_empty())?;
+            let l = x.live.as_ref().filter(|l| l.answers())?;
             Some(obj! {"word": l.m.keyword.as_str(), "id": l.id.as_str(), "name": l.m.name.as_str(), "hint": x.desk.hint.as_str()})
         }).collect::<Vec<_>>().into()
     }
     /// The extension that something in the address bar is for, and what it gets.
     fn worded(&self, t: &str) -> Option<(usize, String)> {
         let (w, rest) = t.trim_start().split_once(' ')?;
-        let i = self.items.iter().position(|x| x.live.as_ref().is_some_and(|l| !l.m.keyword.is_empty() && l.m.keyword.eq_ignore_ascii_case(w)))?;
+        let i = self.items.iter().position(|x| x.live.as_ref().is_some_and(|l| l.answers() && l.m.keyword.eq_ignore_ascii_case(w)))?;
         Some((i, rest.trim().to_string()))
     }
     /// Somebody types into the address bar. `no` comes back with the suggestions.
@@ -430,7 +433,7 @@ impl Hub {
     pub(super) fn picture(&mut self, i: usize, who: Who, id: f64, env: &mut dyn Env) -> Res<Got> {
         let t = env.tabs().into_iter().find(|t| t.active).ok_or("There is no tab")?;
         // A page of its own shows nothing that it does not know.
-        if !self.reaches(i, &t) && !t.url.starts_with(&self.live(i).url("")) {
+        if !self.reaches(i, &t) && !t.here.starts_with(&self.live(i).url("")) {
             return Err("Either the '<all_urls>' or 'activeTab' permission is required.".into());
         }
         if self.items[i].desk.pictured.is_some_and(|t| t.elapsed() < PICTURES) {
@@ -465,9 +468,9 @@ impl Hub {
         if wants {
             let mut k = ICONS.write().unwrap();
             let k = k.get_or_insert_default();
-            for t in l.iter().filter(|t| t.icon.starts_with("data:")) {
-                if k.len() < 500 && k.get(&origin(&t.url)) != Some(&t.icon) {
-                    k.insert(origin(&t.url), t.icon.clone());
+            for t in l.iter().filter(|t| t.icon.starts_with("data:") && !t.here.is_empty()) {
+                if k.len() < 500 && k.get(&origin(&t.here)) != Some(&t.icon) {
+                    k.insert(origin(&t.here), t.icon.clone());
                 }
             }
         } else if ICONS.read().unwrap().is_some() {
@@ -494,6 +497,39 @@ mod tests {
     use super::super::hub::tests::Set;
     use super::*;
     use crate::page::ext::Kind;
+
+    /// While the next page is on its way the one before is still there, with all that is on it.
+    #[test]
+    fn a_page_on_its_way_is_not_there_yet() {
+        let mut s = Set::new(r#""background": {"service_worker": "bg.js"}, "permissions": ["storage", "scripting"], "host_permissions": ["https://a.hub.test/*"]"#, &[("bg.js", "")]);
+        let w = s.back(&[]);
+        let t = |s: &mut Set| s.call(w, "tabs.get", "[1]").unwrap();
+        assert_eq!((t(&mut s).s("url"), t(&mut s).s("title")), ("https://a.hub.test/x", "A"));
+        // From a bank to where the extension may see something, and it is not allowed to know the bank.
+        (s.1.tabs[0].here, s.1.tabs[0].title, s.1.tabs[0].icon) = ("https://bank.test/".into(), "Your money".into(), "data:bank".into());
+        let j = t(&mut s);
+        assert_eq!((j.s("url"), j.s("title"), j.get("favIconUrl")), ("https://a.hub.test/x", "https://a.hub.test/x", None));
+        assert!(s.call(w, "tabs.captureVisibleTab", "[]").unwrap_err().contains("permission"));
+        assert_eq!(s.call(w, "tabs.query", r#"[{"title":"Your*"}]"#).unwrap().as_arr().len(), 0);
+        assert!(s.call(w, "scripting.executeScript", r#"[{"target":{"tabId":1},"code":"1"}]"#).unwrap_err().contains("Cannot access"));
+        // A script there is one of the bank, whatever it says.
+        s.page((10, 3), "https://a.hub.test/x", Kind::Content);
+        assert_eq!(s.end((10, 3)), ("https://bank.test".into(), "https://bank.test/".into()));
+        // The other way round it may see what is there, but not where that goes.
+        (s.1.tabs[0].here, s.1.tabs[0].url, s.1.tabs[0].title) = ("https://a.hub.test/x".into(), "https://bank.test/".into(), "A".into());
+        let j = t(&mut s);
+        assert_eq!((j.get("url"), j.s("title")), (None, "A"));
+        s.1.tabs[0].title.clear();
+        assert_eq!(t(&mut s).get("title"), None);
+        assert!(s.call(w, "tabs.captureVisibleTab", "[]").is_ok());
+    }
+    #[test]
+    fn a_word_in_the_address_bar_has_to_be_agreed_to() {
+        use super::super::{folder, store::Agreed};
+        let m = |w: &str| folder::manifest(&format!(r#"{{"manifest_version": 3, "name": "T", "version": "1", "omnibox": {{"keyword": "{w}"}}}}"#), "x", |_| None).unwrap();
+        assert!(m("go").wants()[0].contains("\u{201c}go\u{201d}"), "{:?}", m("go").wants());
+        assert!(Agreed::to(&m("go")).covers(&m("go")) && !Agreed::to(&m("go")).covers(&m("how")));
+    }
 
     const M: &str = r#""background": {"service_worker": "bg.js"}, "permissions": ["downloads", "notifications", "declarativeContent", "favicon", "system.cpu", "system.memory", "system.display"], "action": {},
         "host_permissions": ["https://a.hub.test/*"], "omnibox": {"keyword": "go"}, "chrome_url_overrides": {"newtab": "new.html"}"#;

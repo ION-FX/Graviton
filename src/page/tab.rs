@@ -2101,10 +2101,11 @@ impl Tab {
         }
         films(&early);
         (self.out)(Out::Committed);
+        // Before anything in there speaks: it is asked where it is.
+        (self.out)(Out::Url(shown));
         if let Some(p) = &self.page {
             super::ext::own_page(&p.js);
         }
-        (self.out)(Out::Url(shown));
         self.nav_state();
     }
 }

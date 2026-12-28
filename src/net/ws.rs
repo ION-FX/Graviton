@@ -104,7 +104,7 @@ impl Ws {
         bell.set_nonblocking(true)?;
         let sh = Arc::new(Shared::default());
         let s = sh.clone();
-        std::thread::Builder::new().name("ws".into()).stack_size(256 << 10).spawn(move || {
+        std::thread::Builder::new().name("ws".into()).stack_size(512 << 10).spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (link, proto, rest) = link(net, &url, page.as_ref(), &protocols, bound.as_deref(), who)?;
                 if log_enabled() {

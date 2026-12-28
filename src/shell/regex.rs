@@ -37,6 +37,8 @@ struct Reader<'a> {
 /// What an attempt has left, and what the groups have matched so far.
 struct Try {
     fuel: u32,
+    /// How many more calls of `run` fit into each other. Some threads that ask have a small stack.
+    deep: u32,
     groups: Vec<Option<(usize, usize)>>,
 }
 
@@ -202,6 +204,9 @@ impl Reader<'_> {
     }
 }
 
+/// See `Try::deep`. All of them need less than 160 KB.
+const DEEP: u32 = 200;
+
 type Then<'a> = &'a mut dyn FnMut(usize, &mut Try) -> bool;
 
 fn step(n: &Node, s: &[u8], i: usize) -> bool {
@@ -213,7 +218,18 @@ fn step(n: &Node, s: &[u8], i: usize) -> bool {
 }
 
 /// Matches `n` at `i`, then asks `then` about the place where it ended.
-fn run(n: &[Node], s: &[u8], mut i: usize, t: &mut Try, then: Then) -> bool {
+fn run(n: &[Node], s: &[u8], i: usize, t: &mut Try, then: Then) -> bool {
+    if t.deep == 0 {
+        // Nothing that is found after this would be right.
+        t.fuel = 0;
+        return false;
+    }
+    t.deep -= 1;
+    let r = walk(n, s, i, t, then);
+    t.deep += 1;
+    r
+}
+fn walk(n: &[Node], s: &[u8], mut i: usize, t: &mut Try, then: Then) -> bool {
     for (at, x) in n.iter().enumerate() {
         if t.fuel == 0 {
             return false;
@@ -226,7 +242,7 @@ fn run(n: &[Node], s: &[u8], mut i: usize, t: &mut Try, then: Then) -> bool {
             Node::Start if i == 0 => {}
             Node::End if i == s.len() => {}
             Node::Edge(want) if edge(i) == *want => {}
-            Node::Look(a, want) if a.iter().any(|a| run(a, s, i, t, &mut |_, _| true)) == *want => {}
+            Node::Look(a, want) if a.iter().any(|a| run(a, s, i, t, &mut |_, _| true)) == *want && t.fuel > 0 => {}
             Node::Group(a, no) => return a.iter().any(|a| run(a, s, i, t, &mut |j, t| {
                 let Some(no) = *no else { return run(rest, s, j, t, then) };
                 let was = std::mem::replace(&mut t.groups[no], Some((i, j)));
@@ -296,7 +312,7 @@ impl Regex {
         let starts = if self.0.iter().all(|a| matches!(a.first(), Some(Node::Start))) { 0 } else { s.len() };
         // With a limit on each attempt and on all of them, no pattern can hold up the network.
         let mut total = 60_000u32;
-        let mut t = Try { fuel: 0, groups: vec![None; self.1] };
+        let mut t = Try { fuel: 0, deep: DEEP, groups: vec![None; self.1] };
         (0..=starts).any(|i| {
             t.fuel = total.min(2_000);
             let had = t.fuel;
@@ -313,6 +329,17 @@ impl Regex {
 #[cfg(test)]
 mod tests {
     use super::Regex;
+    /// However long an address is, its end is not that of the thread.
+    #[test]
+    fn deep_ones_end() {
+        std::thread::Builder::new().stack_size(192 << 10).spawn(|| {
+            let long = "a".repeat(3000);
+            for p in [r"(?:[a-z]|\d)*x", r"((([a-z]|\d)))*x", r"(?:(?=a)(?:[a-z]|\d)+?)*x", r"(?:[a-z]|\d)*?x"] {
+                assert!(!Regex::new(p, true).unwrap().is_match(&long), "{p}");
+            }
+            assert!(Regex::new(r"^(?:[a-z]|\d)*x", true).unwrap().is_match(&("a1".repeat(30) + "x")));
+        }).unwrap().join().unwrap();
+    }
     #[test]
     fn regular_expressions() {
         let m = |p: &str, s: &str| Regex::new(p, true).unwrap().is_match(s);

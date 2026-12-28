@@ -184,11 +184,12 @@ fn uncomment(t: &str) -> String {
     out
 }
 
-/// The path of a file in an extension without `/` or `./` in front. `None` if it leads out of there.
+/// The path of a file in an extension without `/` or `./` in front. `None` if it leads out of there, or if Windows would take
+/// it for another one: that does not see dots and spaces at the end.
 pub fn path(p: &str) -> Option<String> {
     let p = p.split(['?', '#']).next()?;
     let l: Vec<&str> = p.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-    let fine = !l.is_empty() && l.iter().all(|s| *s != ".." && !s.contains(['\\', ':', '\0']));
+    let fine = !l.is_empty() && l.iter().all(|s| !s.ends_with(['.', ' ']) && !s.contains(['\\', ':', '\0']));
     fine.then(|| l.join("/"))
 }
 
@@ -413,6 +414,9 @@ impl Manifest {
             // The user has to agree to that like to a right.
             rights.push("chrome_url_overrides".into());
         }
+        if !keyword.is_empty() {
+            rights.push(by_word(&keyword));
+        }
         for (k, what) in [("history", "history"), ("bookmarks", "bookmarks")] {
             if over.as_ref().is_some_and(|o| o.get(k).is_some()) {
                 missing.push(format!("It wants a page of its own for the {what} (\u{201c}chrome_url_overrides\u{201d}), which Graviton does not have"));
@@ -466,12 +470,19 @@ impl Manifest {
                 l.push(format!("Read and change everything on {}", sites.join(", ")));
             }
         }
-        l.extend(self.rights.iter().filter_map(|r| words(r)).map(String::from));
+        l.extend(self.rights.iter().filter_map(|r| words(r)));
         l
     }
 }
+/// The right to answer in the address bar after this word. With another one it is another right.
+pub fn by_word(w: &str) -> String {
+    format!("omnibox {w}")
+}
 /// What a right means, if the user has to know of it.
-pub fn words(right: &str) -> Option<&'static str> {
+pub fn words(right: &str) -> Option<String> {
+    if let Some(w) = right.strip_prefix("omnibox ") {
+        return Some(format!("Get what you type into the address bar after the word \u{201c}{w}\u{201d}, instead of the search engine"));
+    }
     Some(match right {
         "userScripts" => "Run scripts on websites that you, or somebody else, have written for it",
         "tabs" => "See the addresses and titles of all your tabs",
@@ -492,7 +503,7 @@ pub fn words(right: &str) -> Option<&'static str> {
         "browsingData" => "Delete cookies, stored files and the list of visited pages",
         "management" => "See which other extensions you have",
         _ => return None,
-    })
+    }.into())
 }
 
 fn translate(j: &mut Json, t: &super::locale::Texts, id: &str) {

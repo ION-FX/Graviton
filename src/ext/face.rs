@@ -155,7 +155,7 @@ impl Hub {
     /// From now on the extension may get at this page, until it goes to another site.
     pub(super) fn lend(&mut self, i: usize, t: &Tab) {
         let id = self.items[i].e.id.clone();
-        let Some(u) = Url::parse(&t.url).filter(|u| u.is_http()) else { return };
+        let Some(u) = Url::parse(&t.here).filter(|u| u.is_http()) else { return };
         if self.live(i).may("activeTab") {
             // Of the site that was there before, nobody may have taken it back yet.
             self.lent.retain(|l| l.0 != id || l.1 != t.id);
@@ -213,8 +213,7 @@ impl Hub {
             if p.is_empty() {
                 return Err("Extension does not have a popup on the active tab.".into());
             }
-            env.pop(&self.items[i].e.id.clone(), &p);
-            return DONE;
+            return if env.pop(&self.items[i].e.id.clone(), &p) { DONE } else { Err("Somebody is typing. Open it when the user does something with the extension.".into()) };
         }
         let text = |k: &str| o.get(k).and_then(Json::as_str).map(String::from);
         let new = match name {
