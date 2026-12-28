@@ -23,7 +23,7 @@ class Range extends AbstractRange {
     const p = this._p; p[k] = n; p[k + 1] = o;
     // The two ends are in one tree, and in order.
     if (p[0] !== p[2] && p[0].getRootNode() !== p[2].getRootNode() || order(p[0], p[1], p[2], p[3]) > 0) { p[2 - k] = n; p[3 - k] = o; }
-    if (this._sel) N.selSet(p[0][I], p[1], p[2][I], p[3]);
+    if (this._sel) N.selSet(p[0][I], p[1], p[2][I], p[3]); if (this._hl) marked();
   }
   setStart(n, o) { this._set(0, n, o); } setEnd(n, o) { this._set(2, n, o); }
   setStartBefore(n) { this.setStart(n.parentNode, indexOf(n)); } setStartAfter(n) { this.setStart(n.parentNode, indexOf(n) + 1); }
@@ -90,6 +90,31 @@ class Range extends AbstractRange {
   detach() { }
 }
 ['START_TO_START', 'START_TO_END', 'END_TO_END', 'END_TO_START'].forEach((k, i) => { Range[k] = i; hide(Range.prototype, k, i); });
+
+// Places that a style sheet can give a look with `::highlight(name)`, without a change to the document.
+const lit = new Map(); let marking = false;
+const marked = () => {
+  if (marking) return; marking = true;
+  queueMicrotask(() => {
+    marking = false; const names = [], first = [], n = [], at = []; let left = 20000;
+    for (const [k, h] of lit) { const l = [...h._r].slice(0, left).filter(r => r._p[0].isConnected && !r.collapsed); left -= l.length; names.push(k); first.push(h._pr); n.push(l.length); for (const r of l) at.push(r._p[0][I], r._p[1], r._p[2][I], r._p[3]); }
+    N.marks(names, first, n, at);
+  });
+};
+class Highlight {
+  constructor(...l) { hide(this, '_r', new Set()); hide(this, '_pr', 0); hide(this, '_ty', 'highlight'); for (const r of l) this.add(r); }
+  get priority() { return this._pr; } set priority(v) { this._pr = v | 0; marked(); } get type() { return this._ty; } set type(v) { if (/^(highlight|spelling-error|grammar-error)$/.test(v)) this._ty = String(v); }
+  add(r) { if (!(r instanceof AbstractRange)) throw new TypeError("Failed to execute 'add' on 'Highlight': parameter 1 is not of type 'AbstractRange'."); this._r.add(r); hide(r, '_hl', true); marked(); return this; }
+  delete(r) { const had = this._r.delete(r); if (had) marked(); return had; } clear() { this._r.clear(); marked(); } has(r) { return this._r.has(r); } get size() { return this._r.size; }
+  keys() { return this._r.keys(); } values() { return this._r.values(); } entries() { return this._r.entries(); } forEach(f, t) { this._r.forEach((v, k) => f.call(t, v, k, this)); } [Symbol.iterator]() { return this._r.values(); }
+}
+class HighlightRegistry {
+  constructor() { throw new TypeError('Illegal constructor'); }
+  set(k, v) { if (!(v instanceof Highlight)) throw new TypeError("Failed to execute 'set' on 'HighlightRegistry': parameter 2 is not of type 'Highlight'."); lit.set(String(k), v); marked(); return this; }
+  delete(k) { const had = lit.delete(String(k)); if (had) marked(); return had; } clear() { lit.clear(); marked(); } get(k) { return lit.get(String(k)); } has(k) { return lit.has(String(k)); } get size() { return lit.size; }
+  keys() { return lit.keys(); } values() { return lit.values(); } entries() { return lit.entries(); } forEach(f, t) { lit.forEach((v, k) => f.call(t, v, k, this)); } [Symbol.iterator]() { return lit.entries(); }
+}
+const highlights = Object.create(HighlightRegistry.prototype);
 
 const needSel = s => { if (!s.rangeCount) throw new DOMException('There is no selection.', 'InvalidStateError'); };
 class Selection {

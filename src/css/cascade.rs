@@ -1706,6 +1706,17 @@ impl Stylist {
         }
     }
 
+    /// How a part of the text in an element looks that script has given this name, if a rule says anything about it.
+    pub fn marked(&mut self, d: &Dom, id: NodeId, name: Atom) -> Option<Rc<Style>> {
+        let (st, vars) = self.style_vars(d, id);
+        let of = |m: &Matched| {
+            let f = &self.rules[m.rule as usize];
+            m.pseudo == code(Some(Pseudo::Highlight)) && f.sels[f.idx as usize].last().iter().any(|s| matches!(s, Simple::Marked(n) if *n == name))
+        };
+        let found: Vec<Matched> = self.collect(d, id, Self::tree_of(d, id)).into_iter().filter(of).collect();
+        (!found.is_empty()).then(|| self.compute(d, id, Some(Pseudo::Highlight), &found, Some(&st), &vars).style)
+    }
+
     /// Style of any connected element, computing hidden ones on demand without storing them.
     pub fn style_of(&mut self, d: &Dom, id: NodeId) -> Rc<Style> {
         self.grow(d);

@@ -27,6 +27,8 @@ pub enum Pseudo {
     ScrollbarTrack,
     Backdrop,
     FileButton,
+    /// Its name is a `Simple::Marked`.
+    Highlight,
     Other,
 }
 
@@ -70,6 +72,8 @@ impl Nth {
 #[derive(Clone, Debug)]
 pub enum Simple {
     Tag(Atom),
+    /// The name in `::highlight()`, which says nothing about the element.
+    Marked(Atom),
     Id(Atom),
     Class(Atom),
     Attr(Atom, Rc<AttrTest>),
@@ -306,6 +310,12 @@ fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
                                 Simple::Host(Some(Rc::new(parse_selector_list(a, None)?.into())))
                             }
                             "host-context" => Simple::Never,
+                            "highlight" if dbl => {
+                                let Some(Tok::Ident(p)) = trim(a).first() else { return None };
+                                spec += 1;
+                                pseudo = Some(Pseudo::Highlight);
+                                Simple::Marked(Atom::new(p))
+                            }
                             "slotted" if dbl => {
                                 spec += 1;
                                 Simple::Slotted(Rc::new(parse_selector_list(a, None)?.into()))
@@ -784,6 +794,7 @@ impl Simple {
                 }
                 !rtl
             }
+            Simple::Marked(_) => true,
             Simple::Never | Simple::Left(_) => false,
             Simple::State(s) => match s {
                 State::Hover => d.hover.contains(&id),

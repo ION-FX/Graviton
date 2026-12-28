@@ -1309,6 +1309,18 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
             if let Some(e) = d.d.el_mut(n) { e.sel = if back { (z, a.min(z)) } else { (a.min(z), z) } }
             d.need_paint = true;
         };
+        // All that script of this world has marked: how many places each name has, and those one after the other.
+        marks |c: Ctx<'js>, names: Vec<String>, first: Vec<f64>, n: Vec<u32>, at: Vec<u32>| {
+            let (world, mut d) = (worlds::number(&c), h.doc.borrow_mut());
+            d.marks.retain(|m| m.world != world);
+            let mut at = at.chunks_exact(4).map(|p| ((p[0], p[1]), (p[2], p[3])));
+            for ((name, priority), n) in names.iter().zip(first).zip(n) {
+                let places = at.by_ref().take(n as usize).collect();
+                d.marks.push(super::doc::Marked { world, name: Atom::new(name), priority, places });
+            }
+            d.marks.sort_by(|a, b| a.priority.total_cmp(&b.priority));
+            d.need_paint = true;
+        };
         chosen | | { let s = h.doc.borrow().d.sel; if s.0 .0 == 0 { vec![] } else { vec![s.0 .0, s.0 .1, s.1 .0, s.1 .1] } };
         selSet |a: u32, i: u32, b: u32, j: u32| h.doc.borrow_mut().select((a, i), (b, j));
         hostOf |n: u32| caret::host_of(&h.doc.borrow().d, n);

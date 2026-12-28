@@ -17,7 +17,7 @@ use crate::given::Body;
 use crate::layout::{BoxId, LBox, Layout, Res};
 use crate::net::url::Url;
 use crate::net::{self, Kind, Request, Response};
-use crate::paint::{Icons, Painter, Tiles};
+use crate::paint::{Icons, Mark, Painter, Tiles};
 
 /// What dark pages show where they paint nothing.
 pub const DARK: u32 = 0xff12_1212;
@@ -187,6 +187,16 @@ pub struct Doc {
     pub layouts: u32,
     /// Highlighted find-in-page matches: text node ranges.
     pub finds: Vec<(NodeId, u32, u32)>,
+    /// What script has marked (`CSS.highlights`), in the order in which it is drawn.
+    pub marks: Vec<Marked>,
+}
+/// Places of the document that a style sheet knows by a name.
+pub struct Marked {
+    /// The world of the script.
+    pub world: u32,
+    pub name: Atom,
+    pub priority: f64,
+    pub places: Vec<(super::caret::Place, super::caret::Place)>,
 }
 
 /// The seconds and the address in `5; url=/next`.
@@ -303,6 +313,7 @@ impl Doc {
             glides: HashMap::default(),
             layouts: 0,
             finds: vec![],
+            marks: vec![],
         }
     }
 
@@ -1212,9 +1223,11 @@ impl Doc {
     }
 
     fn record(&mut self, c: &mut Canvas, sel: &[(crate::layout::BoxId, u32, u32)], extra: &dyn Fn(&mut Canvas, &mut Fonts)) {
+        let marks = self.shown_marks();
         let mut p = Painter::new(&self.d, &mut self.st, &self.l, &mut self.fonts, &mut self.imgs, std::mem::replace(c, Canvas::new(0, 0)));
         p.caret = (self.focused, self.caret_on);
         p.sel = sel.to_vec();
+        p.marks = marks;
         p.tiles = std::mem::take(&mut self.tiles);
         p.icons = std::mem::take(&mut self.icons);
         p.run(self.scale);
@@ -1228,6 +1241,28 @@ impl Doc {
             }
         }
         extra(c, &mut self.fonts);
+    }
+
+    /// Which parts of the texts look different because of `CSS.highlights`.
+    fn shown_marks(&mut self) -> HashMap<BoxId, Vec<Mark>> {
+        let (mut out, mut looks) = (HashMap::<BoxId, Vec<Mark>>::default(), HashMap::default());
+        for k in 0..self.marks.len() {
+            let name = self.marks[k].name;
+            for i in 0..self.marks[k].places.len() {
+                for (b, from, to) in super::caret::between(self, self.marks[k].places[i], true) {
+                    let el = self.d.flat_parent(self.l.b[b as usize].node);
+                    let look = looks.entry((el, name)).or_insert_with(|| {
+                        let s = self.st.marked(&self.d, el, name)?;
+                        let own = self.st.style_of(&self.d, el).color;
+                        Some((s.bg_color, Some(s.color).filter(|c| *c != own)))
+                    });
+                    if let Some((behind, ink)) = *look {
+                        out.entry(b).or_default().push(Mark { from, to, behind, ink });
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn paint_finds(&mut self, c: &mut Canvas) {
@@ -1616,6 +1651,30 @@ mod tests {
             assert_eq!([go(other, None, "", ""), go(other, None, all, "anonymous"), go(other, None, us, "use-credentials")], [Some(false); 3]);
             assert_eq!([go(other, Some(""), "", ""), go(other, Some("use-credentials"), all, "anonymous")], [None; 2]);
             assert_eq!([go(other, Some("anonymous"), all, ""), go(other, Some("use-credentials"), us, "")], [Some(true); 2]);
+        });
+    }
+    #[test]
+    fn marked_texts() {
+        use crate::page::worlds::tests::{eval, page};
+        let html = r#"<style>::highlight(a) { background: #ff0; color: #000 } p.x::highlight(b) { color: red }</style><p id=p style="color: #00f">one <b>two</b> three</p><p class=x>four</p>"#;
+        page(html, |js, _| {
+            let go = |t: &str| {
+                let said = eval(js, "", t);
+                assert!(!said.contains("Error"), "{said}");
+                js.cx.with(|cx| crate::page::js::checkpoint(&cx, &js.host));
+                let mut d = js.host.doc.borrow_mut();
+                d.flush();
+                let mut l: Vec<_> = d.shown_marks().into_iter().flat_map(|(b, l)| l.into_iter().map(move |m| (b, m))).map(|(b, m)| (d.l.text_of_ranges(&[(b, m.from, m.to)]), m.behind, m.ink)).collect();
+                l.sort_by(|a, b| a.0.cmp(&b.0));
+                l
+            };
+            let (yellow, black, red) = (Rgba::u8(255, 255, 0, 1.), Some(Rgba::u8(0, 0, 0, 1.)), Some(Rgba::u8(255, 0, 0, 1.)));
+            let range = "const p = document.getElementById('p'), r = new Range(); r.setStart(p.firstChild, 2); r.setEnd(p.lastChild, 3); const h = new Highlight(r); CSS.highlights.set('a', h);";
+            assert_eq!(go(range), [(" th".to_string(), yellow, black), ("e ".into(), yellow, black), ("two".into(), yellow, black)]);
+            // The rule for `b` is about other paragraphs.
+            assert_eq!(go("CSS.highlights.set('b', h); CSS.highlights.delete('a')"), []);
+            assert_eq!(go("r.selectNodeContents(document.querySelector('.x'))"), [("four".to_string(), Rgba::CLEAR, red)]);
+            assert_eq!(go("h.clear()"), []);
         });
     }
     #[test]

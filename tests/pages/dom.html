@@ -378,6 +378,12 @@ test('selection', async () => {
   ok('around a picture', [go('forward', 'word'), go('forward', 'character')], [['ef', 2], ['gh', 0]]); s.modify('extend', 'forward', 'character'); ok('longer', [s.toString(), s.isCollapsed], ['g', false]); s.collapse(a, 3); a.data = 'x'; ok('shorter text', at(), ['a', 1]);
   s.collapse(a, 1); p.remove(); ok('taken away', [s.focusNode === d, s.focusOffset], [true, 0]); const r = document.caretRangeFromPoint(...(b => [b.x + 1, b.y + 5])(q.getBoundingClientRect())); ok('from a point', [r.startContainer.data, r.startOffset], ['ef', 0]); document.removeEventListener('selectionchange', count); d.remove();
 });
+test('highlights', () => {
+  const h = CSS.highlights, a = new Range(), b = new StaticRange({ startContainer: document.body, startOffset: 0, endContainer: document.body, endOffset: 1 }), x = new Highlight(a, b);
+  ok('a set', [x.size, x.has(a), [...x].length, x.priority, x.type, x.delete(b), x.size, String(x)], [2, true, 2, 0, 'highlight', true, 1, '[object Highlight]']);
+  h.set('one', x).set('two', new Highlight()); ok('a map', [h.size, h.get('one') === x, [...h.keys()].join(), h.delete('two'), h.has('two')], [2, true, 'one,two', true, false]); h.clear(); ok('empty', h.size, 0);
+  let e = ''; try { h.set('x', 1); } catch (q) { e = q.name; } try { new Highlight(1); } catch (q) { e += q.name; } ok('only those', e, 'TypeErrorTypeError'); ok('known to CSS', [CSS.supports('selector(::highlight(a))'), CSS.supports('selector(::highlight())')], [true, false]);
+});
 test('editing', () => {
   const d = document.createElement('div'); d.contentEditable = 'true'; document.body.append(d); d.focus(); const s = getSelection(), l = [], x = (c, v) => document.execCommand(c, false, v); let stop = false;
   d.addEventListener('beforeinput', e => { l.push(e.inputType, e.data, e.getTargetRanges().map(r => r.endOffset - r.startOffset)); if (stop) e.preventDefault(); }); d.addEventListener('input', e => l.push(e.inputType));
