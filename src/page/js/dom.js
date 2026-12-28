@@ -2461,7 +2461,7 @@ const { apply: brApply, construct: brConstruct, getOwnPropertyDescriptor: brDesc
 // Pages put functions of their own in the place of others, and those ask a frame for the original. They must not run
 // while that is on its way, or it never ends: the bridge itself uses only what was there from the start.
 const { keys: brKeys, hasOwn: brOwns, defineProperty: brDefine, getPrototypeOf: brProto, getOwnPropertyNames: brNamesOf } = Object, { get: brGet, set: brSet, ownKeys: brAllKeys } = Reflect, brIsArray = Array.isArray;
-const brOf = f => (o, ...a) => brApply(f, o, a), brCut = brOf(String.prototype.split), brHasText = brOf(String.prototype.includes), brIncludes = brOf(Array.prototype.includes), brExec = brOf(RegExp.prototype.exec), brIs = (re, x) => brExec(re, x) !== null, brLive = r => r && brApply(brDeref, r, []);
+const brOf = f => (o, ...a) => brApply(f, o, a), brCut = brOf(String.prototype.split), brIncludes = brOf(Array.prototype.includes), brExec = brOf(RegExp.prototype.exec), brIs = (re, x) => brExec(re, x) !== null, brLive = r => r && brApply(brDeref, r, []);
 const brEach = (l, f) => { const out = []; for (let i = 0; i < l.length; i++) if (i in l) out[i] = f(l[i]); out.length = l.length; return out; };
 const brSyms = brMap(Map); for (const k of Object.getOwnPropertyNames(Symbol)) if (typeof Symbol[k] === 'symbol') brSyms.set(Symbol[k], k);
 // These only pass on to a function what they are given, which may well be one of the frame.
@@ -2469,34 +2469,51 @@ const brPass = ['Function.prototype.call', 'Function.prototype.apply', 'Function
 const brOwnValue = (o, k) => { const d = o !== null && (typeof o === 'object' || typeof o === 'function') ? brDesc(o, k) : undefined; return d && d.value; };
 const brFirst = Object.assign(Object.create(null), Object.fromEntries(brRoots.map(r => [r, G[r]]))), brEvery = [...brRoots, 'TypedArray'], brRoot = r => r === 'TypedArray' ? brTyped : r in brFirst ? brFirst[r] : brOwnValue(G, r);
 const brNative = (f, n) => typeof f === 'function' && brApply(brText, f, []) === `function ${n}() {\n    [native code]\n}`;
+// Where a function with this name is: in a property called that, or as the getter of one if it is `get size`. The name of
+// a symbol is in brackets. What `instanceof` asks is left to the window that it is about.
+const brPart = n => { const m = brExec(/^(?:([gs]et) )?(?:\[Symbol\.(\w+)\]|(.+))$/, n); return m && m[2] !== 'hasInstance' ? { k: m[2] ? brFirst.Symbol[m[2]] : m[3], as: m[1] || 'value' } : null; };
+const brUnder = (o, { k, as }) => { const d = o !== null && (typeof o === 'object' || typeof o === 'function') ? brDesc(o, k) : undefined; return d && brOwns(d, as) ? d[as] : undefined; };
 // The name of one of these functions, if `f` is what this window has under it.
 function brHome(f) {
   const n = brOwnValue(f, 'name');
   // Code made from text belongs to the window whose `Function` makes it.
   if (typeof n !== 'string' || n === 'Function' || !brNative(f, n)) return undefined;
+  const p = brPart(n); if (!p) return undefined;
   if (brIncludes(brRoots, n) && brRoot(n) === f) return n;
-  for (let i = 0; i < brEvery.length; i++) { const r = brEvery[i], o = brRoot(r); if (brOwnValue(o, n) === f) return r + '.' + n; if (brOwnValue(brOwnValue(o, 'prototype'), n) === f) return r + '.prototype.' + n; }
+  for (let i = 0; i < brEvery.length; i++) { const r = brEvery[i], o = brRoot(r); if (brUnder(o, p) === f) return r + '.' + n; if (brUnder(brOwnValue(o, 'prototype'), p) === f) return r + '.prototype.' + n; }
 }
 // Pages often put something else in the place of these, and then ask a frame for the original.
 const brKept = brMap(Map); [['Function.prototype', 'toString call apply bind'], ['Object.prototype', 'hasOwnProperty isPrototypeOf propertyIsEnumerable toString'], ['JSON', 'parse stringify'], ...['Object', 'Reflect'].map(r => [r, Object.getOwnPropertyNames(G[r]).join(' ')]),
   // These change what they are given, which cannot be done to a copy in the frame.
   ...['Array', 'Map', 'Set', 'WeakMap', 'WeakSet'].map(r => [r + '.prototype', Object.getOwnPropertyNames(G[r].prototype).join(' ')])]
   .flatMap(([r, l]) => l.split(' ').map(k => [r + '.' + k, brOwnValue(r.split('.').reduce((o, x) => o[x], G), k)])).filter(e => typeof e[1] === 'function').forEach(e => brKept.set(e[0], e[1]));
-// The same for a method of the browser that was found in `o`: it runs here for objects of this window, and only for them.
-function brNear(o, k) {
+for (const r of ['TypedArray', 'ArrayBuffer', 'DataView', 'Map', 'Set', 'RegExp', 'Symbol']) { const o = brRoot(r).prototype; for (const k of brAllKeys(o)) { const g = brDesc(o, k).get; if (g) brKept.set(`${r}.prototype.${g.name}`, g); } }
+// The same for a method of the browser that was found in `o`, or for the getter or setter (`as`) of a property: it runs
+// here for objects of this window, and only for them.
+function brNear(o, k, as = 'value') {
+  if (typeof k !== 'string') return undefined;
   for (; o !== null && o !== undefined; o = brProto(o)) if (brOwns(o, k)) {
-    const c = brOwnValue(o, 'constructor'), n = c && brOwnValue(c, 'name');
-    return typeof n === 'string' && n && brRoot(n) === c && brOwnValue(c, 'prototype') === o && brNative(brOwnValue(o, k), k) ? n + '.prototype.' + k : undefined;
+    const c = brOwnValue(o, 'constructor'), n = c && brOwnValue(c, 'name'), name = as === 'value' ? k : as + ' ' + k;
+    return typeof n === 'string' && n && brRoot(n) === c && brOwnValue(c, 'prototype') === o && brNative(brUnder(o, { k, as }), name) ? n + '.prototype.' + name : undefined;
   }
 }
+// Gives an answer that contains functions of the browser the names of those, if `f` has been asked for a property.
+const brOwnDesc = Object.getOwnPropertyDescriptor, { __lookupGetter__: brGetter, __lookupSetter__: brSetter } = Object.prototype;
+function brNamed(p, f, self, a) {
+  const one = (v, o, k, as) => { if (v && v.__fn !== undefined && !v.home) v.near = brNear(o, k, as); };
+  if (!p || typeof p !== 'object') return p;
+  if (f === brOwnDesc || f === brDesc) { one(p.value, a[0], a[1], 'value'); one(p.get, a[0], a[1], 'get'); one(p.set, a[0], a[1], 'set'); }
+  else if (f === brGetter || f === brSetter) one(p, self, a[0], f === brGetter ? 'get' : 'set');
+  return p;
+}
 const brErrors = { Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }, brHas = Function.prototype[Symbol.hasInstance];
-const brKind = home => ({ home, here: brHere(home), method: !!home && brHasText(home, '.prototype.'), pass: brIncludes(brPass, home), changes: brIs(/^(Object|Reflect)\.(define|set|assign|freeze|seal|prevent)/, home), describes: brIs(/^(Object|Reflect)\.getOwnPropertyDescriptors?$/, home) });
+const brKind = home => ({ home, here: brHere(home), method: !!home && brIs(/\.prototype\.|\.[gs]et /, home), pass: brIncludes(brPass, home), changes: brIs(/^(Object|Reflect)\.(define|set|assign|freeze|seal|prevent)/, home), describes: brIs(/^(Object|Reflect)\.getOwnPropertyDescriptors?$/, home) });
 // The one of this window for a function of another, unless the page has replaced it before it asked.
 function brHere(home) {
   if (!home) return null;
-  const l = brCut(home, '.'); let f = brKept.get(home);
-  if (!f) { f = brRoot(l[0]); for (let i = 1; i < l.length; i++) f = brOwnValue(f, l[i]); }
-  return brNative(f, l[l.length - 1]) ? f : null;
+  const m = brExec(/^([^.]+)(\.prototype)?(?:\.(.+))?$/, home), p = m && m[3] ? brPart(m[3]) : null; let f = brKept.get(home);
+  if (!f && m) { f = brRoot(m[1]); if (m[2]) f = brOwnValue(f, 'prototype'); if (p) f = brUnder(f, p); }
+  return m && (p || !m[2] && !m[3]) && brNative(f, m[3] || m[1]) ? f : null;
 }
 const brFnKey = (win, inst, id) => win + ':' + (inst || '') + ':' + id;
 let brNext = 1, brCbNext = 1;
@@ -2702,7 +2719,7 @@ function bridgeEntry(req) {
       if (typeof f !== 'function') return { ok: false, name: 'TypeError', message: 'not a function' };
       const a = brEach(req.args || [], brUnpack), self = brUnpack(req.self);
       const out = req.isNew ? brConstruct(f, a) : brApply(f, self, a);
-      return { ok: true, v: brPack(out, true) };
+      return { ok: true, v: brNamed(brPack(out, true), f, self, a) };
     }
     if (req.t !== 'win' && req.t !== 'doc' && req.i !== undefined && req.i !== brInst) return { ok: false };
     if (req.op === 'cb') {
