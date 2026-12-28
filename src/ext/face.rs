@@ -150,7 +150,9 @@ impl Hub {
     fn lend(&mut self, i: usize, t: &Tab) {
         let id = self.items[i].e.id.clone();
         let Some(u) = Url::parse(&t.url).filter(|u| u.is_http()) else { return };
-        if self.live(i).may("activeTab") && !self.lent.iter().any(|l| l.0 == id && l.1 == t.id) {
+        if self.live(i).may("activeTab") {
+            // Of the site that was there before, nobody may have taken it back yet.
+            self.lent.retain(|l| l.0 != id || l.1 != t.id);
             self.lent.push((id, t.id, u.origin()));
         }
     }

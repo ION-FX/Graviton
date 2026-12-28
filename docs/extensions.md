@@ -85,7 +85,8 @@ What it may do comes from `manifest.json`:
 - `activeTab` opens the page that you are on, once you press the button of the extension or use its entry in the menu. That
   ends when the tab goes to another website.
 - `optional_permissions` and `optional_host_permissions` are only asked for when the extension wants them, with
-  `chrome.permissions.request`. That works within ten seconds after you have done something in the extension.
+  `chrome.permissions.request`. That works within ten seconds after you have used the extension: its button, its entry in a
+  menu, or something in its popup or its pages. If you say no, it can only ask again after the next time.
 
 The switch in the settings turns an extension off, and **Remove** deletes it with what it has stored in `chrome.storage`. Your
 own folder stays as it is.
@@ -155,10 +156,12 @@ What is there, but not as in Chrome:
 - `alert`, `confirm`, `prompt` and choosing files do not work in a popup. The options page can do all of them.
 - `tabs.captureVisibleTab`, `tabs.detectLanguage` and `tabs.group` answer with an error. `runtime.setUninstallURL` does nothing.
 - Scripts written into an HTML file (`<script>…</script>`, `onclick="…"`), `eval` and `new Function` do not run in the pages of
-  an extension, and scripts from the network neither. That is as in Chrome. `content_security_policy` cannot loosen it.
+  an extension, and scripts from the network neither, nor `javascript:` addresses. That is as in Chrome.
+  `content_security_policy` cannot loosen it, and stricter rules in there are not applied either.
 - Workers that a page of the extension starts have no `chrome`.
 - A file from `web_accessible_resources` that is shown as a frame in a website runs in the process of that website. It has no
-  more rights there than a content script.
+  more rights there than a content script, and `chrome.storage` only where the extension also has content scripts or a right
+  to the website. For whoever gets a message from there, `sender.origin` is that of the website.
 - Extensions do not reach pages from your disk (`file:`), those of Graviton itself, or those of other extensions.
 - What a removed extension has kept in `localStorage` or IndexedDB is not deleted with it. `chrome.storage` is.
 - The engine is not Chrome's either. What [is missing](../README.md#what-is-missing) for websites is missing for extensions.
@@ -173,6 +176,8 @@ Graviton does not pretend to be Chrome. An extension that looks for the name of 
   and without a network but through the browser.
 - The browser decides about every call, by what you have agreed to. It does not believe a page that says it is an extension,
   or another one than it is.
+- In a content script, `isTrusted` is only true for what you have really done. Of keys and the pointer, the event says what the
+  browser has seen, whatever the website makes of it.
 - Websites can only load the files of an extension that `web_accessible_resources` names for them. They cannot open any
   other page of it.
 
@@ -180,7 +185,8 @@ What you should know: **an extension that may read a website can read everything
 elsewhere. That is what the question is for. Nobody has checked an extension that you load from a folder. And a website that
 takes over its own process, by a bug in the engine, can do there what the content scripts of your extensions can: send
 messages to the extension, and read what it has in `chrome.storage.local`. So background scripts should not believe everything
-that comes from content scripts, and secrets are better in `chrome.storage.session`.
+that comes from content scripts, and secrets are better in `chrome.storage.session`. The frames of a page are in its process,
+too: with `all_frames`, a script in a frame is no safer than the page around it.
 
 ## For the engine
 

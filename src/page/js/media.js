@@ -1,6 +1,6 @@
 // Media elements and media sources. Decoding and time live on the native side; here are the states
 // and events that pages see, in the order that the HTML standard asks for.
-const M = Symbol('media');
+const M = secret('media');
 class MediaError { constructor(c, m) { hide(this, '_c', c); hide(this, '_t', m); } get code() { return this._c; } get message() { return this._t; } }
 [MediaError, MediaError.prototype].forEach(o => ['ABORTED', 'NETWORK', 'DECODE', 'SRC_NOT_SUPPORTED'].forEach((k, i) => Object.defineProperty(o, 'MEDIA_ERR_' + k, { value: i + 1, enumerable: true })));
 class TimeRanges {

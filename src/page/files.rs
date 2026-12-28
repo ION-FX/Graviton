@@ -1,6 +1,7 @@
 //! What script needs of the files that the user gives to a page: it knows them by their numbers.
 use super::host::Host;
 use super::js::{call, Buf, Nul};
+use super::worlds::Real;
 use super::{Msg, Out};
 use crate::given::{self, Body, Given, Part, Picked, WHOLE};
 use rquickjs::{ArrayBuffer, Ctx, FromJs, IntoJs, Value};
@@ -97,7 +98,7 @@ pub fn choose(h: &Host, many: bool, folder: bool, accept: String) -> u32 {
 pub fn chosen(cx: &Ctx, h: &Host, ticket: u32, l: Option<&[Picked]>) {
     let l = l.map(|l| values(cx, h, l)).transpose();
     if let Ok(l) = l {
-        call::<_, ()>(cx, h, "chosen", (ticket, Nul(l)));
+        h.worlds.while_real(|| Real::some(None, &["input", "change"]), || call::<_, ()>(cx, h, "chosen", (ticket, Nul(l))));
     }
 }
 /// Files as script gets them: six values for each. The first is its number, or the bytes themselves.

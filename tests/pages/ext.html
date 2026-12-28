@@ -41,7 +41,7 @@ addEventListener('load', () => {
     window.summary = `${all.length} checks, ${bad} failed`; document.getElementById('out').textContent = window.summary + '\n' + text; console.log('SUMMARY ' + window.summary + '\n' + text);
   };
   for (const [f, want] of files) (async () => { let got; try { got = await (await fetch(base() + f)).text(); } catch { got = 'refused'; } add('file ' + f, got.trim(), want); done(); })();
-  addEventListener('message', e => { if (e.data && e.data.seen) { add('page in page', [...e.data.seen].join().replace(/^chrome-extension:\/\/[a-p]{32},/, 'own,'), 'own,undefined,object'); done(); } });
+  addEventListener('message', e => { if (e.data && e.data.seen) { add('page in page', [...e.data.seen].join().replace(base(), 'own ').replace(location.origin, 'here'), 'own seen.html,here,undefined,object'); done(); } });
   const i = document.createElement('iframe'); i.src = base() + 'seen.html'; document.body.append(i);
   const look = () => { if (!d.results) return setTimeout(look, 50); r = parse(d.results); for (const k in wanted) add(k, r[k], wanted[k]); done(); };
   look();

@@ -69,7 +69,7 @@ pub trait Env {
     fn pop(&mut self, id: &str, path: &str);
     fn note(&mut self, title: &str, text: &str);
     /// Asks the user whether the extension with this name may do more than before. The answer goes to `granted`.
-    fn ask(&mut self, name: &str, ticket: u32, wants: Vec<String>);
+    fn ask(&mut self, id: &str, name: &str, ticket: u32, wants: Vec<String>);
     fn raise(&mut self);
 }
 
@@ -92,6 +92,13 @@ const IDLE: Duration = Duration::from_secs(30);
 /// For so long it is waited for, if it has something to do.
 const BUSY: Duration = Duration::from_secs(300);
 const LINES: usize = 300;
+/// So much of something can wait or be there at once, for a process that a page has taken over could make more and more.
+const ENDS: usize = 1000;
+const WAITING: usize = 5000;
+/// The same in bytes, and what can be in one message. `chrome.js` says so to whoever sends more.
+const HEAVY: usize = 64 << 20;
+/// Of values in one message: each takes much more memory than the byte that it can be written with.
+const VALUES: usize = 4_000_000;
 /// The page that the browser itself writes to run the background script in.
 pub const BACK: &str = "_graviton_background.html";
 
@@ -101,6 +108,10 @@ struct End {
     url: String,
     frame: u32,
     kind: Kind,
+    /// Of whom the browser knows that it is there. A page that the extension lends to a website is in the process of that.
+    origin: String,
+    /// It does not get what is stored.
+    shy: bool,
     hears: BTreeSet<String>,
 }
 /// The background script of an extension, as far as it runs.
@@ -141,6 +152,8 @@ pub(super) struct Item {
     pub trouble: String,
     back: Back,
     queue: Vec<Held>,
+    /// How long the texts in there are.
+    held: usize,
     areas: HashMap<String, Area>,
     /// `chrome.storage.session` is there for its scripts in web pages, too.
     wide: bool,
@@ -217,6 +230,20 @@ fn origin(u: &str) -> String {
 }
 pub(super) fn quoted(t: &str) -> String {
     Json::from(t).to_string()
+}
+/// How many values are in a text of JSON, about.
+fn values(t: &str) -> usize {
+    let (mut n, mut text, mut skip) = (0, false, false);
+    for b in t.bytes() {
+        match b {
+            _ if skip => skip = false,
+            b'\\' if text => skip = true,
+            b'"' => text = !text,
+            b',' | b'[' | b'{' if !text => n += 1,
+            _ => {}
+        }
+    }
+    n
 }
 pub(super) fn event(name: &str, args: &str) -> String {
     format!(r#"{{"event":{},"args":{args}}}"#, quoted(name))
@@ -489,7 +516,7 @@ impl Hub {
 }
 impl Item {
     fn new(e: Entry) -> Item {
-        Item { e, live: None, m: None, trouble: String::new(), back: Back::default(), queue: vec![], areas: HashMap::new(), wide: false, alarms: vec![], menus: vec![], face: Face::default(), faces: HashMap::new(), extra: vec![], notes: vec![], log: VecDeque::new() }
+        Item { e, live: None, m: None, trouble: String::new(), back: Back::default(), queue: vec![], held: 0, areas: HashMap::new(), wide: false, alarms: vec![], menus: vec![], face: Face::default(), faces: HashMap::new(), extra: vec![], notes: vec![], log: VecDeque::new() }
     }
     /// Something is for the background script, and that is not there to hear it.
     fn sleeps(&self, name: &str) -> bool {
@@ -512,7 +539,7 @@ impl Hub {
             return;
         };
         if let Say::Open { url, frame, kind } = w.what {
-            return self.opened(i, who, End { ext: w.ext, url, frame, kind, hears: BTreeSet::new() }, env);
+            return self.opened(i, who, End { ext: w.ext, origin: origin(&url), url, frame, kind, shy: false, hears: BTreeSet::new() }, env);
         }
         let Some(e) = self.ends.get(&who).filter(|e| e.ext == w.ext) else { return };
         let url = e.url.clone();
@@ -523,15 +550,19 @@ impl Hub {
             Say::Open { .. } => {}
             Say::Shut => self.shut(who, env),
             Say::Log(level, text) => self.note_line(i, &level, text, &url),
+            Say::Say(t) if t.len() > HEAVY || values(&t) > VALUES => self.note_line(i, "error", "A message was too large, so nobody has heard it.".into(), &url),
             Say::Say(t) => if let Some(m) = json::parse(&t) {
                 self.said(i, who, &m, env)
             }
         }
     }
     fn opened(&mut self, i: usize, who: Who, mut e: End, env: &mut dyn Env) {
-        let own = e.url.starts_with(&format!("{SCHEME}://{}/", e.ext));
-        if e.kind != Kind::Content && !own {
+        let file = e.url.strip_prefix(&format!("{SCHEME}://{}/", e.ext)).map(String::from);
+        if e.kind != Kind::Content && file.is_none() || self.ends.range((who.0, 0)..=(who.0, u32::MAX)).count() >= ENDS {
             return;
+        }
+        if e.url.len() > 100_000 {
+            e.url = e.origin.clone();
         }
         if e.kind == Kind::Worker {
             if self.items[i].back.inst != Some(who.0) || self.items[i].back.end.is_some() {
@@ -539,10 +570,22 @@ impl Hub {
             }
             self.items[i].back.end = Some(who);
         }
-        // A frame can be of any site, but where the page itself is the window knows better.
-        if let (Kind::Content, 0, Some(t)) = (e.kind, e.frame, env.tabs().into_iter().find(|t| t.inst == who.0)) {
-            if origin(&t.url) != origin(&e.url) {
-                e.url = t.url;
+        let tab = env.tabs().into_iter().find(|t| t.inst == who.0);
+        if let (Kind::Content, Some(f)) = (e.kind, file) {
+            // A page of the extension in a frame of a website, or something in there that says so. It can only be a page that is
+            // lent to that site, and gets what is stored only where scripts of the extension would get it, too.
+            let (l, at) = (self.live(i), tab.as_ref().and_then(|t| Url::parse(&t.url)));
+            let f = f.split(['?', '#']).next().and_then(|f| super::manifest::path(&String::from_utf8_lossy(&crate::net::url::percent_decode(f))));
+            let lent = f.zip(at.as_ref()).is_some_and(|(f, at)| l.lends(&f, at));
+            e.shy = !(at.is_some_and(|u| l.writes(&u)) || tab.as_ref().is_some_and(|t| self.reaches(i, t)));
+            e.origin = tab.as_ref().map_or(String::new(), |t| origin(&t.url));
+            if !lent {
+                e.url = tab.map_or(String::new(), |t| t.url);
+            }
+        } else if let (Kind::Content, 0, Some(t)) = (e.kind, e.frame, tab) {
+            // A frame can be of any site, but where the page itself is the window knows better.
+            if origin(&t.url) != e.origin {
+                (e.origin, e.url) = (origin(&t.url), t.url);
             }
         }
         self.ends.insert(who, e);
@@ -550,7 +593,13 @@ impl Hub {
     fn said(&mut self, i: usize, who: Who, m: &Json, env: &mut dyn Env) {
         if let Some(n) = m.get("on").and_then(Json::as_str) {
             let e = self.ends.get_mut(&who).unwrap();
-            if m.b("yes") && e.hears.len() < 200 { e.hears.insert(n.into()) } else { e.hears.remove(n) };
+            // Scripts in web pages do not hear what else the extension hears of.
+            let may = e.kind != Kind::Content || matches!(n, "runtime.onMessage" | "runtime.onConnect") || n.starts_with("storage.") && !e.shy;
+            if !m.b("yes") {
+                e.hears.remove(n);
+            } else if may && n.len() <= 100 && e.hears.len() < 200 {
+                e.hears.insert(n.into());
+            }
             if self.items[i].back.end == Some(who) && self.items[i].back.ready {
                 self.learn(i, who);
             }
@@ -606,9 +655,23 @@ impl Hub {
             self.tell(i, w, text.clone(), env);
         }
         if self.items[i].sleeps(name) {
-            self.items[i].queue.push(Held::Event(name.into(), text));
+            if self.hold(i, text.len()).is_ok() {
+                self.items[i].queue.push(Held::Event(name.into(), text));
+            }
             self.wake(i, env);
         }
+    }
+    /// Whether something more can wait for the background script.
+    fn hold(&mut self, i: usize, long: usize) -> Res<()> {
+        let x = &mut self.items[i];
+        if x.queue.is_empty() {
+            x.held = 0;
+        }
+        if x.queue.len() >= WAITING || x.held + long > HEAVY {
+            return Err("Too much waits for the background script already".into());
+        }
+        x.held += long;
+        Ok(())
     }
     /// Who listens now. The background script does so only once it has run.
     fn those(&self, i: usize, name: &str, to: &dyn Fn(&Who, &End) -> bool) -> Vec<Who> {
@@ -788,7 +851,7 @@ impl Hub {
 impl Hub {
     fn sender(&self, who: Who, env: &mut dyn Env) -> Json {
         let e = &self.ends[&who];
-        let mut j = obj! {"id": e.ext.as_str(), "url": e.url.as_str(), "origin": origin(&e.url)};
+        let mut j = obj! {"id": e.ext.as_str(), "url": e.url.as_str(), "origin": e.origin.as_str()};
         let i = self.find(&e.ext).unwrap();
         let tabs = env.tabs();
         if let Some(k) = tabs.iter().position(|t| t.inst == who.0) {
@@ -812,6 +875,12 @@ impl Hub {
         let held = back && self.items[t].sleeps(name);
         if left.is_empty() && !held {
             return Err(NOBODY.into());
+        }
+        if self.asks.values().filter(|a| a.from == who).count() >= WAITING {
+            return Err("There are too many messages without an answer".into());
+        }
+        if held {
+            self.hold(t, args.len())?;
         }
         let no = self.number();
         let text = format!(r#"{{"event":{},"args":{args},"ask":{no}}}"#, quoted(name));
@@ -878,6 +947,9 @@ impl Hub {
         if to.is_empty() && !held {
             return Err(NOBODY.into());
         }
+        if held {
+            self.hold(t, how.s("name").len())?;
+        }
         let key = self.number();
         let text = format!(r#"{{"event":{},"port":-{key},"name":{},"sender":{}}}"#, quoted(&name), quoted(how.s("name")), self.sender(who, env));
         self.ports.insert(key, Port { from: who, no, to: to.clone(), held, wait: vec![] });
@@ -896,8 +968,11 @@ impl Hub {
         let to: Vec<(Who, f64)> = if no >= 0. { p.to.iter().map(|w| (*w, -(key as f64))).collect() } else if p.to.contains(&who) { vec![(p.from, p.no)] } else { return };
         let text = |no: f64| m.map_or_else(|| format!(r#"{{"port":{no},"shut":true}}"#), |m| format!(r#"{{"port":{no},"msg":{m}}}"#));
         if m.is_some() {
-            if no >= 0. && p.held && p.wait.len() < 1000 {
-                p.wait.push(text(-(key as f64)));
+            if no >= 0. && p.held {
+                let t = text(-(key as f64));
+                if p.wait.len() < 1000 && p.wait.iter().map(String::len).sum::<usize>() + t.len() <= HEAVY {
+                    p.wait.push(t);
+                }
             }
             for (w, n) in to {
                 let t = text(n);
@@ -964,7 +1039,7 @@ impl Hub {
             return Err(format!("chrome.storage.{n} does not exist"));
         }
         let content = self.ends[&who].kind == Kind::Content;
-        if n == "session" && content && !self.items[i].wide {
+        if self.ends[&who].shy || n == "session" && content && !self.items[i].wide {
             return Err("Access to storage is not allowed from this context.".into());
         }
         if what == "setAccessLevel" {
@@ -1295,7 +1370,7 @@ impl Hub {
                 if wants.is_empty() {
                     self.granted(no, true, env);
                 } else {
-                    env.ask(&l.m.name, no, wants);
+                    env.ask(&l.id, &l.m.name, no, wants);
                 }
                 Ok(Later)
             }
@@ -1636,7 +1711,7 @@ pub(super) mod tests {
         fn note(&mut self, title: &str, text: &str) {
             self.notes.push(format!("{title}|{text}"));
         }
-        fn ask(&mut self, _: &str, ticket: u32, wants: Vec<String>) {
+        fn ask(&mut self, _: &str, _: &str, ticket: u32, wants: Vec<String>) {
             self.asks.push((ticket, wants));
         }
         fn raise(&mut self) {}
@@ -1796,6 +1871,73 @@ pub(super) mod tests {
         assert_eq!(s.1.news().iter().map(|n| n.0).collect::<Vec<_>>(), [w, w]);
         assert!(s.call(w, "storage.session.setAccessLevel", r#"[{"accessLevel":"TRUSTED_AND_UNTRUSTED_CONTEXTS"}]"#).is_ok());
         assert_eq!(s.call(TAB, "storage.session.get", r#"["s"]"#), Ok(j(r#"{"s":1}"#)));
+    }
+
+    /// A website can have a page of an extension in a frame, and its process can say that it does.
+    #[test]
+    fn lent_pages_are_guests() {
+        let web = r#""web_accessible_resources": [{"resources": ["in/*"], "matches": ["https://a.hub.test/*", "https://b.hub.test/*"]}]"#;
+        let mut s = Set::new(&format!(r#"{WORKER}, {web}, "permissions": ["storage"], "content_scripts": [{{"matches": ["https://b.hub.test/*"], "js": ["bg.js"]}}]"#), &[("bg.js", ""), ("in/x.html", "")]);
+        let w = s.back(&["runtime.onMessage"]);
+        let own = |s: &Set, f: &str| format!("{SCHEME}://{}/{f}", s.2);
+        let from = |s: &mut Set, who: Who| -> (String, String) {
+            s.1.said.clear();
+            s.say(who, r#"{"id":1,"do":"runtime.sendMessage","args":[null,"hi",null]}"#);
+            let l = s.1.news();
+            let m = &l.iter().find(|n| n.0 == w).unwrap().1.get("args").unwrap().as_arr()[1];
+            (m.s("url").into(), m.s("origin").into())
+        };
+        let lent = own(&s, "in/x.html?a#b");
+        for (n, frame, url, want) in [(1, 3, lent.clone(), lent.clone()), (2, 0, own(&s, "bg.js"), "https://a.hub.test/x".into()), (3, 4, own(&s, "in/../bg.js"), "https://a.hub.test/x".into()), (4, 4, own(&s, "%62g.js"), "https://a.hub.test/x".into())] {
+            s.word((10, n), Say::Open { url, frame, kind: Kind::Content });
+            // The background script must be able to believe where it comes from.
+            assert_eq!(from(&mut s, (10, n)), (want, "https://a.hub.test".into()));
+            assert!(s.call((10, n), "storage.local.get", "[null]").unwrap_err().contains("not allowed"));
+            s.say((10, n), r#"{"on":"storage.onChanged","yes":true}"#);
+        }
+        // On the other site its scripts could read all that anyway.
+        s.word((20, 1), Say::Open { url: lent.clone(), frame: 3, kind: Kind::Content });
+        assert_eq!(from(&mut s, (20, 1)), (lent, "https://b.hub.test".into()));
+        s.say((20, 1), r#"{"on":"storage.onChanged","yes":true}"#);
+        s.1.said.clear();
+        assert!(s.call((20, 1), "storage.local.set", r#"[{"k":1}]"#).is_ok());
+        s.say(w, r#"{"id":1,"do":"storage.local.set","args":[{"k":2}]}"#);
+        assert_eq!(s.1.news().iter().filter(|n| n.1.s("event") == "storage.onChanged").map(|n| n.0).collect::<Vec<_>>(), [(20, 1)]);
+    }
+
+    #[test]
+    fn nobody_can_flood_the_hub() {
+        let mut s = Set::new(&format!(r#"{WORKER}, "permissions": ["storage", "tabs"]"#), &[("bg.js", "")]);
+        s.page(TAB, "https://a.hub.test/x", Kind::Content);
+        // Scripts in pages hear of nothing but messages and what is stored.
+        for n in ["tabs.onUpdated", "permissions.onAdded", "alarms.onAlarm", "runtime.onMessage", "storage.onChanged", &format!("storage.{}", "x".repeat(200))] {
+            s.say(TAB, &format!(r#"{{"on":"{n}","yes":true}}"#));
+        }
+        assert_eq!(s.0.ends[&TAB].hears.iter().collect::<Vec<_>>(), ["runtime.onMessage", "storage.onChanged"]);
+        // There can only be so many of them.
+        for n in 2..3 * ENDS as u32 {
+            s.page((10, n), "https://a.hub.test/x", Kind::Content);
+        }
+        assert_eq!(s.0.ends.len(), ENDS);
+        // Of messages that nobody answers, too, and of those that wait for the background script.
+        let long = format!(r#"{{"id":1,"do":"runtime.sendMessage","args":[null,"{}",null]}}"#, "x".repeat(HEAVY / 50));
+        s.back(&["runtime.onMessage"]);
+        s.0.items[0].back = Back::default();
+        for _ in 0..100 {
+            s.say(TAB, &long);
+        }
+        assert!(s.0.items[0].queue.len() < 51 && s.1.said.last().unwrap().1.contains("Too much waits"));
+        for n in 2..4 {
+            for _ in 0..2 * WAITING {
+                s.say((10, n), r#"{"id":1,"do":"runtime.sendMessage","args":[null,1,null]}"#);
+            }
+        }
+        assert!(s.0.items[0].queue.len() <= WAITING && s.0.asks.len() <= WAITING);
+        // What is hard to read is not read at all.
+        let had = s.0.items[0].log.len();
+        s.say(TAB, &format!(r#"{{"id":1,"do":"storage.local.set","args":[[{}0]]}}"#, "0,".repeat(VALUES + 1)));
+        assert_eq!(s.0.items[0].log.len(), had + 1);
+        assert_eq!((values(r#"{"a":[1,2,"x,[\"{"]}"#), values("")), (4, 0));
     }
 
     #[test]

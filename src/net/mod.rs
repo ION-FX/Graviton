@@ -1139,9 +1139,15 @@ impl Net {
                     req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
                 }
                 let frag = req.url.fragment.take();
-                req.url = next;
+                let from = std::mem::replace(&mut req.url, next);
                 if req.url.fragment.is_none() {
                     req.url.fragment = frag;
+                }
+                // A server can only lead to what an extension lends. Nobody has asked for more than that: the user has gone to the
+                // server, and only the process of an extension can speak for it.
+                let foreign = |i: &Url| i.is_ext() && job.req.bound.as_deref().is_some_and(|b| *b != *i.site());
+                if job.req.url.is_ext() && !from.is_ext() && job.req.initiator.as_ref().is_none_or(foreign) {
+                    job.req.initiator = Some(from);
                 }
                 if let Some(a) = job.req.away.take_if(|_| job.req.url.is_http() && job.req.bound.as_deref() != Some(&job.req.url.site())) {
                     a.0(job.req);
@@ -2094,6 +2100,34 @@ mod tests {
         // In the address.
         let named = Url::parse(&at.replace("http://", "http://admin:a%3Ab@")).unwrap();
         assert_eq!((get("/", None, &|r| r.url = named.clone()), times()), ("in".into(), vec![]));
+    }
+
+    #[test]
+    fn servers_lead_to_no_files_of_extensions() {
+        use crate::ext::{folder, store::{self, Agreed, Entry, Shelf}};
+        let _alone = store::tests::alone();
+        let (shelf, id) = (Shelf(folder::tests::place("led")), "c".repeat(32));
+        let m = r#"{"manifest_version": 3, "name": "x", "version": "1", "web_accessible_resources": [{"resources": ["lent.txt"], "matches": ["http://127.0.0.1/*"]}]}"#;
+        shelf.keep(&id, &vec![("manifest.json".into(), m.into()), ("lent.txt".into(), b"lent".to_vec()), ("own.txt".into(), b"own".to_vec())]).unwrap();
+        let e = Entry { id: id.clone(), on: true, agreed: Some(Agreed::to(&shelf.manifest(&id).unwrap().0)), ..Default::default() };
+        store::set_live(vec![Arc::new(shelf.start(&e, vec![]).unwrap())]);
+        let to = id.clone();
+        let at = server(move |_, h| (format!("HTTP/1.1 302 Go\r\nLocation: chrome-extension://{to}{}\r\nContent-Length: 0\r\n\r\n", h.split(' ').nth(1).unwrap()), false));
+        let net = client();
+        let me = format!("chrome-extension://{id}");
+        let get = |file: &str, kind, from: Option<&str>, bound: Option<&str>| {
+            wait(ask(net, "GET", &format!("{at}/{file}"), |r| (r.kind, r.initiator, r.bound) = (kind, from.map(|f| Url::parse(f).unwrap()), bound.map(Into::into))))
+        };
+        // The user goes there, a page asks, and a page says that it is the extension.
+        for (from, bound) in [(None, None), (Some(&*at), Some("127.0.0.1")), (Some(&*me), Some("127.0.0.1"))] {
+            for kind in [Kind::Document, Kind::Fetch] {
+                assert_eq!(get("lent.txt", kind, from, bound).as_deref(), Ok("lent"));
+                assert!(get("own.txt", kind, from, bound).unwrap_err().contains("web_accessible_resources"), "{from:?}");
+            }
+        }
+        // It may read its own files, however it gets to them.
+        assert_eq!(get("own.txt", Kind::Fetch, Some(&me), Some(&me)).as_deref(), Ok("own"));
+        store::set_live(vec![]);
     }
 
     #[test]

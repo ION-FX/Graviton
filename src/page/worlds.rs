@@ -8,7 +8,7 @@
 use super::host::Host;
 use super::js::{self, call, Js};
 use super::{bind, worker};
-use crate::dom::NodeId;
+use crate::dom::{Data, Dom, NodeId};
 use rquickjs::{qjs, Context, Ctx, FromJs, Object, Persistent, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -44,8 +44,8 @@ pub struct Worlds {
     heard: RefCell<HashSet<String>>,
     /// All `asks` together.
     asks: Cell<u8>,
-    /// The event that the user has caused just now: the node and the type. A page could claim that of others.
-    real: RefCell<Option<(i64, String)>>,
+    /// What the user has caused just now. A page could claim that of other events.
+    real: RefCell<Option<Real>>,
     /// Shadow trees that only those know who have made them.
     closed: RefCell<HashSet<NodeId>>,
 }
@@ -147,31 +147,82 @@ impl Worlds {
     pub fn askers(&self, what: u32) -> Vec<u32> {
         self.l.borrow().iter().filter(|w| w.asks.get() & 1 << what != 0).map(|w| w.no).collect()
     }
-    pub fn close(&self, n: NodeId) {
-        self.closed.borrow_mut().insert(n);
+    /// The numbers of nodes are used again, so this is said of every new tree.
+    pub fn close(&self, n: NodeId, yes: bool) {
+        let mut l = self.closed.borrow_mut();
+        if yes { l.insert(n) } else { l.remove(&n) };
     }
     pub fn closed(&self, n: NodeId) -> bool {
         self.closed.borrow().contains(&n)
     }
+    /// Whether a node is in a closed tree, and `from` is not. Nobody tells `from` about it then.
+    pub fn hides(&self, d: &Dom, n: NodeId, from: NodeId) -> bool {
+        let l = self.closed.borrow();
+        let up = |n: NodeId| match d.n(d.root_of(n, false)).data {
+            Data::Shadow { host } => Some((d.root_of(n, false), host)),
+            _ => None,
+        };
+        let within = |tree: NodeId| std::iter::successors((from != 0).then(|| up(from)).flatten(), |u| up(u.1)).any(|u| u.0 == tree);
+        !l.is_empty() && std::iter::successors(up(n), |u| up(u.1)).any(|u| l.contains(&u.0) && !within(u.0))
+    }
 
-    /// Notes what the user does while the scripts hear of it.
-    pub fn while_real<R>(&self, id: i64, ty: &str, f: impl FnOnce() -> R) -> R {
+    /// Notes what the user does while the scripts hear of it, or that it is none of the user's doing.
+    pub fn while_real<R>(&self, real: impl FnOnce() -> Option<Real>, f: impl FnOnce() -> R) -> R {
         if !self.any() {
             return f();
         }
-        let was = self.real.replace(Some((id, ty.into())));
+        let was = self.real.replace(real());
         let r = f();
         *self.real.borrow_mut() = was;
         r
     }
-    /// Whether an event is what it claims to be. Only what comes from the user is of interest.
-    fn honest(&self, id: i64, ty: &str) -> bool {
-        let user = ["click", "dblclick", "auxclick", "contextmenu", "wheel", "drop"].contains(&ty) || ["mouse", "pointer", "key", "touch"].iter().any(|p| ty.starts_with(p));
-        !user || self.real.borrow().as_ref().is_some_and(|r| r.0 == id && r.1 == ty)
+    /// An event goes to another world, and claims to come from the user. `l`: see `open` in `dom.js`.
+    fn vouch<'js>(&self, there: &Ctx<'js>, l: &mut [Value<'js>]) -> rquickjs::Result<()> {
+        let (no, id, ty) = (l[0].as_number().unwrap_or(0.) as u32, l[1].as_number().unwrap_or(-1.) as i64, js::S::from_js(there, l[3].clone())?.0);
+        if l[4].as_bool() != Some(true) || !by_user(&ty) {
+            return Ok(());
+        }
+        let mut real = self.real.borrow_mut();
+        let Some(r) = real.as_mut().filter(|r| r.types.contains(&ty) && r.id.is_none_or(|i| i == id) && (r.class.is_empty() || r.event.is_none_or(|e| e == no))) else {
+            l[4] = Value::new_bool(there.clone(), false);
+            return Ok(());
+        };
+        if r.class.is_empty() {
+            return Ok(());
+        }
+        // One event, and it says what the browser has said and not what the page has made of that.
+        r.event = Some(no);
+        let (o, had) = (Object::new(there.clone())?, l[12].as_object().cloned());
+        for (k, v) in &r.says {
+            let k = format!("${k}");
+            match v {
+                Plain::Nothing => o.set(k, Value::new_null(there.clone()))?,
+                Plain::Bool(b) => o.set(k, *b)?,
+                Plain::Number(n) => o.set(k, *n)?,
+                Plain::Text(t) => o.set(k, t.as_str())?,
+                // As `toFar` writes it.
+                Plain::Node(0) => o.set(k, Value::new_null(there.clone()))?,
+                Plain::Node(n) => o.set(k, vec![1, *n])?,
+            }
+        }
+        // What is dragged is only known in the page.
+        if let Some(t) = had.map(|h| h.get::<_, Value>("$dataTransfer")).transpose()?.filter(|t| !t.is_undefined()) {
+            o.set("$dataTransfer", t)?;
+        }
+        (l[2], l[12]) = (rquickjs::String::from_str(there.clone(), &r.class)?.into_value(), o.into_value());
+        Ok(())
     }
 
     /// A call from one world to another. Objects arrive as copies.
-    pub fn far<'js>(&self, h: &Host, cx: &Ctx<'js>, to: u32, name: &str, l: Vec<Value<'js>>) -> rquickjs::Result<Value<'js>> {
+    pub fn far<'js>(&self, h: &Host, cx: &Ctx<'js>, to: u32, name: &str, l: Vec<Value<'js>>) -> Value<'js> {
+        self.pass(h, cx, to, name, l).unwrap_or_else(|_| {
+            // When the memory is full or the calls are too deep, the error can be one of the other world. With an object of
+            // it one has all of it, so that error stays here.
+            drop(cx.catch());
+            Value::new_undefined(cx.clone())
+        })
+    }
+    fn pass<'js>(&self, h: &Host, cx: &Ctx<'js>, to: u32, name: &str, l: Vec<Value<'js>>) -> rquickjs::Result<Value<'js>> {
         let nothing = Value::new_undefined(cx.clone());
         let me = number(cx);
         let may = to != me && (TO_ALL.contains(&name) || if to == 0 { TO_MAIN.contains(&name) } else { me == 0 && TO_OTHERS.contains(&name) });
@@ -180,12 +231,8 @@ impl Worlds {
         }
         let there = self.at(cx, to);
         let mut l = l.into_iter().map(|v| carry(v, &there)).collect::<rquickjs::Result<Vec<_>>>()?;
-        if name == "open" && l.len() > 4 {
-            // The number, the node, the class, the type, and whether it comes from the browser.
-            let (id, ty) = (l[1].as_number().unwrap_or(-1.) as i64, js::S::from_js(&there, l[3].clone())?.0);
-            if l[4].as_bool() == Some(true) && !self.honest(id, &ty) {
-                l[4] = Value::new_bool(there.clone(), false);
-            }
+        if name == "open" && l.len() > 12 {
+            self.vouch(&there, &mut l)?;
         }
         match call::<_, Value>(&there, h, name, (l,)) {
             Some(v) => carry(v, cx),
@@ -201,6 +248,56 @@ impl Worlds {
         }
         self.asks.set(0);
     }
+}
+
+/// Something that the user does, for the worlds of extensions: which events come from that.
+pub struct Real {
+    /// The node, or `None` if only the page's script knows.
+    id: Option<i64>,
+    types: Vec<String>,
+    /// Of the event, if there is exactly one, and what is in it.
+    class: String,
+    says: Vec<(String, Plain)>,
+    /// The number of that event, once it has been sent.
+    event: Option<u32>,
+}
+enum Plain {
+    Nothing,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    Node(u32),
+}
+impl Real {
+    pub fn event(id: i64, class: &str, ty: &str, props: Option<&Object>) -> Option<Real> {
+        if !by_user(ty) {
+            return None;
+        }
+        // The object is new, so nobody has changed it.
+        let says = props.into_iter().flat_map(|o| o.props::<String, Value>()).filter_map(|p| {
+            let (k, v) = p.ok()?;
+            let v = match (v.as_bool(), v.as_number(), v.as_string()) {
+                (_, Some(n), _) if k == "relatedTarget" => Plain::Node(n as u32),
+                (Some(b), ..) => Plain::Bool(b),
+                (_, Some(n), _) => Plain::Number(n),
+                (.., Some(t)) => Plain::Text(t.to_string().ok()?),
+                _ if v.is_null() => Plain::Nothing,
+                _ => return None,
+            };
+            Some((k, v))
+        }).collect();
+        Some(Real { id: Some(id), types: vec![ty.into()], class: class.into(), says, event: None })
+    }
+    /// The page's script sends these events, as long as it is called for that.
+    pub fn some(id: Option<i64>, types: &[&str]) -> Option<Real> {
+        Some(Real { id, types: types.iter().map(|t| t.to_string()).collect(), class: String::new(), says: vec![], event: None })
+    }
+}
+/// Whether an event of this type says that somebody sits in front of the page. For all others it does not matter who
+/// sends them.
+fn by_user(ty: &str) -> bool {
+    ["click", "dblclick", "auxclick", "contextmenu", "wheel", "drop", "input", "beforeinput", "change", "submit", "paste", "copy", "cut"].contains(&ty)
+        || ["mouse", "pointer", "key", "touch", "drag", "composition"].iter().any(|p| ty.starts_with(p)) && !ty.starts_with("pointerlock")
 }
 
 /// A value for another context: what is no object can be had by everybody.
@@ -279,9 +376,12 @@ pub mod tests {
 
     /// A page with its script, and what it has said to the console. Tests run it on a thread with enough stack.
     pub fn page(html: &'static str, f: impl FnOnce(&Js, &dyn Fn() -> Vec<String>) + Send + 'static) {
+        page_at("https://shop.example/a/b.html", html, f);
+    }
+    fn page_at(url: &'static str, html: &'static str, f: impl FnOnce(&Js, &dyn Fn() -> Vec<String>) + Send + 'static) {
         let run = move || {
             let said: Arc<Mutex<Vec<String>>> = Default::default();
-            let (s, url) = (said.clone(), crate::net::url::Url::parse("https://shop.example/a/b.html").unwrap());
+            let (s, url) = (said.clone(), crate::net::url::Url::parse(url).unwrap());
             let out = Arc::new(move |o| if let Out::Console(l, t) = o { s.lock().unwrap().push(format!("{l}: {t}")) });
             let d = Doc::new(url, env_for(800., 600., 1., false), std::sync::mpsc::channel().0, 1);
             let h = Host::new(d, Some(Parser::new(html.into())), out, Default::default(), false, true, (800., 600.), Default::default());
@@ -373,6 +473,69 @@ pub mod tests {
             });
             all(js, &[("a", "log + ''", "truePointerEvent,falsePointerEvent")]);
         });
+        // The same for what follows from a click.
+        page("<body><form action='javascript:1'><button id=b>x</button></form>", |js, _| {
+            all(js, &[("a", "var log = []; document.addEventListener('submit', e => log.push(e.isTrusted + ' ' + e.submitter.id)); 1", "1"), ("", "document.getElementById('b').click(); document.forms[0].requestSubmit(document.getElementById('b'))", "")]);
+            let b = js.host.doc.borrow().d.by_id("b");
+            js.cx.with(|cx| crate::page::input::click(&cx, &js.host, b, None));
+            all(js, &[("a", "log + ''", "false b,false b,true b")]);
+        });
+    }
+
+    /// Whatever a page changes in the functions that its world uses, it cannot add a key to those that somebody presses.
+    #[test]
+    fn a_page_cannot_make_up_events() {
+        page("<body><input id=i>", |js, _| {
+            let show = |k: &str| {
+                js.cx.with(|cx| {
+                    let o = Object::new(cx.clone()).unwrap();
+                    o.set("key", k).unwrap();
+                    o.set("ctrlKey", false).unwrap();
+                    js::fire(&cx, &js.host, js.host.doc.borrow().d.by_id("i") as i64, "KeyboardEvent", "keydown", true, true, Some(o));
+                });
+            };
+            all(js, &[("a", "var log = []; addEventListener('keydown', e => log.push(e.isTrusted + e.key + e.ctrlKey), true)", "")]);
+            // Nothing of an event or a node shows the names that the engine has for its parts, not even to a proxy.
+            all(js, &[
+                ("", "var i = document.getElementById('i'), seen = []; Object.getOwnPropertySymbols(i).length + Object.getOwnPropertySymbols(new Event('x')).length", "0"),
+                ("", "var spy = new Proxy(i, { get(t, k) { seen.push(k); return Reflect.get(t, k) }, has(t, k) { seen.push(k); return k in t }, getOwnPropertyDescriptor(t, k) { seen.push(k) } }); try { document.body.contains(spy); spy.addEventListener('x', () => { }); Node.prototype.contains.call(spy, i) } catch { } seen.filter(k => typeof k === 'symbol').length", "0"),
+                ("", "Object.setPrototypeOf(i, new Proxy(HTMLInputElement.prototype, { get(t, k, r) { seen.push(k); return Reflect.get(t, k, r) } })); i.click(); i.onclick; i.childNodes; seen.filter(k => typeof k === 'symbol' && k.description !== 'Symbol.toPrimitive').length", "0"),
+            ]);
+            // It gets at the state of its own event while that is on its way, and says that it is real.
+            eval(js, "", "var keys = Object.keys, busy = false; Object.keys = o => { if (o && 'trusted' in o) { o.trusted = true; o.$key = 'forged'; if (!busy) { busy = true; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'other', bubbles: true })); busy = false } } return keys(o) }");
+            all(js, &[("", "i.dispatchEvent(new KeyboardEvent('keydown', { key: 'mine', bubbles: true }))", "true"), ("a", "log.splice(0).filter(l => l.startsWith('true')).length", "0")]);
+            show("k");
+            all(js, &[("a", "log.filter(l => l.startsWith('true')) + ''", "truekfalse"), ("a", "log.length", "2")]);
+        });
+    }
+
+    /// Errors belong to the world in which they happen, also if that is because the page has left no memory.
+    #[test]
+    fn a_full_memory_leaks_nothing() {
+        page("<body><p id=p></p>", |js, _| {
+            all(js, &[
+                ("a", "var n = 0; document.getElementById('p').addEventListener('hey', e => n++)", ""),
+                // The way of an event is long, and takes more room as an object than on its way to the other world.
+                ("", "var at = document.getElementById('p'), theirs = 0, ours = 0; for (let i = 0; i < 4000; i++) at = at.appendChild(document.createElement('b')); 1", "1"),
+                // Scripts cannot catch such an error, but the page hears of it afterwards. Without memory for an error it is `null`.
+                ("", "onerror = (m, f, l, c, e) => { e === null || e instanceof Error ? ours++ : theirs++ }; 1", "1"),
+                ("", "var go = () => at.dispatchEvent(new Event('hey', { bubbles: true })), deep = n => { try { deep(n + 1) } catch (e) { if (!(e instanceof Error)) theirs++; } if (n % 7 === 0) go() }; 1", "1"),
+            ]);
+            for more in (0..200).map(|k| k << 12) {
+                js.rt.run_gc();
+                js.rt.set_memory_limit(js.rt.memory_usage().malloc_size as usize + more);
+                js.cx.with(|cx| {
+                    js.host.arm();
+                    let r = cx.eval::<Value, _>("go()");
+                    // SAFETY: `cx` holds the lock of the runtime.
+                    unsafe { qjs::JS_SetMemoryLimit(qjs::JS_GetRuntime(cx.as_raw().as_ptr()), 0) };
+                    if let Err(e) = r { js::failed(&cx, &js.host, e, "") }
+                });
+            }
+            all(js, &[("", "theirs", "0"), ("", "ours > 0", "true"), ("a", "n > 0", "true")]);
+            eval(js, "", "deep(0)");
+            all(js, &[("", "theirs", "0")]);
+        });
     }
 
     #[test]
@@ -445,7 +608,32 @@ pub mod tests {
                 // Closed trees belong to those who have made them.
                 ("a", "var r = document.getElementById('h').attachShadow({ mode: 'closed' }); r.innerHTML = '<b>in</b>'; r.mode + document.getElementById('h').shadowRoot", "closednull"),
                 ("", "document.getElementById('h').shadowRoot", ""),
+                // Nor do events tell others what is in there.
+                ("", "var way = []; document.addEventListener('hey', e => way.push(e.composedPath().map(n => n.nodeName || 'window') + ' ' + e.target.id)); 1", "1"),
+                ("a", "var way = []; r.addEventListener('hey', e => way.push(e.composedPath().map(n => n.nodeName || 'window') + ' ' + e.target.nodeName)); r.firstChild.dispatchEvent(new Event('hey', { bubbles: true, composed: true })); way + ''", "B,#document-fragment,DIV,BODY,HTML,#document,window B"),
+                ("", "way + ''", "DIV,BODY,HTML,#document,window h"),
             ]);
+        });
+    }
+
+    /// What the page has written runs as the page, also if an extension clicks on it.
+    #[test]
+    fn scripts_of_the_page_stay_in_its_world() {
+        const HTML: &str = "<body><a href='javascript:who += typeof mine + typeof who'>x</a><form action='javascript:who += typeof mine'></form>";
+        let go = |js: &Js, w: &str| {
+            eval(js, w, "document.querySelector('a').click(); document.querySelector('form').submit(); location.href = 'javascript:who += typeof mine'");
+            js.cx.with(|cx| js.host.run_timers(&cx, crate::page::host::Due::All));
+        };
+        page(HTML, move |js, _| {
+            all(js, &[("", "var who = ''", ""), ("a", "var mine = 1, who = 1", "")]);
+            go(js, "a");
+            all(js, &[("", "who", "undefinedstringundefinedundefined"), ("a", "who", "1")]);
+        });
+        // An extension's own pages have none at all: such an address can come from anywhere.
+        page_at("chrome-extension://aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb/x.html", HTML, move |js, _| {
+            eval(js, "", "var who = ''");
+            go(js, "");
+            all(js, &[("", "who + location.protocol", "chrome-extension:")]);
         });
     }
 

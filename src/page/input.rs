@@ -7,6 +7,7 @@ use super::js::{checkpoint, call, eval, fire};
 use super::media;
 use super::popup::Popup;
 use super::windows::{self, Way};
+use super::worlds::Real;
 use super::{Cmd, Out};
 use crate::css::select::State;
 use crate::css::select::{control_value, is_checked, is_disabled, is_mixed, is_text_input, MIXED};
@@ -597,7 +598,7 @@ pub fn click(cx: &Ctx, h: &Host, n: NodeId, at: Option<(Mods, u32, u8)>) {
                     "submit" | "image" if f != 0 => {
                         let r = h.doc.borrow().bounding(a);
                         let (x, y) = if at.is_some() { h.ui.borrow().at } else { (r.x, r.y) };
-                        call::<_, ()>(cx, h, "submit", (f, a, (x - r.x).round(), (y - r.y).round()));
+                        submit(cx, h, f, (a, (x - r.x).round(), (y - r.y).round()));
                     }
                     "file" if tag == "input" => {
                         call::<_, ()>(cx, h, "choose", (a,));
@@ -643,14 +644,25 @@ pub fn click(cx: &Ctx, h: &Host, n: NodeId, at: Option<(Mods, u32, u8)>) {
     }
 }
 
+/// `by`: the button, and where on it.
+fn submit(cx: &Ctx, h: &Host, form: NodeId, by: (NodeId, f32, f32)) {
+    let real = || if h.nested.get() { None } else { Real::some(Some(form as i64), &["submit"]) };
+    h.worlds.while_real(real, || call::<_, ()>(cx, h, "submit", (form, by.0, by.1, by.2)));
+}
+/// Goes to a `javascript:` address.
+pub fn run_address(cx: &Ctx, h: &Host, href: &str) {
+    // Pages of extensions have no such scripts: the address can come from a website.
+    if !h.allowed(|a| a.scripts) || h.site().is_ext() {
+        return;
+    }
+    let code = String::from_utf8_lossy(&crate::net::url::percent_decode(href.trim().split_once(':').map_or("", |x| x.1))).into_owned();
+    // It is a script of the page, also if one of an extension has clicked on the link.
+    eval(&h.worlds.at(cx, 0), h, &code, "javascript:");
+}
 fn follow(cx: &Ctx, h: &Host, href: &str, target: &str, dl: Option<String>, mods: Mods, button: u8, way: Way) {
     let Some(u) = h.doc.borrow().resolve(href) else { return };
     if u.scheme == "javascript" {
-        if !h.allowed(|a| a.scripts) {
-            return;
-        }
-        let code = String::from_utf8_lossy(&crate::net::url::percent_decode(href.trim().split_once(':').map_or("", |x| x.1))).into_owned();
-        return eval(cx, h, &code, "javascript:");
+        return run_address(cx, h, href);
     }
     let url = u.to_string();
     if let Some(name) = dl {
@@ -1946,10 +1958,11 @@ fn caret_key(h: &Host, n: NodeId, k: &Key) -> bool {
 fn typed(cx: &Ctx, h: &Host, kind: &str, text: &str) {
     let host = h.host();
     h.ui.borrow_mut().note(&h.doc.borrow(), host);
-    let on = call::<_, bool>(cx, h, "typed", (host, kind, text)).unwrap_or(false);
+    let real = || Real::some(Some(host as i64), &["beforeinput", "input"]);
+    let on = h.worlds.while_real(real, || call::<_, bool>(cx, h, "typed", (host, kind, text))).unwrap_or(false);
     checkpoint(cx, h);
     if on {
-        call::<_, ()>(cx, h, "typedOn", ());
+        h.worlds.while_real(real, || call::<_, ()>(cx, h, "typedOn", ()));
         checkpoint(cx, h);
     }
     let mut d = h.doc.borrow_mut();
@@ -2315,7 +2328,7 @@ fn implicit_submit(cx: &Ctx, h: &Host, n: NodeId) {
     if b != 0 {
         click(cx, h, b, None);
     } else {
-        call::<_, ()>(cx, h, "submit", (f, 0));
+        submit(cx, h, f, (0, 0., 0.));
     }
 }
 
@@ -2457,7 +2470,8 @@ pub fn copy(cx: &Ctx, h: &Host, cut: bool) {
         let d = h.doc.borrow();
         (if d.d.focus != 0 { d.d.focus } else { d.d.body() }, d.selected_text())
     };
-    let own = call::<_, Option<String>>(cx, h, "clip", (t, if cut { "cut" } else { "copy" }, text.as_str())).flatten();
+    let ty = if cut { "cut" } else { "copy" };
+    let own = h.worlds.while_real(|| Real::some(Some(t as i64), &[ty]), || call::<_, Option<String>>(cx, h, "clip", (t, ty, text.as_str()))).flatten();
     if let Some(s) = own {
         return h.send(Out::Copy(s));
     }
@@ -2478,7 +2492,8 @@ pub fn paste(cx: &Ctx, h: &Host, text: &str, files: &[crate::given::Picked]) {
         if d.d.focus != 0 { d.d.focus } else { d.d.body() }
     };
     let files = super::files::values(cx, h, files).unwrap_or_default();
-    if t == 0 || call::<_, Option<String>>(cx, h, "clip", (t, "paste", text, files)).flatten().is_some() || text.is_empty() {
+    let send = || h.worlds.while_real(|| Real::some(Some(t as i64), &["paste"]), || call::<_, Option<String>>(cx, h, "clip", (t, "paste", text, files))).flatten();
+    if t == 0 || send().is_some() || text.is_empty() {
         return;
     }
     if h.host() != 0 {

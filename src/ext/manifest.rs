@@ -62,7 +62,6 @@ pub struct Manifest {
     pub more_hosts: Vec<Pattern>,
     pub web: Vec<Web>,
     pub locale: String,
-    pub policy: String,
     /// What it wants and Graviton does not have, in words.
     pub missing: Vec<String>,
     /// As it was written, with the texts of the language.
@@ -381,10 +380,15 @@ impl Manifest {
             let files = w.texts("resources")?.iter().map(|f| f.trim_start_matches('/').to_string()).collect();
             Ok(Web { files, matches: w.patterns("matches")?, ids: w.texts("extension_ids")? })
         }).collect::<Res<Vec<Web>>>()?;
-        let policy = p.part("content_security_policy")?.map_or(Ok(""), |c| c.text("extension_pages"))?.to_string();
+        let policy = p.part("content_security_policy")?.map_or(Ok(""), |c| c.text("extension_pages"))?;
+        // What it may say about these is what holds for every extension here.
+        let stricter = |d: &str| d.split_whitespace().next().is_some_and(|d| !matches!(d.to_ascii_lowercase().as_str(), "script-src" | "object-src" | "worker-src"));
+        if policy.split(';').any(stricter) {
+            missing.push("It wants stricter rules for its own pages than usual (\u{201c}content_security_policy\u{201d}), which Graviton does not apply".into());
+        }
         let icon = p.icon("icons")?;
         let about = p.text("description")?.into();
-        Ok(Manifest { name, version, about, icon, scripts, worker, action, options, rights, hosts, more_rights, more_hosts, web, locale, policy, missing, json: j })
+        Ok(Manifest { name, version, about, icon, scripts, worker, action, options, rights, hosts, more_rights, more_hosts, web, locale, missing, json: j })
     }
 
     /// Files that have to be there.

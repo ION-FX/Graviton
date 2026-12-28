@@ -11,7 +11,7 @@ use std::path::Path;
 
 /// So soon after something has become of a tab extensions hear of it. Most of the time more follows at once.
 const SOON: Duration = Duration::from_millis(20);
-/// So long after somebody has done something an extension may ask for more rights.
+/// So long after somebody has used an extension it may ask for more rights, once.
 const ASKS: Duration = Duration::from_secs(10);
 /// How often the interface hears what is new about them at most.
 const NEWS: Duration = Duration::from_millis(150);
@@ -54,6 +54,8 @@ pub struct Exts {
     pub(super) shut: Option<String>,
     /// Where the menu of a page has been opened, and in which tab.
     spot: (u32, Spot),
+    /// The extension that the user has done something with last: its button, its entry in a menu or a page of it.
+    used: Option<(String, Instant)>,
     /// What the user has answered. The hub may not be there at that moment.
     said: Vec<Said>,
     /// When the interface has heard the latest news, whether there are more, and for which tab.
@@ -271,6 +273,10 @@ impl Browser {
         self.emit("ui:exts", if same { Json::Null } else { v });
     }
 
+    pub(super) fn exts_used(&mut self, id: String) {
+        self.exts.used = Some((id, Instant::now()));
+    }
+
     // ---- what the interface wants
 
     /// What extensions add to the menu of the page in a tab.
@@ -301,6 +307,7 @@ impl Browser {
             "clear" => self.exts.hub.forget_lines(&id),
             "click" => {
                 if self.exts.shut.take().is_none_or(|s| s != id) {
+                    self.exts_used(id.clone());
                     self.exts.at = p.get("x").and_then(Json::as_f64).map(|x| (x as f32, p.n("y") as f32));
                     self.exts(|h, b| h.click(&id, b));
                 }
@@ -308,6 +315,7 @@ impl Browser {
             "menu" => {
                 let (tab, at) = self.exts.spot.clone();
                 let item = p.get("item").cloned().unwrap_or(Json::Null);
+                self.exts_used(id.clone());
                 self.exts(|h, b| h.chosen(&id, &item, tab, &at, b));
             }
             "options" => {
@@ -411,9 +419,9 @@ impl Env for Browser {
     fn note(&mut self, title: &str, text: &str) {
         self.toast("toast", &if text.is_empty() { title.to_string() } else { format!("{title}: {text}") });
     }
-    fn ask(&mut self, name: &str, ticket: u32, wants: Vec<String>) {
-        // Not out of the blue.
-        if self.touched.elapsed() > ASKS {
+    fn ask(&mut self, id: &str, name: &str, ticket: u32, wants: Vec<String>) {
+        // Not out of the blue, and not again and again until somebody gives in.
+        if self.exts.used.take_if(|u| u.0 == id).is_none_or(|u| u.1.elapsed() > ASKS) {
             return self.exts.said(Said::Granted(ticket, false));
         }
         self.pop_close();

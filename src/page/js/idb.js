@@ -31,7 +31,7 @@ let idbWho = '';
 function idbOut(v, bad) {
   if (!bad && (typeof v === 'object' || typeof v === 'bigint')) {
     for (const k in idbForms) { const l = idbForms[k][0](v); if (l) { l.unshift(k); return l; } }
-    if (v[I] === undefined && !Object.hasOwn(v, S) && !(v instanceof EventTarget) && !fixed.some(C => v instanceof C)) return undefined;
+    if (v[I] === undefined && !hasOwn(v, S) && !(v instanceof EventTarget) && !fixed.some(C => v instanceof C)) return undefined;
   }
   throw new DOMException(`${idbWho}${bad ? '#<Object>' : typeof v === 'object' ? `${v[Symbol.toStringTag] || v.constructor && v.constructor.name || 'An'} object` : String(v).slice(0, 80)} could not be cloned.`, 'DataCloneError');
 }

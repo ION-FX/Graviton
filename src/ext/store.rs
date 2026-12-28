@@ -105,6 +105,14 @@ impl Live {
         let fits = |f: &String| pattern::glob(f, path, false);
         self.m.web.iter().any(|w| w.files.iter().any(fits) && (pattern::any(&w.matches, who) || who.scheme == SCHEME && w.ids.iter().any(|i| i == "*" || *i == who.host)))
     }
+    /// Whether it lends anything to pages of this site.
+    pub fn lends_to(&self, site: &str) -> bool {
+        self.m.web.iter().any(|w| !w.files.is_empty() && w.matches.iter().any(|m| m.touches(site)))
+    }
+    /// Whether one of its scripts belongs into this page.
+    pub fn writes(&self, u: &Url) -> bool {
+        self.m.scripts.iter().chain(&self.extra).any(|s| s.fits(u, false, false))
+    }
     /// What a script is made of. Files that are not there are told about when it is loaded.
     pub fn piece(&self, s: &Script) -> Piece {
         let all = |l: &[String]| l.iter().filter_map(|f| Some((self.url(f), self.source(f)?))).collect::<Vec<_>>();

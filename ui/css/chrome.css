@@ -516,7 +516,7 @@ body:not(.topbar):not(.sidebar-right) #content { margin-top: 36px; }
 }
 .ask-card h2 { flex: none; margin: 0; font-size: 13.5px; font-weight: 650; overflow-wrap: anywhere; }
 .ask-text { min-height: 0; max-height: 46vh; overflow-y: auto; font-size: 13px; line-height: 1.5; color: var(--text-dim); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
-.ask-text:focus { outline: none; }
+.ask-text:focus, .ask-card:focus { outline: none; }
 .ask-small { flex: none; font-size: 11.5px; line-height: 1.45; color: var(--danger); }
 .ask-field { flex: none; display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--text-faint); }
 .ask-field input { padding: 7px 10px; border-radius: 8px; background: var(--glass-input); border: 1px solid var(--border-strong); font-size: 13px; color: var(--text); }

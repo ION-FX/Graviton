@@ -126,6 +126,13 @@ impl Pattern {
         };
         host && (self.port == Port::Any || self.port == o.port) && o.schemes.iter().all(|s| self.schemes.contains(s))
     }
+    /// Whether it reaches anything of a website, as `Url::site` calls it.
+    pub fn touches(&self, site: &str) -> bool {
+        match &self.host {
+            Host::Any => !self.only_files(),
+            Host::One(h, below) => crate::net::url::site_of(h) == site || *below && site.strip_suffix(h.as_str()).is_some_and(|r| r.ends_with('.')),
+        }
+    }
     /// The website, to tell people.
     pub fn site(&self) -> String {
         match &self.host {
@@ -160,6 +167,13 @@ mod tests {
         assert!(glob("a?c", "abc", true) && !glob("a?c", "ac", true));
         // Must not take forever.
         assert!(!glob(&("a*".repeat(40) + "c"), &"a".repeat(4000), false));
+    }
+
+    #[test]
+    fn patterns_touch_sites() {
+        for (s, site, ok) in [("<all_urls>", "example.com", true), ("file:///*", "example.com", false), ("https://a.b.example.com/*", "example.com", true), ("*://*.example.com/x", "example.com", true), ("*://*.co.uk/*", "example.co.uk", true), ("*://*.ample.com/*", "example.com", false), ("*://example.com/*", "example.net", false)] {
+            assert_eq!(p(s).touches(site), ok, "{s} {site}");
+        }
     }
 
     #[test]

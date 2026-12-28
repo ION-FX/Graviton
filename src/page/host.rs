@@ -980,6 +980,8 @@ impl Host {
     /// `document.write()`: whatever is complete of it becomes part of the page at once. False if the page
     /// has to be opened first.
     pub fn write(&self, cx: &Ctx, text: &str) -> bool {
+        // Whoever writes, the scripts in there are those of the page.
+        let cx = &self.worlds.at(cx, 0);
         {
             let (mut s, d) = (self.s.borrow_mut(), self.doc.borrow());
             let has = |k: &str| d.d.attr(s.cur_script, k).is_some();

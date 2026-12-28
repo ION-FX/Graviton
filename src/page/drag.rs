@@ -2,6 +2,7 @@
 use super::host::Host;
 use super::input::{self, props, Mods};
 use super::js::{call, fire, Nul};
+use super::worlds::Real;
 use super::{files, frames, Out};
 use crate::dom::NodeId;
 use crate::given::Picked;
@@ -77,7 +78,7 @@ pub fn drag(cx: &Ctx, h: &Host, m: Drag) {
                     call::<_, ()>(cx, h, "guestFiles", (v,));
                 }
                 if !ev(t, "drop", 0) && field() {
-                    call::<_, ()>(cx, h, "dropInto", (t,));
+                    h.worlds.while_real(|| Real::some(Some(t as i64), &["input", "change"]), || call::<_, ()>(cx, h, "dropInto", (t,)));
                 }
             } else {
                 ev(t, "dragleave", 0);

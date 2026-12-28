@@ -2,7 +2,10 @@
 // Every node is a NodeId on the native side; wrappers are created on demand.
 (function (N, G) {
 'use strict';
-const I = Symbol('id'), L = Symbol('listeners'), S = Symbol('state'), CH = Symbol('children'), CL = Symbol('classes'), CN = Symbol('nodes'), OBS = Symbol('observed'), ST = Symbol('style');
+// No script can see these keys, or it could make an object that stands for any node or an event that seems to be real. So
+// never hand one of them, or `wrap`, to a function that a page can replace.
+const { secret } = N, { hasOwn } = Object;
+const I = secret('id'), L = secret('listeners'), S = secret('state'), CH = secret('children'), CL = secret('classes'), CN = secret('nodes'), OBS = secret('observed'), ST = secret('style');
 // The wrappers by the numbers of their nodes, without holes.
 const W = [];
 const F = N.F;
@@ -16,7 +19,7 @@ const defined = new Map(), tagOf = new Map(), upgrading = [];
 const str = v => v === null ? 'null' : String(v);
 
 const wrap = id => id ? W[id] ?? make(id) : null;
-const keep = (id, w) => { while (W.length < id) W.push(undefined); W[id] = w; };
+const keep = (id, w) => { for (let i = W.length; i < id; i++) W[i] = undefined; W[id] = w; };
 function make(id) {
   let p;
   switch (N.type(id)) {
@@ -51,9 +54,11 @@ const native = (o, get, fns = '') => {
 // document gets changed. `apart`: there are other worlds.
 const away = N.world > 0, BASE = N.world * 0x1000000;
 let apart = away;
+// The next number for something that this world waits for. After the last one it begins again: the others are not ours.
+const after = n => n + 1 < BASE + 0x1000000 ? n + 1 : BASE + 1;
 const change = (...a) => N.far(0, 'change', a);
 const ids = n => { if (n == null || n[I] === undefined) throw new TypeError('parameter is not of type \'Node\''); return n[I]; };
-const wraps = a => a.map(wrap);
+const wraps = a => { const l = []; for (let i = 0; i < a.length; i++) l[i] = wrap(a[i]); return l; };
 // The form, picture or the like with a name, or the list of them.
 const byName = k => { const l = [...document.getElementsByName(k)].filter(e => /^(form|img|embed|object)$/.test(e.localName)); return l.length > 1 ? mkList(l) : l[0]; };
 
@@ -85,8 +90,9 @@ class Event {
   composedPath() {
     const s = this[S], p = s.path;
     if (p === null) return s.cur ? [s.cur] : [];
-    const l = []; for (let i = 0; i < p.length; i += 2) l.push(wrap(p[i]));
-    if (s.win) l.push(G);
+    // What is in a closed tree is only for those who are in there as well.
+    const from = s.cur && s.cur[I] || 0, l = []; for (let i = 0; i < p.length; i += 2) if (!shadows || !N.hides(p[i], from)) l[l.length] = wrap(p[i]);
+    if (s.win) l[l.length] = G;
     return l;
   }
   initEvent(t, b, c) { Object.assign(this[S], { type: String(t), bubbles: !!b, cancelable: !!c }); }
@@ -319,7 +325,7 @@ let farNo = BASE;
 function dispatchAll(t, ev, worlds) {
   const s = ev[S], type = s.type, id = t[I], alone = id === undefined;
   const way = alone ? NIL : N.path(id, s.composed), n = way.length / 2, win = alone || way[2 * n - 2] === N.doc && type !== 'load', end = win ? n + 1 : n;
-  const no = ++farNo, far = []; let fields = null;
+  const no = farNo = after(farNo), far = []; let fields = null;
   for (const w of worlds) {
     const at = N.far(w, 'hears', [type, way, win]);
     if (!at) continue;
@@ -707,7 +713,7 @@ native(DocumentFragment.prototype, '', 'getElementById');
 parentLike(DocumentFragment.prototype);
 function adopt(id, C) { const w = Object.create(C.prototype); w[I] = id; keep(id, w); return w; }
 
-const AN = Symbol('name'), AV = Symbol('value'), AE = Symbol('element');
+const AN = secret('name'), AV = secret('value'), AE = secret('element');
 const spaces = { xlink: 'http://www.w3.org/1999/xlink', xml: 'http://www.w3.org/XML/1998/namespace', xmlns: 'http://www.w3.org/2000/xmlns/' };
 // The prefix that an attribute of SVG or MathML has, or null.
 const prefixOf = a => { const m = /^(xlink|xml|xmlns):/.exec(a[AN]); return m && (!a[AE] || N.ns(a[AE][I])) ? m[1] : null; };
@@ -1004,7 +1010,7 @@ function adopted(root) {
 function setAdopted(root, l) { l = [...l]; adopted(root); root._raw.splice(0, Infinity, ...l); root._told(); }
 
 // `onclick`-style handlers, as attributes and properties.
-const H = Symbol('handlers');
+const H = secret('handlers');
 function setHandler(t, type, fn) {
   const m = t[H] || (hide(t, H, {}), t[H]);
   const ok = typeof fn === 'function' || fn && typeof fn === 'object';
@@ -1340,7 +1346,7 @@ const HTMLFormElement = html('HTMLFormElement', 'form', { name: 's', target: 's'
   submit() { submitForm(this, null); },
   requestSubmit(b) {
     if (b && !/^(submit|image)$/.test(b.type)) throw new TypeError('The specified element is not a submit button.'); if (b && b.form !== this) throw new DOMException('The specified element is not owned by this form element.', 'NotFoundError');
-    N.tried([...this.elements].map(e => e[I])); if (!this.noValidate && !(b && b.formNoValidate) && !this.reportValidity()) return; if (this.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: b || null }))) submitForm(this, b);
+    N.tried([...this.elements].map(e => e[I])); if (!this.noValidate && !(b && b.formNoValidate) && !this.reportValidity()) return; if (deliver(this, new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: b || null }))) submitForm(this, b);
   },
   reset() { if (!this.dispatchEvent(new Event('reset', { bubbles: true, cancelable: true }))) return; for (const e of this.elements) if (e.type === 'file') fileSet(e, []); else N.resetControl(e[I]); },
   checkValidity() { return [...this.elements].map(e => !e.checkValidity || e.checkValidity()).every(Boolean); },
@@ -2211,7 +2217,7 @@ class CacheStorage {
 }
 const caches = Object.create(CacheStorage.prototype);
 const inflight = new Map(); let fid = BASE;
-const send = (o, cb) => { const id = ++fid; inflight.set(id, cb); N.fetch(id, o.method, o.url, o.headers.flat(), o.body, o.credentials, o.redirect, o.cache, o.mode, !!cb.flow, !!cb.sent); return id; };
+const send = (o, cb) => { const id = fid = after(fid); inflight.set(id, cb); N.fetch(id, o.method, o.url, o.headers.flat(), o.body, o.credentials, o.redirect, o.cache, o.mode, !!cb.flow, !!cb.sent); return id; };
 async function fetch(i, o) {
   const q = new Request(i, o), r = q._r;
   r.signal.throwIfAborted();
@@ -2350,7 +2356,7 @@ class Worker extends EventTarget {
   constructor(u, o) {
     super(); o = o || {};
     let h; try { h = new URL(String(u), N.baseUrl()).href; } catch { throw new DOMException(`Failed to construct 'Worker': '${u}' is not a valid URL.`, 'SyntaxError'); }
-    const id = ++workId; hide(this, '_id', id); workers.set(id, this);
+    const id = workId = after(workId); hide(this, '_id', id); workers.set(id, this);
     const bad = N.worker(id, h, o.name === undefined ? '' : String(o.name), o.type === 'module');
     if (bad !== null) { workers.delete(id); throw new DOMException(`Failed to construct 'Worker': ${bad}`, 'SecurityError'); }
   }
@@ -2422,7 +2428,7 @@ class WebSocket extends EventTarget {
     if (!/^wss?:/.test(l)) bad(`The URL's scheme must be either 'http', 'https', 'ws', or 'wss'.`); if (l.includes('#')) bad(`The URL contains a fragment identifier.`);
     p = typeof p === 'string' ? [p] : [...p].map(String); if (p.some((x, i) => !/^[!#$%&'*+\-.^\w`|~]+$/.test(x) || p.indexOf(x) < i)) bad(`The subprotocol '${p.join()}' is invalid.`);
     if (location.protocol === 'https:' && !/^wss:|^ws:\/\/(localhost|127\.[\d.]+|\[::1\])[:/]/.test(l)) bad('An insecure WebSocket connection may not be initiated from a page loaded over HTTPS.', 'SecurityError');
-    hide(this, '_w', { url: l, st: 0, id: ++sockId, proto: '', lost: 0 }); this.binaryType = 'blob'; sockets.set(sockId, this); N.wsOpen(sockId, l, p);
+    hide(this, '_w', { url: l, st: 0, id: sockId = after(sockId), proto: '', lost: 0 }); this.binaryType = 'blob'; sockets.set(sockId, this); N.wsOpen(sockId, l, p);
   }
   get url() { return this._w.url; } get readyState() { return this._w.st; } get protocol() { return this._w.proto; } get extensions() { return ''; } get bufferedAmount() { return this._w.lost + N.wsUnsent(this._w.id); }
   send(d) {
@@ -2477,7 +2483,7 @@ const requestIdleCallback = (f, o) => setTimeout(() => { const t = performance.n
 class Window extends EventTarget { constructor() { super(); throw new TypeError('Illegal constructor'); } }
 let again;
 const goTo = (v, r) => { let u; try { u = new URL(String(v), document.baseURI).href; } catch { throw new DOMException(`'${v}' is not a valid URL.`, 'SyntaxError'); } if (/^javascript:/i.test(u)) runAddress(u); else N.navigate(u, r, 'GET', '', null, ''); };
-const runAddress = u => soon(() => { u = u.slice(11); try { u = decodeURIComponent(u); } catch { } (0, eval)(u); });
+const runAddress = u => soon(() => N.address(u));
 const locDesc = {
   get href() { return N.href(); }, set href(v) { goTo(v, false); },
   assign(v) { this.href = v; }, replace(v) { goTo(v, true); }, reload() { N.reload(); }, toString() { return this.href; }, get ancestorOrigins() { const l = [...N.ancestors]; l.item = i => l[i] ?? null; l.contains = o => l.includes(o); return l; },
@@ -3024,7 +3030,7 @@ tagged([HTMLCanvasElement, CanvasRenderingContext2D, CanvasGradient, CanvasPatte
 
 // ---------------------------------------------------------------- entry points for the native side
 const imps = new Map(); let impId = BASE;
-const bring = (base, spec) => new Promise((ok, no) => { const id = ++impId; imps.set(id, [ok, no]); const e = N.import(id, base || '', String(spec)); if (e !== null) { imps.delete(id); no(new TypeError(e)); } });
+const bring = (base, spec) => new Promise((ok, no) => { const id = impId = after(impId); imps.set(id, [ok, no]); const e = N.import(id, base || '', String(spec)); if (e !== null) { imps.delete(id); no(new TypeError(e)); } });
 // Bridge between the browser's own interface pages and the Rust side.
 const ons = new Map(), calls = new Map(); let callId = 0;
 if (N.priv) def(G, { graviton: { invoke: (chan, ...a) => new Promise((ok, no) => { calls.set(++callId, [ok, no]); N.invoke(callId, chan, JSON.stringify(a)); }), on(chan, f) { (ons.get(chan) || ons.set(chan, []).get(chan)).push(f); } } });

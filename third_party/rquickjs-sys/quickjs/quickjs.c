@@ -55758,6 +55758,29 @@ static JSProxyData *get_proxy_method(JSContext *ctx, JSValue *pmethod,
     return s;
 }
 
+/* graviton: the same for a property. Private symbols (JS_NewPrivateSymbol) are how the host marks its
+   objects, and a handler that heard of one could mark others with it. So they go to the target, as if
+   there was no handler. */
+static JSProxyData *get_proxy_method_for(JSContext *ctx, JSValue *pmethod,
+                                         JSValueConst obj, JSAtom name, JSAtom prop)
+{
+    JSProxyData *s;
+
+    if (JS_AtomGetKind(ctx, prop) != JS_ATOM_KIND_PRIVATE)
+        return get_proxy_method(ctx, pmethod, obj, name);
+    s = JS_GetOpaque(obj, JS_CLASS_PROXY);
+    if (js_check_stack_overflow(ctx->rt, 0)) {
+        JS_ThrowStackOverflow(ctx);
+        return NULL;
+    }
+    if (s->is_revoked) {
+        JS_ThrowTypeErrorRevokedProxy(ctx);
+        return NULL;
+    }
+    *pmethod = JS_UNDEFINED;
+    return s;
+}
+
 static JSValue js_proxy_getPrototypeOf(JSContext *ctx, JSValueConst obj)
 {
     JSProxyData *s;
@@ -55907,7 +55930,7 @@ static int js_proxy_has(JSContext *ctx, JSValueConst obj, JSAtom atom)
     JSValueConst args[2];
     bool ret;
 
-    s = get_proxy_method(ctx, &method, obj, JS_ATOM_has);
+    s = get_proxy_method_for(ctx, &method, obj, JS_ATOM_has, atom);
     if (!s)
         return -1;
     if (JS_IsUndefined(method))
@@ -55957,7 +55980,7 @@ static JSValue js_proxy_get(JSContext *ctx, JSValueConst obj, JSAtom atom,
     JSValueConst args[3];
     JSPropertyDescriptor desc;
 
-    s = get_proxy_method(ctx, &method, obj, JS_ATOM_get);
+    s = get_proxy_method_for(ctx, &method, obj, JS_ATOM_get, atom);
     if (!s)
         return JS_EXCEPTION;
     /* Note: recursion is possible thru the prototype of s->target */
@@ -56007,7 +56030,7 @@ static int js_proxy_set(JSContext *ctx, JSValueConst obj, JSAtom atom,
     int res;
     JSValueConst args[4];
 
-    s = get_proxy_method(ctx, &method, obj, JS_ATOM_set);
+    s = get_proxy_method_for(ctx, &method, obj, JS_ATOM_set, atom);
     if (!s)
         return -1;
     if (JS_IsUndefined(method)) {
@@ -56104,7 +56127,7 @@ static int js_proxy_get_own_property(JSContext *ctx, JSPropertyDescriptor *pdesc
     JSValueConst args[2];
     JSPropertyDescriptor result_desc, target_desc;
 
-    s = get_proxy_method(ctx, &method, obj, JS_ATOM_getOwnPropertyDescriptor);
+    s = get_proxy_method_for(ctx, &method, obj, JS_ATOM_getOwnPropertyDescriptor, prop);
     if (!s)
         return -1;
     p = JS_VALUE_GET_OBJ(s->target);
@@ -56211,7 +56234,7 @@ static int js_proxy_define_own_property(JSContext *ctx, JSValueConst obj,
     JSPropertyDescriptor desc;
     bool ret, setting_not_configurable;
 
-    s = get_proxy_method(ctx, &method, obj, JS_ATOM_defineProperty);
+    s = get_proxy_method_for(ctx, &method, obj, JS_ATOM_defineProperty, prop);
     if (!s)
         return -1;
     if (JS_IsUndefined(method)) {
@@ -56315,7 +56338,7 @@ static int js_proxy_delete_property(JSContext *ctx, JSValueConst obj,
     bool res;
     JSValueConst args[2];
 
-    s = get_proxy_method(ctx, &method, obj, JS_ATOM_deleteProperty);
+    s = get_proxy_method_for(ctx, &method, obj, JS_ATOM_deleteProperty, atom);
     if (!s)
         return -1;
     if (JS_IsUndefined(method)) {

@@ -16,7 +16,7 @@ function blobFill(b, l) {
 const blobWire = b => !(b instanceof Blob) ? copyBuf(b) : b._b ? copyBuf(b._b) : b._p.map(p => p.f ? [p.f.no, p.at, p.n] : copyBuf(p));
 const unreadable = () => new DOMException('The requested file could not be read, typically due to permission problems that have occurred after a reference to a file was acquired.', 'NotReadableError');
 const blobReads = new Map(); let blobReadId = BASE;
-const blobRead = (b, at, n) => new Promise((ok, no) => { blobReads.set(++blobReadId, [ok, no]); N.blobRead(blobReadId, blobWire(b.slice(at, at + n))); });
+const blobRead = (b, at, n) => new Promise((ok, no) => { blobReads.set(blobReadId = after(blobReadId), [ok, no]); N.blobRead(blobReadId, blobWire(b.slice(at, at + n))); });
 // All bytes, for reading only.
 const blobAll = b => b._b ? Promise.resolve(b._b) : blobRead(b, 0, b._n);
 const blobNow = b => { if (b._b) return b._b; const u = N.blobNow(blobWire(b)); if (!u) throw unreadable(); return new Uint8Array(u); };

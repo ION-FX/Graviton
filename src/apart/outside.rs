@@ -89,8 +89,8 @@ struct Kid {
     /// What the tab has in `sessionStorage`, of all sites. `None` while that is still to come.
     sessions: Mutex<Option<Sessions>>,
     told: Condvar,
-    /// The extensions that have scripts in its pages.
-    exts: Mutex<HashSet<String>>,
+    /// The extensions that have something in its pages, and whether that is more than a page of theirs in a frame.
+    exts: Mutex<HashMap<String, bool>>,
 }
 type Sessions = HashMap<String, storage::Map>;
 /// A request that is under way: how to stop it, and whether it goes on when the page has gone.
@@ -461,10 +461,19 @@ impl Kid {
         self.stores(origin) && (l.contains(origin) || l.len() < 1000 && l.insert(origin.into()))
     }
 
+    /// Whether an extension lends something to its site.
+    fn borrows(&self, ext: &str) -> bool {
+        store::by_id(ext).is_some_and(|l| l.lends_to(&self.site()))
+    }
+
     /// What this process may hear of windows in other tabs. Messages have to be for a page of its site, or for
     /// any; one that has no page yet gets none, as it could be of any site afterwards.
     fn fit(&self, c: Cmd) -> Option<Cmd> {
         match &c {
+            Cmd::Inject(s) => {
+                self.exts.lock().unwrap().insert(s.ext.clone(), true);
+                Some(c)
+            }
             Cmd::Said { to, .. } => (self.bound.get().is_some() && (to == "*" || self.own(to))).then_some(c),
             Cmd::Kin { .. } => {
                 let mut l = self.kin.lock().unwrap();
@@ -530,7 +539,7 @@ impl Kid {
         // Only an extension itself gets all of its files. A page of it in a frame is in the process of the page around it.
         if req.url.is_ext() && *req.url.site() != *self.site() && self.bound.get().is_some() {
             // One that lends nothing has no pages in frames either.
-            let known = self.exts.lock().unwrap().contains(&req.url.host) && store::by_id(&req.url.host).is_some_and(|l| !l.m.web.is_empty());
+            let known = self.exts.lock().unwrap().contains_key(&req.url.host) && self.borrows(&req.url.host);
             req.initiator = match req.initiator.take() {
                 Some(i) if !page && (!i.is_ext() || i.host == req.url.host && known) => Some(i),
                 Some(i) if i.is_http() => Some(self.speaker(i)),
@@ -701,8 +710,12 @@ impl Kid {
             }
             Up::Puts { ask, url, framed, blank } => {
                 // Frames of all sites are in the process of the page around them.
-                let l = clean(&url).filter(|u| framed || *site(u) == *self.site()).map_or(vec![], |u| store::puts(&u, framed, blank));
-                self.exts.lock().unwrap().extend(l.iter().map(|p| p.id.clone()));
+                let u = clean(&url).filter(|u| framed || *site(u) == *self.site());
+                // Only those that lend something have pages in frames of others.
+                let l = u.filter(|u| !u.is_ext() || *u.site() == *self.site() || self.borrows(&u.host)).map_or(vec![], |u| store::puts(&u, framed, blank));
+                let mut known = self.exts.lock().unwrap();
+                l.iter().for_each(|p| *known.entry(p.id.clone()).or_default() |= !p.parts.is_empty());
+                drop(known);
                 let mut b = vec![];
                 l.put(&mut b);
                 self.reply(ask, b, None);
@@ -850,14 +863,15 @@ impl Kid {
                 Out::Ask { ticket, kind, from: if own { from } else { String::new() }, framed: framed || !own, text: short(&text, 10_001), default: short(&default, 100_001) }
             }
             // It can only speak for extensions that are in there.
-            Out::Ext(ref w) if !self.exts.lock().unwrap().contains(&w.ext) => return,
-            // In web pages there is nothing of them but scripts.
             Out::Ext(mut w) => {
-                let own = *format!("{}://{}", store::SCHEME, w.ext) == *self.site();
-                if let Say::Open { kind, .. } = &mut w.what {
-                    if !own {
-                        *kind = Script::Content;
+                let Some(scripts) = self.exts.lock().unwrap().get(&w.ext).copied() else { return };
+                let at = format!("{}://{}", store::SCHEME, w.ext);
+                if let (Say::Open { kind, url, .. }, true) = (&mut w.what, *at != *self.site()) {
+                    // In web pages there is nothing of them but scripts, and pages that they lend.
+                    if !scripts && url.strip_prefix(&at).is_none_or(|r| !r.starts_with('/')) {
+                        return;
                     }
+                    *kind = Script::Content;
                 }
                 Out::Ext(w)
             }
@@ -1074,6 +1088,53 @@ mod tests {
         // Nor have what an extension has stored, or the rights that it has on other sites.
         b.say(Up::Store { origin: format!("chrome-extension://{open}"), key: Some("k".into()), value: Some("v".into()) });
         assert!(b.stored(&format!("chrome-extension://{open}")).is_empty());
+        store::set_live(vec![]);
+    }
+
+    #[test]
+    fn a_tab_speaks_for_extensions_that_are_in_there() {
+        use crate::ext::{folder, store::tests::alone, store::Agreed, store::Entry, store::Shelf};
+        let _alone = alone();
+        let shelf = Shelf(folder::tests::place("speaks"));
+        let live = |c: char, more: &str| {
+            let id = c.to_string().repeat(32);
+            shelf.keep(&id, &vec![("manifest.json".into(), format!(r#"{{"manifest_version": 3, "name": "x", "version": "1", {more}}}"#).into_bytes()), ("a.js".into(), b"1".to_vec())]).unwrap();
+            let e = Entry { id: id.clone(), on: true, agreed: Some(Agreed::to(&shelf.manifest(&id).unwrap().0)), ..Default::default() };
+            (Arc::new(shelf.start(&e, vec![]).unwrap()), id)
+        };
+        // One lends a page to this site, one to another site, and one to nobody. None has a script here.
+        let lend = |site: &str| format!(r#""web_accessible_resources": [{{"resources": ["x.html"], "matches": ["https://{site}/*"]}}]"#);
+        let l = [live('d', &lend("*.evil.example")), live('e', &lend("bank.example")), live('f', r#""permissions": ["storage"]"#)];
+        store::set_live(l.iter().map(|x| x.0.clone()).collect());
+        let ids = l.map(|x| x.1);
+        let mut b = Bad::new(Some("https://evil.example/"));
+        let page = |id: &str| format!("chrome-extension://{id}/x.html");
+        let puts = |b: &mut Bad, id: &str| {
+            b.say(Up::Puts { ask: 1, url: Url::parse(&page(id)).unwrap(), framed: true, blank: false });
+            b.hear(|d, tail| matches!(d, Down::Reply(1)).then(|| Vec::<store::Put>::get(&mut &tail[..]).unwrap())).len()
+        };
+        assert_eq!(ids.each_ref().map(|id| puts(&mut b, id)), [1, 0, 0]);
+        let open = |b: &Bad, id: &str, url: &str| b.say(Up::Out(Out::Ext(crate::page::ext::Word { end: 1, ext: id.into(), what: Say::Open { url: url.into(), frame: 0, kind: Script::Page } })));
+        let next = |b: &Bad| match b.3.recv().unwrap() {
+            Out::Ext(w) => match w.what {
+                Say::Open { url, kind: Script::Content, .. } => (w.ext, url),
+                o => panic!("{o:?}"),
+            },
+            _ => panic!(),
+        };
+        // It has that one page of the first, and no script of it.
+        for id in &ids {
+            open(&b, id, "https://evil.example/");
+            open(&b, id, &format!("chrome-extension://{id}.evil.example/"));
+            open(&b, id, &page(id));
+        }
+        assert_eq!(next(&b), (ids[0].clone(), page(&ids[0])));
+        // Until the extension runs something in there.
+        let shot = crate::page::ext::Shot { no: 1, ext: ids[2].clone(), about: "{}".into(), hosts: vec![], frames: None, all: false, now: false, main: false, js: vec![], css: vec![], off: false };
+        b.2.send(Cmd::Inject(Box::new(shot)));
+        open(&b, &ids[1], "https://evil.example/");
+        open(&b, &ids[2], "https://evil.example/");
+        assert_eq!(next(&b), (ids[2].clone(), "https://evil.example/".into()));
         store::set_live(vec![]);
     }
 

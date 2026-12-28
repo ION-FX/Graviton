@@ -545,6 +545,23 @@ pub fn encode_png(b: &Bitmap) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Those of extensions are read in the process of the window, which must not end because of one.
+    #[test]
+    fn icons_can_be_as_deep_as_they_like() {
+        let svg = |t: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">{t}</svg>"#);
+        let l = [
+            svg(&"<g opacity='.9'>".repeat(100_000)),
+            svg(&("<g>".repeat(100_000) + "<rect width='9' height='9'/>" + &"</g>".repeat(100_000))),
+            svg("<g id='a'><use href='#b'/><use href='#b'/></g><g id='b'><use href='#a'/><use href='#a'/></g><use href='#a'/>"),
+            svg("<mask id='m'><rect width='9' height='9' mask='url(#m)'/></mask><pattern id='p' width='1' height='1'><rect width='9' height='9' fill='url(#p)'/></pattern><rect width='9' height='9' mask='url(#m)' fill='url(#p)'/>"),
+            svg(&format!("<style>{} rect{{fill:red}}</style><rect width='9' height='9'/>", ":not(".repeat(50_000))),
+            svg(&format!("<rect width='9' height='9' style='width:{}1px'/>", "calc(".repeat(50_000))),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1e30" height="1e30"><rect width="1e30" height="1e30"/></svg>"#.to_string(),
+        ];
+        // As much room as the main thread has on Windows.
+        std::thread::Builder::new().stack_size(1 << 20).spawn(move || l.iter().for_each(|t| drop(icon_png(t.as_bytes(), 48)))).unwrap().join().unwrap();
+    }
+
     #[test]
     fn png_round_trip() {
         let mut b = Bitmap::new(5, 3);

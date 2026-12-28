@@ -148,7 +148,10 @@ pub fn call<'js, A: IntoArgs<'js>, R: FromJs<'js>>(cx: &Ctx<'js>, h: &Host, name
 /// Dispatches a trusted event (-1 is the window). Returns false if it was cancelled.
 pub fn fire<'js>(cx: &Ctx<'js>, h: &Host, id: i64, class: &str, ty: &str, bubbles: bool, cancelable: bool, props: Option<Object<'js>>) -> bool {
     h.name_ids(cx);
-    let r = h.worlds.while_real(id, ty, || call::<_, bool>(cx, h, "event", (id, class, ty, bubbles, cancelable, props)).unwrap_or(true));
+    // What a script does, like `click()`, is not the user's doing.
+    let real = props.clone();
+    let real = || (!h.nested.get()).then(|| worlds::Real::event(id, class, ty, real.as_ref())).flatten();
+    let r = h.worlds.while_real(real, || call::<_, bool>(cx, h, "event", (id, class, ty, bubbles, cancelable, props)).unwrap_or(true));
     if !h.nested.get() {
         checkpoint(cx, h);
     }
@@ -206,7 +209,7 @@ pub fn eval_value<'js>(cx: &Ctx<'js>, h: &Host, text: &str, name: &str) -> Optio
     o.filename = Some(name.into());
     cx.eval_with_options::<Value, _>(text, o).map_err(|e| failed(cx, h, e, name)).ok()
 }
-fn failed(cx: &Ctx, h: &Host, e: Error, name: &str) {
+pub(super) fn failed(cx: &Ctx, h: &Host, e: Error, name: &str) {
     let v = match CaughtError::from_error(cx, e) {
         CaughtError::Exception(x) => x.into_object().into_value(),
         CaughtError::Value(v) => v,
@@ -975,6 +978,13 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         asks |c: Ctx<'js>, bits: u32| h.worlds.observes(&h, &c, bits);
         askWorlds |what: u32| h.worlds.askers(what);
         closed |n: u32| h.worlds.closed(n);
+        hides |n: u32, from: u32| h.worlds.hides(&h.doc.borrow().d, n, from);
+        // A symbol that no script gets to see, whatever it does with the objects that have it.
+        secret |c: Ctx<'js>, name: T| {
+            let name = std::ffi::CString::new(&*name.0)?;
+            // SAFETY: `c` holds the lock of the runtime, and the new symbol belongs to the `Value`.
+            Ok::<_, rquickjs::Error>(unsafe { Value::from_raw(c.clone(), qjs::JS_NewPrivateSymbol(c.as_raw().as_ptr(), name.as_ptr())) })
+        };
         others |c: Ctx<'js>| home(&c).and_then(|x| Ok(x.web()?.others.set(true)));
         // Words of an attribute. For what is no word: 1 if it is empty, else 2.
         badWord |w: T| if w.0.is_empty() { 1 } else if w.0.contains(['\t', '\n', '\u{c}', '\r', ' ']) { 2 } else { 0 };
@@ -1170,7 +1180,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             d.d.lay(n, BUILD);
             d.sheets_dirty = true;
             h.s.borrow_mut().epoch += 1;
-            if closed { h.worlds.close(s) }
+            h.worlds.close(s, closed);
             s
         };
         slotOf |n: u32| nodes::slot_of(&h.doc.borrow().d, n);
@@ -1278,6 +1288,7 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
             input::click(&c, &h, n, None);
             h.nested.set(was);
         };
+        address |c: Ctx<'js>, u: T| input::run_address(&c, &h, &u.0);
         // Only a pressed button can be held on to.
         captured | | h.s.borrow().capture;
         capture |n: u32| { let on = n == 0 || h.ui.borrow().buttons() != 0; if on { h.s.borrow_mut().capture = n } };

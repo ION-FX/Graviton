@@ -2278,6 +2278,12 @@ impl Browser {
             if side == Side::Page {
                 self.touched(self.active);
             }
+            let of = match side {
+                Side::Ui => None,
+                Side::Page => self.tab().and_then(|t| Url::parse(&t.url)).filter(|u| u.is_ext()).map(|u| u.host),
+                Side::Pop => self.exts.pop.as_ref().map(|p| p.id.clone()),
+            };
+            of.into_iter().for_each(|id| self.exts_used(id));
         }
         if matches!(e, WinEv::Mouse { .. } | WinEv::Wheel { .. } | WinEv::Key(_) | WinEv::Paste(_) | WinEv::Clip { .. } | WinEv::Focus(true) | WinEv::Size(..)) && self.touch() {
             // The page is not there yet, so it cannot be meant.
