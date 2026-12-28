@@ -56,6 +56,8 @@ const LONG_NAME: usize = 1000;
 pub struct Peer(Arc<Kid>);
 
 struct Kid {
+    /// The number that the window has for it.
+    who: u32,
     line: Arc<Line>,
     out: Sink,
     /// What the window is to hear next, and how much each of those is that it has been given and not heard yet.
@@ -229,26 +231,26 @@ pub fn site(u: &Url) -> String {
 
 /// Starts a tab that shows nothing yet. One with a new-tab page is only for that.
 /// Without `sessions` those will follow.
-pub fn spawn(start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
+pub fn spawn(start: Start, sessions: Option<Sessions>, who: u32, out: Sink) -> Result<Peer> {
     #[cfg(target_os = "linux")]
-    return adopt(helper::tab()?, start, sessions, out);
+    return adopt(helper::tab()?, start, sessions, who, out);
     #[cfg(windows)]
     {
         let (end, own) = cage::tab()?;
-        let p = adopt(end, start, sessions, out)?;
+        let p = adopt(end, start, sessions, who, out)?;
         *p.0.own.lock().unwrap() = Some(own);
         Ok(p)
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (start, sessions, out);
+        let _ = (start, sessions, who, out);
         Err(std::io::Error::other("process tabs are not used on macOS"))
     }
 }
 #[cfg(any(target_os = "linux", windows))]
-fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
+fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, who: u32, out: Sink) -> Result<Peer> {
     let line = Line::new(end, false);
-    let k = Arc::new(Kid { line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default(), exts: Default::default() });
+    let k = Arc::new(Kid { who, line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default(), exts: Default::default() });
 
     k.grow(start.size);
     if start.home.is_some() {
@@ -554,7 +556,7 @@ impl Kid {
             self.away(req, n);
             return no(ELSEWHERE);
         }
-        req.bound = Some(self.site());
+        (req.bound, req.who) = (Some(self.site()), self.who);
         if page && self.bound.get().is_some() {
             let me = self.clone();
             req.away = Some(Away(Arc::new(move |r| me.away(r, 0))));
@@ -797,7 +799,7 @@ impl Kid {
             }
         };
         let ok = page.map(clean).unwrap_or(None).zip(clean(url)).filter(|_| protocols.iter().all(|p| token(p)) && free && self.sockets.lock().unwrap().len() < 256);
-        let r = ok.ok_or(std::io::ErrorKind::InvalidInput.into()).and_then(|(page, u)| Ws::open(net(), u, Some(page), protocols, Some(self.site()), say.clone()));
+        let r = ok.ok_or(std::io::ErrorKind::InvalidInput.into()).and_then(|(page, u)| Ws::open(net(), u, Some(page), protocols, (Some(self.site()), self.who), say.clone()));
         match r {
             Ok(w) => drop(self.sockets.lock().unwrap().insert(id, Arc::new(w))),
             Err(e) => say(Ev::Closed { code: 1006, reason: e.to_string(), clean: false }),
@@ -944,7 +946,7 @@ mod tests {
             let (tx, rx) = channel();
             let tx = Mutex::new(tx);
             let start = Start { size: (100., 100., 1.), look: Default::default(), visible: true, screen: (100., 100.), headless: true, around: (0, 0), home: None };
-            let p = adopt(a, start, Some(HashMap::new()), Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
+            let p = adopt(a, start, Some(HashMap::new()), 1, Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
             site.map(|s| assert!(p.0.bind(&Url::parse(s).unwrap())));
             let l = Line::new(b, true);
             Bad(l.clone(), l.reader(), p, rx)

@@ -8,7 +8,7 @@ pub mod downloads;
 pub mod exts;
 mod pop;
 mod unpacked;
-mod filters;
+pub mod filters;
 mod give;
 pub mod helper;
 #[cfg(target_os = "linux")]
@@ -17,7 +17,7 @@ pub mod links;
 pub mod pass;
 #[cfg(target_os = "linux")]
 mod portal;
-mod regex;
+pub mod regex;
 mod screen;
 pub mod secinfo;
 pub mod settings;
@@ -902,7 +902,7 @@ impl Browser {
             net().cache.clear();
         }
         if cookies {
-            net().jar.lock().unwrap().list.clear();
+            net().jar.lock().unwrap().remove("explicit", |_| true);
             net().logins.clear();
             outside::cookies_changed();
             outside::cleared();
@@ -910,6 +910,7 @@ impl Browser {
         }
         if history {
             self.hist.clear();
+            self.exts.closed.clear();
         }
     }
 
@@ -1356,6 +1357,12 @@ impl Browser {
 
     /// Where the page goes, in device pixels.
     fn hole(&self) -> (i32, i32, i32, i32) {
+        let (x, y, w, h) = self.room();
+        let side = if self.full.bare { 0 } else { self.pop_takes(w) };
+        (if self.set.v.s("sidebarSide") == "right" { x + side } else { x }, y, w - side, h)
+    }
+    /// The same with what a page of an extension at the side takes of it.
+    fn room(&self) -> (i32, i32, i32, i32) {
         if self.full.bare {
             return (0, 0, self.size.0, self.size.1);
         }
@@ -1387,7 +1394,9 @@ impl Browser {
     fn start(&mut self, id: u32, visible: bool, home: bool, sessions: Option<HashMap<String, Map>>) -> Option<(u32, Page)> {
         let (_, _, w, h) = self.hole();
         let k = self.scale * self.get(id)?.zoom;
-        self.start_sized((w as f32 / k, h as f32 / k, k), visible, home, sessions)
+        let r = self.start_sized((w as f32 / k, h as f32 / k, k), visible, home, sessions);
+        r.iter().for_each(|p| crate::ext::traffic::seat(p.0, id));
+        r
     }
     fn start_sized(&mut self, size: (f32, f32, f32), visible: bool, home: bool, sessions: Option<HashMap<String, Map>>) -> Option<(u32, Page)> {
         let inst = self.next;
@@ -1396,10 +1405,14 @@ impl Browser {
         let out: Sink = Arc::new(move |x| drop(tx.send(Ev::Page(inst, x))));
         if !self.apart {
             let cfg = Config { w: size.0, h: size.1, scale: size.2, look, visible, screen, privileged: false, headless, within: None, around: (0, 0), sessions: Default::default() };
-            return Some((inst, Page::Thread(spawn(cfg, out))));
+            // Its thread takes that over.
+            crate::ext::traffic::be(inst);
+            let h = spawn(cfg, out);
+            crate::ext::traffic::be(0);
+            return Some((inst, Page::Thread(h)));
         }
         let home = home.then(|| crate::page::NEW_TAB.lock().unwrap().clone());
-        let p = outside::spawn(crate::apart::Start { size, look, visible, screen, headless, around: (0, 0), home }, sessions, out);
+        let p = outside::spawn(crate::apart::Start { size, look, visible, screen, headless, around: (0, 0), home }, sessions, inst, out);
         p.inspect_err(|e| eprintln!("graviton: cannot start a process for a tab: {e}")).ok().map(|p| (inst, Page::Process(p)))
     }
 
@@ -1600,6 +1613,8 @@ impl Browser {
         // From a window that a page has opened people get back to that page.
         let opener = self.links.opener(id).filter(|o| self.get(*o).is_some());
         let t = self.tabs.remove(i);
+        self.exts_closed(&t);
+        crate::ext::traffic::unseat(id);
         let l = self.links.gone(id);
         self.acts(l);
         if self.active == id {
@@ -2188,7 +2203,7 @@ impl Browser {
             if s != Side::Ui {
                 self.emit("ui:left", Json::Null);
             }
-            if s != Side::Pop {
+            if s != Side::Pop && self.exts.pop.as_ref().is_some_and(|p| !p.panel) {
                 self.pop_close();
             }
         }
@@ -2207,13 +2222,13 @@ impl Browser {
 
     /// Which page is at a point of the window.
     fn side_at(&self, x: f32, y: f32) -> Side {
+        if self.pop_rect().is_some_and(|r| x >= r.x0 as f32 && y >= r.y0 as f32 && x < r.x1 as f32 && y < r.y1 as f32) {
+            return Side::Pop;
+        }
         let (hx, hy, hw, hh) = self.hole();
         let (dx, dy) = (x - hx as f32, y - hy as f32);
         if dx < 0. || dy < 0. || dx >= hw as f32 || dy >= hh as f32 {
             return Side::Ui;
-        }
-        if self.pop_rect().is_some_and(|r| x >= r.x0 as f32 && y >= r.y0 as f32 && x < r.x1 as f32 && y < r.y1 as f32) {
-            return Side::Pop;
         }
         let k = self.scale;
         if self.geo.2 > 0. || self.geo.1.iter().any(|(r, _)| r.contains(x / k, y / k)) { Side::Ui } else { Side::Page }
@@ -2278,6 +2293,7 @@ impl Browser {
     fn window(&mut self, e: WinEv) {
         if matches!(e, WinEv::Key(_) | WinEv::Mouse { kind: MouseKind::Down, .. }) {
             self.opened = 0;
+            self.exts.input = Some(Instant::now());
             let side = if let WinEv::Mouse { x, y, .. } = &e { self.side_at(*x, *y) } else { self.focus };
             if side == Side::Page {
                 self.touched(self.active);
@@ -2358,7 +2374,7 @@ impl Browser {
                     self.win.mouse_lock(false);
                 }
                 self.focused = on;
-                if !on {
+                if !on && self.exts.pop.as_ref().is_some_and(|p| !p.panel) {
                     self.pop_close();
                 }
                 self.focus_side(self.focus);
@@ -2386,7 +2402,7 @@ impl Browser {
                 if k.down && k.key == "Escape" && self.focus == Side::Pop {
                     return self.pop_close();
                 }
-                if k.down && self.shortcut(&k) {
+                if k.down && (self.shortcut(&k) || self.exts_key(&k)) {
                     return;
                 }
                 let paste = k.down && k.mods.ctrl && k.key.eq_ignore_ascii_case("v") || k.down && k.mods.shift && k.key == "Insert";
@@ -2457,7 +2473,7 @@ impl Browser {
         self.to(side, Cmd::Mouse(Mouse { kind, x, y, button, mods }));
     }
 
-    /// Keys the browser handles itself. Pages never see them.
+    /// Keys the browser handles itself. Pages never see them, and extensions cannot have them: see `TAKEN` in `ext/more.rs`.
     fn shortcut(&mut self, k: &Key) -> bool {
         let m = k.mods;
         if m.meta {

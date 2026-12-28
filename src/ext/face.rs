@@ -140,14 +140,14 @@ impl Hub {
             let (f, a) = (self.face(i, tab), l.m.action.clone()?);
             let title = f.title.filter(|t| !t.is_empty()).unwrap_or(if a.title.is_empty() { l.m.name.clone() } else { a.title });
             Some(obj! {
-                "id": x.e.id.as_str(), "name": l.m.name.as_str(), "title": title, "badge": f.badge.unwrap_or_default().chars().take(6).collect::<String>(), "color": css(f.color.unwrap_or(RED)), "ink": css(f.ink.unwrap_or(WHITE)),
+                "id": x.e.id.as_str(), "name": l.m.name.as_str(), "title": title, "badge": self.counted(i, tab).map(|n| n.to_string()).or(f.badge).unwrap_or_default().chars().take(6).collect::<String>(), "color": css(f.color.unwrap_or(RED)), "ink": css(f.ink.unwrap_or(WHITE)),
                 "icon": f.icon.unwrap_or_else(|| self.icon_of(&x.e.id, if a.icon.is_empty() { &l.m.icon } else { &a.icon })), "on": f.on != Some(false), "options": !l.m.options.is_empty(),
             })
         });
         l.collect::<Vec<_>>().into()
     }
     /// From now on the extension may get at this page, until it goes to another site.
-    fn lend(&mut self, i: usize, t: &Tab) {
+    pub(super) fn lend(&mut self, i: usize, t: &Tab) {
         let id = self.items[i].e.id.clone();
         let Some(u) = Url::parse(&t.url).filter(|u| u.is_http()) else { return };
         if self.live(i).may("activeTab") {
@@ -165,7 +165,9 @@ impl Hub {
         let Some(a) = a.filter(|_| f.on != Some(false)) else { return };
         self.lend(i, &l[k]);
         let p = f.popup.unwrap_or(a.popup);
-        if p.is_empty() {
+        if let Some(p) = self.panel_by_click(i, l[k].id) {
+            env.panel(id, &p);
+        } else if p.is_empty() {
             self.fire(i, "action.onClicked", &format!("[{}]", self.tab(i, &l, k)), env);
         } else {
             env.pop(id, &p);

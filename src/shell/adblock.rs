@@ -27,7 +27,7 @@ fn literal<'a>(p: &[u8], u: &'a [u8]) -> Option<&'a [u8]> {
 fn separator(c: u8) -> bool {
     !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'%'))
 }
-fn pattern(p: &[u8], mut u: &[u8], start: bool, end: bool) -> bool {
+pub fn pattern(p: &[u8], mut u: &[u8], start: bool, end: bool) -> bool {
     let mut parts = p.split(|c| *c == b'*');
     let first = parts.next().unwrap_or(&[]);
     let mut last = first;
@@ -54,7 +54,7 @@ fn find<'a>(p: &[u8], u: &'a [u8], at_end: bool) -> Option<&'a [u8]> {
 }
 
 /// `a.b.com`, `b.com`, `com`.
-fn suffixes(host: &str) -> impl Iterator<Item = &str> {
+pub fn suffixes(host: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(host), |h| h.split_once('.').map(|x| x.1))
 }
 

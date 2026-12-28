@@ -477,9 +477,9 @@ mod tests {
             // The page has the last word unless a selector says more.
             assert_eq!(e("[...document.querySelectorAll('p')].map(p => getComputedStyle(p).color).join(' ')"), "rgb(1, 2, 3) rgb(7, 7, 7)");
             said();
-            assert_eq!(e("[typeof chrome.tabs, typeof chrome.tabs, typeof chrome.cookies, 'cookies' in chrome, typeof chrome.storage.local.get].join()"), "undefined,undefined,undefined,true,function");
+            assert_eq!(e("[typeof chrome.tabs, typeof chrome.tabs, typeof chrome.proxy, 'proxy' in chrome, typeof chrome.storage.local.get].join()"), "undefined,undefined,undefined,true,function");
             let l = logs(said());
-            assert!(l.len() == 2 && l[0].starts_with("warn: chrome.tabs is not there for content") && l[1] == "warn: chrome.cookies does not exist in Graviton.", "{l:?}");
+            assert!(l.len() == 2 && l[0].starts_with("warn: chrome.tabs is not there for content") && l[1] == "warn: chrome.proxy does not exist in Graviton.", "{l:?}");
             for t in ["eval('1')", "Function('return 1')()", "(function () { }).constructor('return 1')()", "new (async function () { }).constructor('1')"] {
                 assert_eq!(e(&format!("try {{ {t}; 'ran' }} catch (e) {{ e.name }}")), "EvalError", "{t}");
             }

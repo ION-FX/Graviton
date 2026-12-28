@@ -13,6 +13,13 @@ pub fn computer_mb() -> (f64, f64) {
     os::computer().map_or((0., 0.), |(free, all)| (free as f64 / 1048576., all as f64 / 1048576.))
 }
 /// Like `Windows 11 (build 26100)`.
+/// For how long nobody has used the keyboard or the mouse of this computer, if the system says that.
+pub fn idle() -> Option<std::time::Duration> {
+    #[cfg(windows)]
+    return os::idle();
+    #[cfg(not(windows))]
+    None
+}
 pub fn name() -> String {
     os::name().unwrap_or_else(|| std::env::consts::OS.into())
 }
@@ -197,6 +204,7 @@ mod os {
         fn GetStdHandle(which: u32) -> Handle;
         fn SetStdHandle(which: u32, h: Handle) -> i32;
         fn AttachConsole(pid: u32) -> i32;
+        fn GetTickCount() -> u32;
         fn GetDiskFreeSpaceExW(dir: *const u16, for_user: *mut u64, all: *mut u64, free: *mut u64) -> i32;
         fn GetFileInformationByHandleEx(h: Handle, what: u32, to: *mut c_void, size: u32) -> i32;
         fn DeviceIoControl(h: Handle, what: u32, input: *const c_void, n: u32, out: *mut c_void, room: u32, got: *mut u32, over: *mut c_void) -> i32;
@@ -208,6 +216,13 @@ mod os {
     #[link(name = "user32")]
     extern "system" {
         fn MessageBoxW(hwnd: Handle, text: *const u16, title: *const u16, how: u32) -> i32;
+        fn GetLastInputInfo(to: *mut Input) -> i32;
+    }
+    /// `LASTINPUTINFO`.
+    #[repr(C)]
+    struct Input {
+        size: u32,
+        at: u32,
     }
     /// `PROCESS_MEMORY_COUNTERS`.
     #[repr(C)]
@@ -254,6 +269,13 @@ mod os {
             // SAFETY: as above; the process is open.
             (unsafe { K32GetProcessMemoryInfo(p.as_raw_handle().cast(), b.as_mut_ptr().cast(), size) } != 0).then_some(b[at] as usize)
         })
+    }
+    pub fn idle() -> Option<std::time::Duration> {
+        let mut i = Input { size: size_of::<Input>() as u32, at: 0 };
+        // SAFETY: it only writes into `i`, which says how large it is; the other one only returns a number.
+        let now = unsafe { (GetLastInputInfo(&mut i) != 0).then(|| GetTickCount()) }?;
+        // Both start again after 49 days.
+        Some(std::time::Duration::from_millis(now.wrapping_sub(i.at) as u64))
     }
     pub fn computer() -> Option<(u64, u64)> {
         let mut s = Status { size: size_of::<Status>() as u32, ..Default::default() };

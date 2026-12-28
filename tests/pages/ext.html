@@ -28,7 +28,9 @@ addEventListener('load', () => {
     'own frame': 'hello true', channel: 'page heard news', worker: 42, database: '{"deep":[1]}',
     'back: query': 'true', 'back: back to tab': 'Page', 'back: to nobody': true, 'back: inject function': '42,string,undefined', 'back: inject main': 'page,undefined', 'back: inject file': 'page,yes', 'back: inject css': 33, 'back: remove css': true,
     'back: session': '{"a":[1]}', 'back: badge': '7', 'back: icon': 'set', 'back: menu': 'made', 'back: alarm': 'a', 'back: own file': 'seen', 'back: fetch': 200, 'back: fetch others': 'refused', 'back: new tab': 'Options,object,true',
-    'back: ways': 'Committed,Completed,true,true,0,0', 'back: icon file': "Could not load icon 'none.png'.", 'back: contexts': 'undefined,undefined,object,1.2', 'back: ask for nothing': false, 'back: missing': 'undefined',
+    'back: ways': 'Committed,Completed,true,true,0,0', 'back: cookies': 'true,1,made,,true,explicitfalse,explicittrue', 'back: history': '1,/frame.html,true', 'back: closed': '/frame.html', 'back: keys': 'Ctrl+Shift+Y,Alt+Shift+S,Alt+Shift+P', 'back: idle': 'active', 'back: aside': 'bold,1,false', 'back: login': 'end ?code=5#x', 'back: rules': 'refused,seen,by rule',
+    'back: requests': 'BeforeRequest xmlhttprequest,SendHeaders xmlhttprequest,HeadersReceived 404,Completed 404,BeforeRequest xmlhttprequest,ErrorOccurred net::ERR_BLOCKED_BY_CLIENT',
+    'back: icon file': "Could not load icon 'none.png'.", 'back: contexts': 'undefined,undefined,object,1.3', 'back: ask for nothing': false, 'back: missing': 'undefined',
   };
   const both = new BroadcastChannel('both'); both.onmessage = e => both.postMessage('page heard ' + e.data);
   const base = () => /url\("?(chrome-extension:\/\/[a-p]{32}\/)/.exec(getComputedStyle(document.getElementById('styled')).backgroundImage)?.[1] ?? 'none:';

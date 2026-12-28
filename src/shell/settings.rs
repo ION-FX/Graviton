@@ -215,17 +215,26 @@ pub fn now_ms() -> f64 {
 }
 
 /// Visited pages, newest first.
+#[derive(Default)]
 pub struct History {
     items: Vec<(String, String, f64)>,
     file: PathBuf,
     dirty: bool,
+    /// What has changed since somebody has asked last.
+    news: Vec<Past>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Past {
+    New(String),
+    Gone(Vec<String>),
+    All,
 }
 impl History {
     const MAX: usize = 3000;
     pub fn load(file: PathBuf) -> History {
         let j = std::fs::read_to_string(&file).ok().and_then(|t| json::parse(&t)).unwrap_or(Json::Null);
         let items = j.as_arr().iter().map(|e| (e.s("u").to_string(), e.s("t").to_string(), e.n("ts"))).filter(|e| !e.0.is_empty()).collect();
-        History { items, file, dirty: false }
+        History { items, file, ..Default::default() }
     }
     pub fn record(&mut self, url: &str) {
         if self.items.first().is_some_and(|e| e.0 == url) {
@@ -236,6 +245,23 @@ impl History {
         self.items.insert(0, (url.into(), title, now_ms()));
         self.items.truncate(Self::MAX);
         self.dirty = true;
+        self.news.push(Past::New(url.into()));
+    }
+    /// Address, title and time.
+    pub fn list(&self) -> &[(String, String, f64)] {
+        &self.items
+    }
+    /// Takes those away for which `f` says so.
+    pub fn forget(&mut self, f: impl Fn(&(String, String, f64)) -> bool) {
+        let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items).into_iter().partition(f);
+        self.items = left;
+        if !gone.is_empty() {
+            self.dirty = true;
+            self.news.push(Past::Gone(gone.into_iter().map(|e| e.0).collect()));
+        }
+    }
+    pub fn news(&mut self) -> Vec<Past> {
+        std::mem::take(&mut self.news)
     }
     pub fn title(&mut self, url: &str, title: &str) {
         if let Some(e) = self.items.iter_mut().find(|e| e.0 == url).filter(|e| e.1 != title) {
@@ -273,6 +299,7 @@ impl History {
     pub fn clear(&mut self) {
         self.items.clear();
         self.dirty = true;
+        self.news.push(Past::All);
     }
     pub fn save(&mut self) {
         if std::mem::take(&mut self.dirty) {

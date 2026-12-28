@@ -231,7 +231,7 @@ fn turn(mut q: Request, r: &Response, info: &Info, hops: u8) -> Result<Request, 
     if cors && far > 0 && !info.allowed(r) {
         return Err(format!("{} blocked by CORS policy (redirect)", q.url));
     }
-    let mut next = r.header("location").and_then(|l| q.url.join(l)).filter(|u| u.is_http()).ok_or("redirect to a wrong address")?;
+    let mut next = r.header("location").and_then(|l| q.url.join(l)).filter(|u| u.is_http() || u.is_ext()).ok_or("redirect to a wrong address")?;
     if hops >= 20 {
         return Err("too many redirects".into());
     }
@@ -402,7 +402,7 @@ pub fn open_socket(h: &Host, id: u32, url: &str, protocols: Vec<String>) {
     };
     let say = move |ev| drop(tx.send(Msg::Socket { gen, id, ev }));
     let mut l = h.sockets.borrow_mut();
-    let w = Url::parse(url).filter(|_| l.len() < MAX_SOCKETS).map(|u| Ws::open(net(), u, Some(page), protocols, None, say.clone()));
+    let w = Url::parse(url).filter(|_| l.len() < MAX_SOCKETS).map(|u| Ws::open(net(), u, Some(page), protocols, (None, crate::ext::traffic::me()), say.clone()));
     match w {
         Some(Ok(w)) => drop(l.insert(id, w)),
         _ => say(Ev::Closed { code: 1006, reason: String::new(), clean: false }),

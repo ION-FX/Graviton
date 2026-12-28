@@ -12,6 +12,7 @@ use super::{local, windows, Cmd, Frame, Look, Msg, Out, Sink};
 use crate::gfx::font::Fonts;
 use crate::gfx::{Canvas, Rect};
 use crate::dom::escape;
+use crate::ext::traffic;
 use crate::given::Body;
 use crate::html::Parser;
 use crate::net::url::Url;
@@ -99,11 +100,12 @@ pub fn spawn_until(cfg: Config, out: Sink, end: impl FnOnce() + Send + 'static) 
     let stop = Arc::new(AtomicBool::new(false));
     let away = Arc::new(AtomicU64::new(0));
     let (t, s, a) = (tx.clone(), stop.clone(), away.clone());
-    let crash = out.clone();
+    let (crash, who) = (out.clone(), traffic::me());
     std::thread::Builder::new()
         .name("tab".into())
         .stack_size(16 << 20)
         .spawn(move || {
+            traffic::be(who);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Tab::new(cfg, out, t, rx, s, a).run()));
             if let Err(e) = r {
                 let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();

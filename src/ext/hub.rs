@@ -6,12 +6,16 @@ use super::area::{self, Area};
 use super::face::{Face, Menu};
 use super::folder::{self, Files};
 use super::manifest::{Manifest, Script};
+use super::more::{Aside, Closed, Flow, Idle, Panel};
 use super::pattern::Pattern;
 use super::store::{self, Agreed, Entry, Live, Shelf, SCHEME};
+use super::traffic::{self, Ruled};
 use crate::json::{self, Json};
+use crate::net::cookies::Jar;
 use crate::net::url::Url;
 use crate::obj;
 use crate::page::ext::{Do as Say, Kind, Shot, Word};
+use crate::shell::settings::History;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -64,8 +68,8 @@ pub trait Env {
     fn inject(&mut self, inst: u32, s: Shot);
     fn open(&mut self, url: &str, show: bool, at: Option<usize>, by: Option<u32>) -> Option<u32>;
     fn act(&mut self, tab: u32, what: TabDo);
-    /// Starts the page that has the background script. Returns its instance.
-    fn wake(&mut self, id: &str) -> Option<u32>;
+    /// Starts a page of an extension that nobody sees, at this address. Returns its instance.
+    fn wake(&mut self, url: &str) -> Option<u32>;
     /// Ends it.
     fn rest(&mut self, inst: u32);
     fn pop(&mut self, id: &str, path: &str);
@@ -73,6 +77,20 @@ pub trait Env {
     /// Asks the user whether the extension with this name may do more than before. The answer goes to `granted`.
     fn ask(&mut self, id: &str, name: &str, ticket: u32, wants: Vec<String>);
     fn raise(&mut self);
+    fn jar(&mut self, f: &mut dyn FnMut(&mut Jar));
+    /// Whether the jar notes what changes, for `Hub::crumbs`.
+    fn listen(&mut self, on: bool);
+    fn past(&mut self) -> &mut History;
+    /// Tabs that have been closed, the latest first.
+    fn closed(&mut self) -> &mut Vec<Closed>;
+    fn reopen(&mut self, c: Closed);
+    /// The address of the search engine, with `%s` for the words.
+    fn engine(&self) -> String;
+    fn clear(&mut self, cache: bool, cookies: bool, history: bool);
+    /// For how long nobody has done anything.
+    fn idle(&self) -> Duration;
+    /// Opens a page of an extension at the side, or closes what is there.
+    fn panel(&mut self, id: &str, path: &str);
 }
 
 pub(super) type Res<T> = Result<T, String>;
@@ -114,7 +132,7 @@ pub(super) struct End {
     origin: String,
     /// It does not get what is stored.
     shy: bool,
-    hears: BTreeSet<String>,
+    pub hears: BTreeSet<String>,
 }
 /// The background script of an extension, as far as it runs.
 #[derive(Default)]
@@ -138,6 +156,14 @@ pub(super) struct Alarm {
     pub at: f64,
     /// Minutes.
     pub every: Option<f64>,
+}
+impl Alarm {
+    fn read(j: &Json) -> Option<Alarm> {
+        Some(Alarm { name: j.s("name").into(), at: j.get("at")?.as_f64()?, every: j.get("every").and_then(Json::as_f64) })
+    }
+    fn write(&self) -> Json {
+        obj! {"name": self.name.as_str(), "at": self.at, "every": self.every.map_or(Json::Null, Json::from)}
+    }
 }
 pub struct Line {
     pub at: f64,
@@ -168,6 +194,10 @@ pub(super) struct Item {
     pub extra: Vec<Json>,
     pub notes: Vec<String>,
     pub log: VecDeque<Line>,
+    pub aside: Option<Aside>,
+    pub panel: Panel,
+    pub idle: Idle,
+    pub ruled: Ruled,
 }
 struct Ask {
     from: Who,
@@ -202,7 +232,7 @@ struct Wish {
 }
 
 pub struct Hub {
-    shelf: Shelf,
+    pub(super) shelf: Shelf,
     pub(super) items: Vec<Item>,
     pub(super) ends: BTreeMap<Who, End>,
     asks: BTreeMap<u32, Ask>,
@@ -214,6 +244,11 @@ pub struct Hub {
     seen: Vec<Tab>,
     /// Tabs that load, see `nav.rs`.
     pub(super) began: HashMap<u32, u32>,
+    pub(super) flows: Vec<Flow>,
+    /// The jar notes what changes.
+    pub(super) tasting: bool,
+    /// Who listens for requests, and for what.
+    pub(super) watched: Vec<(Arc<Live>, String)>,
     next: u32,
     /// Pictures that have been read, by extension and file.
     icons: std::cell::RefCell<BTreeMap<(String, String), String>>,
@@ -222,7 +257,7 @@ pub struct Hub {
 }
 impl Default for Hub {
     fn default() -> Hub {
-        Hub { shelf: Shelf(PathBuf::new()), items: vec![], ends: BTreeMap::new(), asks: BTreeMap::new(), ports: BTreeMap::new(), shots: BTreeMap::new(), wishes: BTreeMap::new(), lent: vec![], seen: vec![], began: HashMap::new(), next: 1, icons: Default::default(), changed: false }
+        Hub { shelf: Shelf(PathBuf::new()), items: vec![], ends: BTreeMap::new(), asks: BTreeMap::new(), ports: BTreeMap::new(), shots: BTreeMap::new(), wishes: BTreeMap::new(), lent: vec![], seen: vec![], began: HashMap::new(), flows: vec![], tasting: false, watched: vec![], next: 1, icons: Default::default(), changed: false }
     }
 }
 
@@ -286,6 +321,7 @@ impl Hub {
     }
     fn publish(&mut self) {
         store::set_live(self.items.iter().filter_map(|x| x.live.clone()).collect());
+        (0..self.items.len()).for_each(|i| self.rule(i));
         self.changed = true;
     }
     /// Reads an extension again and makes it run if it is on.
@@ -296,6 +332,8 @@ impl Hub {
         (x.live, x.m, x.trouble) = (None, None, String::new());
         x.menus = kept.get("menus").map_or(&[][..], Json::as_arr).iter().filter_map(Menu::read).collect();
         x.extra = kept.get("scripts").map_or(vec![], |l| l.as_arr().to_vec());
+        x.alarms = kept.get("alarms").map_or(&[][..], Json::as_arr).iter().filter_map(Alarm::read).collect();
+        x.panel.click = kept.b("panel");
         match self.shelf.manifest(&x.e.id) {
             Err(e) => x.trouble = e,
             Ok((m, _)) => {
@@ -310,12 +348,13 @@ impl Hub {
             }
         }
         x.areas.clear();
+        self.rules_read(i);
     }
-    /// Menus and scripts have to be there again after the next start, without the background script.
+    /// Menus, scripts and alarms have to be there again after the next start, without the background script.
     pub(super) fn keep(&self, i: usize) {
         let x = &self.items[i];
         let scripts: Vec<Json> = x.extra.iter().filter(|s| s.get("persistAcrossSessions").is_none_or(|p| *p != Json::Bool(false))).cloned().collect();
-        let j = obj! {"menus": x.menus.iter().map(Menu::write).collect::<Vec<_>>(), "scripts": scripts};
+        let j = obj! {"menus": x.menus.iter().map(Menu::write).collect::<Vec<_>>(), "scripts": scripts, "alarms": x.alarms.iter().map(Alarm::write).collect::<Vec<_>>(), "panel": x.panel.click};
         crate::shell::settings::write(&self.shelf.place(&x.e.id, "kept.json"), &j.to_string());
     }
     /// The first thing that a new version of an extension, or of the browser's session, hears.
@@ -324,6 +363,11 @@ impl Hub {
         let Some(l) = x.live.clone() else { return };
         let was = std::mem::replace(&mut x.e.ran, l.m.version.clone());
         let new = was != l.m.version || !start;
+        if was != l.m.version && !was.is_empty() {
+            self.rules_new(i);
+            self.rule(i);
+        }
+        let x = &mut self.items[i];
         if new {
             // Nobody knows yet what it listens for.
             x.e.hears.clear();
@@ -423,6 +467,7 @@ impl Hub {
         self.leave(i, env);
         self.items.remove(i);
         self.shelf.remove(id);
+        traffic::dismiss(id);
         self.publish();
         self.save();
         self.pages(id, TabDo::Close, env);
@@ -442,7 +487,10 @@ impl Hub {
             env.rest(b);
         }
         self.fail_queue(i, env);
+        self.items[i].aside.take().into_iter().for_each(|a| env.rest(a.inst));
+        self.flows.retain(|f| f.ext != id);
         let x = &mut self.items[i];
+        (x.panel, x.idle) = (Panel::default(), Idle::default());
         (x.face, x.wide) = (Face::default(), false);
         (x.faces.clear(), x.alarms.clear(), x.notes.clear());
     }
@@ -520,7 +568,7 @@ impl Hub {
 }
 impl Item {
     fn new(e: Entry) -> Item {
-        Item { e, live: None, m: None, trouble: String::new(), back: Back::default(), queue: vec![], held: 0, areas: HashMap::new(), wide: false, alarms: vec![], menus: vec![], face: Face::default(), faces: HashMap::new(), extra: vec![], notes: vec![], log: VecDeque::new() }
+        Item { e, live: None, m: None, trouble: String::new(), back: Back::default(), queue: vec![], held: 0, areas: HashMap::new(), wide: false, alarms: vec![], menus: vec![], face: Face::default(), faces: HashMap::new(), extra: vec![], notes: vec![], log: VecDeque::new(), aside: None, panel: Panel::default(), idle: Idle::default(), ruled: Ruled::default() }
     }
     /// Something is for the background script, and that is not there to hear it.
     fn sleeps(&self, name: &str) -> bool {
@@ -601,8 +649,12 @@ impl Hub {
             let may = e.kind != Kind::Content || matches!(n, "runtime.onMessage" | "runtime.onConnect") || n.starts_with("storage.") && !e.shy;
             if !m.b("yes") {
                 e.hears.remove(n);
-            } else if may && n.len() <= 100 && e.hears.len() < 200 {
+            } else if may && n.len() <= if n.starts_with("webRequest.") { 20_000 } else { 100 } && e.hears.len() < 200 {
                 e.hears.insert(n.into());
+                // What it does next may be what it wants to hear of.
+                if n == "cookies.onChanged" || n.starts_with("webRequest.") {
+                    self.attend(env);
+                }
             }
             if self.items[i].back.end == Some(who) && self.items[i].back.ready {
                 self.learn(i, who);
@@ -695,7 +747,7 @@ impl Hub {
         if x.back.inst.is_some() || x.live.is_none() {
             return;
         }
-        match env.wake(&x.e.id) {
+        match env.wake(&format!("{SCHEME}://{}/{BACK}", x.e.id)) {
             Some(n) => x.back = Back { inst: Some(n), since: Some(Instant::now()), ..Default::default() },
             None => self.fail_queue(i, env),
         }
@@ -768,6 +820,7 @@ impl Hub {
         let l: Vec<Who> = self.ends.range((inst, 0)..=(inst, u32::MAX)).map(|e| *e.0).collect();
         l.into_iter().for_each(|w| self.shut(w, env));
         self.moved(inst, env);
+        self.aside_gone(inst, env);
         if let Some(i) = self.items.iter().position(|x| x.back.inst == Some(inst)) {
             self.items[i].back = Back::default();
             env.rest(inst);
@@ -786,6 +839,7 @@ impl Hub {
         }
         self.asks.retain(|_, a| a.from != who);
         self.shots.retain(|_, s| s.from != who);
+        self.flows.retain(|f| f.from != who);
         let mut left = vec![];
         for (n, a) in &mut self.asks {
             let had = a.left.len();
@@ -822,12 +876,13 @@ impl Hub {
     pub fn turn(&mut self, env: &mut dyn Env) -> Option<Instant> {
         let mut next: Option<Instant> = None;
         let mut at = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));
+        self.attend(env).into_iter().for_each(&mut at);
         for i in 0..self.items.len() {
             self.items[i].areas.values_mut().filter_map(|a| a.save(false)).for_each(&mut at);
             self.ring(i, env).into_iter().for_each(&mut at);
             let b = &self.items[i].back;
             let Some((inst, end)) = b.inst.map(|n| (n, b.end)) else { continue };
-            let busy = b.ready && self.asks.values().any(|a| (Some(a.from) == end || a.left.iter().any(|w| Some(*w) == end)) && a.since.elapsed() < BUSY) || self.shots.values().any(|s| Some(s.from) == end);
+            let busy = b.ready && self.asks.values().any(|a| (Some(a.from) == end || a.left.iter().any(|w| Some(*w) == end)) && a.since.elapsed() < BUSY) || self.shots.values().any(|s| Some(s.from) == end) || self.flows.iter().any(|f| Some(f.from) == end);
             let due = if b.ready { b.used } else { b.since }.map_or_else(Instant::now, |t| t + IDLE);
             if due > Instant::now() {
                 at(due);
@@ -846,7 +901,7 @@ impl Hub {
     }
     /// The instances that have something of an extension.
     pub fn insts(&self) -> BTreeSet<u32> {
-        self.ends.keys().map(|w| w.0).chain(self.items.iter().filter_map(|x| x.back.inst)).chain(self.shots.values().map(|s| s.inst)).collect()
+        self.ends.keys().map(|w| w.0).chain(self.items.iter().filter_map(|x| x.back.inst)).chain(self.items.iter().filter_map(|x| Some(x.aside.as_ref()?.inst))).chain(self.shots.values().map(|s| s.inst)).collect()
     }
 }
 
@@ -1009,7 +1064,11 @@ impl Hub {
     }
     fn call(&mut self, i: usize, who: Who, what: &str, a: &[Json], id: f64, env: &mut dyn Env) -> Res<Got> {
         let (group, name) = what.split_once('.').unwrap_or((what, ""));
-        let right = matches!(group, "storage" | "alarms" | "contextMenus" | "notifications" | "scripting" | "webNavigation");
+        let right = matches!(group, "storage" | "alarms" | "contextMenus" | "notifications" | "scripting" | "webNavigation"
+            | "cookies" | "history" | "topSites" | "sessions" | "search" | "bookmarks" | "idle" | "browsingData" | "identity" | "offscreen" | "sidePanel");
+        if group == "declarativeNetRequest" && !traffic::rules_allowed(&self.live(i)) {
+            return Err("This needs \"declarativeNetRequest\" in \"permissions\" of manifest.json".into());
+        }
         if right && !self.live(i).may(group) {
             return Err(format!("This needs \"{group}\" in \"permissions\" of manifest.json"));
         }
@@ -1028,13 +1087,23 @@ impl Hub {
             "tabs" if name == "sendMessage" => self.message_tab(i, who, id, a, env),
             "tabs" => self.tabs(i, who, name, a, env),
             "windows" => self.windows(i, name, a, env),
-            "alarms" => self.alarms(i, name, a),
+            "alarms" => {
+                let r = self.alarms(i, name, a);
+                if matches!(name, "create" | "clear" | "clearAll") {
+                    self.keep(i);
+                }
+                r
+            }
             "contextMenus" => self.menu_call(i, name, a),
             "action" => self.action(i, name, a, env),
             "notifications" => self.notes(i, name, a, env),
             "scripting" => self.scripting(i, who, id, name, a, env),
             "webNavigation" => self.navigation(i, name, a, env),
+            "declarativeNetRequest" => self.net_rules(i, name, a, env),
             "permissions" => self.rights(i, who, id, name, a, env),
+            "cookies" => self.cookies(i, name, a, env),
+            "history" => Hub::history(name, a, env),
+            "topSites" | "sessions" | "search" | "bookmarks" | "management" | "commands" | "idle" | "browsingData" | "identity" | "offscreen" | "sidePanel" => self.little(i, who, id, group, name, a, env),
             _ => Err(format!("chrome.{what} does not exist in Graviton")),
         }
     }
@@ -1103,7 +1172,7 @@ impl Hub {
                 let (id, tabs, f) = (&self.items[i].e.id, env.tabs(), first(a));
                 let l = self.ends.iter().filter(|(_, e)| e.ext == *id && e.kind != Kind::Content && !e.url.ends_with(BACK)).map(|(w, e)| {
                     let tab = tabs.iter().find(|t| t.inst == w.0);
-                    let what = if e.kind == Kind::Worker { "BACKGROUND" } else if tab.is_some() { "TAB" } else { "POPUP" };
+                    let what = self.kind_of(i, w, e.kind, tab.is_some());
                     let mut j = obj! {
                         "contextType": what, "contextId": format!("{}-{}", w.0, w.1), "tabId": tab.map_or(-1., |t| t.id as f64), "windowId": if what == "BACKGROUND" { -1. } else { 1. },
                         "frameId": if what == "BACKGROUND" { -1. } else { e.frame as f64 }, "incognito": false,
@@ -1159,7 +1228,7 @@ impl Hub {
     /// Sets off alarms, and says when the next one is due.
     fn ring(&mut self, i: usize, env: &mut dyn Env) -> Option<Instant> {
         let t = now();
-        let mut due = vec![];
+        let (mut due, had) = (vec![], self.items[i].alarms.len());
         self.items[i].alarms.retain_mut(|a| {
             if a.at > t {
                 return true;
@@ -1171,6 +1240,9 @@ impl Hub {
             a.at = a.every.map_or(a.at, |e| t + e * 60000.);
             a.every.is_some()
         });
+        if self.items[i].alarms.len() != had {
+            self.keep(i);
+        }
         due.into_iter().for_each(|j| self.fire(i, "alarms.onAlarm", &format!("[{j}]"), env));
         self.items[i].alarms.iter().map(|a| Instant::now() + Duration::from_millis((a.at - t).clamp(0., 86_400_000.) as u64)).min()
     }
@@ -1609,6 +1681,10 @@ impl Hub {
             x.faces.retain(|t, _| new.iter().any(|n| n.id == *t));
         }
         self.went(&old, &new, env);
+        self.flow(&new, env);
+        if old.iter().any(|t| !new.iter().any(|n| n.id == t.id)) {
+            self.fire_may("sessions", "sessions.onChanged", "[]", env);
+        }
         for i in (0..self.items.len()).filter(|i| self.items[*i].live.is_some()).collect::<Vec<_>>() {
             for t in old.iter().filter(|t| !new.iter().any(|n| n.id == t.id)) {
                 self.fire(i, "tabs.onRemoved", &format!(r#"[{},{{"windowId":1,"isWindowClosing":false}}]"#, t.id), env);
@@ -1678,10 +1754,16 @@ pub(super) mod tests {
         shots: Vec<(u32, Shot)>,
         did: Vec<(u32, TabDo)>,
         wakes: u32,
-        rests: Vec<u32>,
+        pub rests: Vec<u32>,
         pub pops: Vec<String>,
         notes: Vec<String>,
         asks: Vec<(u32, Vec<String>)>,
+        pub jar: Jar,
+        pub past: History,
+        pub closed: Vec<Closed>,
+        pub cleared: Vec<(bool, bool, bool)>,
+        pub panels: Vec<String>,
+        pub still: u64,
     }
     impl Env for Fake {
         fn tabs(&self) -> Vec<Tab> {
@@ -1721,6 +1803,33 @@ pub(super) mod tests {
             self.asks.push((ticket, wants));
         }
         fn raise(&mut self) {}
+        fn jar(&mut self, f: &mut dyn FnMut(&mut Jar)) {
+            f(&mut self.jar);
+        }
+        fn listen(&mut self, on: bool) {
+            self.jar.news = on.then(|| crate::net::cookies::News { list: vec![], tell: Box::new(|| {}) });
+        }
+        fn past(&mut self) -> &mut History {
+            &mut self.past
+        }
+        fn closed(&mut self) -> &mut Vec<Closed> {
+            &mut self.closed
+        }
+        fn reopen(&mut self, c: Closed) {
+            self.open(&c.url, true, None, None);
+        }
+        fn engine(&self) -> String {
+            "https://find.test/?q=%s".into()
+        }
+        fn clear(&mut self, cache: bool, cookies: bool, history: bool) {
+            self.cleared.push((cache, cookies, history));
+        }
+        fn idle(&self) -> Duration {
+            Duration::from_secs(self.still)
+        }
+        fn panel(&mut self, _: &str, path: &str) {
+            self.panels.push(path.into());
+        }
     }
     impl Fake {
         /// What has been said since the last time.
@@ -1755,10 +1864,10 @@ pub(super) mod tests {
             self.word(who, Say::Open { url, frame: 0, kind });
         }
         /// The background script starts and listens for this.
-        fn back(&mut self, hears: &[&str]) -> Who {
+        pub fn back(&mut self, hears: &[&str]) -> Who {
             let who = (900 + self.1.wakes, 7);
             self.page(who, "bg.js", Kind::Worker);
-            hears.iter().for_each(|h| self.say(who, &format!(r#"{{"on":"{h}","yes":true}}"#)));
+            hears.iter().for_each(|h| self.say(who, &format!(r#"{{"on":{},"yes":true}}"#, quoted(h))));
             self.say(who, r#"{"ready":true}"#);
             who
         }

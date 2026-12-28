@@ -41,6 +41,40 @@ async function own(tab) {
     await done; const f = await n.getAllFrames({ tabId: tab.id }); await chrome.tabs.remove(t.id);
     return [...l, f.length > 1, f[0].url === tab.url, f[1].parentFrameId, (await n.getFrame({ tabId: tab.id, frameId: 0 })).frameId].join();
   });
+  await is('cookies', async () => {
+    const url = new URL(tab.url).origin + '/', c = chrome.cookies, seen = [], f = d => { if (d.cookie.name === 'made') seen.push(d.cause + d.removed); };
+    c.onChanged.addListener(f); await c.set({ url, name: 'made', value: 'here', httpOnly: true });
+    const r = [(await c.get({ url, name: 'made' })).httpOnly, (await c.getAll({ name: 'made' })).length, (await c.remove({ url, name: 'made' })).name, await c.get({ url, name: 'made' })];
+    await new Promise(ok => setTimeout(ok, 100)); c.onChanged.removeListener(f);
+    try { await c.get({ url: 'https://example.com/', name: 'x' }); } catch (e) { r.push(/No host permissions/.test(e.message)); }
+    return [...r, ...seen].join();
+  });
+  await is('history', async () => { const l = await chrome.history.search({ text: 'frame.html' }); return [l.length, new URL(l[0].url).pathname, (await chrome.topSites.get())[0].url === new URL(tab.url).origin + '/'].join(); });
+  await is('closed', async () => { const [s] = await chrome.sessions.getRecentlyClosed({ maxResults: 1 }); return new URL(s.tab.url).pathname; });
+  await is('keys', async () => (await chrome.commands.getAll()).map(c => c.shortcut).join());
+  await is('idle', () => chrome.idle.queryState(60));
+  await is('aside', async () => {
+    const o = chrome.offscreen; await o.createDocument({ url: 'aside.html', reasons: ['DOM_PARSER'], justification: 'Reads HTML' });
+    const r = await chrome.runtime.sendMessage({ to: 'aside', html: '<p>a<b>bold</b>' }), l = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
+    await o.closeDocument(); return [r, l.length, await o.hasDocument()].join();
+  });
+  await is('login', async () => {
+    const end = chrome.identity.getRedirectURL('done'), url = `${new URL(tab.url).origin}/leave.html?${encodeURIComponent(end + '?code=5#x')}`;
+    return (await chrome.identity.launchWebAuthFlow({ url, interactive: true })).replace(end, 'end ');
+  });
+  const ask = async l => (await chrome.scripting.executeScript({ target: { tabId: tab.id }, args: [l], func: async l => {
+    const r = []; for (const u of l) try { const a = await fetch(u); r.push(a.headers.get('x-added') ?? (await a.text()).trim().slice(0, 20)); } catch { r.push('refused'); } return r.join();
+  } }))[0].result;
+  await is('rules', async () => {
+    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [5], addRules: [{ id: 5, action: { type: 'modifyHeaders', responseHeaders: [{ header: 'x-added', operation: 'set', value: 'by rule' }] }, condition: { urlFilter: '/linked.css?h', resourceTypes: ['xmlhttprequest'] } }] });
+    return ask(['blocked.txt', 'moved.txt', 'linked.css?h']);
+  });
+  await is('requests', async () => {
+    const l = [], w = chrome.webRequest, all = ['onBeforeRequest', 'onSendHeaders', 'onHeadersReceived', 'onCompleted', 'onErrorOccurred'], f = {};
+    for (const k of all) w[k].addListener(f[k] = d => l.push(`${k.slice(2)} ${d.statusCode ?? d.error ?? d.type}${d.tabId === tab.id ? '' : ' elsewhere'}`), { urls: ['*://*/*.txt?w'] }, k === 'onHeadersReceived' ? ['responseHeaders'] : []);
+    await ask(['none.txt?w', 'blocked.txt?w', 'linked.css?w']); await new Promise(ok => setTimeout(ok, 100));
+    for (const k of all) w[k].removeListener(f[k]); return l.join();
+  });
   await is('icon file', async () => { await chrome.action.setIcon({ path: { 48: './in/../icon.png' } }); try { await chrome.action.setIcon({ path: 'none.png' }); } catch (e) { return e.message; } });
   await is('contexts', async () => [typeof window, typeof document, typeof self.registration, chrome.runtime.getManifest().version].join());
   await is('ask for nothing', () => chrome.permissions.contains({ permissions: ['bookmarks'] }));
@@ -51,5 +85,6 @@ chrome.runtime.onConnect.addListener(p => {
   p.onMessage.addListener(m => p.postMessage({ name: p.name, back: m * 2 }));
   p.onDisconnect.addListener(() => chrome.storage.local.set({ left: p.name }));
 });
+chrome.commands.onCommand.addListener((name, t) => { say('pressed', name, t.title); if (name === 'side') chrome.sidePanel.open({ tabId: t.id }); });
 say('started', word);
 chrome.contextMenus.onClicked.addListener((i, t) => console.log('menu', i.menuItemId, i.selectionText ?? '-', i.pageUrl === t.url));

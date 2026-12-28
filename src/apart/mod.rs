@@ -306,7 +306,7 @@ impl Lent {
 /// Without what only makes sense in its own process.
 impl Wire for Request {
     fn put(&self, o: &mut Vec<u8>) {
-        let Request { url, method, headers, body, kind, initiator, cors, credentials, follow, kept, late, replace, gone: _, cancel: _, pieces: _, bound: _, away: _, asks: _ } = self;
+        let Request { url, method, headers, body, kind, initiator, cors, credentials, follow, kept, late, replace, gone: _, cancel: _, pieces: _, bound: _, away: _, asks: _, who: _, track: _ } = self;
         (url.put(o), method.put(o), headers.put(o), body.put(o), kind.put(o), initiator.put(o));
         ([cors, credentials, follow, late, replace].map(|b| b.put(o)), kept.put(o));
     }

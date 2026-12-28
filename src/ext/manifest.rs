@@ -1,4 +1,5 @@
 //! Reads `manifest.json`. Whoever builds an extension sees the errors, so they say what to do.
+use super::more::Command;
 use super::pattern::{self, Pattern};
 use crate::json::{self, Json};
 use crate::net::url::Url;
@@ -9,6 +10,13 @@ pub enum At {
     Start,
     End,
     Idle,
+}
+/// A file with rules, and whether they are in use from the beginning.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ruleset {
+    pub id: String,
+    pub path: String,
+    pub on: bool,
 }
 /// What an extension puts into pages.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +63,11 @@ pub struct Manifest {
     pub worker: Option<(String, bool)>,
     pub action: Option<Action>,
     pub options: String,
+    /// The page at the side.
+    pub panel: String,
+    /// Files with rules for `declarativeNetRequest`.
+    pub rulesets: Vec<Ruleset>,
+    pub commands: Vec<Command>,
     /// Names like `storage`, only those that Graviton knows.
     pub rights: Vec<String>,
     pub hosts: Vec<Pattern>,
@@ -69,60 +82,44 @@ pub struct Manifest {
 }
 
 /// Rights that do something here, or that need nothing.
-pub const RIGHTS: [&str; 10] = ["activeTab", "alarms", "clipboardWrite", "contextMenus", "notifications", "scripting", "storage", "tabs", "unlimitedStorage", "webNavigation"];
+pub const RIGHTS: &[&str] = &[
+    "activeTab", "alarms", "bookmarks", "browsingData", "clipboardWrite", "contextMenus", "cookies", "declarativeNetRequest", "declarativeNetRequestFeedback", "declarativeNetRequestWithHostAccess", "history", "identity", "identity.email", "idle", "management", "notifications", "offscreen", "scripting",
+    "search", "sessions", "sidePanel", "storage", "tabs", "topSites", "unlimitedStorage", "webNavigation", "webRequest",
+];
 /// Rights of Chrome for something that is not here, and what that is.
-const NOT_HERE: [(&str, &str); 39] = [
+const NOT_HERE: &[(&str, &str)] = &[
     ("accessibilityFeatures.modify", "settings for accessibility"),
     ("accessibilityFeatures.read", "settings for accessibility"),
     ("audio", "sound devices"),
     ("background", "staying open without a window"),
-    ("bookmarks", "bookmarks"),
-    ("browsingData", "deleting what websites have stored"),
     ("clipboardRead", "reading the clipboard"),
     ("contentSettings", "settings for single websites"),
-    ("cookies", "chrome.cookies"),
     ("debugger", "the debugger"),
     ("declarativeContent", "chrome.declarativeContent"),
-    ("declarativeNetRequest", "blocking requests with rules"),
-    ("declarativeNetRequestFeedback", "blocking requests with rules"),
-    ("declarativeNetRequestWithHostAccess", "blocking requests with rules"),
     ("desktopCapture", "recording the screen"),
     ("downloads", "chrome.downloads"),
     ("downloads.open", "chrome.downloads"),
     ("favicon", "the icons of other websites"),
     ("fontSettings", "settings for fonts"),
     ("geolocation", "where the computer is"),
-    ("history", "chrome.history"),
-    ("identity", "signing in with chrome.identity"),
-    ("identity.email", "signing in with chrome.identity"),
-    ("idle", "chrome.idle"),
-    ("management", "managing other extensions"),
     ("nativeMessaging", "talking to other programs"),
-    ("offscreen", "offscreen documents"),
     ("pageCapture", "saving pages as MHTML"),
     ("privacy", "chrome.privacy"),
     ("proxy", "proxies"),
     ("readingList", "a reading list"),
-    ("sessions", "closed tabs"),
-    ("sidePanel", "a side panel"),
     ("system.display", "information about screens"),
     ("tabCapture", "recording a tab"),
     ("tabGroups", "groups of tabs"),
-    ("topSites", "the most visited pages"),
     ("userScripts", "chrome.userScripts"),
-    ("webRequest", "watching requests"),
 ];
 /// Whole parts of a manifest that are not looked at.
-const NO_PART: [(&str, &str); 9] = [
+const NO_PART: &[(&str, &str)] = &[
     ("chrome_settings_overrides", "changing the settings of the browser"),
     ("chrome_url_overrides", "a new-tab page of its own"),
-    ("commands", "keyboard shortcuts of its own"),
-    ("declarative_net_request", "blocking requests with rules"),
     ("devtools_page", "developer tools"),
     ("externally_connectable", "messages from websites and other extensions"),
     ("omnibox", "a keyword in the address bar"),
     ("sandbox", "pages in a sandbox"),
-    ("side_panel", "a side panel"),
 ];
 
 /// What is wrong with a right that Graviton does not know, and nothing if it is fine.
@@ -386,8 +383,28 @@ impl Manifest {
             missing.push("It wants stricter rules for its own pages than usual (\u{201c}content_security_policy\u{201d}), which Graviton does not apply".into());
         }
         let icon = p.icon("icons")?;
+        let panel = p.part("side_panel")?.map_or(Ok(String::new()), |s| s.file("default_path"))?;
+        let mut rulesets: Vec<Ruleset> = vec![];
+        for r in p.part("declarative_net_request")?.map_or(Ok(vec![]), |d| d.list("rule_resources"))? {
+            let (id, path) = (r.text("id")?.to_string(), r.file("path")?);
+            if id.is_empty() || id.starts_with('_') || path.is_empty() || rulesets.iter().any(|x| x.id == id) {
+                return Err("Every one of the \"rule_resources\" in \"declarative_net_request\" needs a \"path\", and an \"id\" of its own that does not begin with \"_\"".into());
+            }
+            rulesets.push(Ruleset { id, path, on: r.0.b("enabled") });
+        }
+        let mut commands = vec![];
+        if let Some(c) = p.part("commands")? {
+            let Json::Obj(l) = c.0 else { unreachable!() };
+            for (name, _) in l {
+                let Some(c) = c.part(name)? else { continue };
+                // The same keys everywhere, or others for each system.
+                let system = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };
+                let k = c.0.get("suggested_key").and_then(|k| k.as_str().or_else(|| k.get(system).or(k.get("default"))?.as_str()));
+                commands.push(Command { name: name.clone(), about: c.text("description")?.into(), keys: k.and_then(super::more::keys).unwrap_or_default() });
+            }
+        }
         let about = p.text("description")?.into();
-        Ok(Manifest { name, version, about, icon, scripts, worker, action, options, rights, hosts, more_rights, more_hosts, web, locale, missing, json: j })
+        Ok(Manifest { name, version, about, icon, scripts, worker, action, options, panel, rulesets, commands, rights, hosts, more_rights, more_hosts, web, locale, missing, json: j })
     }
 
     /// Files that have to be there.
@@ -399,6 +416,10 @@ impl Manifest {
         if !self.options.is_empty() {
             l.push((self.options.clone(), "options_ui.page"));
         }
+        if !self.panel.is_empty() {
+            l.push((self.panel.clone(), "side_panel.default_path"));
+        }
+        l.extend(self.rulesets.iter().map(|r| (r.path.clone(), "declarative_net_request.rule_resources")));
         l
     }
 
@@ -428,6 +449,14 @@ pub fn words(right: &str) -> Option<&'static str> {
         "activeTab" => "Read and change the page you are on, when you click its button",
         "clipboardWrite" => "Put something into the clipboard",
         "notifications" => "Show messages",
+        "cookies" => "Read and change the cookies of the websites that it may read, also those that keep you signed in",
+        "declarativeNetRequest" => "Decide what websites may load, and block it",
+        "declarativeNetRequestFeedback" => "See which addresses its rules are used on",
+        "history" => "See and change the list of all pages that you have visited",
+        "topSites" => "See which websites you visit most",
+        "sessions" => "See and open the tabs that you have closed",
+        "browsingData" => "Delete cookies, stored files and the list of visited pages",
+        "management" => "See which other extensions you have",
         _ => return None,
     })
 }
@@ -462,11 +491,11 @@ mod tests {
             "background": {"service_worker": "./bg.js", "type": "module"},
             "action": {"default_popup": "popup.html?x=1", "default_title": "T", "default_icon": "a.png"},
             "options_ui": {"page": "options.html", "open_in_tab": true},
-            "permissions": ["storage", "tabs", "storage", "cookies", "frobnicate"], "optional_permissions": ["alarms", "https://b.example/*"],
+            "permissions": ["storage", "tabs", "storage", "proxy", "frobnicate"], "optional_permissions": ["alarms", "https://b.example/*"],
             "host_permissions": ["https://*.a.example/*"],
             "content_scripts": [{"matches": ["https://a.example/*"], "js": ["a.js", "b.js"], "css": ["a.css"], "run_at": "document_start", "all_frames": true}],
             "web_accessible_resources": [{"resources": ["img/*", "/x.js"], "matches": ["<all_urls>"]}],
-            "commands": {"a": {}}
+            "commands": {"a": {"suggested_key": "Ctrl+Shift+9"}}, "side_panel": {"default_path": "side.html"}, "devtools_page": "d.html"
         }"#).unwrap();
         assert_eq!((m.name.as_str(), m.version.as_str(), m.about.as_str(), m.icon.as_str()), ("Hello", "1.2.3", "a // b \"/* c", "img/b.png"));
         assert_eq!(m.worker, Some(("bg.js".into(), true)));
@@ -475,9 +504,10 @@ mod tests {
         assert_eq!(m.more_hosts[0].text, "https://b.example/*");
         assert_eq!(m.web[0].files, ["img/*", "x.js"]);
         assert_eq!(m.missing.len(), 3, "{:?}", m.missing);
-        assert!(m.missing[0].contains("cookies") && m.missing[1].contains("frobnicate") && m.missing[2].contains("shortcuts"));
+        assert!(m.missing[0].contains("proxies") && m.missing[1].contains("frobnicate") && m.missing[2].contains("developer tools"));
         assert_eq!(m.json.s("name"), "Hello");
-        assert_eq!(m.files().len(), 6);
+        assert_eq!((m.commands[0].keys.as_str(), m.panel.as_str()), ("Ctrl+Shift+9", "side.html"));
+        assert_eq!(m.files().len(), 7);
         // Nobody is asked about what it does not get.
         let files = with(r#""host_permissions": ["file:///home/*"]"#).unwrap();
         assert!(files.wants().is_empty() && files.missing[0].contains("disk"), "{:?}", files.missing);

@@ -11,6 +11,8 @@ pub mod tape;
 pub mod url;
 pub mod ws;
 
+use crate::ext::rules::Fate;
+use crate::ext::traffic::{self, Track};
 use crate::apart::inside;
 use crate::given::{Body, Gone, PIECE};
 use cookies::Jar;
@@ -103,6 +105,10 @@ pub struct Request {
     pub away: Option<Away>,
     /// Asks the user if the server wants a login.
     pub asks: Option<login::Asker>,
+    /// The instance whose page wants it, or 0 for the browser itself.
+    pub who: u32,
+    /// What extensions have to do with it.
+    pub track: Option<Arc<Track>>,
 }
 #[derive(Clone)]
 pub struct Away(pub Arc<dyn Fn(Request) + Send + Sync>);
@@ -124,7 +130,7 @@ pub fn kept_apart(part: String, site: &str, bound: Option<&str>, from: Option<&s
 
 impl Request {
     pub fn get(url: Url, kind: Kind, initiator: Option<Url>) -> Self {
-        Request { url, method: "GET".into(), headers: vec![], body: Body::default(), gone: None, kind, initiator, cors: false, credentials: true, follow: true, kept: Kept::Fresh, late: false, cancel: None, pieces: None, replace: false, bound: None, away: None, asks: None }
+        Request { url, method: "GET".into(), headers: vec![], body: Body::default(), gone: None, kind, initiator, cors: false, credentials: true, follow: true, kept: Kept::Fresh, late: false, cancel: None, pieces: None, replace: false, bound: None, away: None, asks: None, who: traffic::me(), track: None }
     }
     /// How soon it is needed, in the words of RFC 9218.
     fn urgency(&self) -> &'static str {
@@ -590,6 +596,8 @@ struct Job {
     local: bool,
     /// What the cache has, if the server must be asked whether it is still right.
     old: Option<cache::Entry>,
+    /// The answer is not from a server: an extension leads elsewhere with it.
+    led: bool,
     hops: u8,
     tries: u8,
     /// The login that went along, see `login.rs`.
@@ -744,7 +752,13 @@ impl Net {
             return t.fetch(req, Box::new(done));
         }
         let id = self.begin(&req);
+        req.track = Track::new(&req);
+        let track = req.track.clone();
         let done = move |r: Result<Response, String>| {
+            let r = match track {
+                Some(t) => t.end(r),
+                None => r,
+            };
             self.note_end(id, &r);
             done(r)
         };
@@ -766,7 +780,7 @@ impl Net {
         req.pieces.take_if(|_| tape::tape().is_some_and(|t| !t.plays()));
         let key = req.url.origin();
         let local = self.cache.has_fresh(&req);
-        let job = Job { req, done, key, got: None, local, old: None, hops: 0, tries: 0, login: None };
+        let job = Job { req, done, key, got: None, local, old: None, led: false, hops: 0, tries: 0, login: None };
         // A one-time link from a certificate warning, which only a document navigation may follow.
         if job.req.url.scheme == "graviton-cert" {
             return self.open_cert_token(job);
@@ -904,12 +918,12 @@ impl Net {
         }
         let blocked = |k| !matches!(self.verdict(&u, k, Some(page)), Verdict::Pass);
         let key = u.origin();
-        if !u.is_http() || [Kind::Script, Kind::Image, Kind::Fetch].into_iter().any(blocked) || self.queue.lock().unwrap().hosts.get(&key).is_some_and(|h| !matches!(h.way, Way::New)) {
+        if !u.is_http() || traffic::shuns(&u, page) || [Kind::Script, Kind::Image, Kind::Fetch].into_iter().any(blocked) || self.queue.lock().unwrap().hosts.get(&key).is_some_and(|h| !matches!(h.way, Way::New)) {
             return;
         }
         let mut req = Request::get(u, Kind::Fetch, Some(page.clone()));
         req.method = "CONNECT".into();
-        self.push(Job { req, done: Box::new(|_| ()), key, got: None, local: false, old: None, hops: 0, tries: 0, login: None }, false);
+        self.push(Job { req, done: Box::new(|_| ()), key, got: None, local: false, old: None, led: false, hops: 0, tries: 0, login: None }, false);
     }
 
     fn begin(&self, req: &Request) -> u64 {
@@ -1057,7 +1071,11 @@ impl Net {
             if way.is_some() {
                 self.release(&job.key, trying.then_some(Way::New));
             }
-            return (job.done)(r.map(|r| Response { redirected: job.hops > 0, ..r }));
+            return match r {
+                // A rule of an extension leads elsewhere.
+                Ok(r) if std::mem::take(&mut job.led) => self.answer(job, r, None),
+                r => (job.done)(r.map(|r| Response { redirected: job.hops > 0, ..r })),
+            };
         }
         if let Some(t) = tape::tape().filter(|t| t.plays() && way.is_some()) {
             return t.play(self, job, trying);
@@ -1153,6 +1171,9 @@ impl Net {
                     a.0(job.req);
                     return (job.done)(Err(crate::apart::ELSEWHERE.into()));
                 }
+                if let Some(t) = &job.req.track {
+                    t.moved(&resp, &job.req.url);
+                }
                 job.hops += 1;
                 job.tries = 0;
                 job.key = job.req.url.origin();
@@ -1237,6 +1258,25 @@ impl Net {
         }
         if !req.url.is_http() {
             return Some(Err(format!("unsupported scheme {}", req.url.scheme)));
+        }
+        // What is in this address is for an extension that waits for it. Nobody else has to hear of it.
+        if req.url.host.ends_with(crate::ext::more::ENDS_AT) {
+            return Some(Err("this address only ends a login for an extension".into()));
+        }
+        match req.track.as_ref().map_or(Fate::Pass, |t| t.begin(req, job.hops)) {
+            Fate::Pass => {}
+            Fate::Block => return Some(Err(BLOCKED.into())),
+            Fate::To(u) if u.starts_with("data:") => return Some(Url::parse(&u).ok_or("bad address".into()).and_then(|u| data_url(&u)).map(|r| {
+                let headers = [r.headers, vec![("access-control-allow-origin".into(), "*".into())]].concat();
+                Response { url: req.url.clone(), headers, ..r }
+            })),
+            Fate::To(u) => {
+                job.led = true;
+                // Nobody has asked the server, so it cannot allow the page to see where this leads.
+                let from = req.initiator.as_ref().map_or("*".into(), Url::origin);
+                let headers = vec![("location".into(), u), ("access-control-allow-origin".into(), from), ("access-control-allow-credentials".into(), "true".into())];
+                return Some(Ok(Response { url: req.url.clone(), status: 307, status_text: "Internal Redirect".into(), headers, body: Default::default(), redirected: false }));
+            }
         }
         match self.verdict(&req.url, req.kind, req.initiator.as_ref()) {
             Verdict::Pass => {}
@@ -1373,6 +1413,9 @@ impl Net {
         if !req.body.is_empty() || matches!(req.method.as_str(), "POST" | "PUT" | "PATCH") {
             h.push(("Content-Length".into(), req.body.len().to_string()));
         }
+        if let Some(t) = &req.track {
+            t.sends(&mut h);
+        }
         h
     }
 
@@ -1440,7 +1483,11 @@ impl Net {
         self.bytes_in.fetch_add(body.len() as u64, Ordering::Relaxed);
         let taken = req.pieces.as_ref().and_then(|p| p.end()).transpose()?.is_some();
         if !taken {
-            self.take_cookies(req, &headers);
+            // An extension can keep the server from setting some. What the cache keeps is as the server has sent it.
+            match &req.track {
+                Some(t) => self.take_cookies(req, &t.over(&headers)),
+                None => self.take_cookies(req, &headers),
+            }
         }
         let mut packed = None;
         if let Some(enc) = headers.iter().find(|(k, _)| k == "content-encoding").map(|(_, v)| v.to_ascii_lowercase()) {

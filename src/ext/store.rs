@@ -28,6 +28,8 @@ pub struct Live {
     pub extra: Vec<Script>,
     /// What `chrome` has to know everywhere, as JSON.
     pub about: Arc<str>,
+    /// What its files add up to.
+    pub stamp: String,
     read: Mutex<HashMap<String, Option<Arc<str>>>>,
 }
 
@@ -71,12 +73,16 @@ impl Live {
             ("rights".into(), l(&rights)),
             ("hosts".into(), l(&hosts.iter().map(|h| h.text.clone()).collect::<Vec<_>>())),
         ]);
-        Live { id: id.into(), m, texts, from, hosts, rights, extra, about: about.to_string().into(), read: Default::default() }
+        Live { id: id.into(), m, texts, from, hosts, rights, extra, about: about.to_string().into(), stamp: String::new(), read: Default::default() }
     }
     /// What is in one of its files.
     pub fn file(&self, path: &str) -> Option<Vec<u8>> {
         let p = super::manifest::path(path)?;
         std::fs::read(self.from.join(p)).ok()
+    }
+    /// Tells its files apart from those of another version.
+    pub fn stamp(&self) -> &str {
+        &self.stamp
     }
     /// A script or a style sheet.
     pub fn source(&self, path: &str) -> Option<Arc<str>> {
@@ -278,7 +284,7 @@ impl Shelf {
         let (m, texts) = self.manifest(&e.id)?;
         let a = e.agreed.clone().unwrap_or_default();
         let (rights, hosts) = granted(&m, &a);
-        Ok(Live::new(&e.id, m, texts, self.dir(&e.id).join("files"), hosts, rights, extra))
+        Ok(Live { stamp: e.sum.clone(), ..Live::new(&e.id, m, texts, self.dir(&e.id).join("files"), hosts, rights, extra) })
     }
     pub fn place(&self, id: &str, name: &str) -> PathBuf {
         self.dir(id).join(name)

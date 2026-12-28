@@ -164,8 +164,9 @@ const chrome = { runtime, i18n, extension };
 // Parts that need a right can be granted later, too.
 let rights = new Set(about.rights);
 const parts = [], there = new Set();
-const part = (name, make) => parts.push([name, make]);
-const grow = () => { for (const [k, make] of parts) if (rights.has(k) && !there.has(k)) { there.add(k); Object.defineProperty(chrome, k, { value: make(), writable: true, enumerable: true, configurable: true }); } };
+// `as`: what it is called, if not like the right.
+const part = (name, make, as = name) => parts.push([name, make, as]);
+const grow = () => { for (const [right, make, k] of parts) if (rights.has(right) && !there.has(k)) { there.add(k); Object.defineProperty(chrome, k, { value: make(), writable: true, enumerable: true, configurable: true }); } };
 let started = () => { };
 part('storage', () => storage);
 
@@ -217,6 +218,61 @@ if (inside) {
     return m;
   });
   part('webNavigation', () => some(group('webNavigation', 'getFrame getAllFrames'), 'webNavigation', 'onBeforeNavigate onCommitted onDOMContentLoaded onCompleted onErrorOccurred onHistoryStateUpdated onReferenceFragmentUpdated onCreatedNavigationTarget onTabReplaced'));
+  const net = () => {
+    const o = some(group('declarativeNetRequest', 'updateDynamicRules getDynamicRules updateSessionRules getSessionRules updateEnabledRulesets getEnabledRulesets updateStaticRules getDisabledRuleIds getAvailableStaticRuleCount getMatchedRules setExtensionActionOptions isRegexSupported testMatchOutcome'), 'declarativeNetRequest', 'onRuleMatchedDebug');
+    const words = l => Object.fromEntries(l.split(' ').map(t => [t.replace(/([a-z])([A-Z])/g, '$1_$2').toUpperCase(), t]));
+    return Object.assign(o, {
+      DYNAMIC_RULESET_ID: '_dynamic', SESSION_RULESET_ID: '_session', GUARANTEED_MINIMUM_STATIC_RULES: 30000, MAX_NUMBER_OF_DYNAMIC_RULES: 30000, MAX_NUMBER_OF_SESSION_RULES: 5000, MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES: 30000,
+      MAX_NUMBER_OF_UNSAFE_SESSION_RULES: 5000, MAX_NUMBER_OF_DYNAMIC_AND_SESSION_RULES: 30000, MAX_NUMBER_OF_REGEX_RULES: 1000, MAX_NUMBER_OF_STATIC_RULESETS: 100, MAX_NUMBER_OF_ENABLED_STATIC_RULESETS: 50, MAX_GETMATCHEDRULES_CALLS_PER_INTERVAL: 20, GETMATCHEDRULES_QUOTA_INTERVAL: 10,
+      RuleActionType: words('block redirect allow upgradeScheme modifyHeaders allowAllRequests'), HeaderOperation: words('append set remove'), DomainType: words('firstParty thirdParty'),
+      RequestMethod: words('connect delete get head options patch post put other'), UnsupportedRegexReason: words('syntaxError memoryLimitExceeded'), ResourceType: kinds,
+    });
+  };
+  const kinds = Object.fromEntries('main_frame sub_frame stylesheet script image font object xmlhttprequest ping csp_report media websocket webtransport webbundle other'.split(' ').map(t => [t.toUpperCase(), t]));
+  part('declarativeNetRequest', net); part('declarativeNetRequestWithHostAccess', net, 'declarativeNetRequest');
+  part('webRequest', () => {
+    // The browser hears of the filter as a part of the name, so that it says only what somebody wants to know.
+    class Watch {
+      #name; #l = new Map();
+      constructor(name) { this.#name = name; }
+      addListener(f, filter, extra = []) {
+        if (typeof f !== 'function') throw new TypeError('The listener has to be a function');
+        if (!filter || !Array.isArray(filter.urls)) throw new TypeError('webRequest needs a filter with "urls"');
+        if (this.#l.has(f)) return;
+        if (extra.includes('blocking')) throw new Error("You do not have permission to use blocking webRequest listeners. Be sure to declare the webRequestBlocking permission in your manifest. Note that webRequestBlocking is only allowed for ExtensionInstallForcelist.");
+        const { urls, types, tabId } = filter, name = 'webRequest.' + this.#name + '#' + write({ urls, types, tabId, extra });
+        const e = events.get(name) || new Event(name), run = d => f(bytes(d)); this.#l.set(f, [e, run]); e.addListener(run);
+      }
+      removeListener(f) { const l = this.#l.get(f); if (l) { this.#l.delete(f); l[0].removeListener(l[1]); } }
+      hasListener(f) { return this.#l.has(f); }
+      hasListeners() { return this.#l.size > 0; }
+    }
+    const bytes = d => { for (const p of d.requestBody?.raw ?? []) if ('base64' in p) { p.bytes = Uint8Array.from(G.atob(p.base64), c => c.charCodeAt(0)).buffer; delete p.base64; } return d; };
+    const o = { handlerBehaviorChanged: own(() => undefined), MAX_HANDLER_BEHAVIOR_CHANGED_CALLS_PER_10_MINUTES: 20, ResourceType: kinds };
+    for (const k of 'onBeforeRequest onBeforeSendHeaders onSendHeaders onHeadersReceived onAuthRequired onBeforeRedirect onResponseStarted onCompleted onErrorOccurred'.split(' ')) o[k] = new Watch(k);
+    return o;
+  });
+  part('cookies', () => Object.assign(some(group('cookies', 'get getAll set remove getAllCookieStores'), 'cookies', 'onChanged'), {
+    SameSiteStatus: { NO_RESTRICTION: 'no_restriction', LAX: 'lax', STRICT: 'strict', UNSPECIFIED: 'unspecified' },
+    OnChangedCause: { EVICTED: 'evicted', EXPIRED: 'expired', EXPLICIT: 'explicit', EXPIRED_OVERWRITE: 'expired_overwrite', OVERWRITE: 'overwrite' },
+  }));
+  part('history', () => some(group('history', 'search getVisits addUrl deleteUrl deleteRange deleteAll'), 'history', 'onVisited onVisitRemoved'));
+  part('topSites', () => group('topSites', 'get'));
+  part('sessions', () => Object.assign(some(group('sessions', 'getRecentlyClosed getDevices restore'), 'sessions', 'onChanged'), { MAX_SESSION_RESULTS: 25 }));
+  part('search', () => Object.assign(group('search', 'query'), { Disposition: { CURRENT_TAB: 'CURRENT_TAB', NEW_TAB: 'NEW_TAB', NEW_WINDOW: 'NEW_WINDOW' } }));
+  part('bookmarks', () => some(group('bookmarks', 'get getChildren getRecent getTree getSubTree search create move update remove removeTree'), 'bookmarks', 'onCreated onRemoved onChanged onMoved onChildrenReordered onImportBegan onImportEnded'));
+  part('idle', () => Object.assign(some(group('idle', 'queryState setDetectionInterval getAutoLockDelay'), 'idle', 'onStateChanged'), { IdleState: { ACTIVE: 'active', IDLE: 'idle', LOCKED: 'locked' } }));
+  part('browsingData', () => group('browsingData', 'remove removeCache removeCookies removeHistory'));
+  part('identity', () => Object.assign(some(group('identity', 'launchWebAuthFlow getAuthToken getProfileUserInfo getAccounts removeCachedAuthToken clearAllCachedAuthTokens'), 'identity', 'onSignInChanged'), {
+    getRedirectURL: p => `https://${id}.chromiumapp.org/${String(p ?? '').replace(/^\/+/, '')}`,
+  }));
+  part('offscreen', () => Object.assign(group('offscreen', 'createDocument closeDocument hasDocument'), {
+    Reason: Object.fromEntries('TESTING AUDIO_PLAYBACK IFRAME_SCRIPTING DOM_SCRAPING BLOBS DOM_PARSER USER_MEDIA DISPLAY_MEDIA WEB_RTC CLIPBOARD LOCAL_STORAGE WORKERS BATTERY_STATUS MATCH_MEDIA GEOLOCATION'.split(' ').map(r => [r, r])),
+  }));
+  part('sidePanel', () => some(group('sidePanel', 'open close setOptions getOptions setPanelBehavior getPanelBehavior'), 'sidePanel', 'onOpened onClosed'));
+  // Everybody may ask about themselves.
+  chrome.management = some(group('management', 'getSelf getAll get getPermissionWarningsById setEnabled uninstall uninstallSelf'), 'management', 'onInstalled onUninstalled onEnabled onDisabled');
+  if (manifest.commands) chrome.commands = some(group('commands', 'getAll'), 'commands', 'onCommand');
   part('notifications', () => {
     const o = some(group('notifications', 'clear getAll getPermissionLevel'), 'notifications', 'onClicked onClosed onButtonClicked onPermissionLevelChanged onShowSettings');
     const named = l => typeof l[0] === 'string' ? l : [null, ...l];
@@ -246,10 +302,11 @@ grow();
 // Whoever builds an extension learns why something is not there. Asking whether it is does no harm.
 const told = new Set();
 const missing = (names, why) => { for (const k of names.split(' ')) if (!(k in chrome)) Object.defineProperty(chrome, k, { configurable: true, enumerable: false, get() { if (!told.has(k)) { told.add(k); N.log('warn', why(k)); } return undefined; }, set(value) { Object.defineProperty(chrome, k, { value, writable: true, enumerable: true, configurable: true }); } }); };
-missing('storage alarms notifications contextMenus scripting webNavigation', k => inside ? `chrome.${k} needs "${k}" in "permissions" of manifest.json.` : `chrome.${k} ${k === 'storage' ? 'needs "storage" in "permissions" of manifest.json.' : 'is not there for content scripts. Send a message to the background script, which can use it.'}`);
+missing('storage alarms notifications contextMenus scripting webNavigation cookies history topSites sessions search bookmarks idle browsingData identity offscreen sidePanel declarativeNetRequest webRequest', k => inside ? `chrome.${k} needs "${k}" in "permissions" of manifest.json.` : `chrome.${k} ${k === 'storage' ? 'needs "storage" in "permissions" of manifest.json.' : 'is not there for content scripts. Send a message to the background script, which can use it.'}`);
+missing('commands', () => inside ? 'chrome.commands needs "commands" in manifest.json.' : 'chrome.commands is not there for content scripts. Send a message to the background script, which can use it.');
 missing('action', () => inside ? 'chrome.action needs "action" in manifest.json.' : 'chrome.action is not there for content scripts. Send a message to the background script, which can use it.');
-if (!inside) missing('tabs windows permissions', k => `chrome.${k} is not there for content scripts. Send a message to the background script, which can use it.`);
-missing('accessibilityFeatures audio bookmarks browserAction browsingData certificateProvider commands contentSettings cookies debugger declarativeContent declarativeNetRequest desktopCapture devtools dns dom downloads enterprise favicon fontSettings gcm history identity idle input instanceID management mdns_responder offscreen omnibox pageAction pageCapture power printerProvider privacy processes proxy readingList search sessions sidePanel system tabCapture tabGroups topSites tts ttsEngine types userScripts vpnProvider wallpaper webAuthenticationProxy webRequest', k => `chrome.${k} does not exist in Graviton.`);
+if (!inside) missing('tabs windows permissions management', k => `chrome.${k} is not there for content scripts. Send a message to the background script, which can use it.`);
+missing('accessibilityFeatures audio browserAction certificateProvider contentSettings debugger declarativeContent desktopCapture devtools dns dom downloads enterprise favicon fontSettings gcm input instanceID mdns_responder omnibox pageAction pageCapture power printerProvider privacy processes proxy readingList system tabCapture tabGroups tts ttsEngine types userScripts vpnProvider wallpaper webAuthenticationProxy webRequest', k => `chrome.${k} does not exist in Graviton.`);
 
 Object.defineProperty(G, 'chrome', { value: chrome, writable: true, enumerable: true, configurable: true });
 // What Chrome's own rules for extensions say as well: only files of the extension are run, no texts.

@@ -4,7 +4,8 @@ use super::*;
 use crate::ext::folder::{self, Files};
 use crate::ext::face::Spot;
 use crate::ext::hub::{self, Env, Hub, TabDo, Who};
-use crate::ext::store::SCHEME;
+use crate::ext::more::Closed;
+use crate::net::cookies::{Jar, News};
 use crate::page::ext::Shot;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -28,6 +29,10 @@ pub enum Note {
     Files { from: String, files: Result<Files, String>, sum: String, why: Why },
     /// Something has changed in there.
     Changed(String),
+    /// Cookies have changed, and an extension wants to know.
+    Crumbs,
+    /// So has something with the requests of pages.
+    Traffic,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Why {
@@ -41,8 +46,8 @@ pub enum Why {
 #[derive(Default)]
 pub struct Exts {
     pub(super) hub: Hub,
-    /// The hidden pages: of which extension, and their instance.
-    backs: Vec<(String, u32, Page)>,
+    /// The hidden pages, and their instance.
+    backs: Vec<(u32, Page)>,
     /// When the hub has something to do.
     due: Option<Instant>,
     /// When it looks what has become of the tabs.
@@ -69,7 +74,13 @@ pub struct Exts {
     watch: Option<helper::HelperStream>,
     /// The folder that could not be used last, and why.
     failed: Option<(String, String)>,
+    /// Tabs that have been closed since the start, the latest first.
+    pub(super) closed: Vec<Closed>,
+    /// When the user has pressed a key or a button here last.
+    pub(super) input: Option<Instant>,
 }
+/// So many closed tabs are remembered.
+const CLOSED: usize = 25;
 pub enum Said {
     Granted(u32, bool),
     /// Whether an extension may be used, if there has been an answer.
@@ -92,7 +103,8 @@ impl Browser {
         r
     }
     pub(super) fn exts_start(&mut self, guests: Vec<Guest>) {
-        let dir = self.dir.join("extensions");
+        let (dir, tx) = (self.dir.join("extensions"), self.tx.clone());
+        crate::ext::traffic::bell(Box::new(move || drop(tx.send(Ev::Exts(Note::Traffic)))));
         self.exts(|h, b| *h = Hub::open(dir, b));
         for (from, l) in guests {
             if let Err(e) = l.and_then(|l| self.exts(|h, b| h.add(&from, &l, true, b))) {
@@ -143,6 +155,8 @@ impl Browser {
     }
     pub(super) fn exts_note(&mut self, n: Note) {
         let (from, files, sum, why) = match n {
+            Note::Crumbs => return self.exts(|h, b| h.crumbs(b)),
+            Note::Traffic => return self.exts(|h, b| h.traffic(b)),
             Note::Changed(p) => return if self.ext_from(&p).is_some() { self.exts_fetch(p, Why::Changed) },
             Note::Files { from, files, sum, why } => (from, files, sum, why),
         };
@@ -181,14 +195,14 @@ impl Browser {
     /// The page of an instance, whatever it is in.
     fn page_of(&self, inst: u32) -> Option<&Page> {
         let tabs = self.tabs.iter().filter(|t| t.inst == inst).find_map(|t| t.live.as_ref());
-        tabs.or_else(|| self.exts.backs.iter().find(|b| b.1 == inst).map(|b| &b.2)).or_else(|| self.exts.pop.as_ref().filter(|p| p.inst == inst).and(self.pop_page()))
+        tabs.or_else(|| self.exts.backs.iter().find(|b| b.0 == inst).map(|b| &b.1)).or_else(|| self.exts.pop.as_ref().filter(|p| p.inst == inst).and(self.pop_page()))
     }
     /// Something that a page says, if that is for the extensions or comes from a page that only they have.
     /// Gives it back otherwise.
     pub(super) fn exts_out(&mut self, inst: u32, o: Out) -> Option<Out> {
         match o {
             Out::Ext(_) | Out::Ran { .. } => {}
-            _ if self.exts.backs.iter().any(|b| b.1 == inst) => {}
+            _ if self.exts.backs.iter().any(|b| b.0 == inst) => {}
             o if self.exts.pop.as_ref().is_some_and(|p| p.inst == inst) => {
                 self.pop_page()?.heard();
                 self.pop_out(o);
@@ -205,6 +219,7 @@ impl Browser {
                 eprintln!("graviton: a background script crashed: {e}");
                 self.exts(|h, b| h.gone(inst, b));
             }
+            Out::Loading(false) => self.exts(|h, b| h.loaded(inst, b)),
             // Nobody sees who asks.
             Out::Ask { ticket, .. } => self.page_of(inst).into_iter().for_each(|p| p.send(Cmd::Answer { ticket, ok: false, text: String::new(), hush: false })),
             Out::Login(l) => l.answer(None),
@@ -235,9 +250,13 @@ impl Browser {
                 Said::Agreed(..) => {}
             }
         }
+        let past = self.hist.news();
         if self.exts.hub.is_empty() {
             (self.exts.due, self.exts.look) = (None, None);
             return self.exts_news();
+        }
+        if !past.is_empty() {
+            self.exts(|h, b| h.been(past, b));
         }
         let now = Instant::now();
         if self.tabs_dirty || self.nav_dirty {
@@ -273,6 +292,22 @@ impl Browser {
         self.emit("ui:exts", if same { Json::Null } else { v });
     }
 
+    /// A tab is closed. Only where it was is kept, and only until Graviton ends.
+    pub(super) fn exts_closed(&mut self, t: &Tab) {
+        if t.url.starts_with("http") {
+            self.exts.closed.insert(0, Closed { no: t.id, url: t.url.clone(), title: t.title.clone(), icon: t.icon.clone(), category: t.category.clone(), at: settings::now_ms() });
+            self.exts.closed.truncate(CLOSED);
+        }
+    }
+    /// Whether a key means something to an extension. Pages do not see it then.
+    pub(super) fn exts_key(&mut self, k: &Key) -> bool {
+        let Some((id, name)) = self.exts.hub.key(k) else { return false };
+        if !k.repeat {
+            self.exts_used(id.clone());
+            self.exts(|h, b| h.command(&id, &name, b));
+        }
+        true
+    }
     pub(super) fn exts_used(&mut self, id: String) {
         self.exts.used = Some((id, Instant::now()));
     }
@@ -310,6 +345,8 @@ impl Browser {
                     self.exts_used(id.clone());
                     self.exts.at = p.get("x").and_then(Json::as_f64).map(|x| (x as f32, p.n("y") as f32));
                     self.exts(|h, b| h.click(&id, b));
+                } else if self.exts.pop.as_ref().is_some_and(|p| p.panel) {
+                    self.pop_close();
                 }
             }
             "menu" => {
@@ -404,17 +441,25 @@ impl Env for Browser {
             }
         }
     }
-    fn wake(&mut self, id: &str) -> Option<u32> {
+    fn wake(&mut self, url: &str) -> Option<u32> {
         let (inst, page) = self.start_sized((800., 600., 1.), false, false, Some(HashMap::new()))?;
-        page.send(Cmd::Navigate(format!("{SCHEME}://{id}/{}", hub::BACK)));
-        self.exts.backs.push((id.into(), inst, page));
+        page.send(Cmd::Navigate(url.into()));
+        self.exts.backs.push((inst, page));
         Some(inst)
     }
     fn rest(&mut self, inst: u32) {
-        self.exts.backs.retain(|b| b.1 != inst);
+        self.exts.backs.retain(|b| b.0 != inst);
     }
     fn pop(&mut self, id: &str, path: &str) {
-        self.pop_open(id, path);
+        self.pop_open(id, path, false);
+    }
+    fn panel(&mut self, id: &str, path: &str) {
+        let is = self.exts.pop.as_ref().is_some_and(|p| p.panel && p.id == id);
+        if path.is_empty() && is {
+            self.pop_close();
+        } else if !path.is_empty() && !(is && self.exts.pop.as_ref().is_some_and(|p| p.path == path)) {
+            self.pop_open(id, path, true);
+        }
     }
     fn note(&mut self, title: &str, text: &str) {
         self.toast("toast", &if text.is_empty() { title.to_string() } else { format!("{title}: {text}") });
@@ -429,6 +474,33 @@ impl Env for Browser {
     }
     fn raise(&mut self) {
         self.win.raise();
+    }
+    fn jar(&mut self, f: &mut dyn FnMut(&mut Jar)) {
+        f(&mut net().jar.lock().unwrap());
+    }
+    fn listen(&mut self, on: bool) {
+        let tx = self.tx.clone();
+        net().jar.lock().unwrap().news = on.then(|| News { list: vec![], tell: Box::new(move || drop(tx.send(Ev::Exts(Note::Crumbs)))) });
+    }
+    fn past(&mut self) -> &mut settings::History {
+        &mut self.hist
+    }
+    fn closed(&mut self) -> &mut Vec<Closed> {
+        &mut self.exts.closed
+    }
+    fn reopen(&mut self, c: Closed) {
+        self.create(&c.url, Some(&c.category), None, true);
+    }
+    fn engine(&self) -> String {
+        self.set.engine()
+    }
+    fn clear(&mut self, cache: bool, cookies: bool, history: bool) {
+        Browser::clear(self, cache, cookies, history);
+    }
+    fn idle(&self) -> Duration {
+        // Without a window nobody is at this computer for the browser, whatever its owner does.
+        let own = self.exts.input.map_or(Duration::ZERO, |t| t.elapsed());
+        if self.headless { own } else { crate::system::idle().unwrap_or(own) }
     }
 }
 
