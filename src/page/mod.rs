@@ -538,8 +538,8 @@ pub struct Shield {
     pub run: String,
 }
 pub static SHIELD: Mutex<Option<fn(&Url) -> Shield>> = Mutex::new(None);
-/// Whether the content blocker stops script from opening the first address on the second.
-pub static POPUP: Mutex<Option<fn(&str, &str) -> bool>> = Mutex::new(None);
+/// Whether the content blocker stops script from opening the first address on the page at the second.
+pub static POPUP: Mutex<Option<fn(&str, &Url) -> bool>> = Mutex::new(None);
 
 /// Loads `file:`, `about:` and built-in `graviton:` pages.
 pub fn local(u: &Url) -> Result<Response, String> {

@@ -255,6 +255,7 @@ body.bare :is(#omnibox-wrap, #win-chip) { visibility: hidden }
 #omni-shield .ic { width: 12px; height: 12px; }
 #omni-shield:hover { background: var(--hover); color: var(--text-dim); }
 #omni-shield.on { color: var(--ok); }
+#omni-shield.spared { color: var(--danger); }
 
 /* ---------- nav row ---------- */
 #nav-row { display: flex; align-items: center; gap: 2px; padding: 0 2px; }

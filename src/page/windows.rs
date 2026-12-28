@@ -323,7 +323,8 @@ impl Host {
         self.far.policy.borrow().clone()
     }
     fn advert(&self, url: &str) -> bool {
-        !self.privileged && super::POPUP.lock().unwrap().is_some_and(|f| f(url, &self.doc.borrow().url.to_string()))
+        let d = self.doc.borrow();
+        !self.privileged && super::POPUP.lock().unwrap().is_some_and(|f| f(url, &Url { around: d.site().around, ..d.url.clone() }))
     }
     /// Whether script may open a window now. It gets one for each click or key, and not for ads.
     pub fn may_open(&self, url: &str) -> bool {

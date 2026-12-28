@@ -11,6 +11,7 @@
     tabs: [], order: [], activeId: null,
     nav: {},
     blocked: 0,
+    rules: 0,
     mem: {},
     findMode: false,
     maximized: false,
@@ -69,6 +70,7 @@
   async function saveSettings(patch) {
     S.settings = await invoke('settings:set', patch);
     applyAppearance();
+    showShield();
     renderTabs();
     if (window.NTSETTINGS && window.NTSETTINGS.isOpen()) window.NTSETTINGS.render();
   }
@@ -421,7 +423,13 @@
   $('#btn-palette').addEventListener('click', () => window.NTPALETTE.open());
   // The document's own click handler would close the menu again.
   $('#btn-menu').addEventListener('click', (e) => { e.stopPropagation(); openMenuPopover(e.currentTarget); });
-  $('#omni-shield').addEventListener('click', () => openSettings('blocking'));
+  $('#omni-shield').addEventListener('click', (e) => {
+    const site = webSite(S.nav.url);
+    if (!site) return openSettings('blocking');
+    e.stopPropagation();
+    const r = e.currentTarget.getBoundingClientRect();
+    showMenu(r.right - 200, r.bottom + 6, [blockItem(site), { ic: 'gear', label: 'Ad blocker settings', fn: () => openSettings('blocking') }]);
+  });
 
   function openMenuPopover(btn) {
     const r = btn.getBoundingClientRect();
@@ -505,6 +513,29 @@
     const l = (S.settings.webDarkOff || []).filter(h => h !== site);
     saveSettings({ webDarkOff: on ? l : [...l, site] });
   }
+  const webSite = url => /^https?:/.test(url || '') ? siteOf(url) : '';
+  /** The entries that switch the ad blocker off for a site: its own, or that of one it belongs to. */
+  const sparedBy = site => (S.settings.adblock.spared || []).filter(h => h === site || site.endsWith('.' + h));
+  /** Blocks ads on a site again, or stops that. */
+  function blockSite(site, on) {
+    const by = sparedBy(site), l = (S.settings.adblock.spared || []).filter(h => !by.includes(h));
+    return saveSettings({ adblock: { spared: on ? l : [...l, site] } });
+  }
+  /** The entry of a menu for that. What is on the page already only changes when it loads again. */
+  function blockItem(site) {
+    const item = (ic, label, change) => ({ ic, label, fn: async () => { await change(); invoke('nav:action', { action: 'reload' }); } });
+    if (!S.settings.adblock.enabled) return item('shield', 'Turn on the ad blocker', () => saveSettings({ adblock: { enabled: true } }));
+    const off = sparedBy(site).length > 0;
+    return item(off ? 'shield' : 'unshield', off ? `Block ads on ${site}` : `Don't block ads on ${site}`, () => blockSite(site, off));
+  }
+  function showShield() {
+    if (!S.settings) return;
+    const el = $('#omni-shield'), site = webSite(S.nav.url), all = !S.settings.adblock.enabled, off = all || site && sparedBy(site).length > 0;
+    el.innerHTML = icon(off ? 'unshield' : 'shield') + `<span>${off ? 'off' : fmt(S.blocked)}</span>`;
+    el.classList.toggle('on', !off && S.blocked > 0);
+    el.classList.toggle('spared', !!off);
+    el.title = all ? 'The ad blocker is off' : off ? `The ad blocker is off on ${site}` : `${S.blocked.toLocaleString()} requests blocked · ${S.rules.toLocaleString()} rules`;
+  }
   function nextWebDark() {
     const all = ['light', 'dark', 'force'], v = all[(all.indexOf(S.settings.webDark) + 1) % 3];
     saveSettings({ webDark: v });
@@ -539,6 +570,8 @@
     items.push({ sep: true });
     if (dark === 'force' && site) items.push({ ic: 'moon', label: off ? `Darken ${site}` : `Don't darken ${site}`, fn: () => darkSite(site, off) });
     else items.push({ ic: 'moon', label: 'Always dark websites', fn: () => saveSettings({ webDark: 'force' }) });
+    const web = webSite(S.tabs.find(t => t.id === p.tabId)?.url);
+    if (web) items.push(blockItem(web));
     items.push(
       { sep: true },
       { ic: 'zoom', label: 'Zoom in', fn: () => invoke('nav:action', { action: 'zoomIn' }) },
@@ -664,14 +697,11 @@
     S.tabs = data.tabs; S.order = data.order; S.activeId = data.activeId;
     if (!window.NTPALETTE.isOpen()) renderTabs();
   });
-  sub('ui:nav', (data) => { S.nav = data; setOmniFromNav(); });
+  sub('ui:nav', (data) => { S.nav = data; setOmniFromNav(); showShield(); });
   sub('ui:newPage', () => { if (S.findMode) exitFindMode(); });
   sub('ui:adblock', (stats) => {
-    S.blocked = stats.blocked;
-    const el = $('#omni-shield');
-    el.innerHTML = `${icon('shield')}<span>${fmt(stats.blocked)}</span>`;
-    el.classList.toggle('on', stats.blocked > 0);
-    el.title = `${stats.blocked.toLocaleString()} requests blocked · ${stats.rules.toLocaleString()} rules`;
+    [S.blocked, S.rules] = [stats.blocked, stats.rules];
+    showShield();
   });
   sub('ui:mem', (m) => {
     S.mem = m;
@@ -760,7 +790,8 @@
     $('#btn-settings').innerHTML = icon('gear');
     renderTabs();
     setOmniFromNav();
-    window.NT = { S, enterFindMode, saveSettings, invoke, toast, toggleTheme, darkSite, nextWebDark, openSettings, escapeHtml, giveBack, renderTabs, showMenu };
+    showShield();
+    window.NT = { S, enterFindMode, saveSettings, invoke, toast, toggleTheme, darkSite, blockSite, nextWebDark, openSettings, escapeHtml, giveBack, renderTabs, showMenu };
     window.NTSHORTCUTS = { open: openShortcuts };
     invoke('app:ready');
   })();

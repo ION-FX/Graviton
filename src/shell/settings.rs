@@ -59,6 +59,8 @@ fn defaults() -> Json {
             "enabled": true,
             "cosmetic": true,
             "strictTracking": true,
+            // Sites without the blocker, each with all that is below it.
+            "spared": Vec::<Json>::new(),
             "lists": std::iter::once(obj! {"id": "core", "name": "Graviton Core (bundled)", "url": "", "enabled": true, "builtin": true}).chain(LISTS.iter().map(list)).collect::<Vec<Json>>(),
             // Whether `lists` has had the chance to contain `LISTS`.
             "withLists": true,

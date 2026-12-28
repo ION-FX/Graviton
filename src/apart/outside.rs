@@ -105,7 +105,7 @@ struct All {
     settings: Settings,
     rules: Option<(OwnedFd, u64)>,
 }
-static ALL: Mutex<All> = Mutex::new(All { kids: vec![], settings: Settings { blocks: false, hides: false, avoid_av1: false, exts: false }, rules: None });
+static ALL: Mutex<All> = Mutex::new(All { kids: vec![], settings: Settings { blocks: false, hides: false, spared: vec![], avoid_av1: false, exts: false }, rules: None });
 /// Whoever changes stored data and tells others about it does that alone, so that everybody hears
 /// of it in the same order.
 static ORDER: Mutex<()> = Mutex::new(());
@@ -350,7 +350,7 @@ impl Drop for Peer {
 /// The address as it is after reading it again: nothing can be hidden in its parts.
 fn clean(u: &Url) -> Option<Url> {
     let c = Url::parse(&u.to_string())?;
-    let ok = [&u.around.top, &u.around.origin].into_iter().flatten().all(|t| plain(t));
+    let ok = [&u.around.top, &u.around.page, &u.around.origin].into_iter().flatten().all(|t| plain(t));
     ok.then(|| Url { around: u.around.clone(), ..c })
 }
 /// The name of a site or an origin.
