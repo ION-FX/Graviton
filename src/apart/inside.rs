@@ -411,8 +411,7 @@ fn unpack(b: &'static [u8], zone: String) -> Option<()> {
 }
 
 fn settle(s: Settings) {
-    adblock::ON.store(s.blocks, Ordering::Relaxed);
-    adblock::COSMETIC.store(s.hides, Ordering::Relaxed);
+    adblock::set(s.blocks, s.hides, s.spared);
     crate::page::media::AVOID_AV1.store(s.avoid_av1, Ordering::Relaxed);
 }
 

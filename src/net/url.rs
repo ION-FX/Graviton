@@ -8,6 +8,8 @@ use std::sync::Arc;
 pub struct Around {
     /// For a frame: the site it is part of.
     pub top: Option<Arc<str>>,
+    /// For a frame: the host of the page in the address bar.
+    pub page: Option<Arc<str>>,
     /// The origin, if it is not the one of the address.
     pub origin: Option<Arc<str>>,
 }
@@ -497,6 +499,11 @@ impl Url {
 
     pub fn is_http(&self) -> bool {
         self.scheme == "http" || self.scheme == "https"
+    }
+
+    /// The host of the page that this document belongs to: its own, unless it is in a frame.
+    pub fn page(&self) -> &str {
+        self.around.page.as_deref().unwrap_or(&self.host)
     }
 
     /// Registrable domain approximation: last two labels, three for `co.uk`-style suffixes.

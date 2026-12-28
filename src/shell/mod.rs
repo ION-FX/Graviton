@@ -852,15 +852,16 @@ impl Browser {
 
     fn apply_settings(&mut self) {
         let s = &self.set;
-        adblock::ON.store(s.group("adblock", "enabled"), Ordering::Relaxed);
-        adblock::COSMETIC.store(s.group("adblock", "cosmetic"), Ordering::Relaxed);
+        let (blocks, hides) = (s.group("adblock", "enabled"), s.group("adblock", "cosmetic"));
+        let spared: Vec<String> = s.v.get("adblock").and_then(|a| a.get("spared")).map_or(&[][..], Json::as_arr).iter().filter_map(|h| h.as_str().map(str::to_string)).collect();
+        adblock::set(blocks, hides, spared.clone());
         net().strict_third_party.store(s.group("adblock", "strictTracking"), Ordering::Relaxed);
         crate::page::media::AVOID_AV1.store(s.v.b("avoidAv1"), Ordering::Relaxed);
         let data = obj! {
             "theme": s.v.s("theme"), "accent": s.v.s("accent"), "reduceMotion": s.v.b("reduceMotion"), "engineUrl": s.engine(),
             "quickLinks": s.list("quickLinks").to_vec(), "showClock": s.v.b("ntpShowClock"),
         };
-        outside::settings(crate::apart::Settings { blocks: s.group("adblock", "enabled"), hides: s.group("adblock", "cosmetic"), avoid_av1: s.v.b("avoidAv1") });
+        outside::settings(crate::apart::Settings { blocks, hides, spared, avoid_av1: s.v.b("avoidAv1") });
         // The text ends up inside a script element.
         let data = data.to_string().replace('<', "\\u003c");
         let old = std::mem::replace(&mut *crate::page::NEW_TAB.lock().unwrap(), data.clone());

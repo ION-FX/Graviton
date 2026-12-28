@@ -86,6 +86,8 @@ pub struct Beyond {
 pub struct Settings {
     pub blocks: bool,
     pub hides: bool,
+    /// Sites without the ad blocker.
+    pub spared: Vec<String>,
     pub avoid_av1: bool,
 }
 pub struct Start {
@@ -201,7 +203,7 @@ pub enum Down {
 }
 
 records! {
-    Settings { blocks, hides, avoid_av1 }
+    Settings { blocks, hides, spared, avoid_av1 }
     Start { size, look, visible, screen, headless, around, home }
     Part { at, size, no }
     Kit { build, fonts, code }

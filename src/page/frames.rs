@@ -85,6 +85,7 @@ impl Within {
     /// Tells an address in this frame where it is.
     pub fn around(&self, u: &mut Url) {
         u.around.top = Some(self.top_for(&u.site()));
+        u.around.page = self.above.last().map(|a| a.1.host.as_str().into());
         if self.allow.is_some_and(|a| !a.origin) {
             u.around.origin = Some("null".into());
         }
@@ -839,5 +840,9 @@ mod tests {
         assert_eq!(&*w(&["https://x.a.org/", "https://a.org/"]).top_for("a.org"), "a.org");
         // The page around knows more than the one in the middle of the same site.
         assert_eq!(&*w(&["https://b.org/", "https://a.org/"]).top_for("a.org"), "b.org");
+        let mut u = Url::parse("https://ads.net/").unwrap();
+        assert_eq!(u.page(), "ads.net");
+        w(&["https://b.org/", "https://www.a.org/"]).around(&mut u);
+        assert_eq!((u.around.top.as_deref(), u.page()), (Some("a.org"), "www.a.org"));
     }
 }

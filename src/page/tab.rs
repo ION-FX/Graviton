@@ -1997,7 +1997,7 @@ impl Tab {
         }
         if r.url.is_http() {
             if let Some(f) = *super::SHIELD.lock().unwrap() {
-                shield = f(&r.url);
+                shield = f(&Url { around: d.site().around, ..r.url.clone() });
                 d.st.hide(&shield.css, shield.names.take());
             }
         }
