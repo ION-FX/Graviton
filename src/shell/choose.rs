@@ -179,22 +179,22 @@ pub fn choose(a: &Ask, wanted: &dyn Fn() -> bool) -> Result<Option<Vec<PathBuf>>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
-    /// The dialog opens, and closes by itself once nobody wants it any more.
+    /// The dialog opens, and closes by itself once nobody wants it any more. This counts how often it asks, as a busy
+    /// computer may take seconds to open it.
     #[test]
     fn a_dialog_that_nobody_wants() {
         std::thread::spawn(|| {
-            let (t, dir) = (Instant::now(), std::env::temp_dir());
+            let dir = std::env::temp_dir();
             let asks = Cell::new(0);
             let wanted = || {
                 asks.set(asks.get() + 1);
-                t.elapsed() < Duration::from_millis(700)
+                asks.get() < 4
             };
             let a = Ask { window: 0, title: "Test", many: true, folder: false, filter: Some(("Pictures".into(), vec!["*.png".into(), "*.jpg".into()])), start: Some(&dir) };
             // On a server without a desktop, there may be none.
             if let Ok(l) = choose(&a, &wanted) {
-                assert!(l.is_none() && asks.get() > 1 && t.elapsed() > Duration::from_millis(600), "{} {:?}", asks.get(), t.elapsed());
+                assert!(l.is_none() && asks.get() >= 4, "{l:?} {}", asks.get());
             }
             assert!(OPEN.get().is_null());
         }).join().unwrap();
