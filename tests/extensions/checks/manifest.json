@@ -12,6 +12,8 @@
   "background": { "service_worker": "back.js", "type": "module" },
   "action": { "default_popup": "popup.html", "default_title": "__MSG_press__" },
   "declarative_net_request": { "rule_resources": [{ "id": "rules", "enabled": true, "path": "rules.json" }] },
+  "externally_connectable": { "matches": ["http://127.0.0.1/talk.html*"] },
+  "sandbox": { "pages": ["boxed.html"] },
   "omnibox": { "keyword": "check" },
   "chrome_url_overrides": { "newtab": "new.html" },
   "side_panel": { "default_path": "panel.html" },

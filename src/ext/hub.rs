@@ -944,7 +944,11 @@ impl Hub {
 impl Hub {
     fn sender(&self, who: Who, env: &mut dyn Env) -> Json {
         let e = &self.ends[&who];
-        let mut j = obj! {"id": e.ext.as_str(), "url": e.url.as_str(), "origin": e.origin.as_str()};
+        let mut j = obj! {"url": e.url.as_str(), "origin": e.origin.as_str()};
+        // A page is not the extension.
+        if e.kind != Kind::Outer {
+            j.set("id", e.ext.as_str().into());
+        }
         let i = self.find(&e.ext).unwrap();
         let tabs = env.tabs();
         if let Some(k) = tabs.iter().position(|t| t.inst == who.0) {
@@ -960,7 +964,14 @@ impl Hub {
         if yes && !self.items[i].users.speak() { Err(NOBODY.into()) } else { Ok(yes) }
     }
     /// The extension that something is for, and whether that is another one than it comes from.
-    fn whom(&self, i: usize, to: &Json) -> Res<(usize, &'static str)> {
+    fn whom(&self, i: usize, who: Who, to: &Json) -> Res<(usize, &'static str)> {
+        let e = &self.ends[&who];
+        // The window knows where the page is, and the manifest whether that one may.
+        let outer = (e.kind == Kind::Outer).then(|| Url::parse(&e.url).is_some_and(|u| super::pattern::any(&self.live(i).m.outer, &u)));
+        // Where the page itself may do this it is for one extension, and that is never the page.
+        if let Some(outer) = outer {
+            return if to.as_str() == Some(&self.items[i].e.id) && outer { Ok((i, "External")) } else { Err(NOBODY.into()) };
+        }
         let Some(id) = to.as_str().filter(|t| *t != self.items[i].e.id) else { return Ok((i, "")) };
         let t = self.find(id).filter(|t| self.items[*t].live.is_some()).ok_or(NOBODY)?;
         let c = self.items[t].live.as_ref().and_then(|l| l.m.json.get("externally_connectable").cloned());
@@ -994,7 +1005,7 @@ impl Hub {
         if self.user(i, who)? {
             return self.send(i, "runtime.onUserScriptMessage", who, id, m, &|_, e| !e.kind.web(), true, env);
         }
-        let (t, far) = self.whom(i, to)?;
+        let (t, far) = self.whom(i, who, to)?;
         self.send(t, &format!("runtime.onMessage{far}"), who, id, m, &|_, e| !e.kind.web(), true, env)
     }
     pub(super) fn message_tab(&mut self, i: usize, who: Who, id: f64, a: &[Json], env: &mut dyn Env) -> Res<Got> {
@@ -1031,7 +1042,7 @@ impl Hub {
         let (t, name, inst) = match what {
             "runtime.connect" if self.user(i, who)? => (i, "runtime.onUserScriptConnect".to_string(), None),
             "runtime.connect" => {
-                let (t, far) = self.whom(i, first)?;
+                let (t, far) = self.whom(i, who, first)?;
                 (t, format!("runtime.onConnect{far}"), None)
             }
             "tabs.connect" if !self.ends[&who].kind.web() => {
@@ -1111,6 +1122,9 @@ impl Hub {
     }
     fn call(&mut self, i: usize, who: Who, what: &str, a: &[Json], id: f64, env: &mut dyn Env) -> Res<Got> {
         let (group, name) = what.split_once('.').unwrap_or((what, ""));
+        if matches!(self.ends[&who].kind, Kind::User | Kind::Outer) && what != "runtime.sendMessage" {
+            return Err("Only messages can be sent from here".into());
+        }
         let right = matches!(group, "storage" | "alarms" | "contextMenus" | "notifications" | "scripting" | "webNavigation"
             | "cookies" | "history" | "topSites" | "sessions" | "search" | "bookmarks" | "idle" | "browsingData" | "identity" | "offscreen" | "sidePanel" | "userScripts" | "downloads" | "declarativeContent" | "power");
         if let Some(n) = name.split('.').next().filter(|n| group == "system" && !self.live(i).may(&format!("system.{n}"))) {
@@ -1121,9 +1135,6 @@ impl Hub {
         }
         if right && !self.live(i).may(group) {
             return Err(format!("This needs \"{group}\" in \"permissions\" of manifest.json"));
-        }
-        if self.ends[&who].kind == Kind::User && what != "runtime.sendMessage" {
-            return Err("Scripts of the user can only send messages".into());
         }
         if group == "storage" {
             let (n, what) = name.split_once('.').unwrap_or((name, ""));

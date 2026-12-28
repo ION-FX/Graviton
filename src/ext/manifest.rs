@@ -84,6 +84,10 @@ pub struct Manifest {
     pub keyword: String,
     /// Its page for new tabs.
     pub new_tab: String,
+    /// Websites that may send messages to it.
+    pub outer: Vec<Pattern>,
+    /// Pages that may run any script they like, and get nothing of the extension for it.
+    pub boxed: Vec<String>,
     /// Names like `storage`, only those that Graviton knows.
     pub rights: Vec<String>,
     pub hosts: Vec<Pattern>,
@@ -126,8 +130,6 @@ const NOT_HERE: &[(&str, &str)] = &[
 const NO_PART: &[(&str, &str)] = &[
     ("chrome_settings_overrides", "changing the settings of the browser"),
     ("devtools_page", "developer tools"),
-    ("externally_connectable", "messages from websites and other extensions"),
-    ("sandbox", "pages in a sandbox"),
 ];
 
 /// What is wrong with a right that Graviton does not know, and nothing if it is fine.
@@ -403,6 +405,8 @@ impl Manifest {
             }
             rulesets.push(Ruleset { id, path, on: r.0.b("enabled") });
         }
+        let outer = p.part("externally_connectable")?.map_or(Ok(vec![]), |c| c.patterns("matches"))?;
+        let boxed = p.part("sandbox")?.map_or(Ok(vec![]), |s| s.texts("pages"))?.iter().filter_map(|f| path(f)).collect();
         let keyword = p.part("omnibox")?.map_or(Ok(String::new()), |o| o.text("keyword").map(|t| t.trim().to_string()))?;
         let over = p.part("chrome_url_overrides")?;
         let new_tab = over.as_ref().map_or(Ok(String::new()), |o| o.file("newtab"))?;
@@ -427,7 +431,7 @@ impl Manifest {
             }
         }
         let about = p.text("description")?.into();
-        Ok(Manifest { name, version, about, icon, scripts, worker, action, options, panel, rulesets, commands, keyword, new_tab, rights, hosts, more_rights, more_hosts, web, locale, missing, json: j })
+        Ok(Manifest { name, version, about, icon, scripts, worker, action, options, panel, rulesets, commands, keyword, new_tab, outer, boxed, rights, hosts, more_rights, more_hosts, web, locale, missing, json: j })
     }
 
     /// Files that have to be there.

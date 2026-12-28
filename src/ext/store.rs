@@ -39,6 +39,10 @@ pub struct Put {
     pub id: String,
     pub about: Arc<str>,
     pub parts: Vec<Piece>,
+    /// The page itself may send messages to the extension.
+    pub outer: bool,
+    /// A page of the extension that is in a sandbox: it is not one of its own any more.
+    pub boxed: bool,
 }
 /// A content script.
 #[derive(Clone, Debug, PartialEq)]
@@ -135,9 +139,15 @@ impl Live {
     pub fn at(&self, u: &Url) -> Option<Put> {
         self.put(u, false, false)
     }
+    /// Whether this page of it is in a sandbox.
+    fn boxes(&self, u: &Url) -> bool {
+        !self.m.boxed.is_empty() && super::manifest::path(&String::from_utf8_lossy(&crate::net::url::percent_decode(&u.path))).is_some_and(|p| self.m.boxed.contains(&p))
+    }
     fn put(&self, u: &Url, framed: bool, blank: bool) -> Option<Put> {
         let parts: Vec<Piece> = self.scripts(u).filter(|s| s.fits(u, framed, blank)).map(|s| self.piece(s)).collect();
-        (!parts.is_empty()).then(|| Put { id: self.id.clone(), about: self.about.clone(), parts })
+        // Where the page itself may talk to the extension.
+        let outer = !blank && super::pattern::any(&self.m.outer, u);
+        (outer || !parts.is_empty()).then(|| Put { id: self.id.clone(), about: self.about.clone(), parts, outer, boxed: false })
     }
 }
 
@@ -167,6 +177,9 @@ pub fn serve(u: &Url, from: Option<&Url>, page: bool) -> Result<Response, String
         kind += "; charset=utf-8";
     }
     let mut headers = vec![("content-type".into(), if kind.is_empty() { "application/octet-stream".into() } else { kind })];
+    if l.boxes(u) {
+        headers.push(("content-security-policy".into(), "sandbox allow-scripts allow-forms allow-popups allow-modals".into()));
+    }
     if !own {
         headers.push(("access-control-allow-origin".into(), "*".into()));
     }
@@ -178,7 +191,11 @@ pub fn serve(u: &Url, from: Option<&Url>, page: bool) -> Result<Response, String
 pub fn puts(u: &Url, framed: bool, blank: bool) -> Vec<Put> {
     // Its own pages only have to know who they are.
     if u.scheme == SCHEME {
-        return by_id(&u.host).map(|l| Put { id: l.id.clone(), about: l.about.clone(), parts: vec![] }).into_iter().collect();
+        // Those in a sandbox do not even learn that.
+        return by_id(&u.host).map(|l| {
+            let boxed = l.boxes(u);
+            Put { id: l.id.clone(), about: if boxed { "{}".into() } else { l.about.clone() }, parts: vec![], outer: false, boxed }
+        }).into_iter().collect();
     }
     // Nobody but the browser itself writes the others, and what is on the disk is not for extensions either: `<all_urls>`
     // would include it, and Chrome has a switch for that, which is off.

@@ -548,7 +548,7 @@ impl Host {
     /// Whether a script may be from there.
     pub fn trusts(&self, url: &str) -> bool {
         let site = self.site();
-        !site.is_ext() || Url::parse(url).is_some_and(|u| u.is_ext() && u.host == site.host)
+        !super::ext::at_home(self) || Url::parse(url).is_some_and(|u| u.is_ext() && u.host == site.host)
     }
     fn want_src(&self, url: &str, module: bool) {
         let imported = match self.s.borrow().src.get(url) {
@@ -750,7 +750,7 @@ impl Host {
             return None;
         }
         // Pages of extensions only run files of the extension, as Chrome's own rules for them say.
-        if self.site().is_ext() && !matches!(&full, Some(Some(u)) if self.trusts(u)) {
+        if super::ext::at_home(self) && !matches!(&full, Some(Some(u)) if self.trusts(u)) {
             self.log("error", format!("Pages of extensions only run scripts that are files of the extension, not {}", if let Some(Some(u)) = &full { u } else { "scripts that are part of the page" }));
             return None;
         }

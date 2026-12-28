@@ -160,6 +160,18 @@ if (kind === 'user') {
   if (about.messages) { const { sendMessage, connect } = runtime, o = { id, sendMessage, connect }; Object.defineProperty(o, 'lastError', Object.getOwnPropertyDescriptor(runtime, 'lastError')); Object.defineProperty(G, 'chrome', { value: { runtime: o }, writable: true, enumerable: true, configurable: true }); }
   return news;
 }
+// A page may talk to the extensions that want to hear from it, each of which adds itself to those before it.
+if (kind === 'outer') {
+  const at = G.chrome?.runtime ?? {}, had = { ...at, e: Object.getOwnPropertyDescriptor(at, 'lastError')?.get }, lastly = Object.getOwnPropertyDescriptor(runtime, 'lastError').get;
+  for (const k of ['sendMessage', 'connect']) at[k] = (...l) => {
+    if (typeof l[0] !== 'string') throw new TypeError(`chrome.runtime.${k}() called from a webpage must specify an Extension ID (string) for its first argument.`);
+    if (l[0] !== id && had[k]) return had[k](...l); if (k === 'connect') return runtime.connect(l[0], l[1]);
+    const cb = split(l); if (l.length < 2) l.push(undefined, undefined); else if (l.length < 3) l.push(undefined); return cb ? runtime.sendMessage(...l, cb) : runtime.sendMessage(...l);
+  };
+  Object.defineProperty(at, 'lastError', { configurable: true, enumerable: true, get: () => lastly() ?? had.e?.() });
+  if (!G.chrome) Object.defineProperty(G, 'chrome', { value: { runtime: at }, writable: true, enumerable: true, configurable: true });
+  return news;
+}
 const storage = { local: area('local'), sync: area('sync'), session: area('session'), managed: area('managed') };
 some(storage, 'storage', 'onChanged');
 storage.local.QUOTA_BYTES = storage.session.QUOTA_BYTES = 10485760;

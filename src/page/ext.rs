@@ -49,11 +49,13 @@ pub enum Kind {
     Worker,
     /// A script of the user.
     User,
+    /// A page that may send messages to the extension.
+    Outer,
 }
 impl Kind {
     /// Whether it is in a web page, where it may do much less.
     pub fn web(self) -> bool {
-        matches!(self, Kind::Content | Kind::User)
+        !matches!(self, Kind::Page | Kind::Worker)
     }
 }
 
@@ -102,13 +104,25 @@ pub struct Here {
     at: Option<At>,
     idle: Option<Instant>,
     ends: Vec<End>,
+    /// The extensions that the page itself may talk to.
+    outer: Vec<String>,
+    /// A page of an extension that is in a sandbox.
+    boxed: bool,
     /// The websites that a page of an extension may read, which the browser looks at as well.
     pub free: Arc<Vec<Pattern>>,
 }
+#[derive(Clone)]
 struct End {
     no: u32,
     ext: String,
     world: u32,
+    kind: Kind,
+}
+impl End {
+    /// What its entry point is called. There can be several in the world of a page.
+    fn name(&self) -> String {
+        if self.kind == Kind::Outer { format!("ext{}", self.no) } else { "ext".into() }
+    }
 }
 
 /// What extensions put into a document with this address.
@@ -125,6 +139,13 @@ impl Here {
     pub fn new(l: Vec<Put>) -> (Here, Vec<Arc<str>>) {
         let (mut h, mut css) = (Here::default(), vec![]);
         for p in l {
+            if p.boxed {
+                h.boxed = true;
+                continue;
+            }
+            if p.outer {
+                h.outer.push(p.id.clone());
+            }
             h.about.insert(p.id.clone(), p.about);
             for mut x in p.parts {
                 css.append(&mut x.css);
@@ -277,11 +298,22 @@ fn ran(h: &Host, no: u32, what: Option<Result<String, String>>) {
     drop(e);
     h.send(Out::Ran { no, frame: frame(h), kids, what });
 }
+/// Whether a document is one of an extension, with everything that this allows and forbids.
+pub fn at_home(h: &Host) -> bool {
+    h.site().is_ext() && !h.ext.borrow().boxed
+}
 /// A page of an extension gets its `chrome`. In a frame of a web page it is no more than a script in there, as
 /// that shares its process with the page around it.
 pub fn own_page(js: &Js) {
     let h = &js.host;
     let site = h.site();
+    let outer = std::mem::take(&mut h.ext.borrow_mut().outer);
+    for id in outer {
+        // The page learns no more than what it has to know to talk to it.
+        if let Err(e) = js.cx.with(|cx| chrome(&cx, h, &id, &slight(&id, true), Kind::Outer)) {
+            h.log("error", e);
+        }
+    }
     let about = h.ext.borrow().about.get(&site.host).cloned().filter(|_| site.is_ext());
     let Some(about) = about else { return };
     let own = h.within.as_ref().is_none_or(|w| w.above.iter().all(|a| a.1.origin() == site.origin()));
@@ -314,6 +346,10 @@ pub fn world(js: &Js, id: &str, about: &str) -> Result<Rc<worlds::World>, String
     Ok(w)
 }
 
+/// All that somebody learns about an extension who can only talk to it.
+fn slight(id: &str, messages: bool) -> String {
+    obj! {"id": id, "manifest": Json::Obj(vec![]), "texts": Json::Obj(vec![]), "language": "", "rights": Json::Arr(vec![]), "messages": messages}.to_string()
+}
 /// The world of scripts of the user. They learn nothing about the extension but its name.
 fn user_world(js: &Js, id: &str, u: &(String, bool)) -> Result<Rc<worlds::World>, String> {
     let (h, name) = (&js.host, format!("{id}\n{}", u.0));
@@ -321,7 +357,7 @@ fn user_world(js: &Js, id: &str, u: &(String, bool)) -> Result<Rc<worlds::World>
         return Ok(w);
     }
     let w = worlds::world(js, &name)?;
-    let about = obj! {"id": id, "manifest": Json::Obj(vec![]), "texts": Json::Obj(vec![]), "language": "", "rights": Json::Arr(vec![]), "messages": u.1}.to_string();
+    let about = slight(id, u.1);
     w.with(|cx| chrome(cx, h, id, &about, Kind::User))?;
     Ok(w)
 }
@@ -330,6 +366,7 @@ fn user_world(js: &Js, id: &str, u: &(String, bool)) -> Result<Rc<worlds::World>
 pub fn chrome(cx: &Ctx, h: &Rc<Host>, id: &str, about: &str, kind: Kind) -> Result<(), String> {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     let no = NEXT.fetch_add(1, Ordering::Relaxed);
+    let end = End { no, ext: id.into(), world: worlds::number(cx), kind };
     let make = || {
         let n = Object::new(cx.clone())?;
         let (a, b) = (Rc::downgrade(h), Rc::downgrade(h));
@@ -348,12 +385,13 @@ pub fn chrome(cx: &Ctx, h: &Rc<Host>, id: &str, about: &str, kind: Kind) -> Resu
             Kind::Page => "page",
             Kind::Worker => "worker",
             Kind::User => "user",
+            Kind::Outer => "outer",
         };
         let f = compile::builtin(cx, &CHROME, || CHROME_JS.into(), "graviton:chrome")?;
         let news: Function = f.call((n, cx.globals(), about, k))?;
-        h.worlds.entry(h, cx, "ext").ok_or(rquickjs::Error::Unknown)?.set("ext", news)
+        h.worlds.entry(h, cx, "ext").ok_or(rquickjs::Error::Unknown)?.set(end.name(), news)
     };
-    h.ext.borrow_mut().ends.push(End { no, ext: id.into(), world: worlds::number(cx) });
+    h.ext.borrow_mut().ends.push(end.clone());
     if !kind.web() {
         free(h, about);
     }
@@ -385,7 +423,7 @@ fn say(h: &Host, no: u32, text: String) {
 /// What scripts write into the console. That of an extension is not the page's business.
 pub fn log(cx: &Ctx, h: &Host, level: &str, text: String) {
     let w = worlds::number(cx);
-    let end = h.ext.borrow().ends.iter().find(|e| e.world == w).map(|e| (e.no, e.ext.clone()));
+    let end = h.ext.borrow().ends.iter().find(|e| e.world == w && e.kind != Kind::Outer).map(|e| (e.no, e.ext.clone()));
     match end {
         Some((end, ext)) => h.send(Out::Ext(Word { end, ext, what: Do::Log(level.into(), text) })),
         None => h.log(level, text),
@@ -398,15 +436,15 @@ pub fn pass(end: u32, text: String) {
     }
 }
 pub fn came(cx: &Ctx, h: &Host, end: u32, text: String) {
-    let w = h.ext.borrow().ends.iter().find(|e| e.no == end).map(|e| e.world);
-    if let Some(w) = w {
+    let to = h.ext.borrow().ends.iter().find(|e| e.no == end).map(|e| (e.world, e.name()));
+    if let Some((w, name)) = to {
         // Only its own pages have been given any before.
         if text.starts_with(r#"{"rights":"#) && h.site().is_ext() {
             free(h, &text);
         }
         let cx = &h.worlds.at(cx, w);
         h.arm();
-        call::<_, ()>(cx, h, "ext", (text,));
+        call::<_, ()>(cx, h, &name, (text,));
         js::checkpoint(cx, h);
     }
 }

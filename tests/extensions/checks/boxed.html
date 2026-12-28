@@ -1,0 +1,6 @@
+<!DOCTYPE html>
+<title>In a sandbox</title>
+<script>
+// Pages in a sandbox may run whatever they like, and are nobody for it.
+addEventListener('message', e => e.source.postMessage([eval(e.data), typeof chrome, origin].join(), '*'));
+</script>

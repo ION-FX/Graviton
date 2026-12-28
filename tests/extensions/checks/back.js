@@ -56,7 +56,7 @@ async function own(tab) {
   await is('aside', async () => {
     const o = chrome.offscreen; await o.createDocument({ url: 'aside.html', reasons: ['DOM_PARSER'], justification: 'Reads HTML' });
     const r = await chrome.runtime.sendMessage({ to: 'aside', html: '<p>a<b>bold</b>' }), l = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
-    await o.closeDocument(); return [r, l.length, await o.hasDocument()].join();
+    const b = await chrome.runtime.sendMessage({ to: 'aside', box: '6 * 7' }); await o.closeDocument(); return [r, l.length, b, await o.hasDocument()].join();
   });
   await is('login', async () => {
     const end = chrome.identity.getRedirectURL('done'), url = `${new URL(tab.url).origin}/leave.html?${encodeURIComponent(end + '?code=5#x')}`;
@@ -99,6 +99,12 @@ async function own(tab) {
   await is('icon of a site', async () => (await fetch(chrome.runtime.getURL('_favicon/?pageUrl=https%3A%2F%2Fexample.org&size=32'))).headers.get('content-type'));
   await is('computer', async () => { const s = chrome.system, [d] = await s.display.getInfo(); return [(await s.cpu.getInfo()).numOfProcessors > 0, (await s.memory.getInfo()).capacity > 1e8, d.bounds.width].join(); });
   await is('fixed', async () => { const s = chrome.privacy.websites.thirdPartyCookiesAllowed, l = [JSON.stringify(await s.get({}))]; try { await s.set({ value: true }); } catch (e) { l.push(e.message); } return l.join(); });
+  await is('from a page', async () => {
+    const r = chrome.runtime, heard = [], url = `${new URL(tab.url).origin}/talk.html#${r.id}`; let t;
+    r.onMessageExternal.addListener((m, from, answer) => { heard.push(m.say, from.id, from.url === url.split('#')[0], from.tab.id === t.id); answer('hello yourself'); });
+    const end = new Promise(ok => r.onConnectExternal.addListener(p => { p.onMessage.addListener(l => ok(l)); p.postMessage(p.name); }));
+    t = await chrome.tabs.create({ url, active: false }); const l = await end; await chrome.tabs.remove(t.id); return [...heard, ...l].join();
+  });
   await is('icon file', async () => { await chrome.action.setIcon({ path: { 48: './in/../icon.png' } }); try { await chrome.action.setIcon({ path: 'none.png' }); } catch (e) { return e.message; } });
   await is('contexts', async () => [typeof window, typeof document, typeof self.registration, chrome.runtime.getManifest().version].join());
   await is('ask for nothing', () => chrome.permissions.contains({ permissions: ['bookmarks'] }));

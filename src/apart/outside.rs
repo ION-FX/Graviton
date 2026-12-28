@@ -55,6 +55,13 @@ const LONG_NAME: usize = 1000;
 /// A tab in a process of its own. Dropping this ends it.
 pub struct Peer(Arc<Kid>);
 
+/// What there is of an extension in a process of web pages.
+#[derive(Clone, Copy, Default)]
+struct In {
+    scripts: bool,
+    /// A page there may send messages to it.
+    outer: bool,
+}
 struct Kid {
     /// The number that the window has for it.
     who: u32,
@@ -92,7 +99,7 @@ struct Kid {
     sessions: Mutex<Option<Sessions>>,
     told: Condvar,
     /// The extensions that have something in its pages, and whether that is more than a page of theirs in a frame.
-    exts: Mutex<HashMap<String, bool>>,
+    exts: Mutex<HashMap<String, In>>,
 }
 type Sessions = HashMap<String, storage::Map>;
 /// A request that is under way: how to stop it, and whether it goes on when the page has gone.
@@ -473,7 +480,7 @@ impl Kid {
     fn fit(&self, c: Cmd) -> Option<Cmd> {
         match &c {
             Cmd::Inject(s) => {
-                self.exts.lock().unwrap().insert(s.ext.clone(), true);
+                self.exts.lock().unwrap().entry(s.ext.clone()).or_default().scripts = true;
                 Some(c)
             }
             Cmd::Said { to, .. } => (self.bound.get().is_some() && (to == "*" || self.own(to))).then_some(c),
@@ -716,7 +723,10 @@ impl Kid {
                 // Only those that lend something have pages in frames of others.
                 let l = u.filter(|u| !u.is_ext() || *u.site() == *self.site() || self.borrows(&u.host)).map_or(vec![], |u| store::puts(&u, framed, blank));
                 let mut known = self.exts.lock().unwrap();
-                l.iter().for_each(|p| *known.entry(p.id.clone()).or_default() |= !p.parts.is_empty());
+                l.iter().for_each(|p| {
+                    let k = known.entry(p.id.clone()).or_default();
+                    (k.scripts, k.outer) = (k.scripts || !p.parts.is_empty(), k.outer || p.outer);
+                });
                 drop(known);
                 let mut b = vec![];
                 l.put(&mut b);
@@ -866,15 +876,15 @@ impl Kid {
             }
             // It can only speak for extensions that are in there.
             Out::Ext(mut w) => {
-                let Some(scripts) = self.exts.lock().unwrap().get(&w.ext).copied() else { return };
+                let Some(has) = self.exts.lock().unwrap().get(&w.ext).copied() else { return };
                 let at = format!("{}://{}", store::SCHEME, w.ext);
                 if let (Say::Open { kind, url, .. }, true) = (&mut w.what, *at != *self.site()) {
-                    // In web pages there is nothing of them but scripts, and pages that they lend.
-                    if !scripts && url.strip_prefix(&at).is_none_or(|r| !r.starts_with('/')) {
+                    // In web pages there is nothing of them but scripts, pages that they lend, and what the page itself says.
+                    if *kind == Script::Outer && !has.outer || *kind != Script::Outer && !has.scripts && url.strip_prefix(&at).is_none_or(|r| !r.starts_with('/')) {
                         return;
                     }
-                    // Those of the user may do even less, so that can be believed.
-                    if *kind != Script::User {
+                    // Scripts of the user and the page may do even less, so that can be believed.
+                    if !matches!(kind, Script::User | Script::Outer) {
                         *kind = Script::Content;
                     }
                 }

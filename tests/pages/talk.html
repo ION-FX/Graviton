@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<title>Talks to an extension</title>
+<script>
+// A page that the extension in tests/extensions/checks wants to hear from ("externally_connectable"). It is opened by that,
+// which says its name in the address, and says there what it has found out.
+const id = location.hash.slice(1), r = chrome.runtime, found = [Object.keys(chrome).join(), Object.keys(r).sort().join('+'), typeof r.id];
+try { r.sendMessage({ no: 'name' }); } catch (e) { found.push(e.name); }
+r.sendMessage('a'.repeat(32), 1, () => {
+  found.push(/not exist/.test(r.lastError?.message));
+  r.sendMessage(id, { say: 'hello' }).then(a => {
+    const p = r.connect(id, { name: 'line' }); found.push(a);
+    p.onMessage.addListener(m => { found.push(m); p.postMessage(found); });
+  });
+});
+</script>

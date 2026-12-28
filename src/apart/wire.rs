@@ -261,7 +261,7 @@ names! {
     Role: Opened Opener Former;
     Coop: None Popups Same Alone NoOpener;
     When: Start End Idle;
-    Part: Content Page Worker User;
+    Part: Content Page Worker User Outer;
     Cursor: Auto Default Pointer Text Move Grab Grabbing NotAllowed ColResize RowResize Wait Crosshair Help None Other;
 }
 records! {
@@ -281,7 +281,7 @@ records! {
     Rest { hist, at, sessions, film, back }
     Policy { coop, origin, first }
     Word { end, ext, what }
-    Put { id, about, parts }
+    Put { id, about, parts, outer, boxed }
     Piece { at, main, user, js, css }
     Shot { no, ext, about, hosts, frames, all, now, main, user, js, css, off }
 }
