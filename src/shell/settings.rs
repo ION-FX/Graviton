@@ -155,7 +155,7 @@ impl Settings {
         s.mend();
         s
     }
-    /// Things the browser relies on: folders for tabs and for waste, and new tabs go into one of the former.
+    /// Things the browser relies on: folders for tabs and for waste, and the default is one of the former.
     fn mend(&mut self) {
         let d = defaults();
         let mut l: Vec<Json> = self.list("categories").iter().filter(|c| !c.s("id").is_empty()).cloned().collect();
@@ -187,6 +187,11 @@ impl Settings {
     }
     pub fn has_category(&self, id: &str) -> bool {
         self.list("categories").iter().any(|c| c.s("id") == id)
+    }
+    /// Where a new tab goes. If nobody says where, it is the folder of the active tab, as what people
+    /// open belongs to what they are at.
+    pub fn category_for<'a>(&'a self, asked: Option<&'a str>, active: Option<&'a str>) -> &'a str {
+        asked.or(active).filter(|c| self.has_category(c)).unwrap_or(self.v.s("defaultCategory"))
     }
     pub fn is_waste(&self, id: &str) -> bool {
         self.list("categories").iter().any(|c| c.s("id") == id && c.b("waste"))
@@ -393,6 +398,15 @@ mod tests {
         s.set(&without(&s, "work"));
         s.set(&without(&s, "research"));
         assert!(s.has_category("main") && s.has_category("waste") && s.v.s("defaultCategory") == "main");
+    }
+    #[test]
+    fn folder_of_a_new_tab() {
+        let mut s = fresh();
+        assert_eq!([s.category_for(None, Some("work")), s.category_for(None, Some("waste")), s.category_for(None, None)], ["work", "waste", "main"]);
+        // Who says where a tab goes gets that, whatever is active.
+        assert_eq!([s.category_for(Some("research"), Some("work")), s.category_for(Some("gone"), Some("work")), s.category_for(None, Some("gone"))], ["research", "main", "main"]);
+        s.set(&obj! {"defaultCategory": "research"});
+        assert_eq!([s.category_for(None, Some("work")), s.category_for(None, None)], ["work", "research"]);
     }
     #[test]
     fn history_search() {
