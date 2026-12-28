@@ -1,8 +1,8 @@
 #![cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 //! Tabs in processes of their own. The browser itself has the window, the network with the cookies,
 //! what pages have stored, and the sound; the process of a tab has a web page and nothing else, not even
-//! the right to open a file or a connection (`lock::tab`). It asks the browser for all of that, on a
-//! line that belongs to it.
+//! the right to open a file or a connection (`lock::tab`, or `cage.rs` on Windows). It asks the browser
+//! for all of that, on a line that belongs to it.
 //!
 //! Such a process belongs to one website. It is the browser that notes which one, from the first page
 //! that it hands over, and from then on nothing of any other site that needs its cookies goes

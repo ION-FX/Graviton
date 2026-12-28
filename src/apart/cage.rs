@@ -722,6 +722,7 @@ mod tests {
         fn GetCurrentThreadId() -> u32;
         fn CreateMutexW(safe: *const c_void, mine: i32, name: *const u16) -> Handle;
         fn GetModuleHandleW(name: *const u16) -> Handle;
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
     }
     #[link(name = "advapi32")]
     extern "system" {
@@ -766,6 +767,10 @@ mod tests {
         let d = std::env::temp_dir().join(format!("graviton-cage-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("a"), "text").unwrap();
+        for f in ["shut.dll", "open.dll"] {
+            std::fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32\\version.dll"), d.join(f)).unwrap();
+        }
+        shown(&d.join("open.dll")).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         tcp.set_nonblocking(true).unwrap();
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -882,9 +887,13 @@ mod tests {
         unsafe {
             const CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
             let mut k = null_mut();
+            let load = |f| !LoadLibraryExW(wide(d.join(f)).as_ptr(), null_mut(), 0x800).is_null();
+            assert!(load("open.dll"), "{}", Error::last_os_error());
+            no("a library", load("shut.dll"));
             no("registry", RegOpenKeyExW(CURRENT_USER, wide("Software").as_ptr(), 0, 1, &mut k) == 0);
-            no("the screen of the user", !OpenInputDesktop(0, 0, 1).is_null() || !OpenDesktopW(wide("Default").as_ptr(), 0, 0, 1).is_null());
             if locked {
+                // Without the lock, this depends on whether somebody sits at the computer.
+                assert!(OpenInputDesktop(0, 0, 1).is_null() && OpenDesktopW(wide("Default").as_ptr(), 0, 0, 1).is_null(), "the screen of the user");
                 // Hooks and messages reach the threads of this tab, and no other one.
                 let (lib, other) = (GetModuleHandleW(null()), thread.parse().unwrap());
                 let own = SetWindowsHookExW(3, hook, null_mut(), GetCurrentThreadId());
