@@ -36,7 +36,6 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 #[cfg(unix)]
@@ -299,11 +298,9 @@ struct Helper {
     parts: Mutex<HashMap<String, (PathBuf, File)>>,
 }
 /// Whether to start again after the end.
-#[cfg(unix)]
 static AGAIN: AtomicBool = AtomicBool::new(false);
 /// Starts the program again if that was asked for, once everything is saved. Not in a browser that is
-/// locked in: there the helper does it. On Windows the swap helper of `update.rs` starts it again.
-#[cfg(unix)]
+/// locked in: there the helper does it. On Windows it is mostly the swap helper of `update.rs`.
 pub fn again() {
     if AGAIN.load(Ordering::Relaxed) {
         update::start_again(&std::env::current_exe().unwrap_or_default());
@@ -805,7 +802,7 @@ impl Helper {
     }
 }
 /// Starts the program again once it has ended.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 pub fn restart() {
     AGAIN.store(true, Ordering::Relaxed);
 }

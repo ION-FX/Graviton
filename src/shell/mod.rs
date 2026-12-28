@@ -2620,11 +2620,17 @@ pub fn run(s: Start) -> Result<(), String> {
             _ => return Err(format!("another Graviton uses {} and does not answer", s.dir.display())),
         }
     }
+    if update::finish() {
+        return Ok(());
+    }
     close_in(&s, false, vec![], || Ok(()))?;
     let (tx, rx) = channel();
     let (win, size, scale, screen) = win32::open(&s.dir, tx.clone())?;
     let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart: false });
     b.run(None);
     b.shut_down();
+    // The next start would only wait for this one as long as it has the profile.
+    drop(own);
+    helper::again();
     Ok(())
 }

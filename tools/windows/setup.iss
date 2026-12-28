@@ -111,6 +111,9 @@ Type: files; Name: "{app}\.graviton-new.exe"
 Type: files; Name: "{app}\graviton-old-*.exe"
 Type: files; Name: "{app}\graviton.exe.swap-info"
 Type: files; Name: "{app}\graviton.exe.swap-restart"
+Type: files; Name: "{app}\.graviton-media-new"
+Type: files; Name: "{app}\.graviton-media-old"
+Type: files; Name: "{app}\.graviton-text-new"
 
 [Code]
 { Nobody can write to a program that runs. }

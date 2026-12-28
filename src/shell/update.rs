@@ -75,12 +75,16 @@ fn read(list: &[u8], key: &str) -> Res<Offer> {
     if fits { Ok(o) } else { Err("the list of the new version makes no sense".into()) }
 }
 
-/// What there is in a release for this computer: the program, and the free decoders for videos that come with it.
+/// What there is in a release for this computer: the program, the free decoders for videos that come with it, and
+/// the texts about both.
 #[derive(Debug, Default, PartialEq)]
 struct Files {
     program: Vec<u8>,
     media: Option<Vec<u8>>,
+    texts: Vec<(&'static str, Vec<u8>)>,
 }
+/// The licenses are first: by them one sees that the others are Graviton's, too.
+const TEXTS: [&str; 4] = ["THIRD-PARTY-LICENSES.txt", "LICENSE", "NOTICE", "README.md"];
 
 /// Whether a member of the release archive is the program itself for this kind of computer.
 fn is_program_member(name: &str, windows: bool) -> bool {
@@ -104,6 +108,8 @@ fn unpack_for(b: &[u8], windows: bool) -> Res<Files> {
                 out.program = body.to_vec();
             } else if name.rsplit('/').next() == Some(av::OURS) {
                 out.media = Some(body.to_vec());
+            } else if let Some(n) = TEXTS.iter().find(|n| name.rsplit('/').next() == Some(n)) {
+                out.texts.push((n, body.to_vec()));
             }
         }
         at += 512 + size.next_multiple_of(512);
@@ -185,6 +191,26 @@ fn swap_media(exe: &Path, new: &[u8]) -> std::io::Result<()> {
     r
 }
 
+/// The texts next to the program are about the version that was unpacked or installed, which had other parts with other
+/// licenses. Only those that are there get a new one, and only if they are Graviton's: the folder may have others.
+fn swap_texts(exe: &Path, new: &[(&'static str, Vec<u8>)]) {
+    let begin = |b: &[u8]| b.split(|c| *c == b'\n').next().map(|l| l.trim_ascii_end().to_vec());
+    let first = |l: &[u8]| std::fs::read(exe.with_file_name(TEXTS[0])).is_ok_and(|b| begin(&b) == begin(l));
+    if !new.iter().any(|(n, b)| *n == TEXTS[0] && first(b)) {
+        return;
+    }
+    for (n, b) in new {
+        let to = exe.with_file_name(n);
+        if std::fs::read(&to).is_ok_and(|had| had != *b) {
+            let p = exe.with_file_name(".graviton-text-new");
+            let r = std::fs::write(&p, b).and_then(|_| std::fs::rename(&p, &to));
+            if r.is_err() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
 /// Puts another program in the place of this one, completely or not at all. Those that run keep what they have.
 #[cfg(unix)]
 fn swap(exe: &Path, new: &[u8], version: &str) -> Res<()> {
@@ -220,6 +246,13 @@ mod win {
         fn WaitForSingleObject(h: *mut std::ffi::c_void, ms: u32) -> u32;
         fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
         fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+        fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+        fn SetHandleInformation(h: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+        fn QueryFullProcessImageNameW(h: *mut std::ffi::c_void, how: u32, to: *mut u16, len: *mut u32) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(pid: u32) -> i32;
     }
     #[link(name = "advapi32")]
     extern "system" {
@@ -257,6 +290,40 @@ mod win {
             let v = wide(OsStr::new(version));
             RegSetKeyValueW(USER, key.as_ptr(), wide(OsStr::new("DisplayVersion")).as_ptr(), TEXT, v.as_ptr().cast(), v.len() as u32 * 2) == 0
         }
+    }
+
+    /// Programs that this one starts from now on do not get its input and output as well. Windows gives them away even if
+    /// they are to have others, and who reads what this one prints would then wait until those have ended, too.
+    pub fn keep_output() {
+        for which in [-10i32, -11, -12] {
+            const INHERIT: u32 = 1;
+            // SAFETY: only calls, which refuse a handle that is none.
+            unsafe { SetHandleInformation(GetStdHandle(which as u32), INHERIT, 0) };
+        }
+    }
+
+    /// The window of the next program may come to the front, although nobody has clicked for it.
+    pub fn let_next_to_front() {
+        const ANY: u32 = u32::MAX;
+        // SAFETY: only a call.
+        unsafe { AllowSetForegroundWindow(ANY) };
+    }
+
+    /// Whether the process with this number still runs this program. After a while, others get the same number.
+    pub fn runs(pid: u32, exe: &Path) -> bool {
+        const QUERY: u32 = 0x1000;
+        let (mut b, mut n) = ([0u16; 2048], 2048);
+        // SAFETY: the buffer has as much room as `n` says, and the handle is closed once.
+        let ok = unsafe {
+            let h = OpenProcess(QUERY, 0, pid);
+            !h.is_null() && {
+                let ok = QueryFullProcessImageNameW(h, 0, b.as_mut_ptr(), &mut n) != 0;
+                CloseHandle(h);
+                ok
+            }
+        };
+        let same = |a: &str, b: &str| a.trim_start_matches(r"\\?\").to_lowercase() == b.trim_start_matches(r"\\?\").to_lowercase();
+        ok && same(&String::from_utf16_lossy(&b[..n as usize]), &exe.to_string_lossy())
     }
 
     pub fn wait_for_exit(pid: u32) {
@@ -311,12 +378,18 @@ fn parse_swap_info(text: &str) -> Option<(u32, PathBuf, bool)> {
     (pid != 0 && new.is_absolute() && l.next().is_none() && matches!(relaunch, "0" | "1")).then(|| (pid, new, relaunch == "1"))
 }
 
-/// On Windows: the browser clicked restart, so the waiting swap helper should start it again once it has swapped.
+/// On Windows: the user wants it to start again, so the waiting swap helper does that once it has swapped. Behind the
+/// first line are the options that it was started with, one in each. False if no helper waits: then another window has
+/// already put the new version in its place.
 #[cfg(windows)]
-pub fn mark_restart(exe: &Path) {
-    if swap_info_path(exe).exists() {
-        let _ = std::fs::write(swap_restart_path(exe), b"1");
-    }
+pub fn mark_restart(exe: &Path) -> bool {
+    win::let_next_to_front();
+    let args = kept(std::env::args_os().skip(1)).iter().map(|a| format!("{}\n", a.to_string_lossy())).collect::<String>();
+    swap_info_path(exe).exists() && std::fs::write(swap_restart_path(exe), format!("1\n{args}")).is_ok()
+}
+#[cfg(any(windows, test))]
+fn parse_restart(text: &str) -> Vec<&str> {
+    text.lines().skip(1).filter(|l| !l.is_empty()).collect()
 }
 
 /// On Windows a running `.exe` cannot be replaced in place: put the new one beside it, verify it, and
@@ -337,7 +410,9 @@ fn swap(exe: &Path, new: &[u8], version: &str) -> Res<()> {
         let swapper = std::env::temp_dir().join(format!("graviton-swap-{}.exe", std::process::id()));
         let _ = std::fs::remove_file(&swapper);
         std::fs::copy(&next, &swapper).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(swap_restart_path(exe));
         std::fs::write(swap_info_path(exe), info).map_err(|e| e.to_string())?;
+        win::keep_output();
         Command::new(&swapper).arg("--update").arg("swap").arg(exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
         Ok(())
     };
@@ -383,31 +458,74 @@ fn swap_and_exit(exe: &Path) -> ! {
             moved = true;
             break;
         }
+        if !next.is_file() {
+            // The user was quicker, and the browser has done it as it started: see `finish`.
+            std::process::exit(0)
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
-    if !moved {
-        // Last resort: push the old program aside first, and put it back if that does not work.
-        let old = exe.with_file_name(format!("graviton-old-{}.exe", pid));
-        if win::move_file(exe, &old, true).is_ok() {
-            if win::move_file(&next, exe, false).is_ok() {
-                moved = true;
-            } else {
-                let _ = win::move_file(&old, exe, false);
-            }
-        }
-    }
-    if !moved {
+    if !moved && !push_in(exe, &next) {
         fail("could not put the new version in place".into());
     }
     // This is a copy of the new program.
     win::tell_version(INSTALLED, exe, env!("CARGO_PKG_VERSION"));
-    let restart = swap_restart_path(exe).exists();
+    let restart = std::fs::read_to_string(swap_restart_path(exe)).ok();
     let _ = std::fs::remove_file(swap_info_path(exe));
     let _ = std::fs::remove_file(swap_restart_path(exe));
-    if restart {
-        let _ = Command::new(exe).stdin(Stdio::null()).spawn();
+    if let Some(l) = restart {
+        let _ = Command::new(exe).args(parse_restart(&l)).stdin(Stdio::null()).spawn();
     }
     std::process::exit(0)
+}
+
+/// Puts the new program in the place of one that runs: that cannot be replaced, but it can have another name.
+#[cfg(windows)]
+fn push_in(exe: &Path, next: &Path) -> bool {
+    let old = exe.with_file_name(format!("graviton-old-{}.exe", std::process::id()));
+    if win::move_file(exe, &old, true).is_err() {
+        return false;
+    }
+    let ok = win::move_file(next, exe, false).is_ok();
+    if !ok {
+        let _ = win::move_file(&old, exe, false);
+    }
+    ok
+}
+
+/// When the computer is switched off, it does not wait for the swap helper. Then the browser puts the new program in its
+/// place as it starts, and has that go on: true if there is nothing left to do for this one.
+#[cfg(windows)]
+pub fn finish() -> bool {
+    std::env::current_exe().is_ok_and(|exe| finish_with(&exe, std::env::args_os().skip(1), FROM.is_some()))
+}
+#[cfg(windows)]
+fn finish_with(exe: &Path, args: impl Iterator<Item = std::ffi::OsString>, own: bool) -> bool {
+    if !own {
+        return false;
+    }
+    // Those that ran while another took their place.
+    for e in exe.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("graviton-old-") && n.ends_with(".exe") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let info = swap_info_path(exe);
+    let Some((pid, next, _)) = std::fs::read_to_string(&info).ok().and_then(|t| parse_swap_info(&t)) else { return false };
+    // The helper still waits for another window.
+    if win::runs(pid, exe) {
+        return false;
+    }
+    let version = version_of(&next).filter(|v| next == new_sibling(exe) && newer(v, env!("CARGO_PKG_VERSION")));
+    let ok = version.as_ref().is_some_and(|_| push_in(exe, &next));
+    // Whatever has become of it, it is not tried again and again.
+    for p in [info, swap_restart_path(exe), new_sibling(exe)] {
+        let _ = std::fs::remove_file(p);
+    }
+    ok && {
+        win::tell_version(INSTALLED, exe, &version.unwrap_or_default());
+        Command::new(exe).args(args).stdin(Stdio::null()).spawn().is_ok()
+    }
 }
 
 /// Looks for a new version, and with `get` puts it in the place of `exe`. Returns what has become of that, and the version.
@@ -424,8 +542,10 @@ fn update(from: &str, key: &str, exe: &Path, get: bool) -> Res<(&'static str, St
     if !newer(&o.version, this) {
         // Versions before the decoders came along have only taken the program out of the release.
         if get && o.version == this && exe.parent().is_some_and(|d| av::ours_of(d).is_none()) && own(exe) {
-            if let Some(m) = load()?.media {
+            let f = load()?;
+            if let Some(m) = f.media {
                 swap_media(exe, &m).map_err(|e| e.to_string())?;
+                swap_texts(exe, &f.texts);
             }
         }
         return Ok(("none", this.into()));
@@ -445,6 +565,7 @@ fn update(from: &str, key: &str, exe: &Path, get: bool) -> Res<(&'static str, St
         swap_media(exe, m).map_err(|e| e.to_string())?;
     }
     swap(exe, &new.program, &o.version)?;
+    swap_texts(exe, &new.texts);
     Ok(("ready", o.version))
 }
 
@@ -481,19 +602,23 @@ pub fn serve(exe: &Path, what: &str) -> std::io::Result<String> {
     let text = |b: Vec<u8>| String::from_utf8_lossy(&b).trim().to_string();
     if o.status.success() { Ok(text(o.stdout)) } else { Err(Error::other(text(o.stderr))) }
 }
-/// Starts the program anew, as it was started, but without the addresses.
-#[cfg(unix)]
-pub fn start_again(exe: &Path) {
-    let a: Vec<_> = std::env::args_os().skip(1).collect();
-    let mut keep = vec![];
-    for (i, x) in a.iter().enumerate() {
-        if x == "--unlocked" {
+/// How the program was started, but without the addresses.
+fn kept(args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let (mut args, mut keep) = (args, vec![]);
+    while let Some(x) = args.next() {
+        if x == "--url" {
+            break;
+        } else if x == "--unlocked" {
             keep.push(x);
         } else if x == "--profile" || x == "--allow" {
-            keep.extend(a[i..].iter().take(2));
+            keep.extend([x].into_iter().chain(args.next()));
         }
     }
-    let _ = Command::new(exe).args(keep).stdin(Stdio::null()).spawn();
+    keep
+}
+/// Starts the program anew, as it was started.
+pub fn start_again(exe: &Path) {
+    let _ = Command::new(exe).args(kept(std::env::args_os().skip(1))).stdin(Stdio::null()).spawn();
 }
 
 // ---------------------------------------------------------------- in the browser
@@ -544,8 +669,8 @@ impl Browser {
             }
             "restart" if self.update.state == "ready" => {
                 #[cfg(windows)]
-                if let Ok(exe) = std::env::current_exe() {
-                    mark_restart(&exe);
+                if !std::env::current_exe().is_ok_and(|exe| mark_restart(&exe)) {
+                    helper::restart();
                 }
                 #[cfg(target_os = "macos")]
                 helper::restart();
@@ -628,7 +753,7 @@ mod tests {
     #[test]
     fn windows_names_and_swap_info() {
         // A Windows archive has `graviton.exe` in it; a Linux one has `graviton`.
-        assert_eq!(unpack_for(&release_named(b"win", "graviton.exe"), true).unwrap(), Files { program: b"win".into(), media: Some(b"decoders".into()) });
+        assert_eq!(unpack_for(&release_named(b"win", "graviton.exe"), true).unwrap(), Files { program: b"win".into(), media: Some(b"decoders".into()), texts: vec![("LICENSE", b"text".into())] });
         assert!(unpack_for(&release_named(b"win", "graviton.exe"), false).is_err());
         assert!(unpack_for(&release_named(b"not in a folder", "other.exe"), true).is_err());
         assert!(is_program_member("graviton-0.2.1/graviton", false) && is_program_member("graviton-0.2.1/graviton.exe", true));
@@ -659,6 +784,80 @@ mod tests {
         }
         std::fs::remove_dir_all(&d).unwrap();
         assert!(swap_media(&exe, b"x").is_err());
+    }
+
+    #[test]
+    fn how_it_starts_again() {
+        let keep = |l: &[&str]| kept(l.iter().map(|s| s.into())).iter().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(keep(&["https://a.example", "--profile", r"C:\a b", "x", "--unlocked", "--allow", "/d"]), ["--profile", r"C:\a b", "--unlocked", "--allow", "/d"]);
+        // Behind `--url` comes what other programs want to be opened, whatever it looks like.
+        assert_eq!(keep(&["--unlocked", "--url", "--profile", "x"]), ["--unlocked"]);
+        assert_eq!(keep(&["--profile"]), ["--profile"]);
+        assert_eq!(parse_restart("1\n--profile\nC:\\a b\n"), ["--profile", "C:\\a b"]);
+        // Versions before this one have only written the first line.
+        assert!(parse_restart("1").is_empty() && parse_restart("").is_empty());
+    }
+
+    #[test]
+    fn texts_next_to_the_program() {
+        let d = std::env::temp_dir().join(format!("graviton-swap-texts-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (exe, is) = (d.join("graviton"), |n: &str| std::fs::read_to_string(d.join(n)).ok());
+        let new = [("LICENSE", b"new".to_vec()), (TEXTS[0], b"Parts\nnew".to_vec()), ("NOTICE", b"new".to_vec())];
+        std::fs::write(d.join("LICENSE"), "old").unwrap();
+        // In a folder with those of another program, nothing changes.
+        swap_texts(&exe, &new);
+        std::fs::write(d.join(TEXTS[0]), "Others\nold").unwrap();
+        swap_texts(&exe, &new);
+        assert_eq!((is("LICENSE").unwrap(), is(TEXTS[0]).unwrap()), ("old".into(), "Others\nold".into()));
+        std::fs::write(d.join(TEXTS[0]), "Parts\r\nold").unwrap();
+        swap_texts(&exe, &new);
+        assert_eq!((is("LICENSE").unwrap(), is(TEXTS[0]).unwrap(), is("NOTICE")), ("new".into(), "Parts\nnew".into(), None));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The browser waits for the answer that a new version is there, and what waits for the browser's end must not
+    /// have a part in that. This test starts itself as the one that answers.
+    #[cfg(windows)]
+    #[test]
+    fn the_answer_comes_at_once() {
+        const ME: &str = "GRAVITON_TEST_ANSWER";
+        if std::env::var_os(ME).is_some() {
+            win::keep_output();
+            #[allow(clippy::zombie_processes)] // that is what this is about
+            Command::new("ping").args(["-n", "9", "127.0.0.1"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            return println!("ready 9.9.9");
+        }
+        let t = Instant::now();
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        let o = c.args(["--exact", "shell::update::tests::the_answer_comes_at_once", "--nocapture"]).env(ME, "1").stdin(Stdio::null()).output().unwrap();
+        assert!(String::from_utf8_lossy(&o.stdout).contains("ready 9.9.9") && t.elapsed() < Duration::from_secs(6), "{:?}", t.elapsed());
+    }
+
+    /// What is left of an update when the computer is switched off: nothing of it is trusted, and nothing stays.
+    #[cfg(windows)]
+    #[test]
+    fn an_update_that_was_left() {
+        let d = std::env::temp_dir().join(format!("graviton-left-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let exe = d.join("graviton.exe");
+        let there = || { let mut l: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect(); l.sort(); l };
+        for n in ["graviton.exe", "graviton-old-12.exe", "graviton-old.txt"] {
+            std::fs::write(d.join(n), "old").unwrap();
+        }
+        assert!(!finish_with(&exe, std::iter::empty(), false) && there().len() == 3, "one that was built from the source has no updates");
+        assert!(!finish_with(&exe, std::iter::empty(), true));
+        assert_eq!(there(), ["graviton-old.txt", "graviton.exe"]);
+        for next in [new_sibling(&exe), d.join("other.exe")] {
+            std::fs::write(new_sibling(&exe), "no program").unwrap();
+            std::fs::write(swap_info_path(&exe), format_swap_info(u32::MAX - 7, &next, false).unwrap()).unwrap();
+            assert!(!finish_with(&exe, std::iter::empty(), true));
+            assert_eq!((there(), std::fs::read(&exe).unwrap()), (vec!["graviton-old.txt".to_string(), "graviton.exe".into()], b"old".to_vec()));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+        let me = std::env::current_exe().unwrap();
+        assert!(win::runs(std::process::id(), &me) && !win::runs(std::process::id(), &exe) && !win::runs(u32::MAX - 7, &me));
     }
 
     #[cfg(windows)]
