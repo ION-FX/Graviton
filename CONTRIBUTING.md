@@ -70,8 +70,10 @@ cargo clippy --profile fast --locked --all-targets -- -A clippy::all -D clippy::
 1. Make a branch, in a fork of your own or in this repository if you may write to it.
 2. Open a pull request to `main`. One subject for each is easier to look at than several at once.
 3. The workflow tests it on Linux and Windows, builds the packages, and installs them on six Linux systems and on Windows.
-   All of that has to be green, except for macOS, where a computer is not always free. If this is your first pull
-   request, somebody may have to start the workflow for you.
+   All of that has to be green, except for macOS, where a computer is not always free, and the known holes in dependencies,
+   where a new one can turn up that has nothing to do with your change. If this is your first pull request, somebody may
+   have to start the workflow for you. It does not start while there is a conflict with `main`, and for a branch without a
+   pull request only by hand: Actions, Build, "Run workflow".
 4. Somebody else looks at it before it is merged. Changes to updates, the key for releases, `tools` and `.github` need
    ION-FX, as whatever is in there ends up on the computers of everybody who has Graviton.
 
