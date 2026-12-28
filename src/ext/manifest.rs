@@ -138,6 +138,11 @@ fn lacks(right: &str) -> Option<String> {
     })
 }
 
+/// The key that an extension has in Chrome's store, which makes its name.
+pub fn key(t: &str) -> Option<String> {
+    Some(json::read(&uncomment(t)).ok()?.get("key")?.as_str()?.split_whitespace().collect())
+}
+
 /// `//` and `/* */` are not JSON, but manifests have them. Everything stays in its place.
 fn uncomment(t: &str) -> String {
     let (mut out, mut text) = (String::with_capacity(t.len()), false);

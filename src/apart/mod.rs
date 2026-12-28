@@ -87,6 +87,8 @@ pub struct Settings {
     pub blocks: bool,
     pub hides: bool,
     pub avoid_av1: bool,
+    /// Whether there are extensions, so that they have to be asked for.
+    pub exts: bool,
 }
 pub struct Start {
     pub size: (f32, f32, f32),
@@ -152,6 +154,8 @@ pub enum Up {
     Save(String),
     /// A file comes along that the next request with this number in its body sends.
     Lend(u32),
+    /// What extensions put into a document. `blank`: it has no address of its own, and this is that of the page that has made it.
+    Puts { ask: u32, url: Url, framed: bool, blank: bool },
 }
 pub enum Sound {
     /// Pairs of samples as the tail.
@@ -201,7 +205,7 @@ pub enum Down {
 }
 
 records! {
-    Settings { blocks, hides, avoid_av1 }
+    Settings { blocks, hides, avoid_av1, exts }
     Start { size, look, visible, screen, headless, around, home }
     Part { at, size, no }
     Kit { build, fonts, code }
@@ -214,6 +218,7 @@ choices!(Up {
     65 Bases { id, origin }, 66 BasesDo(a), 67 BasesEnd(a),
     75 Save(a),
     55 Lend(a),
+    85 Puts { ask, url, framed, blank },
 });
 choices!(Down {
     1 Start(a), 2 Settings(a), 3 Rules(a), 4 Clock, 5 Cmd(a), 6 Sessions(a), 7 End, 8 Answer { id, res }, 9 Head { id, res }, 10 Body(a), 11 Reply(a), 12 Storage { ask, origin, map },

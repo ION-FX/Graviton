@@ -1,0 +1,215 @@
+// What extensions know as `chrome`. The browser decides what they get: here is only what makes calls,
+// answers and events out of texts that go there and come back.
+// `kind`: 'content' for scripts in a web page, 'page' for a page of the extension and 'worker' for its background script.
+(function (N, G, about, kind) {
+'use strict';
+about = JSON.parse(about);
+const { id, manifest, texts, language } = about, base = 'chrome-extension://' + id + '/', inside = kind !== 'content';
+const parse = JSON.parse, write = JSON.stringify, source = Function.prototype.toString;
+const copy = v => v === undefined ? undefined : parse(write(v));
+// What a message can be made of.
+const MOST = 64 * 1024 * 1024;
+let dead = false;
+const say = o => { const t = write(o); if (t.length > MOST) throw new Error('Message exceeded maximum allowed size of 64MiB.'); N.say(t); };
+const later = f => G.setTimeout(f, 0);
+// An error in a listener must not keep the others from hearing.
+const run = (f, l) => { try { return f(...l); } catch (e) { later(() => { throw e; }); } };
+const lost = () => new Error('Extension context invalidated.');
+
+// ---- calls
+
+let calls = 0, error;
+const open = new Map();
+const runtime = {};
+Object.defineProperty(runtime, 'lastError', { configurable: true, enumerable: true, get() { if (error) error.seen = true; return error && error.e; } });
+// Runs a callback the old way, where it finds the error of its call in `lastError`.
+const back = (f, e, l) => {
+  const was = error, x = error = e ? { e: { message: e.message }, seen: false } : undefined;
+  run(f, l); error = was;
+  if (x && !x.seen) N.log('error', 'Unchecked runtime.lastError: ' + e.message);
+};
+const settle = (p, cb) => { if (!cb) return p; p.then(v => back(cb, null, v === undefined ? [] : [v]), e => back(cb, e, [])); };
+const ask = (what, args) => new Promise((ok, no) => { if (dead) throw lost(); const n = ++calls; say({ id: n, do: what, args }); open.set(n, [ok, no]); });
+const split = l => { const f = l.length && typeof l[l.length - 1] === 'function' ? l.pop() : null; while (l.length && l[l.length - 1] === undefined) l.pop(); return f; };
+// `make` turns the arguments into those that the browser wants, and what comes back into what the caller wants.
+const call = (what, make, then) => (...l) => {
+  const cb = split(l); let p;
+  try { const a = make ? make(...l) : l; p = a instanceof Promise ? a.then(a => ask(what, a)) : ask(what, a); } catch (e) { if (e instanceof TypeError) throw e; p = Promise.reject(e); }
+  return settle(then ? p.then(then) : p, cb);
+};
+const own = (f, args) => (...l) => { const cb = split(l); return settle(new Promise(ok => ok(f(...l))), cb); };
+const group = (name, l) => { const o = {}; for (const k of l.split(' ')) o[k] = call(name + '.' + k); return o; };
+
+// ---- events
+
+const events = new Map();
+class Event {
+  #l = new Map(); #name;
+  constructor(name) { this.#name = name; if (name) events.set(name, this); }
+  addListener(f, ...how) {
+    if (typeof f !== 'function') throw new TypeError('The listener has to be a function');
+    if (this.#l.has(f)) return; const first = !this.#l.size; this.#l.set(f, how);
+    if (first && this.#name && !dead) say({ on: this.#name, yes: true });
+  }
+  removeListener(f) { if (this.#l.delete(f) && !this.#l.size && this.#name && !dead) say({ on: this.#name, yes: false }); }
+  hasListener(f) { return this.#l.has(f); }
+  hasListeners() { return this.#l.size > 0; }
+  static list(e) { return [...e.#l]; }
+  static fire(e, l) { return [...e.#l.keys()].map(f => run(f, l)); }
+}
+const some = (o, name, l) => { for (const k of l.split(' ')) o[k] = new Event(name + '.' + k); return o; };
+
+// ---- ports and messages
+
+let ports = 0;
+const live = new Map();
+class Port {
+  #no; #open = true;
+  constructor(no, name, sender) {
+    this.#no = no; this.name = name; if (sender) this.sender = sender;
+    this.onMessage = new Event(); this.onDisconnect = new Event(); live.set(no, this);
+  }
+  postMessage(v) { if (dead) throw lost(); if (!this.#open) throw new Error('Attempting to use a disconnected port object'); say({ port: this.#no, msg: v === undefined ? null : v }); }
+  disconnect() { if (!this.#open) return; this.#open = false; live.delete(this.#no); if (!dead) say({ port: this.#no, shut: true }); }
+  static got(p, v) { Event.fire(p.onMessage, [v, p]); }
+  static shut(p, e) { if (!p.#open) return; p.#open = false; live.delete(p.#no); const l = Event.list(p.onDisconnect); if (l.length) for (const [f] of l) back(() => f(p), e && { message: e }, []); else if (e) N.log('error', 'Unchecked runtime.lastError: ' + e); }
+}
+const connect = (what, to, how) => { if (dead) throw lost(); const no = ++ports, name = String(how && how.name || ''); const p = new Port(no, name); say({ port: no, do: what, args: [to, { ...copy(how || {}), name }] }); return p; };
+// The first one that answers wins. `true` or a promise means that the answer is still to come.
+const message = (e, l, n) => {
+  let done = false, waits = 0;
+  const answer = v => { if (done) return; done = true; if (!dead) say({ answer: n, ok: v === undefined ? null : v }); };
+  const fail = e => { if (done) return; done = true; if (!dead) say({ answer: n, err: String(e && e.message || e) }); };
+  for (const f of Event.list(e).map(x => x[0])) {
+    const r = run(f, [...l, answer]);
+    if (r === true) waits++; else if (r && typeof r.then === 'function') { waits++; r.then(answer, fail); }
+  }
+  if (!done && !waits) say({ answer: n, none: true });
+};
+const isId = v => typeof v === 'string' || v === null || v === undefined;
+// The address of another extension may come first.
+const toWhom = l => l.length > 2 || l.length === 2 && isId(l[0]) ? l : [undefined, ...l];
+
+// What the browser says.
+const news = t => {
+  const m = parse(t);
+  if (m.dead) {
+    dead = true; delete runtime.id;
+    for (const [, no] of open.values()) no(lost()); open.clear();
+    for (const p of [...live.values()]) Port.shut(p); return;
+  }
+  if (m.id) { const w = open.get(m.id); open.delete(m.id); if (w) 'err' in m ? w[1](new Error(m.err)) : w[0](m.ok); return; }
+  if (m.port && !m.event) { const p = live.get(m.port); if (p) 'msg' in m ? Port.got(p, m.msg) : Port.shut(p, m.err); return; }
+  const e = events.get(m.event); if (!e) { if (m.ask) say({ answer: m.ask, none: true }); return; }
+  if (m.port) return void Event.fire(e, [new Port(m.port, m.name, m.sender)]);
+  if (m.ask) return message(e, m.args, m.ask);
+  for (const [f, how] of Event.list(e)) if (!m.filter || wanted(m.event, how[0], m.args)) run(f, m.args);
+};
+// `tabs.onUpdated` can be told which news are of interest.
+const wanted = (name, f, [tab, info]) => !f || !(f.tabId !== undefined && f.tabId !== tab || f.properties && !f.properties.some(p => p in info));
+
+// ---- what is there everywhere
+
+const text = (name, put) => {
+  const l = put === undefined || put === null ? [] : Array.isArray(put) ? put : [put]; if (l.length > 9) return undefined;
+  name = String(name).toLowerCase();
+  const own = { '@@extension_id': id, '@@ui_locale': language.replace('-', '_'), '@@bidi_dir': 'ltr', '@@bidi_reversed_dir': 'rtl', '@@bidi_start_edge': 'left', '@@bidi_end_edge': 'right' };
+  if (Object.hasOwn(own, name)) return own[name]; if (!Object.hasOwn(texts, name)) return '';
+  return texts[name].replace(/\$(\$|[1-9])/g, (_, c) => c === '$' ? '$' : l[c - 1] === undefined ? '' : String(l[c - 1]));
+};
+const i18n = {
+  getMessage: text, getUILanguage: () => language,
+  getAcceptLanguages: own(() => [...G.navigator.languages]),
+  detectLanguage: own(() => { throw new Error('Graviton cannot tell languages apart.'); }),
+};
+Object.assign(runtime, {
+  id, getManifest: () => copy(manifest), getURL: p => base + String(p).replace(/^\/+/, ''),
+  sendMessage(...l) { const cb = split(l), [to, m, how] = toWhom(l); if (m === undefined && !l.length) throw new TypeError('There is no message'); return settle(ask('runtime.sendMessage', [to ?? null, m === undefined ? null : m, how ?? null]), cb); },
+  connect(a, b) { return isId(a) ? connect('runtime.connect', a ?? null, b) : connect('runtime.connect', null, a); },
+});
+some(runtime, 'runtime', 'onMessage onConnect');
+const area = name => {
+  const o = group('storage.' + name, 'set remove clear getBytesInUse getKeys setAccessLevel');
+  // Values that are missing are those that stand there as an object.
+  o.get = call('storage.' + name + '.get', k => [k === undefined ? null : k]);
+  o.onChanged = new Event('storage.' + name + '.onChanged');
+  return o;
+};
+const storage = { local: area('local'), sync: area('sync'), session: area('session'), managed: area('managed') };
+some(storage, 'storage', 'onChanged');
+storage.local.QUOTA_BYTES = storage.session.QUOTA_BYTES = 10485760;
+Object.assign(storage.sync, { QUOTA_BYTES: 102400, QUOTA_BYTES_PER_ITEM: 8192, MAX_ITEMS: 512, MAX_WRITE_OPERATIONS_PER_HOUR: 1800, MAX_WRITE_OPERATIONS_PER_MINUTE: 120 });
+storage.AccessLevel = { TRUSTED_CONTEXTS: 'TRUSTED_CONTEXTS', TRUSTED_AND_UNTRUSTED_CONTEXTS: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' };
+const extension = { inIncognitoContext: false };
+const chrome = { runtime, i18n, extension };
+const may = r => about.rights.includes(r);
+if (may('storage')) chrome.storage = storage;
+
+// ---- what only the extension's own pages and its background script have
+
+if (inside) {
+  Object.assign(runtime, group('runtime', 'getPlatformInfo openOptionsPage setUninstallURL getContexts requestUpdateCheck'), {
+    reload() { say({ do: 'runtime.reload', args: [] }); },
+    OnInstalledReason: { INSTALL: 'install', UPDATE: 'update', CHROME_UPDATE: 'chrome_update', SHARED_MODULE_UPDATE: 'shared_module_update' },
+    ContextType: { TAB: 'TAB', POPUP: 'POPUP', BACKGROUND: 'BACKGROUND', OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT', SIDE_PANEL: 'SIDE_PANEL', DEVELOPER_TOOLS: 'DEVELOPER_TOOLS' },
+    PlatformOs: { MAC: 'mac', WIN: 'win', ANDROID: 'android', CROS: 'cros', LINUX: 'linux', OPENBSD: 'openbsd' },
+  });
+  some(runtime, 'runtime', 'onInstalled onStartup onSuspend onSuspendCanceled onUpdateAvailable onMessageExternal onConnectExternal');
+  Object.assign(extension, { getViews: () => [], getBackgroundPage: () => null, isAllowedIncognitoAccess: own(() => false), isAllowedFileSchemeAccess: own(() => false) });
+
+  const tabs = chrome.tabs = some(group('tabs', 'query get getCurrent create update remove reload duplicate goBack goForward highlight move group ungroup setZoom getZoom captureVisibleTab detectLanguage discard'), 'tabs', 'onCreated onUpdated onActivated onRemoved onHighlighted onMoved onReplaced onAttached onDetached onZoomChange');
+  tabs.TAB_ID_NONE = -1; tabs.TabStatus = { UNLOADED: 'unloaded', LOADING: 'loading', COMPLETE: 'complete' };
+  tabs.sendMessage = call('tabs.sendMessage', (tab, m, how) => [tab, m === undefined ? null : m, how ?? null]);
+  tabs.connect = (tab, how) => connect('tabs.connect', tab, how);
+  chrome.windows = some(group('windows', 'get getCurrent getLastFocused getAll create update remove'), 'windows', 'onCreated onRemoved onFocusChanged onBoundsChanged');
+  Object.assign(chrome.windows, { WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2 });
+
+  if (may('scripting')) {
+    // A function goes there as its text, and what it gets as JSON.
+    const script = d => {
+      if (!d || typeof d !== 'object') throw new TypeError('What to run is missing');
+      const { func, args, ...o } = d;
+      if (func !== undefined) { if (typeof func !== 'function') throw new TypeError('func has to be a function'); o.code = '(' + source.call(func) + ')(...' + write(args ?? []) + ')'; }
+      return [o];
+    };
+    chrome.scripting = group('scripting', 'insertCSS removeCSS registerContentScripts getRegisteredContentScripts unregisterContentScripts updateContentScripts');
+    chrome.scripting.executeScript = call('scripting.executeScript', script);
+    chrome.scripting.ExecutionWorld = { ISOLATED: 'ISOLATED', MAIN: 'MAIN' }; chrome.scripting.StyleOrigin = { AUTHOR: 'AUTHOR', USER: 'USER' };
+  }
+  if (manifest.action) {
+    const action = chrome.action = some(group('action', 'setTitle getTitle setBadgeText getBadgeText setBadgeBackgroundColor getBadgeBackgroundColor setBadgeTextColor getBadgeTextColor setPopup getPopup enable disable isEnabled openPopup getUserSettings'), 'action', 'onClicked onUserSettingsChanged');
+    // Pictures are files of the extension, or what a canvas has given.
+    const pixels = d => ({ width: d.width, height: d.height, data: G.btoa(Array.from(d.data, b => String.fromCharCode(b)).join('')) });
+    action.setIcon = call('action.setIcon', d => { const o = { ...d }, i = o.imageData; if (i) o.imageData = 'data' in i ? { [i.width]: pixels(i) } : Object.fromEntries(Object.entries(i).map(([k, v]) => [k, pixels(v)])); return [o]; });
+  }
+  if (may('alarms')) { chrome.alarms = some(group('alarms', 'create get getAll clear clearAll'), 'alarms', 'onAlarm'); }
+  if (may('contextMenus')) {
+    const m = chrome.contextMenus = some(group('contextMenus', 'update remove removeAll'), 'contextMenus', 'onClicked'); let made = 0;
+    m.create = (o, cb) => { const p = { ...o }; p.id ??= ++made; if (typeof p.onclick === 'function') throw new Error('Extensions using event pages or Service Workers cannot pass an onclick parameter to chrome.contextMenus.create. Instead, use the chrome.contextMenus.onClicked event.'); const r = ask('contextMenus.create', [p]); settle(r, cb || (() => { })); return p.id; };
+    Object.assign(m, { ACTION_MENU_TOP_LEVEL_LIMIT: 6, ItemType: { NORMAL: 'normal', CHECKBOX: 'checkbox', RADIO: 'radio', SEPARATOR: 'separator' }, ContextType: Object.fromEntries('all page frame selection link editable image video audio launcher browser_action page_action action'.split(' ').map(c => [c.toUpperCase(), c])) });
+  }
+  if (may('notifications')) {
+    chrome.notifications = some(group('notifications', 'clear getAll getPermissionLevel'), 'notifications', 'onClicked onClosed onButtonClicked onPermissionLevelChanged onShowSettings');
+    const named = l => typeof l[0] === 'string' ? l : [null, ...l];
+    chrome.notifications.create = call('notifications.create', (...l) => named(l)); chrome.notifications.update = call('notifications.update');
+  }
+  chrome.permissions = some(group('permissions', 'contains getAll request remove'), 'permissions', 'onAdded onRemoved');
+}
+// Whoever builds an extension learns why something is not there. Asking whether it is does no harm.
+const told = new Set();
+const missing = (names, why) => { for (const k of names.split(' ')) if (!(k in chrome)) Object.defineProperty(chrome, k, { configurable: true, enumerable: false, get() { if (!told.has(k)) { told.add(k); N.log('warn', why(k)); } return undefined; }, set(value) { Object.defineProperty(chrome, k, { value, writable: true, enumerable: true, configurable: true }); } }); };
+missing('storage alarms notifications contextMenus scripting', k => inside ? `chrome.${k} needs "${k}" in "permissions" of manifest.json.` : `chrome.${k} ${k === 'storage' ? 'needs "storage" in "permissions" of manifest.json.' : 'is not there for content scripts. Send a message to the background script, which can use it.'}`);
+missing('action', () => inside ? 'chrome.action needs "action" in manifest.json.' : 'chrome.action is not there for content scripts. Send a message to the background script, which can use it.');
+if (!inside) missing('tabs windows permissions', k => `chrome.${k} is not there for content scripts. Send a message to the background script, which can use it.`);
+missing('accessibilityFeatures audio bookmarks browserAction browsingData certificateProvider commands contentSettings cookies debugger declarativeContent declarativeNetRequest desktopCapture devtools dns dom downloads enterprise favicon fontSettings gcm history identity idle input instanceID management mdns_responder offscreen omnibox pageAction pageCapture power printerProvider privacy processes proxy readingList search sessions sidePanel system tabCapture tabGroups topSites tts ttsEngine types userScripts vpnProvider wallpaper webAuthenticationProxy webNavigation webRequest', k => `chrome.${k} does not exist in Graviton.`);
+
+Object.defineProperty(G, 'chrome', { value: chrome, writable: true, enumerable: true, configurable: true });
+// What Chrome's own rules for extensions say as well: only files of the extension are run, no texts.
+const no = () => { throw new EvalError("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not allowed in extensions."); };
+for (const f of [function () { }, async function () { }, function* () { }, async function* () { }]) {
+  const p = Object.getPrototypeOf(f), C = p.constructor, value = new Proxy(C, { apply: no, construct: no });
+  Object.defineProperty(p, 'constructor', { value, writable: false, configurable: false }); if (C === G.Function) G.Function = value;
+}
+G.eval = { eval() { no(); } }.eval;
+return news;
+})

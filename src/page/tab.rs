@@ -414,6 +414,9 @@ impl Tab {
         if let Some(t) = self.pack_in(p) {
             w = w.min(t);
         }
+        if let Some(t) = p.host.ext.borrow().due() {
+            w = w.min(t);
+        }
         if self.cfg.visible {
             if let Some(f) = self.frame_due(p) {
                 w = w.min(f);
@@ -591,6 +594,7 @@ impl Tab {
         if let Some(p) = &self.page {
             let h = &p.host;
             let timers = !slow && h.next_timer(Due::All).is_some_and(|t| t.is_zero());
+            timed("extensions", || super::ext::run(&p.js));
             more = p.js.cx.with(|cx| {
                 h.arm();
                 super::frame_doc::pump(&cx, h);
@@ -1064,7 +1068,7 @@ impl Tab {
                     timed("new page", || self.commit(l, res));
                 }
             }
-            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Files { gen, .. } => self.arrived(gen, m),
+            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
             Msg::Net { gen, id, .. } if self.page.as_ref().is_some_and(|p| matches!(p.host.doc.borrow().wants.get(&id), Some((Want::Js(_), _)))) => self.arrived(gen, m),
             Msg::Net { gen, id, res } => {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
@@ -1192,6 +1196,9 @@ impl Tab {
     }
 
     fn command(&mut self, c: Cmd) {
+        if let Cmd::Ext { end, text } = c {
+            return super::ext::pass(end, text);
+        }
         if let Cmd::Kin { win, .. } | Cmd::Said { win, .. } = c {
             if win != 0 && win != self.win {
                 return frames::tell_window(win, c);
@@ -1998,6 +2005,14 @@ impl Tab {
         let look = self.cfg.look.frames(d.force_dark);
         d.stage.open(self.out.clone());
         self.stop.store(false, Ordering::Relaxed);
+        // They have no business where the browser itself says something.
+        let ext = if failed || self.cfg.privileged {
+            Default::default()
+        } else {
+            super::ext::puts(&d.site(), within.is_some(), d.from.is_some())
+        };
+        let (ext, css) = super::ext::Here::new(ext);
+        css.iter().for_each(|c| d.st.add("", c));
         let mut shield = super::Shield::default();
         if let Some(v) = r.header("refresh") {
             d.refresh_from(v);
@@ -2026,7 +2041,11 @@ impl Tab {
         host.doc.borrow_mut().t0 = host.start;
         host.allow.set(allow);
         {
-            let (mut s, parser) = (host.s.borrow_mut(), Parser::new(src));
+            let (mut s, mut parser) = (host.s.borrow_mut(), Parser::new(src));
+            if ext.early() {
+                parser = parser.root_first();
+            }
+            *host.ext.borrow_mut() = ext;
             s.parser = Some(if open { parser.open() } else { parser });
             s.fragment = !matches!(l.how, How::To(_)) && r.url.fragment.is_some();
         }

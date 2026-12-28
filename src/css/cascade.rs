@@ -372,6 +372,8 @@ pub struct Stylist {
     /// Element-hiding rules of the content blocker.
     /// Sheets of the content blocker.
     user: Vec<Rc<Vec<Rule>>>,
+    /// Sheets of extensions, by a name that they are taken away with. They come before those of the page.
+    more: Vec<(String, Rc<Vec<Rule>>)>,
     names: Option<Names>,
     looked: usize,
     /// The environment that `loaded` was made for.
@@ -632,6 +634,7 @@ impl Stylist {
             layers,
             ua,
             user: vec![],
+            more: vec![],
             names: None,
             looked: 0,
             env_used: None,
@@ -699,6 +702,16 @@ impl Stylist {
         self.names = names;
     }
 
+    /// Adds a sheet that does not belong to the page.
+    pub fn add(&mut self, name: &str, css: &str) {
+        let r = Rc::new(parse_sheet(css, &mut self.layers, None));
+        self.more.push((name.into(), r));
+    }
+    /// Takes the last one with this name away.
+    pub fn take_away(&mut self, name: &str) -> bool {
+        self.more.iter().rposition(|m| m.0 == name).map(|i| self.more.remove(i)).is_some()
+    }
+
     /// Asks about the names that turned up since the last time; `true` if there are new rules.
     pub fn look(&mut self) -> bool {
         let Some(f) = &self.names else { return false };
@@ -731,7 +744,7 @@ impl Stylist {
             self.load(ua, 0, true, 0);
             d.full_restyle = true;
         }
-        let mut want: Vec<(NodeId, Rc<Vec<Rule>>)> = self.user.iter().map(|u| (0, u.clone())).collect();
+        let mut want: Vec<(NodeId, Rc<Vec<Rule>>)> = self.user.iter().chain(self.more.iter().map(|m| &m.1)).map(|u| (0, u.clone())).collect();
         want.extend(self.sheets.iter().filter(|s| media_matches(&s.media, &self.env)).map(|s| (s.scope, s.rules.clone())));
         // Sheets that stay in the same order keep their rules.
         let mut have: HashMap<(NodeId, *const Vec<Rule>), Vec<u32>> = HashMap::default();

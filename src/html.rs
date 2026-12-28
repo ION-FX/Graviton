@@ -36,6 +36,8 @@ enum Mode {
 
 pub enum Step {
     Script(NodeId),
+    /// There is an `<html>` now, and nothing else yet. Only for those who want to know that.
+    Root,
     /// The rest of the text has not arrived yet.
     More,
     Done,
@@ -68,6 +70,8 @@ pub struct Parser {
     ins: usize,
     /// The text so far ends with half a line end.
     cr: bool,
+    /// Whether to stop as soon as there is an `<html>`.
+    root: bool,
 }
 
 /// Lines end with `\n` however they were written. `cr` keeps whether there was half a line end at the
@@ -436,12 +440,17 @@ fn among(dom: &Dom, n: NodeId, l: &[&str]) -> bool {
 impl Parser {
     pub fn new(src: String) -> Parser {
         let mut cr = false;
-        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0 }
+        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false }
     }
 
     /// How far it has got in the text that came from the server, or a bit less.
     pub fn at(&self) -> usize {
         self.pos.saturating_sub(self.written)
+    }
+    /// Stops once before anything is in the document.
+    pub fn root_first(mut self) -> Parser {
+        self.root = true;
+        self
     }
     /// For a text of which only the beginning is there.
     pub fn open(mut self) -> Parser {
@@ -908,6 +917,10 @@ impl Parser {
 
     pub fn run(&mut self, dom: &mut Dom) -> Step {
         loop {
+            if self.root && !self.stack.is_empty() {
+                self.root = false;
+                return Step::Root;
+            }
             if self.open && !self.whole() {
                 return Step::More;
             }
@@ -1929,6 +1942,7 @@ mod tests {
                 from = end;
                 loop {
                     match p.run(&mut dom) {
+                        Step::Root => unreachable!(),
                         Step::Script(_) => scripts += 1,
                         Step::More => break assert!(end < html.len()),
                         Step::Done => break assert!(end == html.len()),

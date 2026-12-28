@@ -6,6 +6,7 @@ use super::nodes::{self, Web};
 use super::{caret, wasm};
 use super::canvas2d::{self, Ctx2d, Line, Params, Source};
 use super::doc::{split_rules, Doc};
+use super::ext::{CHROME, CHROME_JS};
 use super::host::{Host, Nav};
 use super::compile::{self, Scripts};
 use super::{fetch, files, input, ports, storage, windows, worker, worlds, Msg, Out};
@@ -53,12 +54,13 @@ pub fn prepare() {
     compile::prepare(&INTL, || INTL_JS.into(), "graviton:intl");
     compile::prepare(&DOM, dom_text, "graviton:dom");
     compile::prepare(&SCRIPTLETS, || SCRIPTLETS_JS.into(), "graviton:scriptlets");
+    compile::prepare(&CHROME, || CHROME_JS.into(), "graviton:chrome");
 }
 /// The same for the processes of tabs, with the names that `compile` has for them.
 #[cfg(windows)]
 pub fn code() -> Vec<(&'static str, &'static [u8])> {
     prepare();
-    let l = [("graviton:intl", &INTL), ("graviton:dom", &DOM), ("graviton:scriptlets", &SCRIPTLETS)];
+    let l = [("graviton:intl", &INTL), ("graviton:dom", &DOM), ("graviton:scriptlets", &SCRIPTLETS), ("graviton:chrome", &CHROME)];
     l.into_iter().filter_map(|(n, c)| Some((n, &**c.get()?.as_ref()?))).collect()
 }
 const INTL_JS: &str = include_str!("js/intl.js");
@@ -1598,7 +1600,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         });
         // What the user has copied is not lost to a page, or an ad in it, that nobody has clicked.
         copy |s: S| { let ok = { let u = h.ui.borrow(); u.touched || u.last_input.is_some() }; if ok { h.send(Out::Copy(s.0)); } ok };
-        log |l: S, s: S| h.log(&l.0, s.0);
+        log |c: Ctx<'js>, l: S, s: S| super::ext::log(&c, &h, &l.0, s.0);
         langs | | vec!["en-US", "en"];
         stGet |k: u32, p: T| Nul(stored(&h, k, |m| m.get(p.0).cloned()));
         stSet |k: u32, p: T, v: T| restore(&h, k, Some(&p.0), Some(&v.0));

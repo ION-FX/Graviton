@@ -7,6 +7,7 @@ use super::line::Line;
 use super::shared::{Map, Piece};
 use super::wire::Wire;
 use super::{Beyond, Down, Lent, Part, Settings, Sound, Start, Up, ELSEWHERE, SAVED};
+use crate::ext::store;
 use crate::gfx::px::Px;
 use crate::gfx::Bitmap;
 use crate::idb;
@@ -87,6 +88,8 @@ struct Kid {
     /// What the tab has in `sessionStorage`, of all sites. `None` while that is still to come.
     sessions: Mutex<Option<Sessions>>,
     told: Condvar,
+    /// The extensions that have scripts in its pages.
+    exts: Mutex<HashSet<String>>,
 }
 type Sessions = HashMap<String, storage::Map>;
 /// A request that is under way: how to stop it, and whether it goes on when the page has gone.
@@ -102,7 +105,7 @@ struct All {
     settings: Settings,
     rules: Option<(OwnedFd, u64)>,
 }
-static ALL: Mutex<All> = Mutex::new(All { kids: vec![], settings: Settings { blocks: false, hides: false, avoid_av1: false }, rules: None });
+static ALL: Mutex<All> = Mutex::new(All { kids: vec![], settings: Settings { blocks: false, hides: false, avoid_av1: false, exts: false }, rules: None });
 /// Whoever changes stored data and tells others about it does that alone, so that everybody hears
 /// of it in the same order.
 static ORDER: Mutex<()> = Mutex::new(());
@@ -239,7 +242,7 @@ pub fn spawn(start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer
 #[cfg(any(target_os = "linux", windows))]
 fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
     let line = Line::new(end, false);
-    let k = Arc::new(Kid { line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default() });
+    let k = Arc::new(Kid { line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default(), exts: Default::default() });
 
     k.grow(start.size);
     if start.home.is_some() {
@@ -680,6 +683,14 @@ impl Kid {
                 let l = if self.own(&origin) { net().trouble(&origin) } else { vec![] };
                 self.reply(ask, l.join("\n").into_bytes(), None);
             }
+            Up::Puts { ask, url, framed, blank } => {
+                // Frames of all sites are in the process of the page around them.
+                let l = clean(&url).filter(|u| framed || *site(u) == *self.site()).map_or(vec![], |u| store::puts(&u, framed, blank));
+                self.exts.lock().unwrap().extend(l.iter().map(|p| p.id.clone()));
+                let mut b = vec![];
+                l.put(&mut b);
+                self.reply(ask, b, None);
+            }
             Up::File { ask, path } => {
                 let r = if Url::parse("file:///").is_some_and(|u| self.bind(&u)) { helper::open_for_tab(&path) } else { Err(std::io::Error::other("Web pages cannot open files.")) };
                 match r {
@@ -822,6 +833,8 @@ impl Kid {
                 let own = from.is_empty() || plain(&from) && self.own(&format!("http://{from}/"));
                 Out::Ask { ticket, kind, from: if own { from } else { String::new() }, framed: framed || !own, text: short(&text, 10_001), default: short(&default, 100_001) }
             }
+            // It can only speak for extensions that are in there.
+            Out::Ext(ref w) if !self.exts.lock().unwrap().contains(&w.ext) => return,
             Out::OpenWin { ref name, .. } if name.len() > LONG_NAME => return,
             Out::OpenWin { no, win, name, nav, from, policy } => Out::OpenWin { no, win, name, from: self.sender(from, &nav.url), nav, policy },
             Out::WinDo { no, what: Do::Go { nav, from } } => Out::WinDo { no, what: Do::Go { from: self.sender(from, &nav.url), nav } },

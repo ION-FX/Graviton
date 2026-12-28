@@ -7,6 +7,7 @@ pub mod caret;
 pub mod doc;
 pub mod drag;
 mod early;
+pub mod ext;
 pub mod fetch;
 pub mod files;
 pub mod frame_doc;
@@ -82,6 +83,8 @@ pub enum Msg {
     Bridge,
     /// The frame was removed, but some script still has its window.
     Detached,
+    /// The browser has something for the end of an extension with this number.
+    Ext { gen: u32, end: u32, text: String },
     Cmd(Cmd),
 }
 
@@ -181,6 +184,8 @@ pub enum Cmd {
     Leaving,
     /// Nobody has the picture any more.
     Redraw,
+    /// For something of an extension in this process, see `ext::Word`.
+    Ext { end: u32, text: String },
 }
 
 /// A login, or a one-time code, for the field with this ticket. Overwritten when it is no longer needed.
@@ -418,6 +423,8 @@ pub enum Out {
     Login(Box<crate::net::login::Login>),
     /// A file has begun to arrive, or the page has made one. This does not come from a page itself either.
     Load(Arc<crate::shell::downloads::Load>),
+    /// Something of an extension in the page has something to say.
+    Ext(ext::Word),
     Closed,
     Crashed(String),
 }

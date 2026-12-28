@@ -1,0 +1,311 @@
+//! Which extensions are there, and what each of them may do. The process of the browser has this, and
+//! those of the tabs only hear what concerns a page that they show.
+use super::folder::{self, Files};
+use super::locale::Texts;
+use super::manifest::{At, Manifest, Script};
+use super::pattern::{self, Pattern};
+use crate::json::{self, Json};
+use crate::net::url::Url;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// The scheme of the addresses that the files of extensions have.
+pub const SCHEME: &str = "chrome-extension";
+
+/// An extension that is on.
+pub struct Live {
+    pub id: String,
+    pub m: Manifest,
+    pub texts: Texts,
+    /// Where its files are, or what they are.
+    from: PathBuf,
+    /// What the user has allowed. It is never more than the manifest asks for.
+    pub hosts: Vec<Pattern>,
+    pub rights: Vec<String>,
+    /// Scripts that it has added itself.
+    pub extra: Vec<Script>,
+    /// What `chrome` has to know everywhere, as JSON.
+    pub about: Arc<str>,
+    read: Mutex<HashMap<String, Option<Arc<str>>>>,
+}
+
+/// What a document gets from one extension.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Put {
+    pub id: String,
+    pub about: Arc<str>,
+    pub parts: Vec<Piece>,
+}
+/// A content script.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    pub at: At,
+    pub main: bool,
+    /// Addresses and texts.
+    pub js: Vec<(String, Arc<str>)>,
+    pub css: Vec<Arc<str>>,
+}
+
+static LIVE: RwLock<Vec<Arc<Live>>> = RwLock::new(vec![]);
+
+pub fn live() -> Vec<Arc<Live>> {
+    LIVE.read().unwrap().clone()
+}
+pub fn set_live(l: Vec<Arc<Live>>) {
+    *LIVE.write().unwrap() = l;
+}
+pub fn by_id(id: &str) -> Option<Arc<Live>> {
+    LIVE.read().unwrap().iter().find(|l| l.id == id).cloned()
+}
+
+impl Live {
+    pub fn new(id: &str, m: Manifest, texts: Texts, from: PathBuf, hosts: Vec<Pattern>, rights: Vec<String>, extra: Vec<Script>) -> Live {
+        let l = |l: &[String]| Json::from(l.iter().map(|t| Json::from(t.as_str())).collect::<Vec<_>>());
+        let about = Json::Obj(vec![
+            ("id".into(), id.into()),
+            ("manifest".into(), m.json.clone()),
+            ("texts".into(), Json::Obj(texts.0.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("language".into(), super::locale::LANGUAGE.into()),
+            ("rights".into(), l(&rights)),
+            ("hosts".into(), l(&hosts.iter().map(|h| h.text.clone()).collect::<Vec<_>>())),
+        ]);
+        Live { id: id.into(), m, texts, from, hosts, rights, extra, about: about.to_string().into(), read: Default::default() }
+    }
+    /// What is in one of its files.
+    pub fn file(&self, path: &str) -> Option<Vec<u8>> {
+        let p = super::manifest::path(path)?;
+        std::fs::read(self.from.join(p)).ok()
+    }
+    /// A script or a style sheet.
+    fn text(&self, path: &str) -> Option<Arc<str>> {
+        if let Some(t) = self.read.lock().unwrap().get(path) {
+            return t.clone();
+        }
+        let t = self.file(path).map(|b| {
+            let t = String::from_utf8_lossy(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).into_owned();
+            if path.ends_with(".css") { self.texts.put(&t, &self.id).into() } else { Arc::from(t) }
+        });
+        self.read.lock().unwrap().insert(path.into(), t.clone());
+        t
+    }
+    pub fn url(&self, path: &str) -> String {
+        format!("{SCHEME}://{}/{path}", self.id)
+    }
+    /// Whether the user has allowed it to see and change a website.
+    pub fn reaches(&self, u: &Url) -> bool {
+        self.hosts.iter().any(|h| h.reaches(u))
+    }
+    pub fn may(&self, right: &str) -> bool {
+        self.rights.iter().any(|r| r == right)
+    }
+    /// Whether a page, or whoever asks, may use one of its files.
+    pub fn lends(&self, path: &str, who: &Url) -> bool {
+        let fits = |f: &String| pattern::glob(f, path, false);
+        self.m.web.iter().any(|w| w.files.iter().any(fits) && (pattern::any(&w.matches, who) || who.scheme == SCHEME && w.ids.iter().any(|i| i == "*" || *i == who.host)))
+    }
+    /// What a script is made of. Files that are not there are told about when it is loaded.
+    pub fn piece(&self, s: &Script) -> Piece {
+        let all = |l: &[String]| l.iter().filter_map(|f| Some((self.url(f), self.text(f)?))).collect::<Vec<_>>();
+        Piece { at: s.at, main: s.main, js: all(&s.js), css: all(&s.css).into_iter().map(|c| c.1).collect() }
+    }
+    #[cfg(test)]
+    pub fn at(&self, u: &Url) -> Option<Put> {
+        self.put(u, false, false)
+    }
+    fn put(&self, u: &Url, framed: bool, blank: bool) -> Option<Put> {
+        let parts: Vec<Piece> = self.m.scripts.iter().chain(&self.extra).filter(|s| s.fits(u, framed, blank)).map(|s| self.piece(s)).collect();
+        (!parts.is_empty()).then(|| Put { id: self.id.clone(), about: self.about.clone(), parts })
+    }
+}
+
+/// What a document gets from all extensions. `blank`: it has no address of its own, and `u` is that of the
+/// page that has made it.
+pub fn puts(u: &Url, framed: bool, blank: bool) -> Vec<Put> {
+    // Nobody but the browser itself writes the others.
+    if !u.is_http() && u.scheme != "file" {
+        return vec![];
+    }
+    live().iter().filter_map(|l| l.put(u, framed, blank)).collect()
+}
+
+// ---------------------------------------------------------------- what is kept
+
+/// An extension that the user has added, as it is in the list on the disk.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Entry {
+    pub id: String,
+    /// The folder that it comes from.
+    pub from: String,
+    pub on: bool,
+    /// What the user has agreed to, in the words of the manifest. `None`: not asked yet.
+    pub agreed: Option<Agreed>,
+    /// What it has said last that it listens for in the background, so that it can be woken for it.
+    pub hears: Vec<String>,
+    /// The version that ran last.
+    pub ran: String,
+    /// Only for as long as the browser runs, as somebody wanted it on the command line.
+    pub guest: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Agreed {
+    pub rights: Vec<String>,
+    pub hosts: Vec<String>,
+    /// Beyond those that the manifest insists on.
+    pub more_rights: Vec<String>,
+    pub more_hosts: Vec<String>,
+}
+impl Agreed {
+    /// Everything that an extension insists on.
+    pub fn to(m: &Manifest) -> Agreed {
+        let mut hosts: Vec<String> = m.hosts.iter().chain(m.scripts.iter().flat_map(|s| &s.matches)).map(|h| h.text.clone()).collect();
+        hosts.sort();
+        hosts.dedup();
+        Agreed { rights: m.rights.clone(), hosts, ..Default::default() }
+    }
+    /// Whether nothing has been added since then that the user would have to know about.
+    pub fn covers(&self, m: &Manifest) -> bool {
+        let had: Vec<Pattern> = self.hosts.iter().filter_map(|h| Pattern::parse(h).ok()).collect();
+        let now = Agreed::to(m);
+        now.rights.iter().all(|r| self.rights.contains(r) || super::manifest::words(r).is_none())
+            && now.hosts.iter().all(|h| Pattern::parse(h).is_ok_and(|h| had.iter().any(|a| a.covers(&h))))
+    }
+}
+
+fn list(l: &[String]) -> Json {
+    Json::from(l.iter().map(|t| Json::from(t.as_str())).collect::<Vec<_>>())
+}
+fn texts(j: &Json, k: &str) -> Vec<String> {
+    j.get(k).map_or(&[][..], Json::as_arr).iter().filter_map(|t| t.as_str().map(String::from)).collect()
+}
+impl Entry {
+    fn write(&self) -> Json {
+        let mut o = vec![("id".to_string(), Json::from(self.id.as_str())), ("from".into(), self.from.as_str().into()), ("on".into(), self.on.into()), ("ran".into(), self.ran.as_str().into()), ("hears".into(), list(&self.hears))];
+        if let Some(a) = &self.agreed {
+            o.push(("agreed".into(), Json::Obj(vec![("rights".into(), list(&a.rights)), ("hosts".into(), list(&a.hosts)), ("more_rights".into(), list(&a.more_rights)), ("more_hosts".into(), list(&a.more_hosts))])));
+        }
+        Json::Obj(o)
+    }
+    fn read(j: &Json) -> Option<Entry> {
+        let agreed = j.get("agreed").map(|a| Agreed { rights: texts(a, "rights"), hosts: texts(a, "hosts"), more_rights: texts(a, "more_rights"), more_hosts: texts(a, "more_hosts") });
+        let e = Entry { id: j.s("id").into(), from: j.s("from").into(), on: j.b("on") && agreed.is_some(), agreed, hears: texts(j, "hears"), ran: j.s("ran").into(), guest: false };
+        folder::is_id(&e.id).then_some(e)
+    }
+}
+
+/// The folder of the profile where all of this is.
+pub struct Shelf(pub PathBuf);
+impl Shelf {
+    pub fn dir(&self, id: &str) -> PathBuf {
+        self.0.join(id)
+    }
+    pub fn load(&self) -> Vec<Entry> {
+        let t = std::fs::read_to_string(self.0.join("list.json")).unwrap_or_default();
+        json::parse(&t).map_or(vec![], |j| j.as_arr().iter().filter_map(Entry::read).collect())
+    }
+    pub fn save(&self, l: &[Entry]) {
+        let l: Vec<Json> = l.iter().filter(|e| !e.guest).map(Entry::write).collect();
+        crate::shell::settings::write(&self.0.join("list.json"), &Json::from(l).to_string());
+    }
+    /// Reads the manifest of the copy that is here.
+    pub fn manifest(&self, id: &str) -> Result<(Manifest, Texts), String> {
+        let dir = self.dir(id).join("files");
+        let file = |f: &str| std::fs::read(dir.join(super::manifest::path(f)?)).ok();
+        let t = file("manifest.json").ok_or("Its files are gone. Load it again")?;
+        let m = folder::manifest(&String::from_utf8_lossy(&t), id, file)?;
+        let texts = if m.locale.is_empty() { Texts::default() } else { folder::texts(&m.locale, file)? };
+        Ok((m, texts))
+    }
+    pub fn keep(&self, id: &str, l: &Files) -> Result<(), String> {
+        folder::keep(&self.dir(id), l)
+    }
+    /// Removes everything that is here of an extension, also what it has stored.
+    pub fn remove(&self, id: &str) {
+        if folder::is_id(id) {
+            let _ = folder::gone(&self.dir(id));
+        }
+    }
+    /// Makes one that runs. It may do what the user has agreed to, as far as the manifest still asks for it.
+    pub fn start(&self, e: &Entry, extra: Vec<Script>) -> Result<Live, String> {
+        let (m, texts) = self.manifest(&e.id)?;
+        let a = e.agreed.clone().unwrap_or_default();
+        let (rights, hosts) = granted(&m, &a);
+        Ok(Live::new(&e.id, m, texts, self.dir(&e.id).join("files"), hosts, rights, extra))
+    }
+    pub fn place(&self, id: &str, name: &str) -> PathBuf {
+        self.dir(id).join(name)
+    }
+}
+/// What an extension may do, and which websites it reaches with `fetch` and `chrome.scripting`.
+fn granted(m: &Manifest, a: &Agreed) -> (Vec<String>, Vec<Pattern>) {
+    let mut rights: Vec<String> = m.rights.iter().filter(|r| a.rights.contains(r) || super::manifest::words(r).is_none()).cloned().collect();
+    rights.extend(m.more_rights.iter().filter(|r| a.more_rights.contains(r)).cloned());
+    let had: Vec<Pattern> = a.hosts.iter().filter_map(|h| Pattern::parse(h).ok()).collect();
+    let mut hosts: Vec<Pattern> = m.hosts.iter().filter(|h| had.iter().any(|a| a.covers(h))).cloned().collect();
+    hosts.extend(a.more_hosts.iter().filter_map(|h| Pattern::parse(h).ok()).filter(|h| m.more_hosts.iter().any(|m| m.covers(h))));
+    (rights, hosts)
+}
+
+/// Whether a folder is one that a list can name.
+pub fn is_folder(p: &str) -> bool {
+    Path::new(p).is_absolute() && !p.contains('\0')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::folder::tests::place;
+    use super::*;
+    fn u(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+    fn files(m: &str) -> Files {
+        vec![("a.css".into(), b"a{b:url(chrome-extension://__MSG_@@extension_id__/x.png)}".to_vec()), ("a.js".into(), b"\xef\xbb\xbf1+1".to_vec()), ("manifest.json".into(), format!(r#"{{"manifest_version": 3, "name": "x", "version": "1", {m}}}"#).into_bytes())]
+    }
+    const M: &str = r#""permissions": ["storage", "tabs"], "optional_permissions": ["notifications"], "host_permissions": ["https://a.example/*"], "optional_host_permissions": ["https://*.b.example/*"],
+        "content_scripts": [{"matches": ["https://c.example/*"], "js": ["a.js"], "css": ["a.css"]}, {"matches": ["<all_urls>"], "js": ["a.js"], "all_frames": true, "world": "MAIN", "run_at": "document_start"}],
+        "web_accessible_resources": [{"resources": ["img/*.png"], "matches": ["https://c.example/*"]}]"#;
+
+    #[test]
+    fn what_a_page_gets() {
+        let (dir, id) = (place("store"), "a".repeat(32));
+        let s = Shelf(dir.clone());
+        s.keep(&id, &files(M)).unwrap();
+        let (m, _) = s.manifest(&id).unwrap();
+        let e = Entry { id: id.clone(), from: "/x".into(), on: true, agreed: Some(Agreed::to(&m)), hears: vec!["tabs.onUpdated".into()], ran: "1".into(), guest: false };
+        s.save(&[e.clone(), Entry { guest: true, ..e.clone() }]);
+        assert_eq!(s.load(), [e.clone()]);
+        let l = s.start(&e, vec![]).unwrap();
+        let p = l.put(&u("https://c.example/x"), false, false).unwrap();
+        assert_eq!(p.parts.len(), 2);
+        assert_eq!((p.parts[0].at, p.parts[0].main, &*p.parts[0].js[0].1), (At::Idle, false, "1+1"));
+        assert_eq!(p.parts[0].js[0].0, format!("chrome-extension://{id}/a.js"));
+        assert_eq!(&*p.parts[0].css[0], format!("a{{b:url(chrome-extension://{id}/x.png)}}"));
+        // Only one of them wants to be in frames, and none in those without an address.
+        assert!(l.put(&u("https://c.example/x"), true, false).unwrap().parts[0].main);
+        assert!(l.put(&u("https://c.example/x"), true, true).is_none());
+        // Scripts may run where the extension cannot reach otherwise.
+        assert!(l.reaches(&u("https://a.example/")) && !l.reaches(&u("https://c.example/")) && !l.reaches(&u("https://x.b.example/")));
+        assert!(l.may("tabs") && !l.may("notifications"));
+        assert!(l.lends("img/a/b.png", &u("https://c.example/")) && !l.lends("img/a.js", &u("https://c.example/")) && !l.lends("img/a.png", &u("https://d.example/")));
+        assert!(l.file("a.js").is_some() && l.file("../list.json").is_none() && l.file("").is_none());
+        s.remove(&id);
+        assert!(!s.dir(&id).exists() && s.manifest(&id).is_err());
+        let _ = folder::gone(&dir);
+    }
+
+    #[test]
+    fn only_what_was_agreed_to() {
+        let read = |t: &str| folder::check(&files(t), "x").unwrap();
+        let m = read(M);
+        let a = Agreed::to(&m);
+        assert!(a.covers(&m));
+        // More than before has to be asked for, less has not.
+        assert!(a.covers(&read(r#""permissions": ["tabs", "alarms"], "host_permissions": ["https://a.example/*"]"#)) && !Agreed::default().covers(&m));
+        assert!(!Agreed { hosts: vec!["https://a.example/*".into()], ..a.clone() }.covers(&m));
+        assert!(!a.covers(&read(r#""permissions": ["notifications"]"#)));
+        // What nobody has agreed to is not there, also if a list says that it is.
+        let (r, h) = granted(&m, &Agreed { rights: vec!["cookies".into()], hosts: vec!["https://z.example/*".into()], more_rights: vec!["notifications".into(), "scripting".into()], more_hosts: vec!["https://x.b.example/*".into(), "https://z.example/*".into()] });
+        assert_eq!(r, ["storage", "notifications"]);
+        assert_eq!(h.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), ["https://x.b.example/*"]);
+    }
+}

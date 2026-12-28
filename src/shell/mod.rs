@@ -860,7 +860,7 @@ impl Browser {
             "theme": s.v.s("theme"), "accent": s.v.s("accent"), "reduceMotion": s.v.b("reduceMotion"), "engineUrl": s.engine(),
             "quickLinks": s.list("quickLinks").to_vec(), "showClock": s.v.b("ntpShowClock"),
         };
-        outside::settings(crate::apart::Settings { blocks: s.group("adblock", "enabled"), hides: s.group("adblock", "cosmetic"), avoid_av1: s.v.b("avoidAv1") });
+        outside::settings(crate::apart::Settings { blocks: s.group("adblock", "enabled"), hides: s.group("adblock", "cosmetic"), avoid_av1: s.v.b("avoidAv1"), exts: !crate::ext::store::live().is_empty() });
         // The text ends up inside a script element.
         let data = data.to_string().replace('<', "\\u003c");
         let old = std::mem::replace(&mut *crate::page::NEW_TAB.lock().unwrap(), data.clone());

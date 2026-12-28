@@ -101,6 +101,8 @@ struct Start {
     headless: bool,
     visible: bool,
     inside: Inside,
+    /// Where the page says something.
+    up: super::Sink,
 }
 
 /// `new Worker()`. An error here means that the page is not allowed to use the address.
@@ -125,7 +127,7 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
     }
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let s = Start { url, module, body, blobs: d.blobs.clone(), headless: h.headless, visible: d.visible, inside };
+    let s = Start { url, module, body, blobs: d.blobs.clone(), headless: h.headless, visible: d.visible, inside, up: h.out.clone() };
     let (t, halt) = (tx.clone(), stop.clone());
     let made = std::thread::Builder::new().name("worker".into()).stack_size(8 << 20).spawn(move || {
         run(s, t, rx, halt);
@@ -155,7 +157,7 @@ fn load(u: &Url, site: &Url, stop: &Arc<AtomicBool>) -> Result<Response, String>
 }
 
 fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
-    let Start { url, module, body, blobs, headless, visible, inside } = s;
+    let Start { url, module, body, blobs, headless, visible, inside, up } = s;
     let r = match body.map_or_else(|| load(&url, &inside.site, &stop), Ok) {
         Ok(r) => r,
         Err(e) => {
@@ -167,10 +169,10 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
     let mut d = Doc::new(Url { around: inside.site.around.clone(), ..r.url.clone() }, env_for(0., 0., 1., false), tx, 1);
     (d.blobs, d.visible) = (blobs, visible);
     let (to, gen, id) = (inside.tx.clone(), inside.gen, inside.id);
-    let out = Arc::new(move |o| {
-        if let Out::Console(level, text) = o {
-            let _ = to.send(Msg::Worker { gen, id, ev: Ev::Log(level, text) });
-        }
+    let out = Arc::new(move |o| match o {
+        Out::Console(level, text) => drop(to.send(Msg::Worker { gen, id, ev: Ev::Log(level, text) })),
+        Out::Ext(_) => up(o),
+        _ => {}
     });
     let mut h = Host::new(d, None, out, Default::default(), false, headless, (0., 0.), stop.clone());
     h.s.get_mut().ready = 3;
@@ -197,6 +199,7 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
         js::checkpoint(&cx, &h);
     });
     turn(&js, &h, &rx);
+    super::ext::close(&h);
     say(Ev::Closed);
 }
 
@@ -293,6 +296,7 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
             fetch::socket(cx, h, id, ev);
         }
         Msg::Port { id, .. } => super::ports::came(cx, h, id),
+        Msg::Ext { end, text, .. } => super::ext::came(cx, h, end, text),
         Msg::Crypto { id, res, .. } => {
             h.arm();
             let r = js::Nul(res.map(|r| r.into_iter().map(js::Buf).collect::<Vec<_>>()));

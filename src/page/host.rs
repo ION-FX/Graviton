@@ -7,6 +7,7 @@ use super::compile::Loaded;
 use super::early::Found;
 use super::{modules, Msg, Out, Sink};
 use crate::dom::*;
+use crate::ext::manifest::At;
 use crate::html::{Parser, Step};
 use crate::given::Body;
 use crate::net::url::Url;
@@ -170,6 +171,8 @@ pub struct Host {
     pub rejections: RefCell<Vec<(u32, Persistent<Value<'static>>, Persistent<Value<'static>>)>>,
     /// Those of the extensions.
     pub worlds: super::worlds::Worlds,
+    /// What extensions have in here.
+    pub ext: super::ext::Cell,
     /// The nodes that a `MutationObserver` looks at: a bit each for children, attributes and
     /// texts, and three more if that is meant for everything below as well.
     observed: RefCell<crate::util::HashMap<NodeId, u8>>,
@@ -306,6 +309,7 @@ impl Host {
             said: Default::default(),
             rejections: RefCell::new(vec![]),
             worlds: Default::default(),
+            ext: Default::default(),
             observed: Default::default(),
             fetches: Default::default(),
             sockets: Default::default(),
@@ -1045,6 +1049,7 @@ impl Host {
 
     /// The page has been left: nothing of it goes on, even if it has not been taken apart yet.
     pub fn close(&self) {
+        super::ext::close(self);
         self.workers.borrow_mut().clear();
         self.sockets.borrow_mut().clear();
         self.idb.close();
@@ -1097,6 +1102,14 @@ impl Host {
             if t0.elapsed() > Duration::from_millis(25) {
                 return true;
             }
+            {
+                // They have worlds of their own, so whoever has called this runs them.
+                let mut e = self.ext.borrow_mut();
+                e.look();
+                if e.waits() {
+                    return true;
+                }
+            }
             // Whatever can be seen without the remaining scripts is shown before they run.
             if !self.shown.get() && (self.s.borrow().ready > 0 || self.has_job(Order::Block)) {
                 let d = self.doc.borrow();
@@ -1141,6 +1154,9 @@ impl Host {
                             self.s.borrow_mut().jobs.push(j);
                         }
                     }
+                    if done || matches!(step, Step::Root) {
+                        self.ext.borrow_mut().reach(At::Start);
+                    }
                     if done {
                         self.s.borrow_mut().epoch += 1;
                         self.s.borrow_mut().ready = 1;
@@ -1164,6 +1180,7 @@ impl Host {
                 self.go_to_fragment();
                 self.mark("DOMContentLoaded");
                 fire(cx, self, self.root(), "Event", "DOMContentLoaded", true, false, None);
+                self.ext.borrow_mut().reach(At::End);
                 continue;
             }
             if ready == 2 && !self.doc.borrow().busy() && !self.has_job(Order::Async) && !self.has_job(Order::Ordered) && !super::frames::busy(self) {
@@ -1179,6 +1196,7 @@ impl Host {
                 }
                 self.go_to_fragment();
                 self.s.borrow_mut().fragment = false;
+                self.ext.borrow_mut().reach(At::Idle);
                 self.send(Out::Loading(false));
                 continue;
             }
