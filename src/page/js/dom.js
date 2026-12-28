@@ -779,8 +779,9 @@ def(CSSStyleDeclaration.prototype, {
 const styleHandler = {
   get(t, k) {
     if (typeof k !== 'string') return t[k];
+    const c = k.charCodeAt(0); if (c >= 48 && c <= 57) return t[S].names()[k];
     const p = cssName(k);
-    return p !== null ? t[S].get(p) : k in t ? t[k] : /^\d+$/.test(k) ? t[S].names()[k] : undefined;
+    return p !== null ? t[S].get(p) : k in t ? t[k] : undefined;
   },
   set(t, k, v) {
     const p = typeof k === 'string' ? cssName(k) : null, s = t[S];
@@ -1600,7 +1601,7 @@ const splitRules = css => N.splitRules(css);
 // A rule is its text; changing one writes the text back into the sheet.
 class CSSRule {
   get cssText() { return this._t; } set cssText(v) { } get parentStyleSheet() { return this._s; } get parentRule() { return this._p; } get type() { return 0; }
-  _edit(t) { const p = this._p, old = this._t; this._t = t; if (p) { p._kids()[this._i] = t; p._save(); } else this._s._swap(this._i, old, t); }
+  _edit(t) { const p = this._p, old = this._t; this._t = t; if (p) { p._kids()[this._i] = t; p._save(); } else this._s._swap(this, old, t); }
   get _pre() { const t = this._t, b = t.indexOf('{'); return (b < 0 ? t.replace(/;$/, '') : t.slice(0, b)).trim(); }
   get _body() { const t = this._t, b = t.indexOf('{'); return b < 0 ? '' : t.slice(b + 1, t.lastIndexOf('}')).trim(); }
   get _arg() { return this._pre.replace(/^@[\w-]+\s*/, ''); }
@@ -1608,8 +1609,9 @@ class CSSRule {
 ['STYLE', 'CHARSET', 'IMPORT', 'MEDIA', 'FONT_FACE', 'PAGE', 'KEYFRAMES', 'KEYFRAME', '', 'NAMESPACE', 'COUNTER_STYLE', 'SUPPORTS'].forEach((k, i) => { if (k) { CSSRule[k + '_RULE'] = i + 1; hide(CSSRule.prototype, k + '_RULE', i + 1); } });
 const ruleStyle = { get style() {
   if (this._st) return this._st;
-  const e = document.createElement('i'), save = () => this._edit(`${this._pre} { ${N.attr(e[I], 'style') || ''} }`); N.setAttr(e[I], 'style', this._body);
-  const st = mkStyle(e, p => N.styleGet(e[I], p), (p, v, i) => { if (N.styleSet(e[I], p, v, i)) save(); }, () => N.styleNames(e[I]), false, save, this);
+  // The names hold until something changes: loops ask for all of them each time.
+  let names = null; const e = document.createElement('i'), save = () => { names = null; this._edit(`${this._pre} { ${N.attr(e[I], 'style') || ''} }`); }; N.setAttr(e[I], 'style', this._body);
+  const st = mkStyle(e, p => N.styleGet(e[I], p), (p, v, i) => { if (N.styleSet(e[I], p, v, i)) save(); }, () => names || (names = N.styleNames(e[I])), false, save, this);
   hide(this, '_st', st); return st;
 }, set style(v) { this.style.cssText = v; } };
 class CSSStyleRule extends CSSRule { get type() { return 1; } get selectorText() { return this._pre; } set selectorText(v) { this._edit(`${v} { ${this._body} }`); } }
@@ -1654,25 +1656,41 @@ class MediaList {
 }
 function mkMedia(get, set) { const m = new MediaList(); hide(m, '_get', get); hide(m, '_set', set); return m; }
 class CSSStyleSheet {
-  constructor(k, owner) { hide(this, '_o', k === KEY ? owner : null); hide(this, '_l', k === KEY ? null : []); hide(this, '_roots', new Set()); hide(this, '_c', null); hide(this, '_m', k !== KEY && k && k.media ? String(k.media.mediaText ?? k.media) : ''); hide(this, '_off', k !== KEY && !!(k && k.disabled)); }
+  constructor(k, owner) { hide(this, '_o', k === KEY ? owner : null); hide(this, '_l', k === KEY ? null : []); hide(this, '_roots', new Set()); hide(this, '_r', null); hide(this, '_c', null); hide(this, '_g', -1); hide(this, '_m', k !== KEY && k && k.media ? String(k.media.mediaText ?? k.media) : ''); hide(this, '_off', k !== KEY && !!(k && k.disabled)); }
   _list() { return this._l || N.sheetList(this._o[I]); }
-  _swap(i, old, t) {
-    const l = this._list(); if (l[i] !== old && (i = l.indexOf(old)) < 0) return;
-    if (this._l) { l[i] = t; this._push(); } else { N.sheetDel(this._o[I], i); N.sheetIns(this._o[I], i, t); }
+  // Those of other sites are for the eyes of the user, unless the site says something else.
+  _open(what) { if (!this._l && N.sheetShut(this._o[I])) throw new DOMException(`Failed to ${what} 'CSSStyleSheet': Cannot access rules`, 'SecurityError'); }
+  // Somebody may go through thousands of rules and change each, so nothing here looks at all their texts.
+  _swap(rule, old, t) {
+    const r = this._known(); let i = rule._i;
+    if (r && r[i] !== rule) { const at = r.indexOf(rule); if (at >= 0) i = rule._i = at; else this._r = this._c = null; }
+    const l = this._l; if (!l) return N.sheetSwap(this._o[I], i, old, t);
+    if (l[i] === old || (i = l.indexOf(old)) >= 0) { l[i] = t; this._push(); }
   }
-  // The list holds until the running script ends or changes the text, so that a loop over it doesn't build it anew each time.
-  get cssRules() { const g = N.styleTexts(); if (!this._c || this._g !== g) { hide(this, '_g', g); hide(this, '_c', listOf(CSSRuleList, this._list().map((t, i) => mkRule(t, this, null, i)))); Promise.resolve().then(() => { this._c = null; }); } return this._c; }
+  // The rules hold until the running script ends or changes the text, so that a loop over them doesn't build them anew each time.
+  _known() { return this._r && this._g === N.styleTexts() ? this._r : null; }
+  _put(i, n, ...l) {
+    i >>>= 0; const r = this._known(), c = this._c; if (!r) { this._r = this._c = null; return; }
+    r.splice(i, n, ...l.map(t => mkRule(t, this, null, i)));
+    // Whoever has the list sees what becomes of it.
+    if (c) { for (let k = c.length; k > r.length; k--) delete c[k - 1]; for (let k = i; k < r.length; k++) c[k] = r[k]; c.length = r.length; }
+  }
+  get cssRules() {
+    this._open("read the 'cssRules' property from");
+    if (!this._known()) { this._g = N.styleTexts(); this._r = this._list().map((t, i) => mkRule(t, this, null, i)); this._c = null; Promise.resolve().then(() => { this._r = this._c = null; }); }
+    return this._c || (this._c = listOf(CSSRuleList, this._r));
+  }
   _push() { for (const r of this._roots) if (r._raw.includes(this)) r._told(); }
   _text() { return this._m ? `@media ${this._m}{${this._list().join('\n')}}` : this._list().join('\n'); }
   get ownerNode() { return this._o; } get rules() { return this.cssRules; } get href() { return this._o ? this._o.href || null : null; } get type() { return 'text/css'; } get disabled() { return this._o ? N.sheetOff(this._o[I]) : !!this._off; } set disabled(v) { if (this._o) N.sheetOff(this._o[I], !!v); else { hide(this, '_off', !!v); this._push(); } } get media() { return mkMedia(() => this._o ? this._o.media || '' : this._m, v => { if (this._o) this._o.media = v; else { this._m = v; this._push(); } }); } get title() { return this._o && this._o.title || null; } get ownerRule() { return null; } get parentStyleSheet() { return null; }
   insertRule(r, i = 0) {
-    this._c = null;
+    this._open("execute 'insertRule' on");
     if (this._l) { if (i > this._l.length) throw new DOMException('The index is larger than the maximum index.', 'IndexSizeError'); this._l.splice(i, 0, String(r)); this._push(); }
     else if (!N.sheetIns(this._o[I], i, String(r))) throw new DOMException('The index is larger than the maximum index.', 'IndexSizeError');
-    return i;
+    this._put(i, 0, String(r)); return i;
   }
-  deleteRule(i) { this._c = null; if (this._l) { this._l.splice(i, 1); this._push(); } else N.sheetDel(this._o[I], i); } removeRule(i = 0) { this.deleteRule(i); } addRule(s, b, i) { this.insertRule(`${s}{${b}}`, i === undefined ? this._list().length : i); return -1; }
-  replaceSync(t) { this._c = null; this._l = splitRules(String(t)); this._push(); } replace(t) { this.replaceSync(t); return Promise.resolve(this); }
+  deleteRule(i) { this._open("execute 'deleteRule' on"); this._put(i, 1); if (this._l) { this._l.splice(i, 1); this._push(); } else N.sheetDel(this._o[I], i); } removeRule(i = 0) { this.deleteRule(i); } addRule(s, b, i) { this.insertRule(`${s}{${b}}`, i === undefined ? this._list().length : i); return -1; }
+  replaceSync(t) { this._r = this._c = null; this._l = splitRules(String(t)); this._push(); } replace(t) { this.replaceSync(t); return Promise.resolve(this); }
 }
 const CSS = { escape(s) { s = String(s); let o = ''; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c === 0) o += '\ufffd'; else if (c < 32 || c === 127 || (i === 0 && c >= 48 && c <= 57) || (i === 1 && c >= 48 && c <= 57 && s[0] === '-')) o += '\\' + c.toString(16) + ' '; else if (c >= 128 || c === 45 && s.length > 1 || c === 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) o += s[i]; else o += '\\' + s[i]; } return o; }, supports(a, b) { return b === undefined ? N.cssSupports(String(a)) || N.cssSupports(`(${a})`) : N.cssSupports(`(${a}:${b})`); }, px: v => ({ value: v, unit: 'px', toString: () => v + 'px' }), registerProperty() { } };
 const nothing = () => { }, allNames = () => N.cssNames();
@@ -3104,8 +3122,8 @@ if (away) {
     if (d.get) prop(C.prototype, n, function () { return ask(this, k, n, 0, []); }, d.set && function (v) { ask(this, k, n, 1, [v]); });
     else hide(C.prototype, n, { [n](...a) { return ask(this, k, n, 2, a); } }[n]);
   });
-  // Custom elements are a matter of the page, and so are its databases and workers.
-  for (const k of Object.getOwnPropertyNames(G)) if (/^(indexedDB|IDB\w+|caches|Cache|CacheStorage|BroadcastChannel|Worker|CustomElementRegistry)$/.test(k)) delete G[k];
+  // Custom elements are a matter of the page.
+  for (const k of ['caches', 'Cache', 'CacheStorage', 'CustomElementRegistry']) delete G[k];
   hide(G, 'customElements', null);
 }
 return {

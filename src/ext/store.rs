@@ -249,6 +249,10 @@ impl Shelf {
     }
     pub fn save(&self, l: &[Entry]) {
         let l: Vec<Json> = l.iter().filter(|e| !e.guest).map(Entry::write).collect();
+        // Most people have none.
+        if l.is_empty() && !self.0.is_dir() {
+            return;
+        }
         crate::shell::settings::write(&self.0.join("list.json"), &Json::from(l).to_string());
     }
     /// Reads the manifest of the copy that is here.

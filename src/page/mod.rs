@@ -73,8 +73,8 @@ pub enum Msg {
     Port { gen: u32, id: u32 },
     /// Another document has changed what is stored. Without a key everything is gone.
     Stored { gen: u32, session: bool, key: Option<String>, old: Option<String>, new: Option<String>, url: String },
-    /// Another document has said something in a `BroadcastChannel`.
-    Cast { gen: u32, name: String, data: std::sync::Arc<Vec<u8>> },
+    /// Another document has said something in a `BroadcastChannel`, or the world `by` of this one.
+    Cast { gen: u32, name: String, data: std::sync::Arc<Vec<u8>>, by: Option<u32> },
     /// Something from the databases of a document (`idb.rs`).
     Idb { gen: u32, data: Vec<u8> },
     /// `postMessage()` from the window `from`, for a page of the origin `to`.
@@ -128,6 +128,8 @@ pub enum Cmd {
     Open(Box<frames::Open>),
     /// For frames: whether any of it can be seen in the page around it.
     Seen(bool),
+    /// For frames: whether the page around it is dark where the frame is.
+    Ground(bool),
     /// For frames: the Tab key has come in, from behind or not.
     TabIn(bool),
     Reload(bool),

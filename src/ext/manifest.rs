@@ -69,9 +69,9 @@ pub struct Manifest {
 }
 
 /// Rights that do something here, or that need nothing.
-pub const RIGHTS: [&str; 9] = ["activeTab", "alarms", "clipboardWrite", "contextMenus", "notifications", "scripting", "storage", "tabs", "unlimitedStorage"];
+pub const RIGHTS: [&str; 10] = ["activeTab", "alarms", "clipboardWrite", "contextMenus", "notifications", "scripting", "storage", "tabs", "unlimitedStorage", "webNavigation"];
 /// Rights of Chrome for something that is not here, and what that is.
-const NOT_HERE: [(&str, &str); 40] = [
+const NOT_HERE: [(&str, &str); 39] = [
     ("accessibilityFeatures.modify", "settings for accessibility"),
     ("accessibilityFeatures.read", "settings for accessibility"),
     ("audio", "sound devices"),
@@ -110,7 +110,6 @@ const NOT_HERE: [(&str, &str); 40] = [
     ("tabGroups", "groups of tabs"),
     ("topSites", "the most visited pages"),
     ("userScripts", "chrome.userScripts"),
-    ("webNavigation", "chrome.webNavigation"),
     ("webRequest", "watching requests"),
 ];
 /// Whole parts of a manifest that are not looked at.
@@ -425,6 +424,7 @@ impl Manifest {
 pub fn words(right: &str) -> Option<&'static str> {
     Some(match right {
         "tabs" => "See the addresses and titles of all your tabs",
+        "webNavigation" => "See the addresses of all pages that you open",
         "activeTab" => "Read and change the page you are on, when you click its button",
         "clipboardWrite" => "Put something into the clipboard",
         "notifications" => "Show messages",

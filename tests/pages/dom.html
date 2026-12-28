@@ -51,7 +51,7 @@ test('style', () => {
   const r = box.getBoundingClientRect(); ok('rect', [r.left, r.top, r.width, r.height], [18, 8, 132, 52]);
   ok('metrics', [box.offsetWidth, box.offsetHeight, box.clientWidth, box.offsetLeft, box.offsetTop, box.offsetParent === document.body], [132, 52, 130, 18, 8, true]);
   box.style.width = '200px'; ok('reflow', [box.offsetWidth, box.getAttribute('style')], [212, 'width: 200px;']);
-  box.style.cssText = 'margin: 1px 2px; color: red'; ok('shorthand', [box.style.marginLeft, box.style.color, box.style.length], ['2px', 'red', 2]);
+  box.style.cssText = 'margin: 1px 2px; color: red'; ok('shorthand', [box.style.marginLeft, box.style.color, [...box.style]], ['2px', 'red', ['margin-bottom', 'margin-left', 'margin-right', 'margin-top', 'color']]);
   box.style.setProperty('--z', '5px'); ok('custom', [box.style.getPropertyValue('--z'), getComputedStyle(box).getPropertyValue('--z')], ['5px', '5px']);
   box.style.width = 'nonsense'; ok('invalid ignored', box.style.width, ''); box.removeAttribute('style');
   const a = getComputedStyle($('#abs')); ok('abs', [a.left, a.top, a.right], ['30px', '200px', innerWidth - 80 + 'px']);
@@ -206,6 +206,16 @@ test('style sheet rules', () => {
   ok('keyframes', [r[2].name, r[2].length, r[2].findRule('50%').style.top, r[3].nameList.join()], ['kk', 2, '5px', 'a,b']);
   st.sheet.insertRule('#sr{bottom:4px}', 0); ok('insert', [st.sheet.cssRules.length, st.sheet.cssRules[0].style.bottom], [6, '4px']);
   ok('sheets', [document.styleSheets instanceof StyleSheetList, [...document.styleSheets].includes(st.sheet)], [true, true]); st.remove(); d.remove();
+});
+test('rules that stay', () => {
+  const st = document.createElement('style'), d = document.createElement('p'), s = () => ['a', 'b', 'c'].map(k => { d.className = 'st' + k; return getComputedStyle(d).textIndent; }).join(); st.textContent = '.sta{text-indent:1px}.stb{text-indent:2px}.stb{text-indent:2px}.stc{text-indent:3px}'; document.body.append(st, d);
+  const sh = st.sheet, [a, b, b2, c] = sh.cssRules; sh.insertRule('.none{}', 0); ok('the same', [sh.cssRules[1] === a, sh.cssRules[4] === c, sh.cssRules.length, Object.keys(sh).length], [true, true, 5, 0]);
+  const live = sh.cssRules; sh.insertRule('.none{}', 5); const more = live.length; sh.deleteRule(0); const less = [live.length, live[0] === a, 5 in live]; sh.deleteRule(4); sh.insertRule('.none{}', 0); ok('a list that lives', [more, less, live === sh.cssRules, live[4] === c], [6, [5, true, false], true, true]);
+  a.style.textIndent = '4px'; b2.style.textIndent = '5px'; c.style.setProperty('text-indent', '6px'); ok('changed', s(), '4px,5px,6px'); ok('the right one', [...sh.cssRules].map(r => r.style.textIndent).join(), ',4px,2px,5px,6px');
+  sh.deleteRule(3); ok('deleted', [s(), sh.cssRules[3] === c, sh.cssRules[2] === b], ['4px,2px,6px', true, true]); b2.style.textIndent = '9px'; ok('gone', s(), '4px,2px,6px'); c.style.textIndent = '7px'; ok('later ones', s(), '4px,2px,7px');
+  const w = c.style, l = [w.length, w[0], w[1]]; w.color = 'red'; l.push(w.length, w[1], w[2]); w.cssText = 'top:1px'; l.push(w.length, w[0]); w.removeProperty('top'); ok('names', [...l, w.length, [...w].length, w['0x']], [1, 'text-indent', undefined, 2, 'color', undefined, 1, 'top', 0, 0, undefined]); w.textIndent = '7px';
+  const n = new CSSStyleSheet(); n.replaceSync('.sta{text-indent:8px}.stc{text-indent:8px}'); document.adoptedStyleSheets = [n]; const z = n.cssRules[1]; n.insertRule('.stb{text-indent:8px}', 0); z.style.textIndent = '10px'; ok('of its own', [s(), n.cssRules[2] === z], ['8px,8px,10px', true]); document.adoptedStyleSheets = [];
+  st.textContent = '.sta{text-indent:3px}'; ok('new text', [s(), st.sheet.cssRules.length], ['3px,0px,0px', 1]); st.remove(); d.remove();
 });
 test('interfaces', () => {
   const f = document.createElement('form'); f.innerHTML = '<input type=radio name=q value=1><input type=radio name=q value=2 checked><select name=s><option>a<option>b</select><table><tbody></table>'; document.body.append(f);
@@ -618,6 +628,42 @@ test('times', async () => {
   const l = [], id = setTimeout(() => l.push('no'), 1); clearTimeout(String(id)); setTimeout(() => l.push('big'), 2 ** 32); let b; requestAnimationFrame(() => cancelAnimationFrame(b)); b = requestAnimationFrame(() => l.push('no')); await new Promise(f => setTimeout(f, 80)); ok('timers', l, ['big']);
   const seen = new Promise(f => new PerformanceObserver(l => f(l.getEntries().map(e => e.name))).observe({ entryTypes: ['measure'] })); performance.mark('s', { startTime: 5 }); performance.mark('e', { startTime: 25 }); const m = performance.measure('m', 's', 'e'); ok('measure', [m.duration, m instanceof PerformanceMeasure, performance.getEntriesByName('m')[0] === m, m.toJSON().startTime, await seen], [20, true, true, 5, ['m']]);
   const n = (v, o) => new Intl.NumberFormat('en-US', o).format(v), usd = { style: 'currency', currency: 'USD' }, z = t => new Date(t).toLocaleTimeString('en-US', { timeZone: 'America/New_York', timeStyle: 'long' }).replace(/\s/g, ' '); ok('numbers', [n(1234.567, { minimumSignificantDigits: 8 }), n(-5, { ...usd, currencySign: 'accounting' }), n(5, { ...usd, trailingZeroDisplay: 'stripIfInteger' }), n(12345678901234567890n)], ['1,234.5670', '($5.00)', '$5', '12,345,678,901,234,567,890']); ok('zones', [z(0), z(15e9)], ['7:00:00 PM EST', '10:40:00 AM EDT']); ok('dates', [Date.parse('2026-01-02 03:04:05-05:00'), Date.parse('Fri, 02 Jan 2026 03:04:05 -0500')], [1767341045000, 1767341045000]);
+});
+test('last match', () => {
+  const l = () => [RegExp.$1, RegExp.$2, RegExp.lastMatch, RegExp.lastParen, RegExp.leftContext, RegExp.rightContext].join('|'), after = f => (f(), l());
+  ok('found by', [after(() => /b(c)(x)?/.test('abcd')), after(() => 'xåäy'.match(/(å)(ä)/)), after(() => 'a1b2c'.match(/[a-z](\d)/g)), after(() => 'k=v; w=x'.replace(/(\w)=(\w)/g, '')), after(() => 'k=v; w=x'.replace(/(\w)=(\w)/, () => '')), after(() => 'p-q-r'.split(/(-)/)), after(() => 'abc'.search(/c/)), after(() => /(d)/y.exec('d'))],
+    ['c||bc||a|d', 'å|ä|åä|ä|x|y', '2||b2|2|a1|c', 'w|x|w=x|x|k=v; |', 'k|v|k=v|v||; w=x', '-||-|-|p-q|r', '||c||ab|', 'd||d|d||']);
+  /(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)/.exec('.abcdefghijklm!'); ok('many groups', [RegExp.$9, RegExp['$+'], RegExp['$`'], RegExp["$'"], RegExp['$&'].length, RegExp.input === RegExp.$_], ['i', 'm', '.', '!', 13, true]);
+  /z(.)/.test('nothing'); ok('kept if nothing is found', RegExp.$1, 'a'); RegExp.$1 = 'x'; ok('fixed', [RegExp.$1, Object.keys(RegExp).length], ['a', 0]);
+  // What the browser itself looks for is not to be seen.
+  /(own)/.test('own'); const e = document.createElement('p'); e.style.marginLeft = '1px'; e.setAttribute('style', 'color: red'); void e.style.color; e.innerHTML = '<b class="x y">t</b>'; e.querySelector('.x'); new URL('https://a.example/?b=c').searchParams.get('b'); ok('own scripts', RegExp.$1, 'own');
+});
+test('parts of shorthands', () => {
+  const s = document.createElement('i').style, all = t => { s.cssText = t; return [...s].map(n => n + ': ' + s.getPropertyValue(n) + (s.getPropertyPriority(n) && '!')).join('; '); };
+  ok('sides', all('padding: 1em 2px 3% !important'), 'padding-bottom: 3%!; padding-left: 2px!; padding-right: 2px!; padding-top: 1em!');
+  ok('later ones win', all('margin-left: 5px; margin: 0'), 'margin-bottom: 0px; margin-left: 0px; margin-right: 0px; margin-top: 0px');
+  ok('unless important', all('overflow-x: hidden !important; overflow: auto'), 'overflow-x: hidden!; overflow-y: auto');
+  ok('words for all', all('gap: inherit'), 'column-gap: inherit; row-gap: inherit');
+  s.cssText = 'background: #fff'; ok('background', [s.backgroundColor, s.backgroundImage, [...s].includes('background'), s.background], ['rgb(255, 255, 255)', 'none', false, 'rgb(255, 255, 255)']);
+  s.cssText = 'border: 1px solid'; ok('no color', [s.borderTopColor, s.borderTopStyle, s.length], ['currentcolor', 'solid', 12]);
+  // Nothing gets lost of what depends on something else.
+  ok('whole', [all('outline: 1em solid red'), all('background: var(--x)'), all('font: 12px/1.5 serif')], ['outline: 1em solid red', 'background: var(--x)', 'font: 12px/1.5 serif']);
+});
+test('linked sheets', async () => {
+  const d = document.createElement('div'), here = new URL('linked.css', location.href).href; d.id = 'linked'; document.body.append(d);
+  const get = (u, how) => new Promise(f => { const l = document.createElement('link'); l.rel = 'stylesheet'; if (how !== undefined) l.crossOrigin = how; l.onload = () => f(l); l.onerror = () => { l.remove(); f(null); }; l.href = u; document.head.append(l); });
+  const name = f => { try { return f(); } catch (e) { return e.name; } }, width = () => getComputedStyle(d).width;
+  const l = await get(here), r = l.sheet.cssRules;
+  ok('rules', [r.length, r[0].selectorText, r[0].style.marginLeft, r[1].cssRules.length, r[2].style.getPropertyPriority('width'), l.sheet.href === here], [3, '#linked', '2em', 1, 'important', true]);
+  l.sheet.deleteRule(2); const without = width(); l.sheet.insertRule('#linked { width: 22px }', 2);
+  // Addresses are still seen from where the sheet is.
+  ok('changed', [without !== '21px', width(), getComputedStyle(d).backgroundImage, l.sheet.cssRules.length], [true, '22px', `url("${new URL('shield.txt', here).href}")`, 3]); l.remove();
+  if (location.hostname === '127.0.0.1') {
+    const far = here.replace('127.0.0.1', 'localhost'), l = await get(far);
+    ok('of others', [width(), name(() => l.sheet.cssRules), name(() => l.sheet.insertRule('a{}')), name(() => l.sheet.deleteRule(0))], ['21px', 'SecurityError', 'SecurityError', 'SecurityError']); l.remove();
+    ok('of others that say no', await get(far, 'anonymous'), null);
+  }
+  d.remove();
 });
 test('styles', () => {
   const d = document.createElement('div'), s = d.style; document.body.append(d); s.backgroundColor = 'red'; s.cssFloat = 'left'; s.setProperty('--x', ' 1'); s.setProperty('width', '5px', 'important'); s.WebkitTransform = 'none'; s.nonsense = 3; s.height = null; s['margin-top'] = '2px'; s.color = 'bogus(';

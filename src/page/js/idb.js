@@ -54,9 +54,9 @@ function idbMake() {
   const make = (C, s) => { const o = Object.create(C.prototype); o[S] = s; return o; };
 
   // Requests that wait for an answer, connections and transactions, by their numbers.
-  let last = 0;
+  let last = BASE;
   const reqs = new Map(), conns = new Map(), txs = new Map(), questions = new Map();
-  const question = what => new Promise((ok, no) => { questions.set(++last, [ok, no]); N.iTell(what, last, false); });
+  const question = what => new Promise((ok, no) => { questions.set(last = after(last), [ok, no]); N.iTell(what, last, false); });
 
   // ---- one thing after the other: functions, and transactions of which the next request is answered
   let work = [], at = 0, called = false;
@@ -96,7 +96,7 @@ function idbMake() {
     get readyState() { return this[S].state; }
   }
   class IDBOpenDBRequest extends IDBRequest { }
-  const request = (C, source, tx) => { const q = { r: null, n: ++last, state: 'pending', result: undefined, make: null, error: null, source, tx, ready: false, cur: null, got: null, step: null }; q.r = make(C, q); reqs.set(q.n, q); return q; };
+  const request = (C, source, tx) => { const q = { r: null, n: last = after(last), state: 'pending', result: undefined, make: null, error: null, source, tx, ready: false, cur: null, got: null, step: null }; q.r = make(C, q); reqs.set(q.n, q); return q; };
   const place = (tx, source) => { const q = request(IDBRequest, source, tx); tx.q.push(q); return q; };
   const answer = q => { q.ready = true; reqs.delete(q.n); work.push(q.tx); };
   // Hands out the next answer, if it is there.
@@ -214,7 +214,7 @@ function idbMake() {
       if (!l.length) throw no(on, 'InvalidAccessError', 'The storeNames parameter was empty.');
       const ids = l.map(k => { const s = d.stores.get(k); if (!s) throw no(on, 'NotFoundError', 'One of the specified object stores was not found.'); return s.id; });
       if (mode === 'versionchange') throw new TypeError("Failed to execute 'transaction' on 'IDBDatabase': The mode provided ('versionchange') is not one of 'readonly' or 'readwrite'.");
-      const tx = begin(d, ++last, mode, l, how, null);
+      const tx = begin(d, last = after(last), mode, l, how, null);
       N.iBegin(tx.n, d.n, mode === 'readwrite', how === 'strict', ids); N.iFresh(); fresh.push(tx);
       return tx.t;
     }
@@ -414,7 +414,7 @@ function idbMake() {
   const keyIn = (b, at, what) => N.iRead(b, at, what, null, 0, null), rawKey = (c, at) => N.iRaw(c.list.b, at, 0), rawPrime = (c, at) => N.iRaw(c.list.b, at, 1);
   // Goes on: by so many, or to a key, and then to one of the store.
   function move(c, by, key, prime) {
-    const { q, h } = c, tx = h.tx, l = c.list; c.on = false; q.state = 'pending'; q.result = undefined; q.make = null; q.n = ++last; tx.q.push(q);
+    const { q, h } = c, tx = h.tx, l = c.list; c.on = false; q.state = 'pending'; q.result = undefined; q.make = null; q.n = last = after(last); tx.q.push(q);
     if (l.w === tx.w) {
       const sign = c.how & BACK ? -1 : 1; let k = l.at + by;
       if (key) while (k * 2 < l.i.length) { const d = N.iCmp(rawKey(c, l.i[k * 2]), key) * sign; if (d > 0 || d === 0 && (!prime || N.iCmp(rawPrime(c, l.i[k * 2]), prime) * sign >= 0)) break; k++; }

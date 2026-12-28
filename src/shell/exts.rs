@@ -348,7 +348,7 @@ impl Env for Browser {
     fn tabs(&self) -> Vec<hub::Tab> {
         self.tabs.iter().map(|t| hub::Tab {
             id: t.id, inst: if t.live.is_some() { t.inst } else { 0 }, url: t.url.clone(), title: t.title.clone(), icon: t.icon.clone(), active: t.id == self.active,
-            loading: t.loading, awake: t.live.is_some(), heard: t.media & rest::HEARD != 0, by: t.by.map(|b| b.0), zoom: t.zoom,
+            loading: t.loading, awake: t.live.is_some(), heard: t.media & rest::HEARD != 0, by: t.by.map(|b| b.0), zoom: t.zoom, docs: t.docs,
         }).collect()
     }
     fn window(&self) -> hub::Win {

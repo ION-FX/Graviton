@@ -112,7 +112,7 @@ If the manifest has a mistake, the settings say which one, for example:
 `web_accessible_resources`. Of `externally_connectable`, only `ids` is looked at.
 
 **Permissions:** `activeTab`, `alarms`, `clipboardWrite`, `contextMenus`, `notifications`, `scripting`, `storage`, `tabs`,
-`unlimitedStorage`.
+`unlimitedStorage`, `webNavigation`.
 
 All calls return promises, or take a callback with `chrome.runtime.lastError`.
 
@@ -129,6 +129,7 @@ All calls return promises, or take a callback with `chrome.runtime.lastError`.
 | `chrome.alarms`        | everything, for as long as Graviton runs                                                         |
 | `chrome.notifications` | `create`, `update`, `clear`, `getAll`: a short message in the window of Graviton                 |
 | `chrome.permissions`   | `contains`, `getAll`, `request`, `remove` and both events                                        |
+| `chrome.webNavigation` | `getFrame`, `getAllFrames`, and the events for the page itself                                   |
 
 As in Chrome, the background script ends after 30 seconds without anything to do, and is started again when something happens
 that it listens for. Content scripts have `runtime`, `i18n` and `storage`. Extensions can `fetch` from the websites in their
@@ -143,7 +144,7 @@ there, and the log says so once somebody looks for it.
   [of its own](../README.md#what-is-there).
 - `bookmarks`, `browsingData`, `commands` (keyboard shortcuts), `contentSettings`, `cookies`, `debugger`, `declarativeContent`,
   `downloads`, `history`, `identity`, `idle`, `management`, `nativeMessaging`, `offscreen`, `omnibox`, `privacy`, `proxy`,
-  `sessions`, `sidePanel`, `tabGroups`, `topSites`, `userScripts`, `webNavigation`, `clipboardRead`, developer tools, a new-tab
+  `sessions`, `sidePanel`, `tabGroups`, `topSites`, `userScripts`, `clipboardRead`, developer tools, a new-tab
   page of its own, sandboxed pages
 - **Manifest V2.** Chrome does not run those extensions any more either.
 - Files that end with `.crx` or `.zip`: unpack them, and load the folder
@@ -152,13 +153,14 @@ there, and the log says so once somebody looks for it.
 What is there, but not as in Chrome:
 
 - Alarms are gone when Graviton ends. Set them again in `runtime.onStartup`.
+- `webNavigation` has no events for frames, and `getAllFrames` only knows those in which the extension has a script.
 - Notifications cannot be clicked, and `onClicked`, `onClosed` and `onButtonClicked` never come.
 - `alert`, `confirm`, `prompt` and choosing files do not work in a popup. The options page can do all of them.
 - `tabs.captureVisibleTab`, `tabs.detectLanguage` and `tabs.group` answer with an error. `runtime.setUninstallURL` does nothing.
 - Scripts written into an HTML file (`<script>…</script>`, `onclick="…"`), `eval` and `new Function` do not run in the pages of
   an extension, and scripts from the network neither, nor `javascript:` addresses. That is as in Chrome.
   `content_security_policy` cannot loosen it, and stricter rules in there are not applied either.
-- Workers that a page of the extension starts have no `chrome`.
+- Workers that a page of the extension starts have no `chrome`, and content scripts have no `caches`.
 - A file from `web_accessible_resources` that is shown as a frame in a website runs in the process of that website. It has no
   more rights there than a content script, and `chrome.storage` only where the extension also has content scripts or a right
   to the website. For whoever gets a message from there, `sender.origin` is that of the website.
@@ -167,6 +169,18 @@ What is there, but not as in Chrome:
 - The engine is not Chrome's either. What [is missing](../README.md#what-is-missing) for websites is missing for extensions.
 
 Graviton does not pretend to be Chrome. An extension that looks for the name of the browser finds Graviton.
+
+## Extensions of others
+
+Two well-known ones were tried, as their authors publish them on GitHub. Both have the MIT license.
+
+- **[Dark Reader](https://github.com/darkreader/darkreader)** 4.9.138 makes websites dark, and its popup changes how. Its keyboard
+  shortcuts are missing. A page with thousands of CSS rules takes a second or so until it is dark.
+- **[Vimium](https://github.com/philc/vimium)** 2.4.2 scrolls, marks links with letters, searches the open tabs, and shows its help.
+  `o` opens the address that is typed, but suggests none, as there are no `bookmarks` and no `history`. Its search within a page
+  (`/`) shows nothing, as it needs `CSS.highlights`; Ctrl+F does. It cannot bring back closed tabs.
+
+Take the folder with `manifest.json` in it. Some projects have to be built first; their description says how.
 
 ## How it is kept apart
 

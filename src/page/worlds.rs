@@ -371,7 +371,7 @@ impl World {
 pub mod tests {
     use super::*;
     use crate::html::Parser;
-    use crate::page::{doc::{env_for, Doc}, Out};
+    use crate::page::{doc::{env_for, Doc}, ports, Out};
     use std::sync::{Arc, Mutex};
 
     /// A page with its script, and what it has said to the console. Tests run it on a thread with enough stack.
@@ -404,6 +404,15 @@ pub mod tests {
         };
         if ext.is_empty() { js.cx.with(|cx| run(&cx)) } else { world(js, ext).unwrap().with(run) }
     }
+    /// Runs something, and then what has been sent to the document because of it.
+    fn delivers(js: &Js, f: impl FnOnce()) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        js.host.doc.borrow_mut().tx = tx;
+        f();
+        while let Ok(m) = rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            js.cx.with(|cx| worker::arrived(&cx, &js.host, m));
+        }
+    }
     /// Pairs of a world with an expression and what comes out of it.
     #[track_caller]
     fn all(js: &Js, l: &[(&str, &str, &str)]) {
@@ -428,7 +437,7 @@ pub mod tests {
                 ("a", "document.getElementById('p') + ' ' + theirs.isConnected + theirs.textContent", "null falsetwo"),
                 ("a", "try { document.body.insertBefore(document.createElement('i'), theirs) } catch (e) { e instanceof DOMException && e.name }", "NotFoundError"),
                 ("a", "try { theirs.append(theirs) } catch (e) { e.name }", "HierarchyRequestError"),
-                ("a", "customElements === null && typeof indexedDB + typeof caches", "undefinedundefined"),
+                ("a", "customElements === null && typeof indexedDB + typeof caches", "objectundefined"),
             ]);
         });
     }
@@ -637,6 +646,26 @@ pub mod tests {
         });
     }
 
+    #[test]
+    fn everybody_gets_their_own_answers() {
+        page("<body>", |js, _| {
+            // One end of a channel, the other one has gone to another document.
+            let port = "var got = [], c = new MessageChannel(); c.port1.onmessage = e => got.push(e.data); c.port2._leave()";
+            let cast = |n: &str| format!("var heard = [], b = new BroadcastChannel('news'); b.onmessage = e => heard.push(e.data + (e.data instanceof Object)); b.name + '{n}'");
+            delivers(js, || {
+                for w in ["a", "", "b"] {
+                    let id: u32 = eval(js, w, port).parse().unwrap();
+                    js.cx.with(|cx| ports::post(id ^ 1, &cx.eval(format!("['for {w}', [], []]")).unwrap(), false).unwrap());
+                    assert_eq!(eval(js, w, &cast(w)), format!("news{w}"));
+                }
+                all(js, &[("a", "b.postMessage('of a'); 1", "1"), ("", "b.postMessage('of the page'); 1", "1"), ("b", "b.close(); 1", "1"), ("a", "b.postMessage('later'); 1", "1")]);
+            });
+            for w in ["a", "", "b"] {
+                assert_eq!(eval(js, w, "got.join()"), format!("for {w}"));
+            }
+            all(js, &[("a", "heard.join()", "of the pagefalse"), ("", "heard.join()", "of afalse,laterfalse"), ("b", "heard.join()", "")]);
+        });
+    }
     #[test]
     fn everybody_has_timers_of_their_own() {
         page("<body>", |js, _| {

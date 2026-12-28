@@ -34,6 +34,8 @@ pub struct Tab {
     pub heard: bool,
     pub by: Option<u32>,
     pub zoom: f32,
+    /// How many documents it has had.
+    pub docs: u32,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Win {
@@ -103,11 +105,11 @@ const VALUES: usize = 4_000_000;
 pub const BACK: &str = "_graviton_background.html";
 
 /// Something of an extension that is there: a script in a page, a page or the background script.
-struct End {
-    ext: String,
-    url: String,
-    frame: u32,
-    kind: Kind,
+pub(super) struct End {
+    pub ext: String,
+    pub url: String,
+    pub frame: u32,
+    pub kind: Kind,
     /// Of whom the browser knows that it is there. A page that the extension lends to a website is in the process of that.
     origin: String,
     /// It does not get what is stored.
@@ -202,7 +204,7 @@ struct Wish {
 pub struct Hub {
     shelf: Shelf,
     pub(super) items: Vec<Item>,
-    ends: BTreeMap<Who, End>,
+    pub(super) ends: BTreeMap<Who, End>,
     asks: BTreeMap<u32, Ask>,
     ports: BTreeMap<u32, Port>,
     shots: BTreeMap<u32, Running>,
@@ -210,6 +212,8 @@ pub struct Hub {
     /// Which tabs an extension may get at because the user has clicked its button there, and on which site.
     pub(super) lent: Vec<(String, u32, String)>,
     seen: Vec<Tab>,
+    /// Tabs that load, see `nav.rs`.
+    pub(super) began: HashMap<u32, u32>,
     next: u32,
     /// Pictures that have been read, by extension and file.
     icons: std::cell::RefCell<BTreeMap<(String, String), String>>,
@@ -218,7 +222,7 @@ pub struct Hub {
 }
 impl Default for Hub {
     fn default() -> Hub {
-        Hub { shelf: Shelf(PathBuf::new()), items: vec![], ends: BTreeMap::new(), asks: BTreeMap::new(), ports: BTreeMap::new(), shots: BTreeMap::new(), wishes: BTreeMap::new(), lent: vec![], seen: vec![], next: 1, icons: Default::default(), changed: false }
+        Hub { shelf: Shelf(PathBuf::new()), items: vec![], ends: BTreeMap::new(), asks: BTreeMap::new(), ports: BTreeMap::new(), shots: BTreeMap::new(), wishes: BTreeMap::new(), lent: vec![], seen: vec![], began: HashMap::new(), next: 1, icons: Default::default(), changed: false }
     }
 }
 
@@ -650,7 +654,7 @@ impl Hub {
     pub(super) fn fire(&mut self, i: usize, name: &str, args: &str, env: &mut dyn Env) {
         self.fire_to(i, name, event(name, args), &|_, _| true, env);
     }
-    fn fire_to(&mut self, i: usize, name: &str, text: String, to: &dyn Fn(&Who, &End) -> bool, env: &mut dyn Env) {
+    pub(super) fn fire_to(&mut self, i: usize, name: &str, text: String, to: &dyn Fn(&Who, &End) -> bool, env: &mut dyn Env) {
         for w in self.those(i, name, to) {
             self.tell(i, w, text.clone(), env);
         }
@@ -996,7 +1000,7 @@ impl Hub {
 
 // ---------------------------------------------------------------- calls
 
-fn first(a: &[Json]) -> &Json {
+pub(super) fn first(a: &[Json]) -> &Json {
     a.first().unwrap_or(&Json::Null)
 }
 impl Hub {
@@ -1005,7 +1009,7 @@ impl Hub {
     }
     fn call(&mut self, i: usize, who: Who, what: &str, a: &[Json], id: f64, env: &mut dyn Env) -> Res<Got> {
         let (group, name) = what.split_once('.').unwrap_or((what, ""));
-        let right = matches!(group, "storage" | "alarms" | "contextMenus" | "notifications" | "scripting");
+        let right = matches!(group, "storage" | "alarms" | "contextMenus" | "notifications" | "scripting" | "webNavigation");
         if right && !self.live(i).may(group) {
             return Err(format!("This needs \"{group}\" in \"permissions\" of manifest.json"));
         }
@@ -1029,6 +1033,7 @@ impl Hub {
             "action" => self.action(i, name, a, env),
             "notifications" => self.notes(i, name, a, env),
             "scripting" => self.scripting(i, who, id, name, a, env),
+            "webNavigation" => self.navigation(i, name, a, env),
             "permissions" => self.rights(i, who, id, name, a, env),
             _ => Err(format!("chrome.{what} does not exist in Graviton")),
         }
@@ -1603,6 +1608,7 @@ impl Hub {
         for x in &mut self.items {
             x.faces.retain(|t, _| new.iter().any(|n| n.id == *t));
         }
+        self.went(&old, &new, env);
         for i in (0..self.items.len()).filter(|i| self.items[*i].live.is_some()).collect::<Vec<_>>() {
             for t in old.iter().filter(|t| !new.iter().any(|n| n.id == t.id)) {
                 self.fire(i, "tabs.onRemoved", &format!(r#"[{},{{"windowId":1,"isWindowClosing":false}}]"#, t.id), env);

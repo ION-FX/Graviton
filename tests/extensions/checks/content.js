@@ -21,6 +21,19 @@
   await is('installed', async () => (await chrome.storage.local.get('installed')).installed);
   await is('not here', () => [typeof chrome.tabs, typeof chrome.scripting, typeof chrome.action, typeof chrome.permissions].join());
   await is('module', async () => (await import(chrome.runtime.getURL('mod.js'))).word);
+  // What comes later has to find its way back into this world.
+  await is('own frame', () => new Promise(ok => {
+    const f = document.createElement('iframe'), { port1, port2 } = new MessageChannel(); port1.onmessage = e => ok(e.data);
+    f.addEventListener('load', () => f.contentWindow.postMessage('hello', chrome.runtime.getURL(''), [port2]));
+    f.src = chrome.runtime.getURL('seen.html#port'); document.body.append(f);
+  }));
+  await is('channel', () => new Promise(ok => { const b = new BroadcastChannel('both'); b.onmessage = e => { b.close(); ok(e.data); }; b.postMessage('news'); }));
+  await is('worker', () => new Promise(ok => { const w = new Worker(URL.createObjectURL(new Blob(['onmessage = e => postMessage(e.data * 2)']))); w.onmessage = e => { w.terminate(); ok(e.data); }; w.postMessage(21); }));
+  await is('database', async () => {
+    const till = q => new Promise((ok, no) => { q.onsuccess = () => ok(q.result); q.onerror = () => no(q.error); });
+    const o = indexedDB.open('of content'); o.onupgradeneeded = () => o.result.createObjectStore('s'); const d = await till(o), t = d.transaction('s', 'readwrite').objectStore('s');
+    await till(t.put({ deep: [1] }, 'k')); return JSON.stringify(await till(t.get('k')));
+  });
   // This has many checks of its own.
   try { const r = await chrome.runtime.sendMessage({ do: 'own' }); for (const k in r) out['back: ' + k] = r[k]; out.own = Object.keys(r).length > 10; } catch (e) { out.own = String(e); }
   // The page reads it from here.

@@ -431,6 +431,7 @@ fn covers(short: &str, long: &str) -> bool {
         return true;
     }
     match short {
+        "font" if long == "line-height" => true,
         "margin" | "padding" | "border" | "background" | "font" | "outline" | "transition" | "animation" | "text-decoration" | "list-style" => long.starts_with(short) && long.as_bytes().get(short.len()) == Some(&b'-') && !long.ends_with("-radius") && !matches!(long, "border-collapse" | "border-spacing" | "outline-offset"),
         "border-top" | "border-right" | "border-bottom" | "border-left" => long.starts_with(short) && !long.ends_with("radius"),
         "border-width" | "border-style" | "border-color" => long.starts_with("border-") && long.ends_with(&short[6..]),
@@ -444,22 +445,83 @@ fn covers(short: &str, long: &str) -> bool {
         _ => false,
     }
 }
+/// The words of a shorthand that are for `long`, if they stand there as they are: `2em` for the left side of
+/// `margin: 1px 2em`.
+fn words_for(x: &Decl, long: &str) -> Option<Vec<Tok>> {
+    let l: Vec<&Tok> = x.value.iter().filter(|t| **t != Tok::Ws).collect();
+    if let [t @ Tok::Ident(w)] = l[..] {
+        if matches!(&*w.to_ascii_lowercase(), "inherit" | "initial" | "unset" | "revert" | "revert-layer") {
+            return Some(vec![t.clone()]);
+        }
+    }
+    let short = x.prop.as_str();
+    let at = |names: &[&str]| names.iter().position(|n| long.split('-').any(|w| w == *n));
+    let i = match short {
+        "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" => at(&["top", "right", "bottom", "left"])?,
+        "border-radius" => ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"].iter().position(|n| *n == long)?,
+        "gap" => at(&["row", "column"])?,
+        "overflow" => at(&["x", "y"])?,
+        _ => return None,
+    };
+    if l.is_empty() || l.len() > if matches!(short, "gap" | "overflow") { 2 } else { 4 } || l.iter().any(|t| matches!(t, Tok::Comma | Tok::Delim(_))) {
+        return None;
+    }
+    // Those that are missing are as on the other side.
+    let i = if i < l.len() { i } else if i == 3 && l.len() > 1 { 1 } else { 0 };
+    Some(vec![l[i].clone()])
+}
+/// Whether all lengths are the same everywhere, so that nothing is lost when they are worked out.
+fn exact(l: &[Tok]) -> bool {
+    l.iter().all(|t| match t {
+        Tok::Dim(_, u) => matches!(&*u.to_ascii_lowercase(), "px" | "s" | "ms" | "deg" | "turn" | "rad" | "grad"),
+        Tok::Func(n, a) => !matches!(&*n.to_ascii_lowercase(), "calc" | "min" | "max" | "clamp" | "env" | "light-dark") && exact(a),
+        Tok::Paren(a) => exact(a),
+        _ => true,
+    })
+}
+/// What a style says about a property.
+fn says<'a>(l: &'a [Decl], p: &str) -> Option<&'a Decl> {
+    let mut on = l.iter().rev().filter(|x| covers(x.prop.as_str(), p));
+    let last = on.next()?;
+    if last.important { Some(last) } else { on.find(|x| x.important).or(Some(last)) }
+}
+/// The names of what a style says. For a shorthand these are its parts, as in other browsers, unless something of it
+/// would be lost.
+fn style_names(d: &Dom, n: NodeId) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = vec![];
+    for x in inline_decls(d, n) {
+        let s = x.prop.as_str();
+        let parts: Vec<&'static str> = computed::NAMES.iter().copied().filter(|k| *k != s && covers(s, k)).collect();
+        // The height of lines may be a number, which is as many times the size of the text.
+        let lines = s == "font" && x.value.contains(&Tok::Delim('/'));
+        let whole = x.var || lines || parts.is_empty() || !exact(&x.value) && parts.iter().any(|k| words_for(&x, k).is_none());
+        let new = if whole { vec![s] } else { parts };
+        out.retain(|o| !new.contains(o));
+        out.extend(new);
+    }
+    out
+}
 fn style_get(d: &Dom, n: NodeId, p: &str) -> String {
+    // No page has this color, so whatever gets it has none of its own.
+    const OWN: Rgba = Rgba { r: 0.004, g: 0.996, b: 0.012, a: 0.0123 };
     let p = plain_name(p);
-    let mut l = inline_decls(d, n);
-    let Some(x) = l.iter_mut().rev().find(|x| covers(x.prop.as_str(), p)) else { return String::new() };
-    if x.prop.as_str() == p {
-        usual(x);
+    let l = inline_decls(d, n);
+    let Some(x) = says(&l, p) else { return String::new() };
+    let same = x.prop.as_str() == p;
+    if let Some(v) = if same { Some(x.value.to_vec()) } else { words_for(x, p).filter(|_| !x.var) } {
+        let mut x = Decl { prop: Atom::new(p), value: v.into(), ..x.clone() };
+        usual(&mut x);
         return to_css(&x.value).trim().to_string();
     }
     if x.var {
         return String::new();
     }
-    let base = Style::default();
-    let mut s = Style::default();
+    let base = Style { color: OWN, ..Default::default() };
+    let mut s = base.clone();
     let cx = cx_for(&s, 16., 1280., 800., false);
     s.set(x.prop, &x.value, &base, &cx);
-    computed::value(&s, p, None)
+    let v = computed::value(&s, p, None);
+    if v == OWN.to_css() { "currentcolor".into() } else { v }
 }
 fn style_set(h: &Host, n: NodeId, p: &str, v: &str, important: bool) -> bool {
     let mut d = h.doc.borrow_mut();
@@ -1204,8 +1266,8 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
                 // The browser only tells those who have it.
                 let (o, _) = store(&h, 1);
                 storage::local(&o, |_| ());
-                ports::hear(&h, session_of(&h, &o));
-                ports::hear(&h, ports::store_of(&o));
+                ports::hear(&c, &h, session_of(&h, &o));
+                ports::hear(&c, &h, ports::store_of(&o));
             }
             h.s.borrow_mut().listens.insert(t.0);
         };
@@ -1406,15 +1468,23 @@ fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         color |s: S| Nul(canvas2d::css_color(&s.0).map(|c| c.to_css()));
         styleGet |n: u32, p: T| style_get(&h.doc.borrow().d, n, &p.0);
         styleSet |n: u32, p: T, v: T, i: bool| style_set(&h, n, &p.0, &v.0, i);
-        stylePrio |n: u32, p: T| if inline_decls(&h.doc.borrow().d, n).iter().any(|d| d.important && d.prop.as_str() == plain_name(&p.0)) { "important" } else { "" };
-        styleNames |n: u32| inline_decls(&h.doc.borrow().d, n).iter().map(|d| d.prop.as_str()).collect::<Vec<_>>();
+        stylePrio |n: u32, p: T| if says(&inline_decls(&h.doc.borrow().d, n), plain_name(&p.0)).is_some_and(|x| x.important) { "important" } else { "" };
+        styleNames |n: u32| style_names(&h.doc.borrow().d, n);
         splitRules |s: S| split_rules(&s.0);
         sheetList |n: u32| h.doc.borrow_mut().sheet_list(n);
+        sheetShut |n: u32| h.doc.borrow().sheet_shut(n);
         sheetIns |n: u32, i: u32, r: S| {
             let mut ok = false;
             h.doc.borrow_mut().sheet_edit(n, |l| if i as usize <= l.len() { l.insert(i as usize, r.0); ok = true });
             ok
         };
+        // The rule `old` becomes `new`. It is the one with that number, unless somebody has changed the sheet.
+        sheetSwap |n: u32, i: u32, old: S, new: S| h.doc.borrow_mut().sheet_edit(n, |l| {
+            let at = if l.get(i as usize) == Some(&old.0) { Some(i as usize) } else { l.iter().position(|r| *r == old.0) };
+            if let Some(i) = at {
+                l[i] = new.0;
+            }
+        });
         sheetDel |n: u32, i: u32| h.doc.borrow_mut().sheet_edit(n, |l| if (i as usize) < l.len() { l.remove(i as usize); });
         styleTexts | | h.doc.borrow().style_texts;
         sheetOff |n: u32, v: Rest<bool>| h.doc.borrow_mut().sheet_off(n, v.0.first().copied());
@@ -1524,19 +1594,15 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         frameBridge |c: Ctx<'js>, id: u32, v: Value<'js>| if worlds::number(&c) == 0 { super::frame_doc::ask(&c, &h, id, v).map(Nul) } else { Ok(Nul(None)) };
         frameFn |c: Ctx<'js>, win: u32, id: u32, name: S, len: u32, ctor: bool, inst: S| super::frame_doc::make_win_fn(&c, &h, win, id, &name.0, len, ctor, &inst.0);
         // Channels between documents of the same origin.
-        tune |name: S, on: bool| if h.origin() != "null" {
+        tune |c: Ctx<'js>, name: S, on: bool| if h.origin() != "null" {
             let (o, _) = store(&h, 1);
             storage::local(&o, |_| ());
             let of = ports::channel_of(&o, &name.0);
-            if on { ports::hear(&h, of) } else { ports::deaf(&h, &of) };
+            if on { ports::hear(&c, &h, of) } else { ports::deaf(&c, &h, &of) };
         };
-        cast |name: S, v: Value<'js>| worker::pack(&v).map(|b| if h.origin() != "null" {
-            let ((o, _), data) = (store(&h, 1), std::sync::Arc::new(b));
-            ports::tell(&ports::channel_of(&o, &name.0), Some(&h), |gen| Msg::Cast { gen, name: name.0.clone(), data: data.clone() });
-            crate::apart::inside::me().inspect(|t| t.cast(&o, &name.0, data));
-        });
+        cast |c: Ctx<'js>, name: S, v: Value<'js>| ports::cast(&c, &h, &name.0, &v);
         portPair | | super::ports::pair();
-        portTake |id: u32| super::ports::take(&h, id);
+        portTake |c: Ctx<'js>, id: u32| super::ports::take(&c, &h, id);
         portGive |id: u32| super::ports::give(&h, id);
         portClose |id: u32| super::ports::close(&h, id);
         portPost |id: u32, v: Value<'js>, back: bool| super::ports::post(id, &v, back);

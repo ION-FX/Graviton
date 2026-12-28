@@ -1086,7 +1086,7 @@ impl Tab {
                 let Some((w, _)) = h.doc.borrow_mut().wants.remove(&id) else { return };
                 let body = |r: Result<Response, String>| r.ok().filter(|r| r.status < 400);
                 match w {
-                    Want::Sheet(n) => h.doc.borrow_mut().sheet_done(n, res),
+                    Want::Sheet(n, how) => h.doc.borrow_mut().sheet_done(n, how.as_deref(), res),
                     Want::Import(u, layer) => h.doc.borrow_mut().import_done(u, layer, res),
                     // Some servers send a picture that says "not found", with that status.
                     Want::Image(u) => {
@@ -1241,6 +1241,15 @@ impl Tab {
                 self.rest_from_now();
                 if let Some(p) = &self.page {
                     p.host.frames.borrow_mut().hidden = !on;
+                }
+                return;
+            }
+            Cmd::Ground(dark) => {
+                let Some(w) = &self.cfg.within else { return };
+                w.dark.store(dark, Ordering::Relaxed);
+                if let Some(p) = &self.page {
+                    let mut d = p.host.doc.borrow_mut();
+                    (d.framed, d.need_paint) = (Some(dark), true);
                 }
                 return;
             }
@@ -1986,7 +1995,7 @@ impl Tab {
         }
         let mut d = Doc::new(url, self.env(), self.tx.clone(), doc);
         blobs.into_iter().for_each(|b| d.blobs = b);
-        d.framed = within.as_ref().map(|w| w.dark);
+        d.framed = within.as_ref().map(|w| w.dark.load(Ordering::Relaxed));
         d.d.no_scroll = within.as_ref().is_some_and(|w| w.no_scroll);
         d.d.aside = within.is_some() && !self.focused;
         d.from = from;

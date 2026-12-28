@@ -215,6 +215,8 @@ struct Tab {
     by: Option<(u32, bool)>,
     /// What plays, as bits from `rest.rs`.
     media: u8,
+    /// How many documents it has had.
+    docs: u32,
     told: ask::Told,
 }
 
@@ -1260,6 +1262,7 @@ impl Browser {
             post: None,
             by: None,
             media: 0,
+            docs: 0,
             told: Default::default(),
             live: None,
             coming: None,
@@ -2002,6 +2005,7 @@ impl Browser {
             Out::Committed => {
                 t.by.iter_mut().for_each(|b| b.1 &= t.url == "about:blank");
                 t.title.clear();
+                t.docs = t.docs.wrapping_add(1);
                 let inst = t.inst;
                 if self.full.tab == Some(id) {
                     self.full.tab = None;

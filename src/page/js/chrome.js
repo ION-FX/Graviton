@@ -113,7 +113,19 @@ const news = t => {
   for (const [f, how] of Event.list(e)) if (!m.filter || wanted(m.event, how[0], m.args)) run(f, m.args);
 };
 // `tabs.onUpdated` can be told which news are of interest.
-const wanted = (name, f, [tab, info]) => !f || !(f.tabId !== undefined && f.tabId !== tab || f.properties && !f.properties.some(p => p in info));
+const wanted = (name, f, l) => !f || (name === 'tabs.onUpdated' ? changed(f, l) : !Array.isArray(f.url) || f.url.some(u => leads(u, l[0].url)));
+// Whether an address is as an `UrlFilter` says.
+const leads = (f, url) => {
+  const u = new G.URL(url), q = u.search.slice(1), path = u.pathname, whole = u.href.split('#')[0], port = Number(u.port || { 'http:': 80, 'https:': 443 }[u.protocol]);
+  const test = { Contains: (a, b) => a.includes(b), Equals: (a, b) => a === b, Prefix: (a, b) => a.startsWith(b), Suffix: (a, b) => a.endsWith(b) };
+  for (const [part, value] of [['host', u.hostname], ['path', path], ['query', q], ['url', whole]]) for (const k in test) {
+    // With the dot in front `.example.com` finds `example.com` as well.
+    if (f[part + k] !== undefined && !test[k](part === 'host' && k === 'Contains' ? '.' + value : value, String(f[part + k]))) return false;
+  }
+  return !(f.urlMatches !== undefined && !new RegExp(f.urlMatches).test(whole) || f.originAndPathMatches !== undefined && !new RegExp(f.originAndPathMatches).test(whole.split('?')[0])
+    || f.schemes && !f.schemes.includes(u.protocol.slice(0, -1)) || f.ports && !f.ports.some(p => Array.isArray(p) ? port >= p[0] && port <= p[1] : port === p));
+};
+const changed = (f, [tab, info]) => !(f.tabId !== undefined && f.tabId !== tab || f.properties && !f.properties.some(p => p in info));
 
 // ---- what is there everywhere
 
@@ -193,7 +205,9 @@ if (inside) {
     const action = chrome.action = some(group('action', 'setTitle getTitle setBadgeText getBadgeText setBadgeBackgroundColor getBadgeBackgroundColor setBadgeTextColor getBadgeTextColor setPopup getPopup enable disable isEnabled openPopup getUserSettings'), 'action', 'onClicked onUserSettingsChanged');
     // Pictures are files of the extension, or what a canvas has given.
     const pixels = d => ({ width: d.width, height: d.height, data: G.btoa(Array.from(d.data, b => String.fromCharCode(b)).join('')) });
-    action.setIcon = call('action.setIcon', d => { const o = { ...d }, i = o.imageData; if (i) o.imageData = 'data' in i ? { [i.width]: pixels(i) } : Object.fromEntries(Object.entries(i).map(([k, v]) => [k, pixels(v)])); return [o]; });
+    const file = p => { const u = new G.URL(String(p), G.document ? G.document.baseURI : G.location.href).href; return u.startsWith(base) ? decodeURIComponent(u.slice(base.length)) : p; };
+    // An address is seen from the script or page that says it.
+    action.setIcon = call('action.setIcon', d => { const o = { ...d }, i = o.imageData, p = o.path; if (p) o.path = typeof p === 'object' ? Object.fromEntries(Object.entries(p).map(([k, v]) => [k, file(v)])) : file(p); if (i) o.imageData = 'data' in i ? { [i.width]: pixels(i) } : Object.fromEntries(Object.entries(i).map(([k, v]) => [k, pixels(v)])); return [o]; });
   }
   part('alarms', () => some(group('alarms', 'create get getAll clear clearAll'), 'alarms', 'onAlarm'));
   part('contextMenus', () => {
@@ -202,6 +216,7 @@ if (inside) {
     Object.assign(m, { ACTION_MENU_TOP_LEVEL_LIMIT: 6, ItemType: { NORMAL: 'normal', CHECKBOX: 'checkbox', RADIO: 'radio', SEPARATOR: 'separator' }, ContextType: Object.fromEntries('all page frame selection link editable image video audio launcher browser_action page_action action'.split(' ').map(c => [c.toUpperCase(), c])) });
     return m;
   });
+  part('webNavigation', () => some(group('webNavigation', 'getFrame getAllFrames'), 'webNavigation', 'onBeforeNavigate onCommitted onDOMContentLoaded onCompleted onErrorOccurred onHistoryStateUpdated onReferenceFragmentUpdated onCreatedNavigationTarget onTabReplaced'));
   part('notifications', () => {
     const o = some(group('notifications', 'clear getAll getPermissionLevel'), 'notifications', 'onClicked onClosed onButtonClicked onPermissionLevelChanged onShowSettings');
     const named = l => typeof l[0] === 'string' ? l : [null, ...l];
@@ -231,10 +246,10 @@ grow();
 // Whoever builds an extension learns why something is not there. Asking whether it is does no harm.
 const told = new Set();
 const missing = (names, why) => { for (const k of names.split(' ')) if (!(k in chrome)) Object.defineProperty(chrome, k, { configurable: true, enumerable: false, get() { if (!told.has(k)) { told.add(k); N.log('warn', why(k)); } return undefined; }, set(value) { Object.defineProperty(chrome, k, { value, writable: true, enumerable: true, configurable: true }); } }); };
-missing('storage alarms notifications contextMenus scripting', k => inside ? `chrome.${k} needs "${k}" in "permissions" of manifest.json.` : `chrome.${k} ${k === 'storage' ? 'needs "storage" in "permissions" of manifest.json.' : 'is not there for content scripts. Send a message to the background script, which can use it.'}`);
+missing('storage alarms notifications contextMenus scripting webNavigation', k => inside ? `chrome.${k} needs "${k}" in "permissions" of manifest.json.` : `chrome.${k} ${k === 'storage' ? 'needs "storage" in "permissions" of manifest.json.' : 'is not there for content scripts. Send a message to the background script, which can use it.'}`);
 missing('action', () => inside ? 'chrome.action needs "action" in manifest.json.' : 'chrome.action is not there for content scripts. Send a message to the background script, which can use it.');
 if (!inside) missing('tabs windows permissions', k => `chrome.${k} is not there for content scripts. Send a message to the background script, which can use it.`);
-missing('accessibilityFeatures audio bookmarks browserAction browsingData certificateProvider commands contentSettings cookies debugger declarativeContent declarativeNetRequest desktopCapture devtools dns dom downloads enterprise favicon fontSettings gcm history identity idle input instanceID management mdns_responder offscreen omnibox pageAction pageCapture power printerProvider privacy processes proxy readingList search sessions sidePanel system tabCapture tabGroups topSites tts ttsEngine types userScripts vpnProvider wallpaper webAuthenticationProxy webNavigation webRequest', k => `chrome.${k} does not exist in Graviton.`);
+missing('accessibilityFeatures audio bookmarks browserAction browsingData certificateProvider commands contentSettings cookies debugger declarativeContent declarativeNetRequest desktopCapture devtools dns dom downloads enterprise favicon fontSettings gcm history identity idle input instanceID management mdns_responder offscreen omnibox pageAction pageCapture power printerProvider privacy processes proxy readingList search sessions sidePanel system tabCapture tabGroups topSites tts ttsEngine types userScripts vpnProvider wallpaper webAuthenticationProxy webRequest', k => `chrome.${k} does not exist in Graviton.`);
 
 Object.defineProperty(G, 'chrome', { value: chrome, writable: true, enumerable: true, configurable: true });
 // What Chrome's own rules for extensions say as well: only files of the extension are run, no texts.

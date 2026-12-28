@@ -1,0 +1,4 @@
+/* For dom.html. */
+#linked { margin: 1px 2em; background: url(shield.txt) #fff; border: 1px solid }
+@media print { #linked { width: 1px } }
+#linked { width: 21px !important }

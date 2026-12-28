@@ -1,6 +1,7 @@
 //! Asks for what a page will need while the page is still arriving, before the parser gets there.
 //! This runs on threads of the network; the document picks up the answers when it wants them.
 use super::compile::Loaded;
+use super::doc::style_request;
 use super::frames::{may_show, Within};
 use super::host::script_request;
 use super::Msg;
@@ -14,7 +15,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 /// Address, kind and whether it is asked for across origins.
-type Key = (String, Kind, bool);
+type Key = (String, Kind, bool, bool);
 /// Makes the message once it is known who wants it.
 type Make = Box<dyn FnOnce(u32, u32) -> Msg + Send>;
 
@@ -228,12 +229,12 @@ impl Early {
                 net().warm(u, site);
             }
         } else if has("stylesheet") && !has("alternate") && a("disabled").is_none() {
-            self.file(u, Kind::Style, a("media").is_some_and(|m| m.trim().eq_ignore_ascii_case("print")));
+            self.style(u, a("crossorigin"), a("media").is_some_and(|m| m.trim().eq_ignore_ascii_case("print")));
         } else if has("preload") && a("media").is_none_or(|m| matches!(m.trim(), "" | "all" | "screen")) {
             match a("as").unwrap_or("").to_ascii_lowercase().as_str() {
                 "script" => self.script(u, false, false),
-                "style" => self.file(u, Kind::Style, false),
-                "font" if a("type").is_none_or(|t| t.is_empty() || t.contains("woff") || t.contains("ttf") || t.contains("otf")) => self.file(u, Kind::Font, false),
+                "style" => self.style(u, a("crossorigin"), false),
+                "font" if a("type").is_none_or(|t| t.is_empty() || t.contains("woff") || t.contains("ttf") || t.contains("otf")) => self.file(false, |site| Request::get(u, Kind::Font, Some(site))),
                 _ => {}
             }
         }
@@ -249,9 +250,12 @@ impl Early {
             Box::new(move |gen, id| Msg::Script { gen, id, res })
         });
     }
-    fn file(self: &Arc<Self>, u: Url, kind: Kind, late: bool) {
+    fn style(self: &Arc<Self>, u: Url, how: Option<&str>, late: bool) {
+        self.file(late, |site| style_request(u, how, site));
+    }
+    fn file(self: &Arc<Self>, late: bool, make: impl FnOnce(Url) -> Request) {
         let Some((site, _)) = self.site.lock().unwrap().clone() else { return };
-        self.ask(Request { late, ..Request::get(u, kind, Some(site)) }, |res| Box::new(move |gen, id| Msg::Net { gen, id, res }));
+        self.ask(Request { late, ..make(site) }, |res| Box::new(move |gen, id| Msg::Net { gen, id, res }));
     }
     fn ask(self: &Arc<Self>, mut req: Request, make: impl FnOnce(Result<Response, String>) -> Make + Send + 'static) {
         if !req.url.is_http() {
@@ -389,7 +393,8 @@ impl Drop for Early {
 }
 
 fn key(r: &Request) -> Key {
-    (Url { fragment: None, ..r.url.clone() }.to_string(), r.kind, r.cors)
+    // What was asked for with cookies is not for a script that says it wants none.
+    (Url { fragment: None, ..r.url.clone() }.to_string(), r.kind, r.cors, r.kind == Kind::Style && r.credentials)
 }
 
 /// Addresses and attributes in a `Link:` header.

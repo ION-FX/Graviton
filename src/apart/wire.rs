@@ -294,7 +294,7 @@ choices!(Cmd {
     26 Reply { id, ok, json }, 27 AskLogins, 28 Logins { ticket, head, rows }, 29 Fill(a), 30 Report, 31 Mem, 32 Bare(a), 33 Verify, 34 Close, 35 Around(a, b),
     75 Answer { ticket, ok, text, hush }, 76 Leaving, 77 Redraw,
     55 Chosen { ticket, files }, 56 Drag(a), 57 PasteFiles { text, files },
-    85 Ext { end, text }, 86 Inject(a), 87 Fit,
+    85 Ext { end, text }, 86 Inject(a), 87 Fit, 88 Ground(a),
     45 Kin { win, no, name, role, at, was },
     46 Said { win, no, origin, to, text, data },
 });

@@ -34,6 +34,14 @@ async function own(tab) {
   await is('fetch', async () => { const u = new URL(tab.url); return (await fetch(u.origin + '/ext.html')).status; });
   await is('fetch others', async () => { const u = new URL(tab.url); try { await fetch(`http://localhost:${u.port}/ext.html`); return 'read'; } catch { return 'refused'; } });
   await is('new tab', async () => { const t = await chrome.tabs.create({ url: 'options.html', active: false }); await new Promise(ok => { const f = (id, d) => { if (id === t.id && d.status === 'complete') { chrome.tabs.onUpdated.removeListener(f); ok(); } }; chrome.tabs.onUpdated.addListener(f); }); const r = await chrome.runtime.sendMessage({ to: 'options' }); await chrome.tabs.remove(t.id); return r; });
+  await is('ways', async () => {
+    const l = [], n = chrome.webNavigation, add = (k, f) => n['on' + k].addListener(d => { if (d.tabId !== tab.id && d.frameId === 0) l.push(k); }, f), end = '/frame.html';
+    add('Committed', { url: [{ pathSuffix: end, ports: [Number(new URL(tab.url).port)] }] }); add('Committed', { url: [{ hostSuffix: 'example.org' }] }); add('Completed');
+    const done = new Promise(ok => n.onCompleted.addListener(d => { if (d.url.endsWith(end)) ok(); })), t = await chrome.tabs.create({ url: new URL(tab.url).origin + end, active: false });
+    await done; const f = await n.getAllFrames({ tabId: tab.id }); await chrome.tabs.remove(t.id);
+    return [...l, f.length > 1, f[0].url === tab.url, f[1].parentFrameId, (await n.getFrame({ tabId: tab.id, frameId: 0 })).frameId].join();
+  });
+  await is('icon file', async () => { await chrome.action.setIcon({ path: { 48: './in/../icon.png' } }); try { await chrome.action.setIcon({ path: 'none.png' }); } catch (e) { return e.message; } });
   await is('contexts', async () => [typeof window, typeof document, typeof self.registration, chrome.runtime.getManifest().version].join());
   await is('ask for nothing', () => chrome.permissions.contains({ permissions: ['bookmarks'] }));
   await is('missing', async () => typeof chrome.bookmarks);

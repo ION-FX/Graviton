@@ -218,6 +218,7 @@ are already there. A tab with nothing to do uses next to no CPU.
 - Input methods for Chinese, Japanese, Korean
 - Right-to-left and complex scripts (Arabic, Indic), AVIF
 - `Intl` is mostly English
+- Colouring parts of a text with `CSS.highlights`
 - Logins of servers other than `Basic` (`Digest`, `Negotiate`)
 - GPU rendering, developer tools
 - Much of what extensions can use in Chrome, above all blocking requests, and installing them from a store: see

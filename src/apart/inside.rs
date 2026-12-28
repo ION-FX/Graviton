@@ -534,7 +534,7 @@ fn listen(me: &'static Me, mut r: Reader) {
             Down::Stored { origin, key, value, mine } => storage::changed(&origin, key, value, mine),
             Down::Cast { origin, name } => {
                 let data = Arc::new(tail);
-                ports::tell(&ports::channel_of(&origin, &name), None, |gen| Msg::Cast { gen, name: name.clone(), data: data.clone() });
+                ports::tell(&ports::channel_of(&origin, &name), None, |gen| Msg::Cast { gen, name: name.clone(), data: data.clone(), by: None });
             }
             Down::Bases(id) => drop(me.bases.lock().unwrap().get(&id).map(|f| f(tail))),
             Down::Done(no) => me.landed(no),

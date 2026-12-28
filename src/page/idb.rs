@@ -3,7 +3,7 @@
 use super::bind::{self, made, Raw};
 use super::host::Host;
 use super::js::{self, call, prims, Buf, S};
-use super::Msg;
+use super::{worlds, Msg};
 use crate::apart::wire::Wire;
 use crate::idb::key::{self, Tok};
 use crate::idb::talk::{self, Defs, Event, Find, Index, Op, Range, Store, ALL};
@@ -47,8 +47,8 @@ pub struct Idb {
     open: RefCell<Option<Open>>,
     /// The value that `pack` has made, and its large buffers.
     packed: RefCell<Option<(Vec<u8>, Vec<Own>)>>,
-    /// There are transactions that only the running script can use.
-    fresh: Cell<bool>,
+    /// There are transactions that only the running script can use: a bit for each world that has some.
+    fresh: Cell<u64>,
     /// Events are being handed out, which ends with sending what came of it.
     busy: Cell<bool>,
     /// Transactions that are under way.
@@ -58,7 +58,7 @@ impl Idb {
     pub fn close(&self) {
         self.open.borrow_mut().take();
         self.packed.borrow_mut().take();
-        self.fresh.set(false);
+        self.fresh.set(0);
         self.live.borrow_mut().clear();
     }
     /// Whether something would be lost if the page went now.
@@ -136,8 +136,9 @@ fn start(h: &Host) -> bool {
 /// A script has come to its end, with its microtasks: transactions that it has just made and not used
 /// are over, and what it wants is sent.
 pub fn rest(cx: &Ctx, h: &Host) {
-    if h.idb.fresh.replace(false) {
-        call::<_, ()>(cx, h, "idbRest", ());
+    let fresh = h.idb.fresh.take();
+    for w in (0..u64::BITS).filter(|w| fresh >> w & 1 != 0) {
+        call::<_, ()>(&h.worlds.at(cx, w), h, "idbRest", ());
     }
     if !h.idb.busy.get() {
         if let Some(o) = h.idb.open.borrow_mut().as_mut() {
@@ -162,15 +163,18 @@ pub fn came(cx: &Ctx, h: &Host, data: Vec<u8>) {
     }
     h.idb.busy.set(true);
     h.arm();
-    call::<_, ()>(cx, h, "idb", (l,));
+    for (cx, l) in l {
+        call::<_, ()>(&cx, h, "idb", (l,));
+    }
     h.idb.busy.set(false);
 }
-/// Events as one list: what it is, of whom, and two more things for each.
-fn read<'js>(cx: &Ctx<'js>, h: &Host, mut b: &[u8]) -> Result<Vec<Value<'js>>> {
-    let mut l = vec![];
-    let none = || Value::new_undefined(cx.clone());
-    let when = |v: Option<u64>| v.map_or_else(|| Value::new_null(cx.clone()), |v| Value::new_number(cx.clone(), v as f64));
+/// Events as a list for each world that has asked for something: what it is, of whom, and two more things for each.
+fn read<'js>(main: &Ctx<'js>, h: &Host, mut b: &[u8]) -> Result<Vec<(Ctx<'js>, Vec<Value<'js>>)>> {
+    let mut all: Vec<(Ctx, Vec<Value>)> = vec![];
     while let Some(e) = (!b.is_empty()).then(|| Event::get(&mut b)).flatten() {
+        let cx = &whose(&e).map_or_else(|| main.clone(), |n| h.worlds.whose(main, n));
+        let none = || Value::new_undefined(cx.clone());
+        let when = |v: Option<u64>| v.map_or_else(|| Value::new_null(cx.clone()), |v| Value::new_number(cx.clone(), v as f64));
         match &e {
             Event::Upgrade { n, .. } => drop(h.idb.live.borrow_mut().insert(*n)),
             Event::Done(n) | Event::Aborted { tx: n, .. } => drop(h.idb.live.borrow_mut().remove(n)),
@@ -211,9 +215,25 @@ fn read<'js>(cx: &Ctx<'js>, h: &Host, mut b: &[u8]) -> Result<Vec<Value<'js>>> {
             }
             Event::Closed(n) => ("closed", n, none(), none()),
         };
-        l.extend([what.into_js(cx)?, n.into_js(cx)?, x, y]);
+        let four = [what.into_js(cx)?, n.into_js(cx)?, x, y];
+        match all.iter_mut().find(|(c, _)| c.as_raw() == cx.as_raw()) {
+            Some((_, l)) => l.extend(four),
+            None => all.push((cx.clone(), four.into())),
+        }
     }
-    Ok(l)
+    Ok(all)
+}
+/// The number that an event is about, which its world has given out. Parts of values belong to one that follows.
+fn whose(e: &Event) -> Option<u32> {
+    Some(match *e {
+        Event::Opened { n, .. } | Event::Upgrade { n, .. } | Event::Blocked { n, .. } | Event::Deleted { n, .. } => n,
+        Event::Listed { n, .. } | Event::Usage { n, .. } | Event::Failed { n, .. } => n,
+        Event::Done(n) | Event::Fine(n) | Event::Closed(n) => n,
+        Event::Version { conn, .. } => conn,
+        Event::Aborted { tx, .. } => tx,
+        Event::Key { req, .. } | Event::Got { req, .. } | Event::Count { req, .. } => req,
+        Event::Room { .. } | Event::Part { .. } => return None,
+    })
 }
 fn stores<'js>(cx: &Ctx<'js>, d: Defs) -> Result<Value<'js>> {
     let path = |p: Path| match p {
@@ -900,7 +920,7 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> Result<()> 
         iStart | | start(&h);
         // The next thing to do is about what is there already.
         iSoon | | { let d = h.doc.borrow(); let _ = d.tx.send(Msg::Idb { gen: d.gen, data: vec![] }); };
-        iFresh | | h.idb.fresh.set(true);
+        iFresh |c: Ctx<'js>| h.idb.fresh.set(h.idb.fresh.get() | 1 << worlds::number(&c));
         iTell |what: S, n: u32, sure: bool| tell(&h, &what.0, n, sure);
         iOpen |n: u32, name: Value<'js>, v: Value<'js>| if let Some(name) = buf(&name) { h.idb.op(Op::Open { n, name, version: v.as_number().map(|v| v as u64) }) };
         iDelete |n: u32, name: Value<'js>| if let Some(name) = buf(&name) { h.idb.op(Op::Delete { n, name }) };

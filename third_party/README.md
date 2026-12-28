@@ -56,6 +56,8 @@ Changes to the C code are marked with `graviton:`:
 - The interpreter calls functions that are not written in JavaScript without a frame of its own.
 - The garbage collector fetches objects into the cache before it looks at them, and
   `JS_FreeRuntime` does not look for garbage first: everything is.
+- `RegExp.$1` to `$9`, `lastMatch` and the others that all browsers have (`js_regexp_remember`). Scripts of the
+  browser itself, whose names begin with `graviton:`, do not change them.
 - Handlers of a `Proxy` do not hear of private symbols (`JS_NewPrivateSymbol`), which go to the target
   (`get_proxy_method_for`). The host marks its objects with them, and scripts must not learn them.
 - `for`-`of`, destructuring and spread go over arrays without an iterator while nobody has changed how

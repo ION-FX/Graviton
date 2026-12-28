@@ -25,10 +25,12 @@ addEventListener('load', () => {
     world: 'undefined,extension,shared,{"a":1},DIV', expando: 'undefined', id: true, text: 'Hi you, there', manifest: 'Graviton checks', who: 'true,0,true,true', later: '{"word":"module","got":[1,null,"å"]}',
     callback: 'undefined The message port closed before a response was received.', port: '{"name":"pipe","back":42}', storage: '{"k":{"deep":[1]},"other":"default"}', changed: 'sync{"newValue":1}', installed: 'install',
     'not here': 'undefined,undefined,undefined,undefined', module: 'module', own: true,
+    'own frame': 'hello true', channel: 'page heard news', worker: 42, database: '{"deep":[1]}',
     'back: query': 'true', 'back: back to tab': 'Page', 'back: to nobody': true, 'back: inject function': '42,string,undefined', 'back: inject main': 'page,undefined', 'back: inject file': 'page,yes', 'back: inject css': 33, 'back: remove css': true,
     'back: session': '{"a":[1]}', 'back: badge': '7', 'back: icon': 'set', 'back: menu': 'made', 'back: alarm': 'a', 'back: own file': 'seen', 'back: fetch': 200, 'back: fetch others': 'refused', 'back: new tab': 'Options,object,true',
-    'back: contexts': 'undefined,undefined,object,1.2', 'back: ask for nothing': false, 'back: missing': 'undefined',
+    'back: ways': 'Committed,Completed,true,true,0,0', 'back: icon file': "Could not load icon 'none.png'.", 'back: contexts': 'undefined,undefined,object,1.2', 'back: ask for nothing': false, 'back: missing': 'undefined',
   };
+  const both = new BroadcastChannel('both'); both.onmessage = e => both.postMessage('page heard ' + e.data);
   const base = () => /url\("?(chrome-extension:\/\/[a-p]{32}\/)/.exec(getComputedStyle(document.getElementById('styled')).backgroundImage)?.[1] ?? 'none:';
   add('early', d.start, 'early'); add('css', document.getElementById('styled').offsetWidth, 77); add('main world', window.fromMain, 'main undefined'); add('never', d.never, undefined);
   add('no chrome', typeof window.chrome, 'undefined'); add('no names', typeof mine, 'undefined'); add('frame', document.getElementById('f').contentDocument.documentElement.dataset.framed, 'yes');

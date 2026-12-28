@@ -640,6 +640,10 @@ struct JSContext {
     JSValue function_ctor;
     JSValue array_ctor;
     JSValue regexp_ctor;
+    /* graviton: the last match, see js_regexp_remember(); JS_UNDEFINED if there is none */
+    JSValue regexp_last_str;
+    JSValue regexp_last_code;
+    int64_t regexp_last_pos;
     JSValue import_func; /* graviton: see JS_SetImportFunction() */
     JSValue promise_ctor;
     JSValue native_error_proto[JS_NATIVE_ERROR_COUNT];
@@ -3347,6 +3351,8 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->iterator_ctor = JS_NULL;
     ctx->iterator_ctor_getset = JS_NULL;
     ctx->regexp_ctor = JS_NULL;
+    ctx->regexp_last_str = JS_UNDEFINED;
+    ctx->regexp_last_code = JS_UNDEFINED;
     ctx->import_func = JS_UNDEFINED;
     ctx->promise_ctor = JS_NULL;
     ctx->error_ctor = JS_NULL;
@@ -3595,6 +3601,8 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->promise_ctor);
     JS_FreeValue(ctx, ctx->array_ctor);
     JS_FreeValue(ctx, ctx->regexp_ctor);
+    JS_FreeValue(ctx, ctx->regexp_last_str);
+    JS_FreeValue(ctx, ctx->regexp_last_code);
     JS_FreeValue(ctx, ctx->import_func);
     JS_FreeValue(ctx, ctx->function_ctor);
     JS_FreeValue(ctx, ctx->function_proto);
@@ -52987,6 +52995,39 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+/* graviton: Notes a match for RegExp.$1 and the like, which looked for it in
+   'str' from 'pos' on. Whoever asks for them has it found once more, so this
+   costs next to nothing. Scripts of the browser itself do not count, as pages
+   must not notice when those run. */
+static void js_regexp_remember(JSContext *ctx, JSString *code, JSString *str, int64_t pos)
+{
+    JSValue old_str = ctx->regexp_last_str, old_code = ctx->regexp_last_code;
+    JSFunctionBytecode *b;
+    JSStackFrame *sf;
+
+    if (!JS_IsUndefined(old_str) && JS_VALUE_GET_STRING(old_str) == str &&
+        JS_VALUE_GET_STRING(old_code) == code) {
+        ctx->regexp_last_pos = pos;
+        return;
+    }
+    for(sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+        b = JS_GetFunctionBytecode(sf->cur_func);
+        if (b) {
+            JSAtomStruct *name = __JS_AtomIsTaggedInt(b->filename) ? NULL :
+                                 ctx->rt->atom_array[b->filename];
+            if (name && !name->is_wide_char && name->len > 9 &&
+                !memcmp(str8(name), "graviton:", 9))
+                return;
+            break;
+        }
+    }
+    ctx->regexp_last_str = js_dup(JS_MKPTR(JS_TAG_STRING, str));
+    ctx->regexp_last_code = js_dup(JS_MKPTR(JS_TAG_STRING, code));
+    ctx->regexp_last_pos = pos;
+    JS_FreeValue(ctx, old_str);
+    JS_FreeValue(ctx, old_code);
+}
+
 static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv)
 {
@@ -53072,6 +53113,7 @@ static JSValue js_regexp_exec(JSContext *ctx, JSValueConst this_val,
             goto fail;
         }
     } else {
+        js_regexp_remember(ctx, re->bytecode, str, last_index);
         if (re_flags & (LRE_FLAG_GLOBAL | LRE_FLAG_STICKY)) {
             if (JS_SetProperty(ctx, this_val, JS_ATOM_lastIndex,
                                js_int32((capture[1] - str_buf) >> shift)) < 0)
@@ -53293,6 +53335,7 @@ static JSValue JS_RegExpDelete(JSContext *ctx, JSValueConst this_val, JSValue ar
             }
             break;
         }
+        js_regexp_remember(ctx, re->bytecode, str, last_index);
         start = (capture[0] - str_buf) >> shift;
         end = (capture[1] - str_buf) >> shift;
         last_index = end;
@@ -53422,6 +53465,7 @@ static JSValue js_regexp_match_plain(JSContext *ctx, JSValueConst rx, JSString *
     if (JS_IsException(arr))
         goto done;
     while ((ret = js_regexp_match(ctx, capture, code, sp, pos)) > 0) {
+        js_regexp_remember(ctx, p->u.regexp.bytecode, sp, pos);
         from = (capture[0] - start) >> shift;
         pos = to = (capture[1] - start) >> shift;
         ret = js_new_array_push(ctx, arr, js_sub_string(ctx, sp, from, to));
@@ -53460,6 +53504,7 @@ static JSValue js_regexp_split_plain(JSContext *ctx, JSValueConst rx, JSString *
     if (JS_IsException(arr))
         goto done;
     while ((ret = js_regexp_match(ctx, capture, code, sp, pos)) > 0) {
+        js_regexp_remember(ctx, JS_VALUE_GET_OBJ(rx)->u.regexp.bytecode, sp, pos);
         from = (capture[0] - start) >> shift;
         to = (capture[1] - start) >> shift;
         if (sp->len == 0)
@@ -53575,6 +53620,7 @@ static JSValue js_regexp_replace_plain(JSContext *ctx, JSValueConst rx,
             p->prop[0].u.value = js_int32(ret ? (capture[1] - start) >> shift : 0);
         if (!ret)
             break;
+        js_regexp_remember(ctx, p->u.regexp.bytecode, sp, last_index);
         /* without a function only the last match has to be kept */
         i = rp ? 0 : matches;
         if (i == size) {
@@ -53674,8 +53720,11 @@ static JSValue js_regexp_test(JSContext *ctx, JSValueConst this_val,
             if (!capture)
                 return JS_EXCEPTION;
         }
-        res = js_regexp_match(ctx, capture, code, str, keep ?
-                              max_int(JS_VALUE_GET_INT(p->prop[0].u.value), 0) : 0);
+        int64_t from = keep ? max_int(JS_VALUE_GET_INT(p->prop[0].u.value), 0) : 0;
+
+        res = js_regexp_match(ctx, capture, code, str, from);
+        if (res > 0)
+            js_regexp_remember(ctx, p->u.regexp.bytecode, str, from);
         if (keep && res >= 0)
             p->prop[0].u.value = js_int32(res ? (capture[1] - str8(str)) >> str->is_wide_char : 0);
         if (capture != buf)
@@ -54418,7 +54467,82 @@ done:
     return A;
 }
 
+/* graviton: what RegExp still knows of the last match; 1 to 9 are its groups */
+enum {
+    JS_REGEXP_LAST_MATCH = 0,
+    JS_REGEXP_LAST_INPUT = 10,
+    JS_REGEXP_LAST_PAREN,
+    JS_REGEXP_LAST_LEFT,
+    JS_REGEXP_LAST_RIGHT,
+};
+
+static JSValue js_regexp_get_last(JSContext *ctx, JSValueConst this_val, int magic)
+{
+    JSString *str;
+    const uint8_t *code, *start;
+    uint8_t **capture;
+    int ret, count, shift, group, from = 0, to = 0;
+
+    if (JS_IsUndefined(ctx->regexp_last_str))
+        return js_empty_string(ctx->rt);
+    if (magic == JS_REGEXP_LAST_INPUT)
+        return js_dup(ctx->regexp_last_str);
+    str = JS_VALUE_GET_STRING(ctx->regexp_last_str);
+    code = str8(JS_VALUE_GET_STRING(ctx->regexp_last_code));
+    start = str8(str);
+    shift = str->is_wide_char;
+    count = lre_get_capture_count(code);
+    capture = js_regexp_new_capture(ctx, code);
+    if (!capture)
+        return JS_EXCEPTION;
+    ret = js_regexp_match(ctx, capture, code, str, ctx->regexp_last_pos);
+    if (ret > 0) {
+        /* without groups there is none that was the last */
+        group = magic != JS_REGEXP_LAST_PAREN ? magic : count > 1 ? count - 1 : count;
+        if (magic == JS_REGEXP_LAST_LEFT) {
+            to = (capture[0] - start) >> shift;
+        } else if (magic == JS_REGEXP_LAST_RIGHT) {
+            from = (capture[1] - start) >> shift;
+            to = str->len;
+        } else if (group < count && capture[2 * group] && capture[2 * group + 1]) {
+            from = (capture[2 * group] - start) >> shift;
+            to = (capture[2 * group + 1] - start) >> shift;
+        }
+    }
+    js_free(ctx, capture);
+    return ret < 0 ? JS_EXCEPTION : js_sub_string(ctx, str, from, to);
+}
+
+/* nobody can change them, and to try is no error */
+static JSValue js_regexp_set_last(JSContext *ctx, JSValueConst this_val,
+                                  JSValueConst val, int magic)
+{
+    return JS_UNDEFINED;
+}
+
+#define JS_REGEXP_LAST(name, magic) \
+    JS_CGETSET_MAGIC_DEF(name, js_regexp_get_last, js_regexp_set_last, magic )
+
 static const JSCFunctionListEntry js_regexp_funcs[] = {
+    JS_REGEXP_LAST("$1", 1),
+    JS_REGEXP_LAST("$2", 2),
+    JS_REGEXP_LAST("$3", 3),
+    JS_REGEXP_LAST("$4", 4),
+    JS_REGEXP_LAST("$5", 5),
+    JS_REGEXP_LAST("$6", 6),
+    JS_REGEXP_LAST("$7", 7),
+    JS_REGEXP_LAST("$8", 8),
+    JS_REGEXP_LAST("$9", 9),
+    JS_REGEXP_LAST("input", JS_REGEXP_LAST_INPUT),
+    JS_REGEXP_LAST("$_", JS_REGEXP_LAST_INPUT),
+    JS_REGEXP_LAST("lastMatch", JS_REGEXP_LAST_MATCH),
+    JS_REGEXP_LAST("$&", JS_REGEXP_LAST_MATCH),
+    JS_REGEXP_LAST("lastParen", JS_REGEXP_LAST_PAREN),
+    JS_REGEXP_LAST("$+", JS_REGEXP_LAST_PAREN),
+    JS_REGEXP_LAST("leftContext", JS_REGEXP_LAST_LEFT),
+    JS_REGEXP_LAST("$`", JS_REGEXP_LAST_LEFT),
+    JS_REGEXP_LAST("rightContext", JS_REGEXP_LAST_RIGHT),
+    JS_REGEXP_LAST("$'", JS_REGEXP_LAST_RIGHT),
     JS_CFUNC_DEF("escape", 1, js_regexp_escape ),
     JS_CGETSET_DEF("[Symbol.species]", js_get_this, NULL ),
 };

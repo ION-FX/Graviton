@@ -5,7 +5,7 @@
   "version": "1.2",
   "default_locale": "en",
   "icons": { "48": "icon.png" },
-  "permissions": ["storage", "tabs", "scripting", "alarms", "contextMenus", "notifications", "activeTab"],
+  "permissions": ["storage", "tabs", "scripting", "alarms", "contextMenus", "notifications", "activeTab", "webNavigation"],
   "optional_permissions": ["bookmarks"],
   "optional_host_permissions": ["https://example.org/*"],
   "host_permissions": ["http://127.0.0.1/*"],

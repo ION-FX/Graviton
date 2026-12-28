@@ -309,12 +309,7 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
             h.arm();
             call::<_, ()>(cx, h, "stored", (session, js::Nul(key), js::Nul(old), js::Nul(new), url));
         }
-        Msg::Cast { name, data, .. } => {
-            h.arm();
-            if let Ok(v) = unpack(cx, &data) {
-                call::<_, ()>(cx, h, "cast", (name, v));
-            }
-        }
+        Msg::Cast { name, data, by, .. } => super::ports::said(cx, h, &name, &data, by),
         Msg::Idb { data, .. } => super::idb::came(cx, h, data),
         Msg::Worker { id, ev, .. } => {
             h.arm();
@@ -329,6 +324,7 @@ fn news(cx: &Ctx, h: &Host, id: u32, ev: Ev) {
     if let Ev::Log(level, text) = ev {
         return h.log(&level, format!("[worker] {text}"));
     }
+    let cx = &h.worlds.whose(cx, id);
     match ev {
         Ev::Missing(e) => call::<_, ()>(cx, h, "worker", (id, "missing", e)),
         Ev::Post(_) if !h.workers.borrow().contains_key(&id) => None,

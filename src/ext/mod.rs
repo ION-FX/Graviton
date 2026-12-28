@@ -6,5 +6,6 @@ pub mod folder;
 pub mod hub;
 pub mod locale;
 pub mod manifest;
+pub mod nav;
 pub mod pattern;
 pub mod store;

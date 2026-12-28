@@ -32,7 +32,8 @@ use std::time::Instant;
 /// What a finished request is for.
 #[derive(Clone, Debug)]
 pub enum Want {
-    Sheet(NodeId),
+    /// With what `crossorigin` said when it was asked for. The page may have changed that since.
+    Sheet(NodeId, Option<Arc<str>>),
     /// Address and cascade layer of an `@import`.
     Import(String, Option<u32>),
     Image(Rc<str>),
@@ -48,6 +49,12 @@ fn hash(t: &(impl Hash + ?Sized)) -> u64 {
     h.finish()
 }
 
+/// The request for a style sheet. `how`: what `crossorigin` says, if it is there.
+pub fn style_request(u: Url, how: Option<&str>, site: Url) -> Request {
+    let credentials = how.is_none_or(|h| h.eq_ignore_ascii_case("use-credentials")) || super::fetch::same(&site, &u);
+    Request { cors: how.is_some(), credentials, ..Request::get(u, Kind::Style, Some(site)) }
+}
+
 #[derive(Default)]
 struct Source {
     /// URL of a `<link>`, or empty for `<style>`.
@@ -57,7 +64,11 @@ struct Source {
     /// The same text, if it is in one piece: comparing the address is enough for most.
     seen: Option<Rc<str>>,
     rules: Option<Rc<Vec<Rule>>>,
-    /// Rules after CSSOM edits; replaces the text of `<style>`, extends a `<link>`.
+    /// The text of a `<link>` and where it is from, if scripts may read it.
+    css: Option<(Rc<str>, Url)>,
+    /// It is of another site, which has not said that scripts may read it.
+    shut: bool,
+    /// Rules after CSSOM edits, which replace the others.
     edited: Option<Vec<String>>,
     /// Those rules, parsed on their own so that a change concerns just one of them.
     parts: Vec<Rc<Vec<Rule>>>,
@@ -431,7 +442,7 @@ impl Doc {
     /// Stylesheets still loading: these hold back scripts and the first paint.
     pub fn sheets_pending(&self) -> bool {
         self.wants.values().any(|(w, _)| match w {
-            Want::Sheet(n) => !self.loose.contains(n),
+            Want::Sheet(n, _) => !self.loose.contains(n),
             w => matches!(w, Want::Import(..)),
         })
     }
@@ -703,16 +714,25 @@ impl Doc {
             self.loose.insert(n);
         }
         let late = self.loose.contains(&n);
-        self.request(Request { late, ..Request::get(u, Kind::Style, Some(self.site())) }, Want::Sheet(n));
+        let how = self.d.attr(n, "crossorigin");
+        let (r, how) = (style_request(u, how, self.site()), how.map(Arc::from));
+        self.request(Request { late, ..r }, Want::Sheet(n, how));
     }
 
-    pub fn sheet_done(&mut self, n: NodeId, r: Result<Response, String>) {
-        let ok = matches!(&r, Ok(r) if r.status < 400 && (r.mime() == "text/css" || r.mime().is_empty() || self.d.quirks));
+    pub fn sheet_done(&mut self, n: NodeId, how: Option<&str>, r: Result<Response, String>) {
+        let page = self.site();
+        let own = |u: &Url| super::fetch::same(&page, u);
+        let near = self.sources.get(&n).and_then(|s| Url::parse(&s.url)).is_some_and(|u| own(&u)) && matches!(&r, Ok(r) if own(&r.url));
+        // With `crossorigin` it only counts if its site agrees, and then scripts may read it as well.
+        let agreed = |r: &Response| how.is_some_and(|h| super::fetch::allowed(r, &page.origin(), h.eq_ignore_ascii_case("use-credentials")));
+        let ok = matches!(&r, Ok(r) if r.status < 400 && (r.mime() == "text/css" || r.mime().is_empty() || self.d.quirks) && (near || how.is_none() || agreed(r)));
+        let open = near || how.is_some();
         if let (true, Ok(r)) = (ok, r) {
-            let rules = timed(format_args!("parse {}", r.url), || linked_sheet(&r.text(), &r.url, &mut self.st.layers, None));
+            let text = r.text();
+            let rules = timed(format_args!("parse {}", r.url), || linked_sheet(&text, &r.url, &mut self.st.layers, None));
             self.find_imports(&rules);
             if let Some(s) = self.sources.get_mut(&n) {
-                s.rules = Some(rules);
+                *s = Source { url: std::mem::take(&mut s.url), rules: Some(rules), css: open.then(|| (text.into(), r.url)), shut: !open, off: s.off, ..Default::default() };
             }
             self.sheets_dirty = true;
         }
@@ -746,14 +766,22 @@ impl Doc {
         if let Some(e) = self.sources.get(&n).and_then(|s| s.edited.clone()) {
             return e;
         }
-        if self.d.tag(n) == "style" { split_rules(&self.d.text_content(n)) } else { vec![] }
+        if self.d.tag(n) == "style" {
+            return split_rules(&self.d.text_content(n));
+        }
+        self.sources.get(&n).and_then(|s| s.css.as_ref()).map_or(vec![], |c| split_rules(&c.0))
+    }
+    /// Whether scripts may neither read nor change a sheet.
+    pub fn sheet_shut(&self, n: NodeId) -> bool {
+        self.sources.get(&n).is_some_and(|s| s.shut)
     }
     pub fn sheet_edit(&mut self, n: NodeId, f: impl FnOnce(&mut Vec<String>)) {
-        let mut l = self.sheet_list(n);
-        // Move the list out and back so appending many rules stays linear.
-        if let Some(s) = self.sources.get_mut(&n) {
-            s.edited = None;
+        if self.sheet_shut(n) {
+            return;
         }
+        // Move the list out and back so appending many rules stays linear.
+        let own = self.sources.get_mut(&n).and_then(|s| s.edited.take());
+        let mut l = own.unwrap_or_else(|| self.sheet_list(n));
         f(&mut l);
         let s = self.sources.entry(n).or_default();
         s.edited = Some(l);
@@ -800,7 +828,7 @@ impl Doc {
     }
     /// Parses CSS from script. Components bring the same text along again and again.
     pub fn parse_shared(&mut self, t: &str, base: Option<&Url>) -> Rc<Vec<Rule>> {
-        let k = hash(&(t, base.is_some()));
+        let k = hash(&(t, base.map(|b| b.to_string())));
         if let Some(r) = self.parsed.get(&k).and_then(|w| w.upgrade()) {
             return r;
         }
@@ -842,15 +870,15 @@ impl Doc {
             }
         }
         let Some(s) = self.sources.get_mut(&n).filter(|s| !s.off) else { return };
-        // Scripts change the rules of a `<style>` one by one, and only add to linked sheets.
-        let whole = s.rules.clone().filter(|_| !style || s.edited.is_none());
+        // Scripts change the rules one by one.
+        let whole = s.rules.clone().filter(|_| s.edited.is_none());
         if let (Some(l), true) = (s.edited.clone(), s.dirty) {
             s.dirty = false;
             if style {
                 s.rules = None;
             }
-            let base = self.base.clone();
-            let parts: Vec<_> = l.iter().map(|t| self.parse_shared(t, Some(&base).filter(|_| style))).collect();
+            let base = s.css.as_ref().map_or_else(|| self.base.clone(), |c| c.1.clone());
+            let parts: Vec<_> = l.iter().map(|t| self.parse_shared(t, Some(&base))).collect();
             parts.iter().for_each(|r| self.find_imports(r));
             self.sources.get_mut(&n).unwrap().parts = parts;
         }
@@ -1565,6 +1593,30 @@ mod tests {
             assert_eq!(r(s).as_deref(), Some(want), "{s}");
         }
         assert_eq!((r("x"), r("5x"), r("")), (None, None, None));
+    }
+    /// Whether scripts may read what a server has sent for a `<link>`, or `None` if it does not count at all.
+    #[test]
+    fn who_reads_sheets() {
+        crate::page::worlds::tests::page("<body><link>", |js, _| {
+            let mut d = js.host.doc.borrow_mut();
+            let n = (1..).find(|n| d.d.tag(*n) == "link").unwrap();
+            let mut go = |from: &str, how: Option<&str>, allow: &str, now: &str| {
+                let url = Url::parse(from).unwrap();
+                // The page changes the attribute while the answer is on its way.
+                d.d.set_attr(n, "crossorigin", now);
+                d.sources.insert(n, Source { url: from.into(), ..Default::default() });
+                let headers = allow.split(';').filter_map(|h| h.split_once(": ")).map(|(k, v)| (k.into(), v.into())).collect();
+                d.sheet_done(n, how, Ok(Response { url, status: 200, status_text: String::new(), headers, body: Arc::new(b"a{color:red}".to_vec()), redirected: false }));
+                d.sources[&n].rules.is_some().then(|| !d.sheet_shut(n) && d.sheet_list(n).len() == 1)
+            };
+            let (own, other) = ("https://shop.example/a.css", "https://cdn.example/a.css");
+            let all = "access-control-allow-origin: *";
+            let us = "access-control-allow-origin: https://shop.example;access-control-allow-credentials: true";
+            assert_eq!([go(own, None, "", ""), go(own, Some(""), "", "")], [Some(true); 2]);
+            assert_eq!([go(other, None, "", ""), go(other, None, all, "anonymous"), go(other, None, us, "use-credentials")], [Some(false); 3]);
+            assert_eq!([go(other, Some(""), "", ""), go(other, Some("use-credentials"), all, "anonymous")], [None; 2]);
+            assert_eq!([go(other, Some("anonymous"), all, ""), go(other, Some("use-credentials"), us, "")], [Some(true); 2]);
+        });
     }
     #[test]
     fn rule_splitting() {
