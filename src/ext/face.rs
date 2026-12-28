@@ -21,10 +21,6 @@ pub struct Face {
     on: Option<bool>,
 }
 impl Face {
-    /// The button is of use, or it is as it was.
-    pub(super) fn light(&mut self, on: bool) {
-        self.on = on.then_some(true);
-    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
@@ -139,6 +135,12 @@ impl Hub {
         let (a, b) = (x.faces.get(&tab).cloned().unwrap_or_default(), x.face.clone());
         Face { title: a.title.or(b.title), badge: a.badge.or(b.badge), color: a.color.or(b.color), ink: a.ink.or(b.ink), popup: a.popup.or(b.popup), icon: a.icon.or(b.icon), on: a.on.or(b.on) }
     }
+    /// Whether the button can be pressed. What the extension has said about this one tab counts most, and then what
+    /// `chrome.declarativeContent` says. `isEnabled` leaves that out: it would tell where all the tabs are.
+    fn lit(&self, i: usize, tab: u32) -> bool {
+        let x = &self.items[i];
+        x.faces.get(&tab).and_then(|f| f.on).unwrap_or(x.desk.lit.contains(&tab) || x.face.on != Some(false))
+    }
     /// The buttons for a tab.
     pub fn buttons(&self, tab: u32) -> Json {
         let l = self.items.iter().enumerate().filter_map(|(i, x)| {
@@ -147,7 +149,7 @@ impl Hub {
             let title = f.title.filter(|t| !t.is_empty()).unwrap_or(if a.title.is_empty() { l.m.name.clone() } else { a.title });
             Some(obj! {
                 "id": x.e.id.as_str(), "name": l.m.name.as_str(), "title": title, "badge": self.counted(i, tab).map(|n| n.to_string()).or(f.badge).unwrap_or_default().chars().take(6).collect::<String>(), "color": css(f.color.unwrap_or(RED)), "ink": css(f.ink.unwrap_or(WHITE)),
-                "icon": f.icon.unwrap_or_else(|| self.icon_of(&x.e.id, if a.icon.is_empty() { &l.m.icon } else { &a.icon })), "on": f.on != Some(false), "options": !l.m.options.is_empty(),
+                "icon": f.icon.unwrap_or_else(|| self.icon_of(&x.e.id, if a.icon.is_empty() { &l.m.icon } else { &a.icon })), "on": self.lit(i, tab), "options": !l.m.options.is_empty(),
             })
         });
         l.collect::<Vec<_>>().into()
@@ -168,7 +170,7 @@ impl Hub {
         let l = env.tabs();
         let Some(k) = l.iter().position(|t| t.active) else { return };
         let (f, a) = (self.face(i, l[k].id), self.live(i).m.action.clone());
-        let Some(a) = a.filter(|_| f.on != Some(false)) else { return };
+        let Some(a) = a.filter(|_| self.lit(i, l[k].id)) else { return };
         self.lend(i, &l[k]);
         let p = f.popup.unwrap_or(a.popup);
         if let Some(p) = self.panel_by_click(i, l[k].id) {

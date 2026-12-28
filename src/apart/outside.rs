@@ -9,7 +9,7 @@ use super::wire::Wire;
 use super::{Beyond, Down, Lent, Part, Settings, Sound, Start, Up, ELSEWHERE, SAVED};
 use crate::ext::store;
 use crate::gfx::px::Px;
-use crate::gfx::Bitmap;
+use crate::gfx::{Bitmap, IRect};
 use crate::idb;
 use crate::given::{self, Gone};
 use crate::media::sound;
@@ -630,6 +630,8 @@ impl Kid {
             Up::Save(_) => {}
             Up::Frame { size, full, moved, parts, film } => {
                 let inside = moved.is_none_or(|(r, d)| 0 <= r.x0 && r.x0 <= r.x1 && r.x1 <= size.0 && 0 <= r.y0 && r.y0 <= r.y1 && r.y1 <= size.1 && d.0.unsigned_abs() <= 1 << 14 && d.1.unsigned_abs() <= 1 << 14);
+                // Where nothing is in it, the page of another tab would stay on the screen as if it was this one.
+                let full = full && crate::page::covers(IRect { x0: 0, y0: 0, x1: size.0, y1: size.1 }, parts.iter().map(|p| IRect { x0: p.at.0, y0: p.at.1, x1: p.at.0.saturating_add(p.size.0), y1: p.at.1.saturating_add(p.size.1) }));
                 let f = self.frame(size, &parts, tail).filter(|_| inside).map(|parts| Frame { size, full, moved, parts, hole: None, over: vec![], dim: 0., film });
                 f.into_iter().for_each(|f| self.tell(Out::Frame(f), n));
             }
@@ -1458,6 +1460,14 @@ mod tests {
         b.say(frame((100, 100), 1));
         let Out::Frame(f) = b.3.recv().unwrap() else { panic!() };
         assert_eq!((f.size, f.parts.len()), ((100, 100), 1));
+        assert!(f.full);
+        // It is not a full one because it says so.
+        let some = |l: &[(i32, i32, i32, i32)]| Up::Frame { size: (100, 100), full: true, moved: None, parts: l.iter().map(|r| Part { at: (r.0, r.1), size: (r.2, r.3), no: 3 }).collect(), film: None };
+        for (l, ok) in [(&[][..], false), (&[(0, 0, 100, 99)], false), (&[(0, 0, 100, 60), (0, 50, 100, 50)], true), (&[(0, 0, 50, 100), (51, 0, 49, 100)], false), (&[(50, 0, 50, 100), (0, 0, 50, 100)], true)] {
+            b.say(some(l));
+            let Out::Frame(f) = b.3.recv().unwrap() else { panic!() };
+            assert_eq!(f.full, ok, "{l:?}");
+        }
         b.2.send(Cmd::Resize { w: 150.2, h: 90., scale: 2. });
         b.say(frame((300, 180), 1));
         let Out::Frame(f) = b.3.recv().unwrap() else { panic!() };

@@ -258,6 +258,10 @@ enum Side {
     Pop,
 }
 
+/// Whether two addresses are of the same origin.
+fn same(a: &str, b: &str) -> bool {
+    crate::ext::hub::origin(a) == crate::ext::hub::origin(b)
+}
 /// How many places there are.
 fn places(l: &[Rest]) -> usize {
     l.iter().map(|r| r.hist.len()).sum()
@@ -1177,7 +1181,9 @@ impl Browser {
             .tabs
             .iter()
             .map(|t| {
-                let mut v = obj! {"id": t.id.to_string(), "url": t.url.as_str(), "title": t.title.as_str(), "favicon": t.icon.as_str(), "category": t.category.as_str(), "parked": t.parked || t.live.is_none() && !lazy};
+                // They are of the page that is there, and `url` may be that of the next one.
+                let (title, icon) = if t.here.is_empty() || same(&t.here, &t.url) { (t.title.as_str(), t.icon.as_str()) } else { ("", "") };
+                let mut v = obj! {"id": t.id.to_string(), "url": t.url.as_str(), "title": title, "favicon": icon, "category": t.category.as_str(), "parked": t.parked || t.live.is_none() && !lazy};
                 // A page could say that it is some other file, only to be let at that after the next start.
                 if self.apart && t.url.starts_with("file:") && !helper::allowed(&t.url) {
                     v.set("stray", true.into());
@@ -1438,10 +1444,22 @@ impl Browser {
         p.inspect_err(|e| eprintln!("graviton: cannot start a process for a tab: {e}")).ok().map(|p| (inst, Page::Process(p)))
     }
 
+    /// The user wants what is in the clipboard.
+    fn paste(&mut self) {
+        // Whatever comes now is meant, also if an extension has asked for it before.
+        self.exts.late = None;
+        self.win.paste();
+    }
+
     /// Starts the page of a tab.
     fn wake(&mut self, id: u32, visible: bool) {
         let Some(t) = self.get_mut(id).filter(|t| t.live.is_none()) else { return };
         (t.coming, t.loading, t.parked, t.crashed) = (None, true, false, false);
+        // The new process has nothing of what was here before, also if it never says so.
+        if !same(&t.here, &t.url) {
+            (t.title, t.icon) = Default::default();
+        }
+        (t.here, t.said, t.drawn) = Default::default();
         let (r, home) = (t.rest.take().filter(|r| r.url() == t.url), t.url.starts_with(NEW_TAB));
         let post = t.post.take();
         if let Some(r) = &r {
@@ -1853,7 +1871,7 @@ impl Browser {
                     "cut" => self.send(Cmd::Cut),
                     "selectAll" => self.send(Cmd::SelectAll),
                     // The text arrives later, for whichever side has the focus.
-                    "paste" => self.win.paste(),
+                    "paste" => self.paste(),
                     _ => self.send(Cmd::Copy),
                 }
             }
@@ -1995,11 +2013,15 @@ impl Browser {
         // A process says where it goes after `Loading(true)`, and where it is after `Committed`.
         match &o {
             Out::Loading(true) => t.said.1 = true,
-            Out::Loading(false) => if std::mem::take(&mut t.said.1) && crate::ext::hub::origin(&t.said.0) == crate::ext::hub::origin(&t.here) {
+            Out::Loading(false) => if std::mem::take(&mut t.said.1) && same(&t.said.0, &t.here) {
                 // It stays, and has said so before.
                 t.here.clone_from(&t.said.0);
             }
             Out::Committed => {
+                // The one before may have sent its picture when this one was already on its way.
+                if !t.here.is_empty() && !same(&t.here, &t.url) {
+                    t.icon.clear();
+                }
                 t.here.clear();
                 t.said.1 = false;
             }
@@ -2462,7 +2484,7 @@ impl Browser {
                 let paste = k.down && k.mods.ctrl && k.key.eq_ignore_ascii_case("v") || k.down && k.mods.shift && k.key == "Insert";
                 self.to(self.focus, Cmd::Key(k));
                 if paste {
-                    self.win.paste();
+                    self.paste();
                 }
             }
         }

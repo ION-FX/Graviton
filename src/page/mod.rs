@@ -353,6 +353,10 @@ impl Open {
         v.iter().chain(&new).flat_map(|a| seen.iter().map(move |s| s.and(a))).filter(|r| !r.is_empty()).collect()
     }
 }
+/// Whether there is something everywhere in `r`. If they are in too many pieces to say so, it is not.
+pub fn covers(r: IRect, by: impl IntoIterator<Item = IRect>) -> bool {
+    by.into_iter().try_fold(vec![r], |v, b| Some(cut(v, &[b])).filter(|v| v.len() <= 1000)).is_some_and(|v| v.is_empty())
+}
 /// What is left of rectangles without others.
 fn cut(v: Vec<IRect>, by: &[IRect]) -> Vec<IRect> {
     by.iter().fold(v, |v, b| v.iter().flat_map(|r| r.minus(b)).filter(|r| !r.is_empty()).collect())

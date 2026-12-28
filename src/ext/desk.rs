@@ -85,7 +85,7 @@ const PICTURES: Duration = Duration::from_millis(500);
 pub(super) struct Desk {
     /// When its button is of use, as `chrome.declarativeContent` says it, and the tabs where it is.
     pub pages: Vec<Json>,
-    lit: BTreeSet<u32>,
+    pub lit: BTreeSet<u32>,
     /// What the address bar says for its keyword.
     hint: String,
     typing: bool,
@@ -451,10 +451,7 @@ impl Hub {
         if on == self.items[i].desk.lit {
             return;
         }
-        let was = std::mem::replace(&mut self.items[i].desk.lit, on.clone());
-        for t in on.symmetric_difference(&was) {
-            self.items[i].faces.entry(*t).or_default().light(on.contains(t));
-        }
+        self.items[i].desk.lit = on;
         self.changed = true;
     }
     /// The tabs are not the same any more.
@@ -602,6 +599,14 @@ mod tests {
         s.call(w, "declarativeContent.addRules", r#"[[{"conditions":[{"pageUrl":{"hostSuffix":"b.hub.test","schemes":["https"]}}],"actions":[{}]}]]"#).unwrap();
         let on = |s: &Set, t: u32| s.0.buttons(t).as_arr()[0].b("on");
         assert_eq!((on(&s, 1), on(&s, 2)), (false, true));
+        // Whoever asks does not hear it: that would tell the address of every tab, bit by bit.
+        assert_eq!(s.call(w, "action.isEnabled", "[2]").unwrap(), false.into());
+        // What it says itself about a tab counts more.
+        s.call(w, "action.disable", "[2]").unwrap();
+        assert!(!on(&s, 2));
+        s.call(w, "action.enable", "[2]").unwrap();
+        assert!(on(&s, 2) && s.call(w, "action.isEnabled", "[2]").unwrap() == true.into());
+        s.0.items[0].faces.clear();
         s.1.tabs[1].url = "https://a.hub.test/".into();
         s.0.look(&mut s.1);
         assert!(!on(&s, 2));
