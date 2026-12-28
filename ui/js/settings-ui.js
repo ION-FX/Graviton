@@ -104,6 +104,16 @@
     return row;
   }
 
+  /** A site that is an exception to something, and a button to make it none. */
+  function siteRow(text, button, onclick) {
+    const row = document.createElement('div');
+    row.className = 'set-row';
+    row.innerHTML = '<div class="grow"></div><button class="btn sm"></button>';
+    [row.firstChild.textContent, row.lastChild.textContent] = [text, button];
+    row.lastChild.addEventListener('click', onclick);
+    return row;
+  }
+
   function selectRow(label, options, value, onchange, sub) {
     const row = document.createElement('div');
     row.className = 'set-row';
@@ -299,14 +309,7 @@
     app.appendChild(selectRow('Websites',
       [['light', 'Light'], ['dark', 'Dark if they offer it'], ['force', 'Always dark']], st.webDark || 'dark',
       v => NT.saveSettings({ webDark: v }), 'Website colors: light, dark when offered, or always dark. Always dark also recolors pages that have no dark design'));
-    for (const h of st.webDark === 'force' ? st.webDarkOff || [] : []) {
-      const r = document.createElement('div');
-      r.className = 'set-row';
-      r.innerHTML = '<div class="grow"></div><button class="btn sm">Darken again</button>';
-      r.firstChild.textContent = h + ' keeps its own colors';
-      r.lastChild.addEventListener('click', () => NT.darkSite(h, true));
-      app.appendChild(r);
-    }
+    for (const h of st.webDark === 'force' ? st.webDarkOff || [] : []) app.appendChild(siteRow(h + ' keeps its own colors', 'Darken again', () => NT.darkSite(h, true)));
 
     app.appendChild(switchRow('Show tab names', st.tabLabels, v => NT.saveSettings({ tabLabels: v }), 'Off = icon-only tabs'));
     app.appendChild(switchRow('Compact density', st.compact, v => NT.saveSettings({ compact: v }), 'Use tighter spacing for tabs and lists'));
@@ -534,7 +537,8 @@
     // ---- Blocking & privacy ----
     const blk = section('Blocking & privacy', 'blocking', 'privacy adblock ads tracker blocking filter');
     const ab = st.adblock;
-    blk.appendChild(switchRow('Built-in ad & tracker blocker', ab.enabled, v => NT.saveSettings({ adblock: { enabled: v } }), 'Block ads and tracking requests before pages load'));
+    blk.appendChild(switchRow('Built-in ad & tracker blocker', ab.enabled, v => NT.saveSettings({ adblock: { enabled: v } }), 'Block ads and tracking requests before pages load. The shield in the address bar turns it off for one site'));
+    for (const h of ab.spared || []) blk.appendChild(siteRow('Not on ' + h, 'Block again', () => NT.blockSite(h, true)));
     blk.appendChild(switchRow('Cosmetic filtering (hide ad slots)', ab.cosmetic, v => NT.saveSettings({ adblock: { cosmetic: v } }), 'Hide leftover empty ad boxes on pages'));
     blk.appendChild(switchRow('Strict tracking protection', ab.strictTracking, v => NT.saveSettings({ adblock: { strictTracking: v } }), 'Blocks third-party cookies and known trackers'));
 

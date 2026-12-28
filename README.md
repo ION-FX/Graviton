@@ -120,7 +120,8 @@ that you have built yourself finds them if `graviton-media.so` or `graviton-medi
   `beforeunload`) and server password prompts (`Basic`)
 - Ad blocker with a built-in list. It fetches EasyList, EasyPrivacy and the uBlock filters from
   their authors, updates them every four days, and keeps their 125,000 rules in a 3 MB file that is
-  mapped instead of loaded. Removes the ads from YouTube videos and blocks pop-ups
+  mapped instead of loaded. Removes the ads from YouTube videos and blocks pop-ups. The shield in
+  the address bar turns it off for the site you are on
 - HTML parser; CSS with flexbox, grid, tables, multi-column, custom properties,
   layers, nesting, container queries, `:has()`, transitions, animations,
   filters and blend modes

@@ -376,13 +376,29 @@ impl Engine {
 // ---------------------------------------------------------------- the active blocker
 
 static ENGINE: RwLock<Option<Arc<Engine>>> = RwLock::new(None);
-pub static ON: AtomicBool = AtomicBool::new(true);
-pub static COSMETIC: AtomicBool = AtomicBool::new(true);
+static ON: AtomicBool = AtomicBool::new(true);
+static COSMETIC: AtomicBool = AtomicBool::new(true);
+/// Sites where the user does not want it.
+static SPARED: RwLock<Vec<String>> = RwLock::new(vec![]);
 pub static BLOCKED: AtomicUsize = AtomicUsize::new(0);
 
-/// The rules in use, unless the blocker is switched off.
-fn engine() -> Option<Arc<Engine>> {
-    ENGINE.read().unwrap().clone().filter(|_| ON.load(Ordering::Relaxed))
+/// What the user has set: whether to block at all, whether to hide ad slots, and where to do neither.
+pub fn set(on: bool, hides: bool, spared: Vec<String>) {
+    ON.store(on, Ordering::Relaxed);
+    COSMETIC.store(hides, Ordering::Relaxed);
+    *SPARED.write().unwrap() = spared;
+}
+/// Whether `host` is one of `sites` or below one.
+fn within(host: &str, sites: &[String]) -> bool {
+    !sites.is_empty() && suffixes(host).any(|h| sites.iter().any(|s| s == h))
+}
+/// The rules in use, unless the blocker is switched off, or is so for the page in the address bar.
+/// That one decides for its frames too, or ads in there would still be missing.
+fn engine(at: Option<&Url>) -> Option<Arc<Engine>> {
+    if !ON.load(Ordering::Relaxed) || at.is_some_and(|u| within(u.page(), &SPARED.read().unwrap())) {
+        return None;
+    }
+    ENGINE.read().unwrap().clone()
 }
 pub fn rules() -> usize {
     ENGINE.read().unwrap().as_ref().map_or(0, |e| e.rules())
@@ -395,21 +411,21 @@ fn count(hit: bool) -> bool {
     hit
 }
 /// Whether a page may not open this address in a new tab.
-fn popup(u: &str, page: &str) -> bool {
-    let (Some(u), Some(p)) = (Url::parse(u), Url::parse(page)) else { return false };
-    count(engine().is_some_and(|e| e.popup(&u, &p)))
+fn popup(u: &str, page: &Url) -> bool {
+    let Some(u) = Url::parse(u) else { return false };
+    count(engine(Some(page)).is_some_and(|e| e.popup(&u, page)))
 }
 
 /// Replaces the active rules and connects the blocker to networking and pages.
 pub fn install(e: Engine) {
     *ENGINE.write().unwrap() = Some(Arc::new(e));
     *crate::net::net().filter.write().unwrap() = Some(Box::new(|u, kind, page| {
-        let v = engine().map_or(Verdict::Pass, |e| e.request(u, kind, page));
+        let v = engine(page).map_or(Verdict::Pass, |e| e.request(u, kind, page));
         count(!matches!(v, Verdict::Pass));
         v
     }));
     *crate::page::POPUP.lock().unwrap() = Some(popup);
-    *crate::page::SHIELD.lock().unwrap() = Some(|u| engine().map_or(Shield::default(), |e| e.shield(u, COSMETIC.load(Ordering::Relaxed))));
+    *crate::page::SHIELD.lock().unwrap() = Some(|u| engine(Some(u)).map_or(Shield::default(), |e| e.shield(u, COSMETIC.load(Ordering::Relaxed))));
 }
 
 #[cfg(test)]
@@ -517,6 +533,21 @@ mod tests {
         assert_eq!(sheet("c.com").0[0], "div:has(a)");
         assert_eq!(sheet("q.com").0, [".w"]);
         assert!(e.shield(&Url::parse("https://a.com/").unwrap(), false).css.is_empty());
+    }
+    #[test]
+    fn spared_sites() {
+        let l = ["news.example".to_string(), "127.0.0.1".into()];
+        let at = |u: &str| within(Url::parse(u).unwrap().page(), &l);
+        assert!(at(P) && at("https://www.news.example/a") && at("https://m.news.example:8080/") && at("http://127.0.0.1:8000/"));
+        assert!(!at("https://example/") && !at("https://badnews.example/") && !at("https://news.example.org/") && !at("http://127.0.0.2/"));
+        // In a frame it is the page around that counts, in both directions.
+        let mut ad = Url::parse("https://ads.com/").unwrap();
+        assert!(!within(ad.page(), &l));
+        ad.around.page = Some("www.news.example".into());
+        assert!(within(ad.page(), &l));
+        let mut own = Url::parse(P).unwrap();
+        own.around.page = Some("other.org".into());
+        assert!(!within(own.page(), &l) && !within("news.example", &[]));
     }
     #[test]
     fn packed_rules() {

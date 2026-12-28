@@ -260,7 +260,7 @@ names! {
     Cursor: Auto Default Pointer Text Move Grab Grabbing NotAllowed ColResize RowResize Wait Crosshair Help None Other;
 }
 records! {
-    Around { top, origin }
+    Around { top, page, origin }
     Url { scheme, username, password, host, port, path, query, fragment, opaque, around }
     Rect { x, y, w, h }
     IRect { x0, y0, x1, y1 }
