@@ -556,11 +556,7 @@ impl Browser {
         b.pass_start();
         b.load_lists(false, None);
         b.restore();
-        for u in o.urls {
-            let u = address(&u, &b.set);
-            helper::allow(&u);
-            b.create(&u, None, None, true);
-        }
+        o.urls.iter().for_each(|u| b.from_outside(u));
         b.focus_side(if b.tab().is_some_and(|t| t.url == NEW_TAB) { Side::Ui } else { Side::Page });
         b
     }
@@ -1259,10 +1255,16 @@ impl Browser {
     }
 
     fn create(&mut self, url: &str, category: Option<&str>, after: Option<u32>, activate: bool) -> u32 {
-        let cat = category.filter(|c| self.set.has_category(c)).unwrap_or(self.set.v.s("defaultCategory")).to_string();
+        let cat = self.set.category_for(category, self.tab().map(|t| t.category.as_str())).to_string();
         let id = self.add(url, &cat, after);
         self.show_new(id, activate);
         id
+    }
+    /// An address from the command line or another program. It has nothing to do with the active tab.
+    fn from_outside(&mut self, url: &str) {
+        let (url, cat) = (address(url, &self.set), self.set.v.s("defaultCategory").to_string());
+        helper::allow(&url);
+        self.create(&url, Some(&cat), None, true);
     }
     fn show_new(&mut self, id: u32, activate: bool) {
         if activate {
@@ -1848,11 +1850,7 @@ impl Browser {
             }
             Ev::Win(w) => self.window(w),
             Ev::Open(urls) => {
-                for u in urls {
-                    let u = address(&u, &self.set);
-                    helper::allow(&u);
-                    self.create(&u, None, None, true);
-                }
+                urls.iter().for_each(|u| self.from_outside(u));
                 self.win.raise();
             }
             Ev::Lists(got, reply) => {

@@ -472,9 +472,9 @@
       NT.saveSettings({ categories: [...st.categories, { id, name, color: palette[st.categories.length % palette.length] }] });
     });
     catSec.appendChild(addCat);
-    catSec.appendChild(selectRow('Default category for new tabs',
+    catSec.appendChild(selectRow('Default category',
       st.categories.filter(c => !c.waste).map(c => [c.id, c.name]), st.defaultCategory,
-      v => NT.saveSettings({ defaultCategory: v }), 'Where new tabs are placed by default'));
+      v => NT.saveSettings({ defaultCategory: v }), 'For links from other programs. Other new tabs go where the active tab is'));
     catSec.insertAdjacentHTML('beforeend',
       `<div class="set-row" data-search-title="Waste category"><div class="grow">Waste category<span class="sub">Tabs in <b>Waste</b> stay listed after a restart but never load — click one to wake it.</span></div></div>`);
     secs.categories = catSec;
