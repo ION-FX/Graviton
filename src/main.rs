@@ -4,6 +4,7 @@ mod apart;
 mod crypto;
 mod css;
 mod dom;
+mod ext;
 mod gfx;
 mod given;
 mod headless;
