@@ -1,6 +1,6 @@
 //! The process of a tab: starts it, and does for the page what the browser has to be asked for. The
 //! network, the stores and the sound look the same to everybody else; see `me()` there.
-use super::line::{Line, Reader};
+use super::line::{End, Line, Reader};
 use super::shared::{self, Map};
 use super::wire::Wire;
 use super::{files_of, Down, Lent, Settings, Sound, Up};
@@ -16,6 +16,7 @@ use crate::page::host::Sessions;
 use crate::page::tab::{self, Config, Handle};
 use crate::page::{ports, storage, Frame, Msg, Out};
 use crate::shell::adblock;
+#[cfg(not(windows))]
 use crate::util::Bytes;
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -40,6 +41,17 @@ fn exit_now() -> ! {
     #[cfg(target_os = "linux")]
     unsafe {
         _exit(0)
+    }
+    // Otherwise libraries would tidy up, and wait for threads that are gone.
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn TerminateProcess(p: *mut std::ffi::c_void, code: u32) -> i32;
+        }
+        // SAFETY: nothing comes after this.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
     }
     #[cfg(not(target_os = "linux"))]
     std::process::exit(0)
@@ -363,12 +375,31 @@ impl Drop for Databases {
 // ---------------------------------------------------------------- the process
 
 /// Does in advance what every tab would do for itself: all of them are copies of this process.
+#[cfg(not(windows))]
 pub fn prepare(dir: &std::path::Path) {
     let _ = crate::gfx::font::LIST.set(dir.join("fonts.tsv"));
     let _ = crate::page::compile::OWN.set(dir.join("code"));
     crate::gfx::font::system_fonts();
     crate::page::js::prepare();
     crate::page::trim_heap();
+}
+
+/// Takes what the browser has done for all tabs.
+#[cfg(windows)]
+fn unpack(b: &'static [u8], zone: String) -> Option<()> {
+    let mut i = b;
+    let k = super::Kit::get(&mut i)?;
+    crate::net::cache::built(k.build);
+    crate::gfx::font::listed(k.fonts);
+    let mut at = b.len() - i.len();
+    for (name, n) in k.code {
+        at = super::room(at);
+        crate::page::compile::made(name, b.get(at..at + n)?);
+        at += n;
+    }
+    crate::page::storage::settled(zone);
+    crate::page::js::prepare();
+    Some(())
 }
 
 fn settle(s: Settings) {
@@ -405,7 +436,7 @@ unsafe fn forget_variables() {
 }
 
 /// What the process of a tab does, from the beginning to the end.
-pub fn run(line: OwnedFd) -> ! {
+pub fn run(line: End) -> ! {
     // SAFETY: there is only this thread so far.
     #[cfg(target_os = "linux")]
     unsafe {
@@ -448,7 +479,11 @@ fn listen(me: &'static Me, mut r: Reader) {
             }
             Down::Settings(s) => settle(s),
             Down::Rules(stamp) => {
-                fd.and_then(|f| Bytes::of(&f.into())).and_then(|b| adblock::Engine::open(b, stamp)).map(adblock::install);
+                #[cfg(windows)]
+                let of = |f| Map::open(f, false).ok().map(Map::bytes);
+                #[cfg(not(windows))]
+                let of = |f: OwnedFd| Bytes::of(&f.into());
+                fd.and_then(of).and_then(|b| adblock::Engine::open(b, stamp)).map(adblock::install);
             }
             Down::Clock => {
                 fd.and_then(|f| Map::open(f, false).ok()).map(|m| me.clock.set(m));
@@ -457,6 +492,12 @@ fn listen(me: &'static Me, mut r: Reader) {
                 files_of(&mut c, |b| *b = lent.fill(b).unwrap_or_default());
                 tab.iter().for_each(|t| t.send(c.clone()))
             }
+            #[cfg(windows)]
+            Down::Kit(zone) => {
+                fd.and_then(|f| Map::open(f, false).ok()).and_then(|m| unpack(m.keep(), zone));
+            }
+            #[cfg(not(windows))]
+            Down::Kit(_) => {}
             Down::Lend(no) => lent.put(no, fd, None),
             Down::Sent { id, n } => me.sent(id, n),
             Down::Sessions(l) => sessions.lock().unwrap().extend(l),

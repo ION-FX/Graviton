@@ -460,6 +460,9 @@ mod fallback {
     }
 
     pub fn state() -> String {
+        #[cfg(windows)]
+        return crate::apart::cage::state();
+        #[cfg(not(windows))]
         "Not locked in: this system has no Landlock sandbox, and tabs run on threads in the browser process".into()
     }
     pub fn brief() -> String {

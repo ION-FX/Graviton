@@ -54,6 +54,13 @@ pub fn prepare() {
     compile::prepare(&DOM, dom_text, "graviton:dom");
     compile::prepare(&SCRIPTLETS, || SCRIPTLETS_JS.into(), "graviton:scriptlets");
 }
+/// The same for the processes of tabs, with the names that `compile` has for them.
+#[cfg(windows)]
+pub fn code() -> Vec<(&'static str, &'static [u8])> {
+    prepare();
+    let l = [("graviton:intl", &INTL), ("graviton:dom", &DOM), ("graviton:scriptlets", &SCRIPTLETS)];
+    l.into_iter().filter_map(|(n, c)| Some((n, &**c.get()?.as_ref()?))).collect()
+}
 const INTL_JS: &str = include_str!("js/intl.js");
 
 // ---------------------------------------------------------------- argument types

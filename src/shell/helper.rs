@@ -9,16 +9,14 @@
 //! believed what the user wants in there; but nothing hidden is given to it that way. A request is a packet of words with zeros in between, and comes with one end
 //! of a line of its own, on which the answer goes back: `y` or `n`, then a text, and perhaps an open file.
 //!
-//! On Windows and macOS tabs are threads of the browser itself and there is no file lock to keep the helper outside
-//! of. There the helper lives in the browser process: downloads are made, kept and deleted right here with the same
-//! rules, and other requests are answered by threads of their own. Files are chosen in the window's own dialog.
+//! On Windows only the processes of tabs are locked in, and on macOS nothing is. There the helper lives in the
+//! browser process: downloads are made, kept and deleted right here with the same rules, and other requests are
+//! answered by threads of their own. Files are chosen in the window's own dialog.
 use super::{pass, update};
 #[cfg(target_os = "linux")]
 use crate::apart::{inside, line};
-#[cfg(target_os = "linux")]
-use crate::net::url::percent_decode;
-#[cfg(target_os = "linux")]
-use crate::net::url::Url;
+#[cfg(any(target_os = "linux", windows))]
+use crate::net::url::{percent_decode, Url};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
@@ -160,7 +158,41 @@ pub fn lines() -> Result<(HelperStream, HelperStream)> {
 }
 /// Opens a file for a page with a `file:` address.
 pub fn open(path: &str) -> Result<File> {
+    // In the process of a tab, only the browser can do that.
+    #[cfg(windows)]
+    if let Some(t) = crate::apart::inside::me() {
+        return t.file(path);
+    }
     open_inner(path)
+}
+/// The same for the process of a tab. The helper decides what may be opened.
+#[cfg(not(windows))]
+pub fn open_for_tab(path: &str) -> Result<File> {
+    open(path)
+}
+#[cfg(windows)]
+pub fn open_for_tab(path: &str) -> Result<File> {
+    here().read(path)
+}
+/// The user has opened this address, so pages may open the file, and mostly those next to it.
+#[cfg(windows)]
+pub fn allow(url: &str) {
+    if let Some(r) = room(url) {
+        let mut l = here().files.lock().unwrap();
+        if !l.contains(&r) {
+            l.push(r);
+        }
+    }
+}
+/// The helper is asked before there is a browser, and does not believe it afterwards.
+#[cfg(not(windows))]
+pub fn allow(_: &str) {}
+/// Whether the file of an address is one that the user has opened, or next to it.
+pub fn allowed(url: &str) -> bool {
+    #[cfg(windows)]
+    return file_of(url).is_some_and(|p| here().files.lock().unwrap().iter().any(|d| p.starts_with(d)));
+    #[cfg(not(windows))]
+    return !url.is_empty();
 }
 #[cfg(target_os = "linux")]
 fn open_inner(path: &str) -> Result<File> {
@@ -172,7 +204,7 @@ fn open_inner(path: &str) -> Result<File> {
         r => r,
     }
 }
-/// Pages are threads of this process there, and it may open everything.
+/// Pages that are threads of this process may open everything that it can.
 #[cfg(not(target_os = "linux"))]
 fn open_inner(path: &str) -> Result<File> {
     let mut o = File::options();
@@ -283,7 +315,8 @@ pub struct Setup {
 }
 struct Helper {
     dir: PathBuf,
-    #[cfg(target_os = "linux")]
+    /// The files that the processes of tabs may read, and folders with such files.
+    #[cfg(any(target_os = "linux", windows))]
     files: Mutex<Vec<PathBuf>>,
     #[cfg(target_os = "linux")]
     line: OwnedFd,
@@ -368,7 +401,7 @@ fn start_inner(s: Setup, apart: bool) -> Result<()> {
 static HERE: OnceLock<Arc<Helper>> = OnceLock::new();
 #[cfg(not(target_os = "linux"))]
 fn helper(dir: PathBuf) -> Arc<Helper> {
-    Arc::new(Helper { dir, exe: std::env::current_exe().unwrap_or_default(), parts: Default::default() })
+    Arc::new(Helper { dir, #[cfg(windows)] files: Default::default(), exe: std::env::current_exe().unwrap_or_default(), parts: Default::default() })
 }
 /// The one that was started, or one without a profile for a browser without a window.
 #[cfg(not(target_os = "linux"))]
@@ -378,20 +411,31 @@ fn here() -> &'static Arc<Helper> {
 }
 #[cfg(not(target_os = "linux"))]
 fn start_inner(s: Setup, _apart: bool) -> Result<()> {
-    let _ = (s.listen, s.urls, s.folders);
+    let _ = (s.listen, s.urls);
     let _ = HERE.set(helper(s.dir));
+    #[cfg(windows)]
+    here().files.lock().unwrap().extend(s.folders);
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 /// The folder that a page from this address may use: the one it is in, as it may have pictures next to
 /// it. From the user's own folder and those above only the file itself, as everything else is in there.
 fn room(url: &str) -> Option<PathBuf> {
-    let u = Url::parse(url).filter(|u| u.scheme == "file")?;
-    let f = PathBuf::from(String::from_utf8_lossy(&percent_decode(&u.path)).into_owned()).canonicalize().ok()?;
+    let f = file_of(url)?;
     let d = f.parent()?;
-    let home = std::env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok()).unwrap_or_default();
-    Some(if home.starts_with(d) { f } else { d.into() })
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).and_then(|h| PathBuf::from(h).canonicalize().ok()).unwrap_or_default();
+    // Another drive is not above that folder, but just as much.
+    Some(if home.starts_with(d) || d.parent().is_none() { f } else { d.into() })
+}
+/// Where the file of an address really is, after all links.
+#[cfg(any(target_os = "linux", windows))]
+fn file_of(url: &str) -> Option<PathBuf> {
+    let u = Url::parse(url).filter(|u| u.scheme == "file")?;
+    let p = String::from_utf8_lossy(&percent_decode(&u.path)).into_owned();
+    #[cfg(windows)]
+    let p = crate::net::url::windows_path(&p).filter(|_| u.host.is_empty())?;
+    PathBuf::from(p).canonicalize().ok()
 }
 
 pub fn downloads_dir() -> PathBuf {
@@ -785,6 +829,15 @@ impl Helper {
         if ok { Ok(f) } else { Err(no()) }
     }
 
+    #[cfg(windows)]
+    fn read(&self, p: &str) -> Result<File> {
+        let f = open_inner(p)?;
+        // As above: where it really is, now that it is open.
+        let ok = os::path_of(&f).is_some_and(|at| self.files.lock().unwrap().iter().any(|d| at.starts_with(d)));
+        let no = || Error::other("web pages must never get at your files, so Graviton only opens those that you open yourself. Do that by pressing Enter in the address bar");
+        if ok { Ok(f) } else { Err(no()) }
+    }
+
     /// Answers a request. The reader sees the end when `s` is dropped. Everything about files is done
     /// without a line there: see `part_pub` and the others, and `give.rs`.
     #[cfg(not(target_os = "linux"))]
@@ -1001,14 +1054,15 @@ mod os {
         info_of(f.as_raw_handle()).is_some_and(|a| Some(a) == info_of(cur.as_raw_handle()))
     }
 
-    pub fn free_space(f: &File) -> Option<u64> {
-        let mut b = [0u16; 1024];
+    /// Where an open file is, after all links, in the form that `canonicalize` has.
+    pub fn path_of(f: &File) -> Option<PathBuf> {
+        let mut b = vec![0u16; 1 << 15];
         // SAFETY: `b` is a buffer of `b.len()` wide characters.
         let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle(), b.as_mut_ptr(), b.len() as u32, 0) };
-        if n == 0 || n as usize >= b.len() {
-            return None;
-        }
-        let p = PathBuf::from(OsString::from_wide(&b[..n as usize]));
+        (0 < n && (n as usize) < b.len()).then(|| OsString::from_wide(&b[..n as usize]).into())
+    }
+    pub fn free_space(f: &File) -> Option<u64> {
+        let p = path_of(f)?;
         let d = wide(p.parent().unwrap_or(&p).as_os_str());
         let mut free = 0u64;
         // SAFETY: `d` is a null-terminated directory path and `free` is a valid out-pointer.
@@ -1145,13 +1199,55 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn only_files_that_were_opened() {
+        let d = std::env::temp_dir().join(format!("graviton-rooms-{}", std::process::id()));
+        for p in ["site\\pictures", "other"] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+        }
+        for p in ["site\\a page.html", "site\\pictures\\b", "other\\c"] {
+            std::fs::write(d.join(p), p).unwrap();
+        }
+        let url = |p: &str| crate::net::url::of_file(d.join(p).to_str().unwrap());
+        let text = |h: &Helper, p: &str| h.read(d.join(p).to_str().unwrap()).and_then(std::io::read_to_string);
+        let mut h = Helper { dir: PathBuf::new(), files: Default::default(), exe: PathBuf::new(), parts: Default::default() };
+        assert!(text(&h, "site\\a page.html").is_err());
+        h.files = Mutex::new(vec![room(&url("site\\a page.html")).unwrap()]);
+        for p in ["site\\a page.html", "SITE\\A Page.HTML", "site\\pictures\\b"] {
+            assert!(text(&h, p).unwrap().starts_with("site"), "{p}");
+        }
+        for p in ["other\\c", "site\\..\\other\\c", "site/../other/c"] {
+            assert!(text(&h, p).unwrap_err().to_string().contains("address bar"), "{p}");
+        }
+        assert!(text(&h, "site\\pictures").is_err());
+        // Another folder with that name at its beginning is another one.
+        (std::fs::create_dir_all(d.join("site2")).unwrap(), std::fs::write(d.join("site2\\x"), "").unwrap());
+        assert!(text(&h, "site2\\x").is_err());
+        // A folder that leads somewhere else does not help. Everybody may make those.
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/j"]).arg(d.join("site\\link")).arg(d.join("other")).output().unwrap();
+        assert!(made.status.success() && d.join("site\\link\\c").exists());
+        assert!(text(&h, "site\\link\\c").is_err());
+
+        // Only the file itself from the user's own folder and the beginning of a drive, nothing from other computers.
+        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).canonicalize().unwrap();
+        assert_eq!(room(&crate::net::url::of_file(home.to_str().unwrap())).unwrap(), home);
+        for u in ["https://example.com/C:/Windows/win.ini", "file://localhost2/C:/Windows/win.ini", "file:///Windows/win.ini", "file:///C:/no/such/file"] {
+            assert!(room(u).is_none(), "{u}");
+        }
+        assert!(room("file:///C:/Windows/win.ini").unwrap().ends_with("Windows"));
+        assert!(room("file:///C:/Windows").unwrap().ends_with("Windows"));
+        std::fs::remove_dir(d.join("site\\link")).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn parts_never_overwrite() {
         use std::io::Write;
         let d = std::env::temp_dir().join(format!("graviton-win-helper-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let h = Helper { dir: d.clone(), exe: PathBuf::new(), parts: Default::default() };
+        let h = Helper { dir: d.clone(), #[cfg(windows)] files: Default::default(), exe: PathBuf::new(), parts: Default::default() };
         let dir = d.join("dl");
         let (mut f, p) = h.part(&dir, "a.tar", 0).unwrap();
         f.write_all(b"abc").unwrap();

@@ -41,6 +41,28 @@ fn read_at_exact(f: &File, mut b: &mut [u8], mut at: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether it is on a disk, and reading waits until there is something. The library ends the whole program if it
+/// does not, and the process of a tab could send such a file.
+#[cfg(windows)]
+fn can_be_read(f: &File) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileType(h: *mut c_void) -> u32;
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationFile(h: *mut c_void, status: *mut [usize; 2], to: *mut c_void, n: u32, what: u32) -> i32;
+    }
+    const DISK: u32 = 1;
+    const MODE: u32 = 16;
+    const WAITS: u32 = 0x10 | 0x20;
+    let mut mode = 0u32;
+    // SAFETY: only asks, and there is room for the answer. It may be something else than a file.
+    unsafe { GetFileType(f.as_raw_handle()) == DISK && NtQueryInformationFile(f.as_raw_handle(), &mut [0; 2], (&mut mode as *mut u32).cast(), 4, MODE) >= 0 && mode & WAITS != 0 }
+}
+
 /// What is read at once.
 pub const PIECE: usize = 64 << 10;
 /// The most that is put into memory as a whole.
@@ -65,6 +87,10 @@ pub struct Given {
 impl Given {
     pub fn new(file: File, one: Option<Arc<()>>) -> io::Result<Arc<Given>> {
         static NO: AtomicU32 = AtomicU32::new(1);
+        #[cfg(windows)]
+        if !can_be_read(&file) {
+            return Err(Error::other("not a file"));
+        }
         let m = file.metadata()?;
         if !m.is_file() {
             return Err(Error::other("not a file"));

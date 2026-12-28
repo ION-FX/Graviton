@@ -1,4 +1,4 @@
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 //! Tabs in processes of their own. The browser itself has the window, the network with the cookies,
 //! what pages have stored, and the sound; the process of a tab has a web page and nothing else, not even
 //! the right to open a file or a connection (`lock::tab`). It asks the browser for all of that, on a
@@ -12,9 +12,13 @@
 //! for that page.
 //!
 //! `outside.rs` is the browser's end of the line and `inside.rs` the tab's.
+#[cfg(windows)]
+pub mod cage;
 pub mod inside;
 pub mod line;
 pub mod outside;
+#[cfg(windows)]
+mod pipe;
 pub mod shared;
 pub mod wire;
 
@@ -39,8 +43,31 @@ use wire::{choices, records, Wire};
 
 /// An instant that all processes know, if this is called before there is more than one.
 pub fn start() -> Instant {
-    static START: OnceLock<Instant> = OnceLock::new();
     *START.get_or_init(Instant::now)
+}
+static START: OnceLock<Instant> = OnceLock::new();
+/// This process has not been there then, but has been told.
+#[cfg(windows)]
+fn started(t: Instant) {
+    let _ = START.set(t);
+}
+
+/// What all tabs have in common and would otherwise do again and again. On Linux they are copies of a process
+/// that has done it. On Windows they get it as memory that they share: this, and then the scripts, each with
+/// some room behind it, see `room`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Kit {
+    /// See `net::cache::build`.
+    pub build: String,
+    /// See `gfx::font`.
+    pub fonts: String,
+    /// The bytecode of the browser's own scripts: what they are called, and how long they are.
+    pub code: Vec<(String, usize)>,
+}
+/// The script engine reads numbers in there where they are.
+#[cfg(windows)]
+fn room(n: usize) -> usize {
+    n.next_multiple_of(16)
 }
 
 /// The answer to a request for a page that another process gets instead.
@@ -165,12 +192,15 @@ pub enum Down {
     Lend(u32),
     /// So much of the body of a request has gone out.
     Sent { id: u32, n: u64 },
+    /// What all tabs have in common comes along, and the time zone that the user is in.
+    Kit(String),
 }
 
 records! {
     Settings { blocks, hides, avoid_av1 }
     Start { size, look, visible, screen, headless, around, home }
     Part { at, size, no }
+    Kit { build, fonts, code }
 }
 choices!(Sound { 1 Add, 2 Seam, 3 Play(a), 4 Pause { ask }, 5 End, 6 Cut, 7 Drop });
 choices!(Up {
@@ -186,6 +216,7 @@ choices!(Down {
     13 Stored { origin, key, value, mine }, 14 Done(a), 15 Socket { id, ev }, 16 Cast { origin, name },
     65 Bases(a),
     55 Lend(a), 56 Sent { id, n },
+    17 Kit(a),
 });
 
 /// Files go by their numbers, and separately before this.

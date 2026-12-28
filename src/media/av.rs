@@ -207,6 +207,12 @@ fn avcodec_major(f: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+/// Whether there is an FFmpeg in this folder.
+#[cfg(windows)]
+pub fn is_in(dir: &Path) -> bool {
+    NAMES.iter().any(|n| dir.join(n.0).is_file())
+}
+
 /// The number in the name of a library that is newer than all those known here.
 fn newer(files: impl Iterator<Item = String>) -> Option<u32> {
     let known = avcodec_major(NAMES[0].0)?;
