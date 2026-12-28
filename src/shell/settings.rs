@@ -292,7 +292,7 @@ pub fn address(text: &str, s: &Settings) -> String {
         return s.v.s("homePage").into();
     }
     let lower = t.to_ascii_lowercase();
-    if ["http://", "https://", "file://", "graviton://", "about:", "data:"].iter().any(|p| lower.starts_with(p)) {
+    if ["http://", "https://", "file://", "graviton://", "chrome-extension://", "about:", "data:"].iter().any(|p| lower.starts_with(p)) {
         return t.into();
     }
     if (t.starts_with('/') || crate::net::url::windows_path(t).is_some_and(|_| cfg!(windows))) && Path::new(t).exists() {
@@ -365,6 +365,7 @@ mod tests {
             ("printer.local", "http://printer.local"),
             if cfg!(windows) { ("C:\\Windows\\win.ini", "file:///C:/Windows/win.ini") } else { ("/etc/passwd", "file:///etc/passwd") },
             ("", "graviton://newtab/"),
+            ("chrome-extension://abc/a.html", "chrome-extension://abc/a.html"),
         ] {
             assert_eq!(address(t, &s), u, "{t:?}");
         }

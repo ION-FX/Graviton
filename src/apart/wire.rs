@@ -294,7 +294,7 @@ choices!(Cmd {
     26 Reply { id, ok, json }, 27 AskLogins, 28 Logins { ticket, head, rows }, 29 Fill(a), 30 Report, 31 Mem, 32 Bare(a), 33 Verify, 34 Close, 35 Around(a, b),
     75 Answer { ticket, ok, text, hush }, 76 Leaving, 77 Redraw,
     55 Chosen { ticket, files }, 56 Drag(a), 57 PasteFiles { text, files },
-    85 Ext { end, text }, 86 Inject(a),
+    85 Ext { end, text }, 86 Inject(a), 87 Fit,
     45 Kin { win, no, name, role, at, was },
     46 Said { win, no, origin, to, text, data },
 });
@@ -311,7 +311,7 @@ choices!(Out {
     48 Heard { no, n },
     49 Here { url, coop, new },
     50 OpenExternal(a),
-    85 Ext(a), 86 Ran { no, frame, kids, what },
+    85 Ext(a), 86 Ran { no, frame, kids, what }, 87 Size(a, b),
 } rest);
 choices!(Step { 1 Over(a), 2 Leave, 3 Drop(a) });
 choices!(Ev { 1 Open(a), 2 Text(a), 3 Binary(a), 4 Closed { code, reason, clean } });

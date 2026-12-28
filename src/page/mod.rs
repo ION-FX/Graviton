@@ -182,6 +182,8 @@ pub enum Cmd {
     Answer { ticket: u32, ok: bool, text: String, hush: bool },
     /// Asks whether the page would rather be kept, `Out::Object`, because somebody wants to leave it.
     Leaving,
+    /// The window is made for the page: `Out::Size` tells how large it wants to be.
+    Fit,
     /// Nobody has the picture any more.
     Redraw,
     /// For something of an extension in this process, see `ext::Word`.
@@ -426,6 +428,8 @@ pub enum Out {
     Login(Box<crate::net::login::Login>),
     /// A file has begun to arrive, or the page has made one. This does not come from a page itself either.
     Load(Arc<crate::shell::downloads::Load>),
+    /// How much room the page needs, see `Cmd::Fit`.
+    Size(f32, f32),
     /// Something of an extension in the page has something to say.
     Ext(ext::Word),
     /// What came of `Cmd::Inject` with this number in one document: JSON, an error, or nothing if it was not for
@@ -520,7 +524,7 @@ fn builtin(host: &str, path: &str) -> Option<(Vec<u8>, String)> {
         ($($f:literal),*) => { &[$(($f, include_str!(concat!("../../ui/", $f)))),*] };
     }
     const FILES: &[(&str, &str)] = files!(
-        "index.html", "css/theme-vars.css", "css/chrome.css", "css/settings2.css", "css/ntp.css", "js/icons.js", "js/galaxy-bg.js", "js/palette.js", "js/files.js", "js/settings-ui.js", "js/ask.js", "js/renderer.js", "js/loads.js", "ntp/index.html", "js/omni-extra.js", "css/omni-pop.css"
+        "index.html", "css/theme-vars.css", "css/chrome.css", "css/settings2.css", "css/ntp.css", "js/icons.js", "js/galaxy-bg.js", "js/palette.js", "js/files.js", "js/settings-ui.js", "js/ask.js", "js/renderer.js", "js/loads.js", "js/exts.js", "ntp/index.html", "js/omni-extra.js", "css/omni-pop.css"
     );
     let name = match (host, path) {
         ("newtab", "") => "ntp/index.html",

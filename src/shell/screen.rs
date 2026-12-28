@@ -33,6 +33,8 @@ pub struct Screen {
     scale: f32,
     /// What it shows there. The rest is not kept up to date.
     top: Bitmap,
+    /// The page of an extension above everything else, with its place and the radius of its corners.
+    pop: Option<(IRect, f32, Arc<Bitmap>)>,
 }
 
 fn whole(size: (i32, i32)) -> IRect {
@@ -83,7 +85,7 @@ impl Screen {
     }
 
     fn plain(&self) -> bool {
-        self.over.is_empty() && self.dim <= 0. && self.veil.is_none() && whole(self.size).and(&self.hole) == self.hole
+        self.over.is_empty() && self.dim <= 0. && self.veil.is_none() && self.pop.is_none() && whole(self.size).and(&self.hole) == self.hole
     }
 
     /// Takes over a frame of the page and returns what changed in the window.
@@ -104,6 +106,23 @@ impl Screen {
             _ => vec![],
         };
         v.iter().map(|r| r.shift(hole.x0, hole.y0).and(&hole)).collect()
+    }
+
+    /// Shows the page of an extension at this place inside that of the page, or takes it away. Returns what changed.
+    pub fn pop(&mut self, win: &mut dyn Window, at: Option<(IRect, f32)>) -> Vec<IRect> {
+        let old = self.pop.take();
+        if at.is_none() && old.is_none() {
+            return vec![];
+        }
+        self.lift(win);
+        let was = old.as_ref().map(|o| o.0);
+        self.pop = at.map(|(r, k)| (r, k, old.map_or_else(Arc::default, |o| o.2)));
+        was.into_iter().chain(at.map(|a| a.0)).collect()
+    }
+    /// Takes over a frame of it.
+    pub fn popped(&mut self, f: Frame) -> Vec<IRect> {
+        let Some((r, _, b)) = &mut self.pop else { return vec![] };
+        f.apply(b).unwrap_or_default().iter().map(|p| p.shift(r.x0, r.y0).and(r)).collect()
     }
 
     /// Takes over a frame of the interface, which knows where the page is by now.
@@ -190,13 +209,15 @@ impl Screen {
                     }
                 }
             }
-            for (r, rad) in &self.over {
-                let (rx, ry, rr, rb) = (r.x * k, r.y * k, r.right() * k, r.bottom() * k);
-                let rad = (rad * k).min((rr - rx) / 2.).min((rb - ry) / 2.).max(0.);
-                let o = i.and(&above(r, k)).and(&whole((ui.w, ui.h)));
+            let over = self.over.iter().map(|(r, rad)| ((r.x * k, r.y * k, r.right() * k, r.bottom() * k), rad * k, above(r, k).and(&whole((ui.w, ui.h))), ui, (0, 0)));
+            let pop = self.pop.iter().map(|(r, rad, b)| ((r.x0 as f32, r.y0 as f32, r.x1 as f32, r.y1 as f32), *rad, r.and(&IRect { x0: r.x0, y0: r.y0, x1: r.x0 + b.w, y1: r.y0 + b.h }), &**b, (r.x0, r.y0)));
+            for ((rx, ry, rr, rb), rad, all, ui, at) in over.chain(pop) {
+                let rad = rad.min((rr - rx) / 2.).min((rb - ry) / 2.).max(0.);
+                let o = i.and(&all);
                 if o.is_empty() {
                     continue;
                 }
+                let from = |x: i32, y: i32| ((y - at.1) * ui.w + x - at.0) as usize;
                 for y in o.y0..o.y1 {
                     // Between the corners and away from the edges all of it shows.
                     let cy = y as f32 + 0.5;
@@ -204,7 +225,7 @@ impl Screen {
                     let (a, b) = if mid { (row::ceil(rx + 0.5), row::floor(rr - 0.5)) } else { (row::ceil(rx + rad + 0.5), row::floor(rr - rad - 0.5)) };
                     let solid = if cy - ry >= 0.5 && rb - cy >= 0.5 && a < b { (a.clamp(o.x0, o.x1), b.clamp(o.x0, o.x1)) } else { (o.x0, o.x0) };
                     if solid.0 < solid.1 {
-                        buf[row(y, solid.0, solid.1)].copy_from_slice(&ui.px[(y * ui.w + solid.0) as usize..(y * ui.w + solid.1) as usize]);
+                        buf[row(y, solid.0, solid.1)].copy_from_slice(&ui.px[from(solid.0, y)..from(solid.1, y)]);
                     }
                     for x in (o.x0..solid.0).chain(solid.1..o.x1) {
                         // Distance to the rounded rectangle decides how much of the overlay shows.
@@ -212,7 +233,7 @@ impl Screen {
                         let (dx, dy) = ((rx + rad - cx).max(cx - rr + rad), (ry + rad - cy).max(cy - rb + rad));
                         let d = if dx > 0. && dy > 0. { (dx * dx + dy * dy).sqrt() } else { dx.max(dy) } - rad;
                         let a = ((0.5 - d).clamp(0., 1.) * 256.) as u32;
-                        let s = ui.px[(y * ui.w + x) as usize];
+                        let s = ui.px[from(x, y)];
                         let p = &mut buf[(y * w + x) as usize];
                         let mix = |m: u32| ((s & m) * a + (*p & m) * (256 - a)) >> 8 & m;
                         *p = if a == 256 { s } else { 0xff00_0000 | mix(0xff00ff) | mix(0xff00) };
@@ -284,6 +305,7 @@ mod tests {
         let mut size = (0, 0);
         let (mut ui, mut page) = (Bitmap::default(), Bitmap::default());
         let mut geo = (Some(Rect::new(5., 5., 20., 15.)), vec![], 0.);
+        let mut pop: Option<(IRect, Bitmap)> = None;
         let mut hole = IRect::default();
         let mut on = false;
         let mut ink = 1;
@@ -347,6 +369,21 @@ mod tests {
                 on = true;
                 dirty.extend(s.page(&mut win, frame((page.w, page.h), new, vec![cut(&page, &r)])));
             }
+            match rnd(6) {
+                0 => {
+                    pop = None;
+                    dirty.extend(s.pop(&mut win, None));
+                }
+                1 | 2 => {
+                    let r = some(&mut rnd, &whole((hole.w(), hole.h()))).shift(hole.x0, hole.y0);
+                    let mut b = Bitmap::new(r.w(), r.h());
+                    paint(&mut b, &whole((r.w(), r.h())));
+                    dirty.extend(s.pop(&mut win, Some((r, 0.))));
+                    dirty.extend(s.popped(frame((b.w, b.h), true, vec![cut(&b, &whole((b.w, b.h)))])));
+                    pop = Some((r, b));
+                }
+                _ => {}
+            }
             s.compose(&mut win, &dirty);
             // The same the simple way.
             for y in 0..size.1 {
@@ -367,6 +404,9 @@ mod tests {
                             let mix = |m: u32| ((want & m) * a + (p & m) * (256 - a)) >> 8 & m;
                             if *a == 256 { want } else { 0xff00_0000 | mix(0xff00ff) | mix(0xff00) }
                         });
+                        if let Some((r, b)) = pop.as_ref().filter(|(r, _)| x >= r.x0 && y >= r.y0 && x < r.x1 && y < r.y1) {
+                            want = b.px[((y - r.y0) * b.w + x - r.x0) as usize];
+                        }
                     }
                     assert_eq!(win.0.px[(y * size.0 + x) as usize], want, "step {step} at {x},{y} hole {hole:?} geo {geo:?} size {size:?}");
                 }

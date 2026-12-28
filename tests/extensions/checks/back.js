@@ -44,3 +44,4 @@ chrome.runtime.onConnect.addListener(p => {
   p.onDisconnect.addListener(() => chrome.storage.local.set({ left: p.name }));
 });
 say('started', word);
+chrome.contextMenus.onClicked.addListener((i, t) => console.log('menu', i.menuItemId, i.selectionText ?? '-', i.pageUrl === t.url));

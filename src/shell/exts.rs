@@ -2,6 +2,7 @@
 //! background scripts. Each of those has a process of its own, like a tab.
 use super::*;
 use crate::ext::folder::{self, Files};
+use crate::ext::face::Spot;
 use crate::ext::hub::{self, Env, Hub, TabDo, Who};
 use crate::ext::store::SCHEME;
 use crate::page::ext::Shot;
@@ -9,6 +10,10 @@ use std::path::Path;
 
 /// So soon after something has become of a tab extensions hear of it. Most of the time more follows at once.
 const SOON: Duration = Duration::from_millis(20);
+/// So long after somebody has done something an extension may ask for more rights.
+const ASKS: Duration = Duration::from_secs(10);
+/// How often the interface hears what is new about them at most.
+const NEWS: Duration = Duration::from_millis(150);
 
 /// An extension from the command line: its folder, and what is in there.
 pub type Guest = (String, Result<Files, String>);
@@ -26,6 +31,31 @@ pub struct Exts {
     due: Option<Instant>,
     /// When it looks what has become of the tabs.
     look: Option<Instant>,
+    /// The page that a button has opened, and where that button is.
+    pub(super) pop: Option<super::pop::Pop>,
+    pub(super) at: Option<(f32, f32)>,
+    /// Pressing its button closes that page, before the interface hears of the click.
+    pub(super) shut: Option<String>,
+    /// Where the menu of a page has been opened, and in which tab.
+    spot: (u32, Spot),
+    /// What the user has answered. The hub may not be there at that moment.
+    said: Vec<Said>,
+    /// When the interface has heard the latest news, whether there are more, and for which tab.
+    told: Option<Instant>,
+    news: bool,
+    tab: u32,
+    /// The buttons that it knows.
+    buttons: String,
+}
+pub enum Said {
+    Granted(u32, bool),
+    /// Whether an extension may be used, if there has been an answer.
+    Agreed(String, Option<bool>),
+}
+impl Exts {
+    pub(super) fn said(&mut self, s: Said) {
+        self.said.push(s);
+    }
 }
 
 impl Browser {
@@ -51,20 +81,25 @@ impl Browser {
     }
     pub(super) fn exts_end(&mut self) {
         self.exts.hub.finish();
-        self.exts.backs.clear();
+        (self.exts.backs, self.exts.pop) = (vec![], None);
     }
 
     /// The page of an instance, whatever it is in.
     fn page_of(&self, inst: u32) -> Option<&Page> {
         let tabs = self.tabs.iter().filter(|t| t.inst == inst).find_map(|t| t.live.as_ref());
-        tabs.or_else(|| self.exts.backs.iter().find(|b| b.1 == inst).map(|b| &b.2))
+        tabs.or_else(|| self.exts.backs.iter().find(|b| b.1 == inst).map(|b| &b.2)).or_else(|| self.exts.pop.as_ref().filter(|p| p.inst == inst).and(self.pop_page()))
     }
-    /// Something that a page says, if that is for the extensions or comes from one of their hidden pages.
+    /// Something that a page says, if that is for the extensions or comes from a page that only they have.
     /// Gives it back otherwise.
     pub(super) fn exts_out(&mut self, inst: u32, o: Out) -> Option<Out> {
         match o {
             Out::Ext(_) | Out::Ran { .. } => {}
             _ if self.exts.backs.iter().any(|b| b.1 == inst) => {}
+            o if self.exts.pop.as_ref().is_some_and(|p| p.inst == inst) => {
+                self.pop_page()?.heard();
+                self.pop_out(o);
+                return None;
+            }
             o => return Some(o),
         }
         // One that is not there yet, or not any more, has nothing to say.
@@ -92,9 +127,20 @@ impl Browser {
     }
 
     pub(super) fn exts_due(&self) -> Option<Instant> {
-        [self.exts.due, self.exts.look].into_iter().flatten().min()
+        let news = self.exts.news.then(|| self.exts.told.map_or_else(Instant::now, |t| t + NEWS));
+        let said = (!self.exts.said.is_empty()).then(Instant::now);
+        [self.exts.due, self.exts.look, news, said].into_iter().flatten().min()
     }
     pub(super) fn exts_turn(&mut self) {
+        for s in std::mem::take(&mut self.exts.said) {
+            match s {
+                Said::Granted(no, yes) => self.exts(|h, b| h.granted(no, yes, b)),
+                Said::Agreed(id, Some(true)) => self.exts(|h, b| h.agree(&id, b)),
+                // One that has never been used is not wanted.
+                Said::Agreed(id, Some(false)) if self.exts.hub.is_strange(&id) => self.exts(|h, b| h.remove(&id, b)),
+                Said::Agreed(..) => {}
+            }
+        }
         if self.exts.hub.is_empty() {
             (self.exts.due, self.exts.look) = (None, None);
             return self.exts_news();
@@ -118,7 +164,66 @@ impl Browser {
     fn exts_news(&mut self) {
         if std::mem::take(&mut self.exts.hub.changed) {
             outside::exts(!crate::ext::store::live().is_empty());
+            self.exts.news = true;
         }
+        self.exts.news |= std::mem::replace(&mut self.exts.tab, self.active) != self.active;
+        if self.scr.ui.0 == 0 || !self.exts.news || self.exts.told.is_some_and(|t| t.elapsed() < NEWS) {
+            return;
+        }
+        (self.exts.news, self.exts.told) = (false, Some(Instant::now()));
+        let v = self.exts.hub.buttons(self.active);
+        let t = v.to_string();
+        let same = std::mem::replace(&mut self.exts.buttons, t) == self.exts.buttons;
+        // Whoever shows more than the buttons asks for the rest.
+        self.emit("ui:exts", if same { Json::Null } else { v });
+    }
+
+    // ---- what the interface wants
+
+    /// What extensions add to the menu of the page in a tab.
+    pub(super) fn exts_menu(&mut self, tab: u32, at: Spot) -> Json {
+        let v = self.exts.hub.menus(&at);
+        self.exts.spot = (tab, at);
+        v
+    }
+    pub(super) fn exts_do(&mut self, what: &str, p: &Json) -> Result<Json, String> {
+        let id = p.s("id").to_string();
+        match what {
+            "buttons" => return Ok(self.exts.hub.buttons(self.active)),
+            "list" => return Ok(self.exts.hub.list()),
+            "log" => return Ok(self.exts.hub.lines(&id)),
+            "clear" => self.exts.hub.forget_lines(&id),
+            "click" => {
+                if self.exts.shut.take().is_none_or(|s| s != id) {
+                    self.exts.at = p.get("x").and_then(Json::as_f64).map(|x| (x as f32, p.n("y") as f32));
+                    self.exts(|h, b| h.click(&id, b));
+                }
+            }
+            "menu" => {
+                let (tab, at) = self.exts.spot.clone();
+                let item = p.get("item").cloned().unwrap_or(Json::Null);
+                self.exts(|h, b| h.chosen(&id, &item, tab, &at, b));
+            }
+            "options" => {
+                let u = self.exts.hub.options(&id).ok_or("It has no page with options")?;
+                match self.tabs.iter().find(|t| t.url == u).map(|t| t.id) {
+                    Some(t) => self.activate(t),
+                    None => _ = self.create(&u, None, Some(self.active), true),
+                }
+            }
+            "on" => {
+                let l = self.exts.hub.list();
+                let x = l.as_arr().iter().find(|x| x.s("id") == id).ok_or("There is no such extension")?;
+                if p.b("on") && x.b("asks") {
+                    self.ask_extension(x);
+                } else {
+                    self.exts(|h, b| h.switch(&id, p.b("on"), b));
+                }
+            }
+            "remove" => self.exts(|h, b| h.remove(&id, b)),
+            _ => return Err(format!("Unknown channel ext:{what}")),
+        }
+        Ok(true.into())
     }
 }
 
@@ -191,11 +296,20 @@ impl Env for Browser {
     fn rest(&mut self, inst: u32) {
         self.exts.backs.retain(|b| b.1 != inst);
     }
-    fn pop(&mut self, _: &str, _: &str) {}
+    fn pop(&mut self, id: &str, path: &str) {
+        self.pop_open(id, path);
+    }
     fn note(&mut self, title: &str, text: &str) {
         self.toast("toast", &if text.is_empty() { title.to_string() } else { format!("{title}: {text}") });
     }
-    fn ask(&mut self, _: &str, _: u32, _: Vec<String>) {}
+    fn ask(&mut self, name: &str, ticket: u32, wants: Vec<String>) {
+        // Not out of the blue.
+        if self.touched.elapsed() > ASKS {
+            return self.exts.said(Said::Granted(ticket, false));
+        }
+        self.pop_close();
+        self.ask_grant(name, ticket, wants);
+    }
     fn raise(&mut self) {
         self.win.raise();
     }

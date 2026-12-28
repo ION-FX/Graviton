@@ -9,6 +9,7 @@
   let now = null, since = 0;
 
   const some = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+  const list = (l) => (l || []).map(t => `• ${t}`).join('\n');
   /** Title, text, small print, buttons. */
   function words(a) {
     const site = a.who || 'this page';
@@ -16,6 +17,11 @@
       case 'leave': return ['Leave this page?', 'Changes you made may not be saved.', '', 'Stay', 'Leave'];
       case 'save': return ['Save more files?', `${a.who || 'This page'} wants to save one file after the other.`, '', 'Don’t save', 'Save'];
       case 'external': return ['Open this link in another app?', a.text, `${site} wants to open another program on this computer. Only open it if you expected this link.`, 'Cancel', 'Open'];
+      case 'extension': return [a.known ? `Turn on “${site}” again?` : `Add “${site}”?`,
+        a.wants?.length ? `It can:\n${list(a.wants)}` : 'It does not need any special rights.',
+        a.missing?.length ? `Graviton does not have everything that it uses, so parts of it may not work:\n${list(a.missing)}` : '',
+        a.known ? 'Leave it off' : 'Don’t add', a.known ? 'Turn on' : 'Add'];
+      case 'grant': return [`“${site}” wants to do more`, `From now on it could also:\n${list(a.wants)}`, '', 'Don’t allow', 'Allow'];
       case 'quit': return ['Quit Graviton?', [
         a.loads && `${some(a.loads, 'download')} ${a.loads === 1 ? 'is' : 'are'} ${a.runs ? 'still running' : 'not finished'}.`,
         a.pages && `Changes on ${some(a.pages, 'page')} may not be saved.`,

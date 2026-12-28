@@ -68,8 +68,8 @@ pub trait Env {
     fn rest(&mut self, inst: u32);
     fn pop(&mut self, id: &str, path: &str);
     fn note(&mut self, title: &str, text: &str);
-    /// Asks the user whether an extension may do more than before. The answer goes to `granted`.
-    fn ask(&mut self, id: &str, ticket: u32, wants: Vec<String>);
+    /// Asks the user whether the extension with this name may do more than before. The answer goes to `granted`.
+    fn ask(&mut self, name: &str, ticket: u32, wants: Vec<String>);
     fn raise(&mut self);
 }
 
@@ -199,12 +199,14 @@ pub struct Hub {
     pub(super) lent: Vec<(String, u32, String)>,
     seen: Vec<Tab>,
     next: u32,
+    /// Pictures that have been read, by extension and file.
+    icons: std::cell::RefCell<BTreeMap<(String, String), String>>,
     /// The interface does not show how it is any more.
     pub changed: bool,
 }
 impl Default for Hub {
     fn default() -> Hub {
-        Hub { shelf: Shelf(PathBuf::new()), items: vec![], ends: BTreeMap::new(), asks: BTreeMap::new(), ports: BTreeMap::new(), shots: BTreeMap::new(), wishes: BTreeMap::new(), lent: vec![], seen: vec![], next: 1, changed: false }
+        Hub { shelf: Shelf(PathBuf::new()), items: vec![], ends: BTreeMap::new(), asks: BTreeMap::new(), ports: BTreeMap::new(), shots: BTreeMap::new(), wishes: BTreeMap::new(), lent: vec![], seen: vec![], next: 1, icons: Default::default(), changed: false }
     }
 }
 
@@ -259,6 +261,7 @@ impl Hub {
     /// Reads an extension again and makes it run if it is on.
     fn renew(&mut self, i: usize) {
         let kept = std::fs::read_to_string(self.shelf.place(&self.items[i].e.id, "kept.json")).ok().and_then(|t| json::parse(&t)).unwrap_or(Json::Null);
+        self.icons.borrow_mut().retain(|k, _| k.0 != self.items[i].e.id);
         let x = &mut self.items[i];
         (x.live, x.m, x.trouble) = (None, None, String::new());
         x.menus = kept.get("menus").map_or(&[][..], Json::as_arr).iter().filter_map(Menu::read).collect();
@@ -343,6 +346,10 @@ impl Hub {
         let x = &self.items[i];
         x.m.as_ref().is_some_and(|m| x.e.agreed.as_ref().is_none_or(|a| !a.covers(m)))
     }
+    /// Whether the user has never let it do anything.
+    pub fn is_strange(&self, id: &str) -> bool {
+        self.find(id).is_some_and(|i| self.items[i].e.agreed.is_none())
+    }
     /// The user has read what it wants, and lets it.
     pub fn agree(&mut self, id: &str, env: &mut dyn Env) {
         let Some(i) = self.find(id) else { return };
@@ -405,9 +412,15 @@ impl Hub {
         }).collect::<Vec<_>>().into()
     }
     pub(super) fn icon_of(&self, id: &str, file: &str) -> String {
+        let key = (id.to_string(), file.to_string());
+        if let Some(t) = self.icons.borrow().get(&key) {
+            return t.clone();
+        }
         let f = super::manifest::path(file).filter(|f| !f.is_empty()).map(|f| self.shelf.dir(id).join("files").join(f));
         let b = f.and_then(|f| std::fs::read(f).ok()).and_then(|b| crate::gfx::image::icon_png(&b, 48));
-        b.map_or(String::new(), |b| format!("data:image/png;base64,{}", crate::page::js::base64(&b)))
+        let t = b.map_or(String::new(), |b| format!("data:image/png;base64,{}", crate::page::js::base64(&b)));
+        self.icons.borrow_mut().insert(key, t.clone());
+        t
     }
     pub fn lines(&self, id: &str) -> Json {
         let l = self.find(id).map_or(vec![], |i| self.items[i].log.iter().map(|l| obj! {"at": l.at, "level": l.level.as_str(), "text": l.text.as_str(), "from": l.from.as_str()}).collect());
@@ -441,6 +454,15 @@ impl Hub {
         let short = |t: &str, n: usize| t.char_indices().nth(n).map_or(t.to_string(), |c| format!("{}…", &t[..c.0]));
         l.push_back(Line { at: now(), level: short(level, 10), text: short(&text, 5000), from: short(from, 300) });
         self.changed = true;
+    }
+    /// Something that whoever has made the extension has to know.
+    pub fn warn(&mut self, id: &str, text: &str) {
+        if let Some(i) = self.find(id) {
+            self.note_line(i, "warn", text.into(), "");
+        }
+    }
+    pub fn name_of(&self, id: &str) -> String {
+        self.find(id).and_then(|i| self.items[i].m.as_ref()).map_or(id.to_string(), |m| m.name.clone())
     }
     /// The browser ends.
     pub fn finish(&mut self) {
@@ -1231,7 +1253,7 @@ impl Hub {
             }
             "request" => {
                 if let Some(r) = rights.iter().find(|r| !l.may(r) && !l.m.more_rights.contains(r)) {
-                    return Err(format!("Only permissions specified in the manifest may be requested: \"{r}\" is not in \"optional_permissions\"."));
+                    return Err(if super::manifest::RIGHTS.contains(&&**r) { format!("Only permissions specified in the manifest may be requested: \"{r}\" is not in \"optional_permissions\".") } else { format!("Graviton does not have \"{r}\", so nobody can be allowed to use it.") });
                 }
                 if let Some(h) = pats.iter().find(|p| !has(p) && !l.m.more_hosts.iter().any(|m| m.covers(p))) {
                     return Err(format!("Only permissions specified in the manifest may be requested: \"{}\" is not in \"optional_host_permissions\".", h.text));
@@ -1256,7 +1278,7 @@ impl Hub {
                 if wants.is_empty() {
                     self.granted(no, true, env);
                 } else {
-                    env.ask(&l.id, no, wants);
+                    env.ask(&l.m.name, no, wants);
                 }
                 Ok(Later)
             }

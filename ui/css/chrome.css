@@ -271,6 +271,36 @@ body.bare :is(#omnibox-wrap, #win-chip) { visibility: hidden }
 #nav-row button:disabled { opacity: .3; pointer-events: none; }
 #nav-row .spacer { flex: 1; }
 
+/* ---------- buttons of extensions ---------- */
+#ext-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; padding: 0 2px; }
+#ext-row[hidden] { display: none; }
+#ext-row button {
+  position: relative; flex: none;
+  width: 30px; height: 28px;
+  border-radius: 8px;
+  display: grid; place-items: center;
+  color: var(--text-dim); font-size: 12px; font-weight: 700;
+  transition: background var(--anim);
+}
+#ext-row button:hover { background: var(--hover); }
+#ext-row img { width: 16px; height: 16px; }
+#ext-row .off :is(img, .letter) { opacity: .35; filter: grayscale(1); }
+#ext-row .badge {
+  position: absolute; right: 0; bottom: 0;
+  max-width: 28px; overflow: hidden;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-size: 8.5px; line-height: 12px; font-weight: 700; white-space: nowrap;
+}
+#topbar #ext-row { flex-wrap: nowrap; padding: 0; }
+/* The page of an extension is drawn into this. */
+#ext-pop {
+  position: fixed; z-index: 250;
+  border-radius: 10px;
+  background: var(--glass-strong);
+  border: 1px solid var(--border-strong);
+}
+
 /* ---------- tabs area ---------- */
 #sidebar-main { position: relative; flex: 1; min-height: 0; display: flex; }
 #tabs-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; padding-right: 2px; }
@@ -556,6 +586,9 @@ body:not(.topbar):not(.sidebar-right) #content { margin-top: 36px; }
 }
 .mi:hover { background: var(--hover); color: var(--text); }
 .mi .ic { width: 13px; height: 13px; color: var(--text-faint); }
+.mi.off { opacity: .45; }
+.mi-more { margin-left: auto; }
+.mi .mi-more .ic { width: 10px; height: 10px; }
 .mi.danger { color: var(--danger); }
 .mi.danger .ic { color: var(--danger); }
 .mi-sep { height: 1px; margin: 4px 8px; background: var(--border); }
@@ -763,7 +796,7 @@ body.no-labels .cat-extra { display: none !important; }
 body.no-labels:not(.topbar) #omnibox { width: 0; padding: 0; }
 body.no-labels:not(.topbar) #omnibox-wrap { justify-content: center; }
 body.no-labels:not(.topbar) #omnibox-wrap:not(.expanded) #omni-shield, body.no-labels:not(.topbar) #nav-row .spacer { display: none; }
-body.no-labels:not(.topbar) #nav-row { flex-wrap: wrap; justify-content: center; }
+body.no-labels:not(.topbar) :is(#nav-row, #ext-row) { flex-wrap: wrap; justify-content: center; }
 body.no-labels:not(.topbar) #omnibox-wrap.expanded, body.no-labels:not(.topbar) #palette {
   position: fixed;
   left: 8px; top: 52px; bottom: 118px;

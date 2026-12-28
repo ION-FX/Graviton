@@ -137,11 +137,11 @@ impl Hub {
     pub fn buttons(&self, tab: u32) -> Json {
         let l = self.items.iter().enumerate().filter_map(|(i, x)| {
             let l = x.live.as_ref()?;
-            let (f, a) = (self.face(i, tab), l.m.action.clone().unwrap_or_default());
+            let (f, a) = (self.face(i, tab), l.m.action.clone()?);
             let title = f.title.filter(|t| !t.is_empty()).unwrap_or(if a.title.is_empty() { l.m.name.clone() } else { a.title });
             Some(obj! {
                 "id": x.e.id.as_str(), "name": l.m.name.as_str(), "title": title, "badge": f.badge.unwrap_or_default().chars().take(6).collect::<String>(), "color": css(f.color.unwrap_or(RED)), "ink": css(f.ink.unwrap_or(WHITE)),
-                "icon": f.icon.unwrap_or_else(|| self.icon_of(&x.e.id, if a.icon.is_empty() { &l.m.icon } else { &a.icon })), "on": l.m.action.is_some() && f.on != Some(false), "options": !l.m.options.is_empty(),
+                "icon": f.icon.unwrap_or_else(|| self.icon_of(&x.e.id, if a.icon.is_empty() { &l.m.icon } else { &a.icon })), "on": f.on != Some(false), "options": !l.m.options.is_empty(),
             })
         });
         l.collect::<Vec<_>>().into()

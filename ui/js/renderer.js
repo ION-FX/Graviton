@@ -54,15 +54,16 @@
   function layoutTopBar(on) {
     const topbar = $('#topbar');
     const omniWrap = $('#omnibox-wrap');
-    const navRow = $('#nav-row');
+    const navRow = $('#nav-row'), extRow = $('#ext-row');
     topbar.hidden = !on;
     // Moving it would take the keyboard away from it.
     if (omniWrap.parentElement === (on ? topbar : $('#sidebar'))) return;
     if (on) {
-      topbar.replaceChildren(omniWrap, navRow);
+      topbar.replaceChildren(omniWrap, navRow, extRow);
     } else {
       const sidebar = $('#sidebar');
-      sidebar.insertBefore(navRow, $('#sidebar-main'));
+      sidebar.insertBefore(extRow, $('#sidebar-main'));
+      sidebar.insertBefore(navRow, extRow);
       sidebar.insertBefore(omniWrap, navRow);
     }
   }
@@ -572,6 +573,7 @@
     else items.push({ ic: 'moon', label: 'Always dark websites', fn: () => saveSettings({ webDark: 'force' }) });
     const web = webSite(S.tabs.find(t => t.id === p.tabId)?.url);
     if (web) items.push(blockItem(web));
+    items.push(...window.NTEXTS.menu(p.exts));
     items.push(
       { sep: true },
       { ic: 'zoom', label: 'Zoom in', fn: () => invoke('nav:action', { action: 'zoomIn' }) },
@@ -591,16 +593,23 @@
     const menu = $('#ctx-menu');
     menu.innerHTML = items.map((it, i) => it.sep
       ? '<div class="mi-sep"></div>'
-      : `<div class="mi${it.danger ? ' danger' : ''}" data-i="${i}">${it.dot ? `<span class="cat-dot" style="--c:${it.dot};width:8px;height:8px"></span>` : icon(it.ic)}<span>${escapeHtml(it.label)}</span></div>`
+      : `<div class="mi${it.danger ? ' danger' : ''}${it.off ? ' off' : ''}" data-i="${i}">${it.dot ? `<span class="cat-dot" style="--c:${it.dot};width:8px;height:8px"></span>` : icon(it.ic)}<span>${escapeHtml(it.label)}</span>${it.items ? `<span class="mi-more">${icon('fwd')}</span>` : ''}</div>`
     ).join('');
     menu.hidden = false;
     const mw = menu.offsetWidth, mh = menu.offsetHeight;
     menu.style.left = Math.max(8, Math.min(x, innerWidth - mw - 8)) + 'px';
     menu.style.top = Math.max(8, Math.min(y, innerHeight - mh - 8)) + 'px';
     menu.scrollTop = 0;
-    menu.querySelectorAll('.mi').forEach(el => el.addEventListener('click', () => {
+    menu.querySelectorAll('.mi').forEach(el => el.addEventListener('click', (e) => {
+      const it = items[+el.dataset.i];
+      if (it.off || it.items) {
+        // The menu stays, or shows what is behind this.
+        e.stopPropagation();
+        if (it.items) showMenu(x, y, it.items);
+        return;
+      }
       hideMenu();
-      items[+el.dataset.i].fn?.();
+      it.fn?.();
     }));
   }
   function hideMenu() { $('#ctx-menu').hidden = true; }

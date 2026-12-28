@@ -178,8 +178,8 @@ impl Browser {
         }
     }
     pub(super) fn paste_files(&mut self, text: String, uris: Vec<String>, png: Option<Vec<u8>>) {
-        if self.focus == Side::Ui {
-            return self.to(Side::Ui, Cmd::Paste(text));
+        if self.focus != Side::Page {
+            return self.to(self.focus, Cmd::Paste(text));
         }
         if !uris.is_empty() {
             // The text would say where the files are.

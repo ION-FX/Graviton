@@ -25,6 +25,31 @@ fn page(css: &str, html: &str) -> (Dom, Layout) {
     let l = layout(&mut d, &st, &mut Fonts::default(), &NoRes, 800., 600.);
     (d, l)
 }
+/// Windows made for a page are as wide as what is in it, and as high as that then is. Asking again changes nothing.
+#[test]
+fn as_large_as_needed() {
+    let needs = |css: &str, html: &str| {
+        let (mut d, mut st) = (crate::html::parse_document(format!("<!doctype html><body>{html}")), Stylist::new(Env { vw: 25., vh: 25., dpr: 1., dark: false, reduced_motion: false }));
+        let r = parse_sheet(&format!("body{{margin:0;font:10px/20px 'DejaVu Sans Mono','Courier New'}}{css}"), &mut st.layers, None);
+        st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![] });
+        st.rebuild(&mut d);
+        st.restyle(&mut d);
+        let mut l = Layout { fit: true, ..Layout::default() };
+        let mut size = (25., 25.);
+        for _ in 0..4 {
+            l.update(&mut d, &st, &mut Fonts::default(), &NoRes, size, false);
+            if size == l.needs {
+                return (size.0.round(), size.1.round());
+            }
+            size = l.needs;
+        }
+        panic!("{size:?}, then {:?}", l.needs)
+    };
+    assert_eq!(needs("body{width:200px;margin:8px}", "<div style='height:30px'></div><p style='margin:10px 0 0'>x"), (216., 76.));
+    assert_eq!(needs("p{margin:0;white-space:nowrap}", "<p>0123456789"), (60., 20.));
+    assert_eq!(needs("#a{position:absolute;top:50px;height:70px;width:9px}body{min-width:120px}", "<div id=a></div>"), (120., 120.));
+    assert_eq!(needs("html{width:300px;height:100px;padding-left:10%}", ""), (300., 100.));
+}
 fn r(p: &(Dom, Layout), id: &str) -> [i32; 4] {
     let b = p.1.bounding(&p.0, p.0.by_id(id));
     [b.x, b.y, b.w, b.h].map(|v| v.round() as i32)

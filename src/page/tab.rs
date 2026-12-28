@@ -238,6 +238,8 @@ pub struct Tab {
     pointer: (f32, f32),
     /// Geometry sent with the last frame of the browser page.
     geo: Geo,
+    /// The window is made for the page, which has said that it wants to be so large.
+    fit: Option<(f32, f32)>,
     /// The browser page, while the tab's page fills the window.
     bare: bool,
     blink: Instant,
@@ -332,7 +334,7 @@ impl Tab {
         super::frame_doc::register(win, above, &bridge_tx, &tx);
         let focused = cfg.within.is_none();
         let calm = Calm { since: Instant::now(), ran: (0, 0), hold: Instant::now(), pause: Instant::now(), spent: Duration::ZERO, packed: 0 };
-        Tab { win, bridge_rx, bridge_tx, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![] }
+        Tab { win, bridge_rx, bridge_tx, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), fit: None, bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![] }
     }
 
     fn run(mut self) {
@@ -895,7 +897,15 @@ impl Tab {
                 }
             }
         }
+        if self.fit.is_some() && !d.l.fit {
+            (d.l.fit, d.d.relayout) = (true, true);
+        }
         d.flush();
+        if self.fit.is_some_and(|s| s != d.l.needs) {
+            // Before the picture, which may be of the wrong size.
+            self.fit = Some(d.l.needs);
+            (self.out)(Out::Size(d.l.needs.0, d.l.needs.1));
+        }
         let layout = self.last_frame.elapsed();
         if !d.need_paint {
             self.still += 1;
@@ -1286,6 +1296,7 @@ impl Tab {
                 return self.shed();
             }
             Cmd::Restore(r) => return self.restore(*r),
+            Cmd::Fit => return self.fit = Some((0., 0.)),
             Cmd::Leaving => return (self.out)(Out::Object(self.warn())),
             Cmd::Redraw => {
                 if let Some(p) = &self.page {

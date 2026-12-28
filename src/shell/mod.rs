@@ -6,6 +6,7 @@ pub mod adblock;
 mod ask;
 pub mod downloads;
 pub mod exts;
+mod pop;
 mod filters;
 mod give;
 pub mod helper;
@@ -242,6 +243,8 @@ enum Way {
 enum Side {
     Ui,
     Page,
+    /// The page of an extension above that one.
+    Pop,
 }
 
 /// How many places there are.
@@ -391,7 +394,7 @@ pub struct Browser {
     grab: Option<Side>,
     over: Side,
     pointer: (f32, f32),
-    cursors: [Cursor; 2],
+    cursors: [Cursor; 3],
     edge: Option<Edge>,
     /// Parts of the window to put together again.
     dirty: Vec<IRect>,
@@ -515,7 +518,7 @@ impl Browser {
             grab: None,
             over: Side::Ui,
             pointer: (-1., -1.),
-            cursors: [Cursor::Default; 2],
+            cursors: [Cursor::Default; 3],
             edge: None,
             dirty: vec![],
             tabs_dirty: true,
@@ -846,6 +849,10 @@ impl Browser {
             "app:openDownloads" => drop(helper::ask(&["show", "downloads"])),
             "app:lock" => out = crate::lock::state().into(),
             "data:clear" => self.clear(p.b("cache"), p.b("cookies"), p.b("history")),
+            _ if chan.starts_with("ext:") => match self.exts_do(&chan[4..], &p) {
+                Ok(v) => out = v,
+                Err(e) => return self.ui.send(Cmd::Reply { id, ok: false, json: e }),
+            },
             _ => return self.ui.send(Cmd::Reply { id, ok: false, json: format!("Unknown channel {chan}") }),
         }
         self.ui.send(Cmd::Reply { id, ok: true, json: out.to_string() });
@@ -1627,7 +1634,7 @@ impl Browser {
                 Act::Open { by, nav, from, link } => {
                     let Some(cat) = self.get(by).map(|t| t.category.clone()) else { continue };
                     // Closed at once, if there cannot be one.
-                    let new = self.may_open(&nav.url).then(|| self.add(&nav.url, &cat, Some(by)));
+                    let new = self.may_open(&nav.url, from.as_ref()).then(|| self.add(&nav.url, &cat, Some(by)));
                     let id = new.unwrap_or(u32::MAX >> 2);
                     link.into_iter().for_each(|n| self.links.join(by, id, n));
                     let Some(t) = self.get_mut(id) else {
@@ -1648,16 +1655,18 @@ impl Browser {
             }
         }
     }
-    /// Pages may open web pages, nothing else, and not without end: the count of clicks that they
-    /// keep themselves may be a lie.
-    fn may_open(&mut self, url: &str) -> bool {
-        let ok = (Url::parse(url).is_some_and(|u| u.is_http()) || url == "about:blank") && self.opened < 8;
+    /// Pages may open web pages, those of extensions also others of the same one, and not without end: the count of
+    /// clicks that they keep themselves may be a lie.
+    fn may_open(&mut self, url: &str, from: Option<&Url>) -> bool {
+        let own = |u: &Url| u.is_ext() && from.is_some_and(|f| f.origin() == u.origin());
+        let ok = (Url::parse(url).is_some_and(|u| u.is_http() || own(&u)) || url == "about:blank") && self.opened < 8;
         self.opened += ok as u32;
         ok
     }
     /// The page of another tab sends this one somewhere.
     fn send_to(&mut self, id: u32, nav: Nav, from: Option<Url>) {
-        let Some(u) = Url::parse(&nav.url).filter(|u| u.is_http() || nav.url == "about:blank") else { return };
+        let own = |u: &Url| u.is_ext() && from.as_ref().is_some_and(|f| f.origin() == u.origin());
+        let Some(u) = Url::parse(&nav.url).filter(|u| u.is_http() || own(u) || nav.url == "about:blank") else { return };
         let Some(t) = self.get_mut(id) else { return };
         let (url, from) = (nav.url.clone(), from.or_else(|| Url::parse("about:blank")));
         let (way, c) = (if nav.replace { Way::Replace } else { Way::Push }, |nav| Cmd::Open(Box::new(Open { nav, from: from.clone().unwrap(), text: None })));
@@ -1839,6 +1848,7 @@ impl Browser {
             let k = self.scale * t.zoom;
             t.tell(Cmd::Resize { w: w as f32 / k, h: h as f32 / k, scale: k });
         }
+        self.pop_place();
     }
 
     // ---------------------------------------------------------------- events
@@ -1925,9 +1935,9 @@ impl Browser {
     fn page_out(&mut self, id: u32, o: Out) {
         // Links for programs on this computer are asked about, never loaded as a page or a tab.
         match &o {
-            Out::OpenExternal(url) => return self.ask_external(id, url),
-            Out::OpenTab { url, .. } if crate::page::tab::external_url_ok(url) => return self.ask_external(id, url),
-            Out::OpenWin { nav, .. } if crate::page::tab::external_url_ok(&nav.url) => return self.ask_external(id, &nav.url),
+            Out::OpenExternal(url) => return self.ask_external(id, url, None),
+            Out::OpenTab { url, .. } if crate::page::tab::external_url_ok(url) => return self.ask_external(id, url, None),
+            Out::OpenWin { nav, .. } if crate::page::tab::external_url_ok(&nav.url) => return self.ask_external(id, &nav.url, None),
             _ => {}
         }
         let active = id == self.active;
@@ -2078,7 +2088,7 @@ impl Browser {
                 }
             }
             Out::OpenTab { url, background, from } => {
-                if self.may_open(&url) {
+                if self.may_open(&url, from.as_ref()) {
                     let new = self.add(&url, &cat, Some(id));
                     let t = self.get_mut(new).unwrap();
                     (t.from, t.by) = (from, Some((id, true)));
@@ -2108,8 +2118,11 @@ impl Browser {
             Out::Menu { x, y, link, img, text, editable } if active && menu => {
                 let (hx, hy, _, _) = self.hole();
                 let k = self.scale * self.get(id).unwrap().zoom;
-                let at = |v: f32, o: i32| ((v * k + o as f32) / self.scale) as f64;
-                self.emit("ui:ctxmenu", obj! {"x": at(x, hx), "y": at(y, hy), "linkURL": link, "imageURL": img, "editable": editable, "hasSelection": !text.is_empty(), "logins": editable && self.pass_on(), "tabId": id.to_string()});
+                let u = self.scale;
+                let at = |v: f32, o: i32| ((v * k + o as f32) / u) as f64;
+                let page = self.get(id).unwrap().url.clone();
+                let exts = self.exts_menu(id, crate::ext::face::Spot { page, link: link.clone(), img: img.clone(), text: text.clone(), editable });
+                self.emit("ui:ctxmenu", obj! {"exts": exts, "x": at(x, hx), "y": at(y, hy), "linkURL": link, "imageURL": img, "editable": editable, "hasSelection": !text.is_empty(), "logins": editable && self.pass_on(), "tabId": id.to_string()});
                 if std::mem::replace(&mut self.focus, Side::Ui) == Side::Page {
                     self.lent = Some(id);
                 }
@@ -2164,17 +2177,22 @@ impl Browser {
     fn focus_side(&mut self, s: Side) {
         if std::mem::replace(&mut self.focus, s) != s {
             self.lent = None;
-            if s == Side::Page {
+            if s != Side::Ui {
                 self.emit("ui:left", Json::Null);
+            }
+            if s != Side::Pop {
+                self.pop_close();
             }
         }
         self.ui.send(Cmd::Focus(self.focused && s == Side::Ui));
         self.send(Cmd::Focus(self.focused && s == Side::Page));
+        self.pop_page().into_iter().for_each(|p| p.send(Cmd::Focus(self.focused && s == Side::Pop)));
     }
 
     /// The interface does not need the keyboard any more. On the new-tab page people type an address.
     fn give_back(&mut self) {
-        if !self.asking(self.active) && !self.asking(0) && (self.lent == Some(self.active) || self.tab().is_some_and(|t| t.url != NEW_TAB)) {
+        // The page of an extension has just been opened with a click.
+        if self.focus != Side::Pop && !self.asking(self.active) && !self.asking(0) && (self.lent == Some(self.active) || self.tab().is_some_and(|t| t.url != NEW_TAB)) {
             self.focus_side(Side::Page);
         }
     }
@@ -2185,6 +2203,9 @@ impl Browser {
         let (dx, dy) = (x - hx as f32, y - hy as f32);
         if dx < 0. || dy < 0. || dx >= hw as f32 || dy >= hh as f32 {
             return Side::Ui;
+        }
+        if self.pop_rect().is_some_and(|r| x >= r.x0 as f32 && y >= r.y0 as f32 && x < r.x1 as f32 && y < r.y1 as f32) {
+            return Side::Pop;
         }
         let k = self.scale;
         if self.geo.2 > 0. || self.geo.1.iter().any(|(r, _)| r.contains(x / k, y / k)) { Side::Ui } else { Side::Page }
@@ -2227,11 +2248,16 @@ impl Browser {
                 let k = self.scale * self.tab().map_or(1., |t| t.zoom);
                 ((x - hx as f32) / k, (y - hy as f32) / k)
             }
+            Side::Pop => {
+                let r = self.pop_rect().unwrap_or_default();
+                ((x - r.x0 as f32) / self.scale, (y - r.y0 as f32) / self.scale)
+            }
         }
     }
     fn to(&self, s: Side, c: Cmd) {
         match s {
             Side::Ui => self.ui.send(c),
+            Side::Pop => self.pop_page().into_iter().for_each(|p| p.send(c.clone())),
             Side::Page => {
                 if matches!(&c, Cmd::Key(Key { down: true, .. }) | Cmd::Mouse(Mouse { kind: MouseKind::Down | MouseKind::Up, .. })) {
                     self.give.used.set(self.tab().map(|t| (t.inst, Instant::now())));
@@ -2318,6 +2344,9 @@ impl Browser {
                     self.win.mouse_lock(false);
                 }
                 self.focused = on;
+                if !on {
+                    self.pop_close();
+                }
                 self.focus_side(self.focus);
             }
             WinEv::Paste(t) => self.to(self.focus, Cmd::Paste(t)),
@@ -2339,6 +2368,9 @@ impl Browser {
                     self.win.mouse_lock(false);
                     self.to(Side::Page, Cmd::Key(k));
                     return;
+                }
+                if k.down && k.key == "Escape" && self.focus == Side::Pop {
+                    return self.pop_close();
                 }
                 if k.down && self.shortcut(&k) {
                     return;
@@ -2364,7 +2396,7 @@ impl Browser {
         }
         if kind == MouseKind::Leave {
             self.edge = None;
-            for s in [Side::Ui, Side::Page] {
+            for s in [Side::Ui, Side::Page, Side::Pop] {
                 self.to(s, Cmd::Mouse(Mouse { kind, x: -1., y: -1., button: 0, mods }));
             }
             return;
@@ -2399,6 +2431,7 @@ impl Browser {
         match kind {
             MouseKind::Down => {
                 self.grab = Some(side);
+                self.exts.shut = self.exts.pop.as_ref().filter(|_| side == Side::Ui).map(|p| p.id.clone());
                 if self.focus != side {
                     self.focus_side(side);
                 }
