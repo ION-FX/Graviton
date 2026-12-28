@@ -109,6 +109,7 @@ pub fn spawn_until(cfg: Config, out: Sink, end: impl FnOnce() + Send + 'static) 
                 let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
                 crash(Out::Crashed(why));
             }
+            super::webgl::end();
             // Give the tab's memory back to the system.
             super::trim_heap();
             end();

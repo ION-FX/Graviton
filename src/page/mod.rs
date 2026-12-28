@@ -33,6 +33,8 @@ pub mod tab;
 pub mod windows;
 pub mod worker;
 mod webgl;
+#[cfg(windows)]
+mod wgl;
 
 use crate::css::style::Cursor;
 use crate::gfx::{Bitmap, IRect, Rect};

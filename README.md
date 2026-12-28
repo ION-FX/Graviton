@@ -84,8 +84,8 @@ $env:RUSTFLAGS = "-Ctarget-feature=+crt-static"
 cargo +stable-x86_64-pc-windows-gnullvm build --release
 ```
 
-That is a single `graviton.exe` that needs nothing else; videos are decoded by Windows. On Windows, WebGL is missing, and so
-is the lock described under [Security](#security).
+That is a single `graviton.exe` that needs nothing else; videos are decoded by Windows. On Windows, the lock described
+under [Security](#security) is missing.
 
 It opens an X11 window; on Wayland it runs through XWayland. Settings, tabs,
 cookies, history and the cache are kept in `~/.local/share/graviton`.
@@ -114,7 +114,7 @@ that you have built yourself finds them if `graviton-media.so` or `graviton-medi
   stays there: Graviton keeps names, user names and addresses in memory, and asks for a password when
   its login is picked. Logins are only offered on the site they were saved for
 - Files for websites: buttons and fields for uploads, files dropped on a page, and pictures pasted
-  into one. The desktop's own dialog shows up where there is one (`xdg-desktop-portal`), else one of
+  into one. The desktop's own dialog shows up where there is one (`xdg-desktop-portal`, or that of Windows), else one of
   ours. Files are sent straight from the disk, however large they are
 - Windows that a page opens (`window.open`, "sign in with …"): messages between them, `opener`, and
   a blocker for those that no click asked for. Page questions (`alert`, `confirm`, `prompt`,
@@ -129,7 +129,7 @@ that you have built yourself finds them if `graviton-media.so` or `graviton-medi
   per object and makes functions only when they are first called, shadow DOM,
   custom elements, observers, `fetch` with answers that can be read while they arrive, WebSocket, canvas 2D, Web Animations
 - WebGL 1 and WebGL 2 on the system's OpenGL ES libraries (`libEGL` and `libGLESv2`, loaded at
-  runtime, so a machine without them still runs pages): shaders, textures, framebuffers, vertex
+  runtime, so a machine without them still runs pages), on Windows on the OpenGL ES in the graphics driver: shaders, textures, framebuffers, vertex
   array objects and instancing. Not inside Web Workers yet
 - Web Audio (`AudioContext`) for page and game sounds: `decodeAudioData` (WAV built in, the rest like
   videos), buffers, sources with loops and playback rate, gain and stereo-pan automation
@@ -227,7 +227,8 @@ your files or start programs, on Linux 5.13 or newer; with version 9 of Landlock
 other services. The settings say at the bottom whether the lock is on, and `GRAVITON_LOG=lock` why not.
 
 Windows has none of this yet. There, all tabs are threads of one process that may do whatever you may, so a bug that
-lets a page run native code gives it your files.
+lets a page run native code gives it your files. The same goes for a bug in the graphics driver, which WebGL hands the
+shaders of pages to; only contexts that the driver itself keeps within their buffers are used.
 
 A second, very small process stays outside. It creates downloads (always new files, never over one
 that is there), names and deletes only those that are not complete, opens folders, runs Proton's program, and opens the pages from your disk that you
