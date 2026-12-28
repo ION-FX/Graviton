@@ -873,7 +873,10 @@ impl Kid {
                     if !scripts && url.strip_prefix(&at).is_none_or(|r| !r.starts_with('/')) {
                         return;
                     }
-                    *kind = Script::Content;
+                    // Those of the user may do even less, so that can be believed.
+                    if *kind != Script::User {
+                        *kind = Script::Content;
+                    }
                 }
                 Out::Ext(w)
             }
@@ -1132,7 +1135,7 @@ mod tests {
         }
         assert_eq!(next(&b), (ids[0].clone(), page(&ids[0])));
         // Until the extension runs something in there.
-        let shot = crate::page::ext::Shot { no: 1, ext: ids[2].clone(), about: "{}".into(), hosts: vec![], frames: None, all: false, now: false, main: false, js: vec![], css: vec![], off: false };
+        let shot = crate::page::ext::Shot { no: 1, ext: ids[2].clone(), about: "{}".into(), hosts: vec![], frames: None, all: false, now: false, main: false, user: None, js: vec![], css: vec![], off: false };
         b.2.send(Cmd::Inject(Box::new(shot)));
         open(&b, &ids[1], "https://evil.example/");
         open(&b, &ids[2], "https://evil.example/");

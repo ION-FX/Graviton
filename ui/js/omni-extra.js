@@ -390,7 +390,7 @@
     node.appendChild(document.createTextNode(text.slice(idx + ql.length)));
   }
 
-  const TAGS = { search: 'Search', history: 'History', tab: 'Tab', url: 'Open' };
+  const TAGS = { search: 'Search', history: 'History', tab: 'Tab', url: 'Open', ext: 'Extension' };
   function renderItems(items, q) {
     ddItems = items;
     activeIdx = Math.max(0, Math.min(activeIdx, items.length - 1));
@@ -407,7 +407,7 @@
       const title = el('div', 'omni-title');
       if (it.kind === 'search' && !it.raw) fillTitle(title, it.label, q); else title.textContent = it.label;
       main.appendChild(title);
-      if (it.sub && (it.kind === 'tab' || it.kind === 'history')) main.appendChild(el('div', 'omni-sub', it.sub));
+      if (it.sub && (it.kind === 'tab' || it.kind === 'history' || it.kind === 'ext')) main.appendChild(el('div', 'omni-sub', it.sub));
       row.appendChild(main);
       if (TAGS[it.kind]) row.appendChild(el('span', 'omni-tag', TAGS[it.kind]));
 
@@ -439,6 +439,7 @@
 
   function closeSuggest() {
     if (!ddOpen) return;
+    if (told) { told = false; invoke('ext:typed', { text: '', no: 0 }); }
     ddOpen = false;
     seq++;
     clearTimeout(debounceTimer);
@@ -497,18 +498,43 @@
     origTyped = omni.value;
     arrowed = false;
     activeIdx = 0;
+    const w = wordOf(omni.value);
+    if (w || told) invoke('ext:typed', { text: omni.value, no: seq });
+    told = !!w;
+    // What is meant for an extension does not go to a search engine.
+    if (w) return showWord(w, []);
     showFor(omni.value, null);
     scheduleOnline(q);
   }
+
+  // Some words hand what follows to an extension, which can say then what would fit.
+  let words = [], told = false;
+  const wordOf = (t) => { const m = /^\s*(\S+)\s/.exec(t); return m && words.find((w) => w.word.toLowerCase() === m[1].toLowerCase()); };
+  const readWords = () => invoke('ext:words').then((l) => { words = l || []; });
+  window.graviton.on('ui:exts', readWords);
+  readWords();
+  function showWord(w, items) {
+    const q = arrowed ? origTyped : omni.value, text = q.trim().slice(w.word.length).trim();
+    const top = { kind: 'ext', label: (w.hint || text || `Type something for ${w.name}`).replace(/%s/g, text), sub: w.name, url: q, rawText: q, raw: true, iconName: 'puzzle' };
+    renderItems([top, ...items.map((i) => ({ kind: 'ext', label: i.label || i.text, sub: '', url: `${w.word} ${i.text}`, raw: false, iconName: 'puzzle' }))], q);
+  }
+  window.graviton.on('ui:omni', ({ no, items }) => {
+    const w = wordOf(arrowed ? origTyped : omni.value);
+    if (ddOpen && no === seq && w) readWords().then(() => { if (ddOpen && no === seq) showWord(w, items); });
+  });
 
   function activate(i) {
     const it = ddItems[i];
     if (!it) return;
     const url = it.raw ? (it.rawText || origTyped) : it.url;
+    // The extension hears of what was chosen, and not that nothing was.
+    if (it.kind === 'ext') told = false;
     closeSuggest();
     if (!url) return;
     invoke('nav:goto', { url }).catch(() => {});
     omni.blur();
+    // The page stays where it is, so nothing else would do this.
+    if (it.kind === 'ext') window.NT.freshOmni();
   }
 
   omni.addEventListener('input', beginFromInput);
@@ -537,7 +563,7 @@
       const dir = e.key === 'ArrowDown' ? 1 : -1;
       activeIdx = (activeIdx + dir + ddItems.length) % ddItems.length;
       const it = ddItems[activeIdx];
-      omni.value = it.raw ? origTyped : (it.kind === 'tab' || it.kind === 'history' ? it.url : it.label);
+      omni.value = it.raw ? origTyped : (it.kind === 'tab' || it.kind === 'history' || it.kind === 'ext' ? it.url : it.label);
       updateActiveClasses();
     } else if (e.key === 'Enter') {
       if (ddOpen && ddItems.length) {

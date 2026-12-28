@@ -571,7 +571,7 @@ impl Browser {
         b.exts_start(o.guests);
         b.restore();
         o.urls.iter().for_each(|u| b.from_outside(u));
-        b.focus_side(if b.tab().is_some_and(|t| t.url == NEW_TAB) { Side::Ui } else { Side::Page });
+        b.focus_side(if b.tab().is_some_and(|t| b.is_new(&t.url)) { Side::Ui } else { Side::Page });
         b
     }
 
@@ -687,7 +687,7 @@ impl Browser {
         let Some(t) = self.tab() else { return };
         let v = obj! {
             "activeId": self.active.to_string(), "id": t.id.to_string(), "url": t.url.as_str(), "title": t.title.as_str(), "loading": t.loading,
-            "canBack": t.back, "canFwd": t.forward, "favicon": t.icon.as_str(), "secure": t.url.starts_with("https:"), "isNtp": t.url.starts_with(NEW_TAB),
+            "canBack": t.back, "canFwd": t.forward, "favicon": t.icon.as_str(), "secure": t.url.starts_with("https:"), "isNtp": t.url.starts_with(NEW_TAB) || self.is_new(&t.url),
         };
         let title = if t.title.is_empty() { "Graviton".to_string() } else { format!("{} — Graviton", t.title) };
         self.win.title(&title);
@@ -754,9 +754,15 @@ impl Browser {
             }
 
             "nav:goto" => {
-                let u = address(p.s("url"), &self.set);
-                helper::allow(&u);
-                self.goto(&u);
+                // Some words hand what follows to an extension.
+                let to = if self.exts.hub.is_empty() { None } else { self.exts(|h, b| h.entered(p.s("url"), false, b)) };
+                if let Some(id) = to {
+                    self.exts_used(id);
+                } else {
+                    let u = address(p.s("url"), &self.set);
+                    helper::allow(&u);
+                    self.goto(&u);
+                }
                 self.focus_side(Side::Page);
             }
             "nav:action" => self.action(p.s("action")),
@@ -1276,7 +1282,14 @@ impl Browser {
         id
     }
 
+    /// Whether this is what a new tab shows.
+    fn is_new(&self, url: &str) -> bool {
+        url == NEW_TAB || self.exts.new_tab.as_deref() == Some(url)
+    }
     fn create(&mut self, url: &str, category: Option<&str>, after: Option<u32>, activate: bool) -> u32 {
+        // An extension can have a page of its own for that.
+        let own = self.exts.new_tab.clone().filter(|_| url == NEW_TAB);
+        let url = own.as_deref().unwrap_or(url);
         let cat = self.set.category_for(category, self.tab().map(|t| t.category.as_str())).to_string();
         let id = self.add(url, &cat, after);
         self.show_new(id, activate);
@@ -1291,7 +1304,7 @@ impl Browser {
     fn show_new(&mut self, id: u32, activate: bool) {
         if activate {
             self.activate(id);
-            if self.get(id).is_some_and(|t| t.url == NEW_TAB) && self.scr.ui.0 > 0 {
+            if self.get(id).is_some_and(|t| self.is_new(&t.url)) && self.scr.ui.0 > 0 {
                 self.focus_side(Side::Ui);
                 // The address of the tab before must be gone when somebody starts to type.
                 self.nav();
@@ -1593,7 +1606,7 @@ impl Browser {
             self.place();
         }
         // Whoever goes to a page wants to use it.
-        let to = if old != id && self.get(id).unwrap().url != NEW_TAB { Side::Page } else { self.focus };
+        let to = if old != id && !self.is_new(&self.get(id).unwrap().url) { Side::Page } else { self.focus };
         self.focus_side(to);
         let t = self.get_mut(id).unwrap();
         (t.seen, t.asleep) = (Instant::now(), None);
@@ -2215,7 +2228,7 @@ impl Browser {
     /// The interface does not need the keyboard any more. On the new-tab page people type an address.
     fn give_back(&mut self) {
         // The page of an extension has just been opened with a click.
-        if self.focus != Side::Pop && !self.asking(self.active) && !self.asking(0) && (self.lent == Some(self.active) || self.tab().is_some_and(|t| t.url != NEW_TAB)) {
+        if self.focus != Side::Pop && !self.asking(self.active) && !self.asking(0) && (self.lent == Some(self.active) || self.tab().is_some_and(|t| !self.is_new(&t.url))) {
             self.focus_side(Side::Page);
         }
     }

@@ -173,8 +173,13 @@ const cvCopy = (s, x, y, w, h, tw, th, flip) => { const c = document.createEleme
 async function createImageBitmap(s, ...a) {
   const o = a.length === 1 ? a[0] : a[4], [x, y, w, h] = a.length >= 4 ? a.map(v => v | 0) : [0, 0];
   if (w === 0 || h === 0) throw new RangeError('The crop rect width or height is 0.');
-  if (s instanceof Blob) {
-    const i = new Image(), u = URL.createObjectURL(s); i.src = u;
+  // Pages decode on the side. A worker is at the side already, and its document never loads pictures.
+  if (s instanceof Blob && N.inWorker !== null) {
+    const b = await s.arrayBuffer(), d = N.cvLook(b), c = document.createElement('canvas'); if (d) { c.width = d[0]; c.height = d[1]; c.getContext('2d'); }
+    if (!d || !N.cvLoad(c[I], b)) cvErr('InvalidStateError', 'The source image could not be decoded.');
+    s = c;
+  } else if (s instanceof Blob) {
+    const i = document.createElement('img'), u = URL.createObjectURL(s); i.src = u;
     try { await i.decode(); } catch { cvErr('InvalidStateError', 'The source image could not be decoded.'); } finally { URL.revokeObjectURL(u); }
     s = i;
   } else if (s instanceof ImageData) { const c = document.createElement('canvas'); c.width = s.width; c.height = s.height; c.getContext('2d').putImageData(s, 0, 0); s = c; }

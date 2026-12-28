@@ -2,14 +2,17 @@
 //! the window. Whatever comes from the process of a tab is checked here, as a page may have taken that over:
 //! scripts in web pages can store something and send messages, and everything else is for the extension's own
 //! pages and its background script.
+use crate::gfx::Bitmap;
 use super::area::{self, Area};
 use super::face::{Face, Menu};
+use super::desk::{Desk, Loaded, Notice, Save};
 use super::folder::{self, Files};
 use super::manifest::{Manifest, Script};
 use super::more::{Aside, Closed, Flow, Idle, Panel};
 use super::pattern::Pattern;
 use super::store::{self, Agreed, Entry, Live, Shelf, SCHEME};
 use super::traffic::{self, Ruled};
+use super::user::Users;
 use crate::json::{self, Json};
 use crate::net::cookies::Jar;
 use crate::net::url::Url;
@@ -73,7 +76,8 @@ pub trait Env {
     /// Ends it.
     fn rest(&mut self, inst: u32);
     fn pop(&mut self, id: &str, path: &str);
-    fn note(&mut self, title: &str, text: &str);
+    fn note(&mut self, n: Notice);
+    fn unnote(&mut self, id: &str, no: &str);
     /// Asks the user whether the extension with this name may do more than before. The answer goes to `granted`.
     fn ask(&mut self, id: &str, name: &str, ticket: u32, wants: Vec<String>);
     fn raise(&mut self);
@@ -91,6 +95,19 @@ pub trait Env {
     fn idle(&self) -> Duration;
     /// Opens a page of an extension at the side, or closes what is there.
     fn panel(&mut self, id: &str, path: &str);
+    /// All that is being saved, or has been since the start.
+    fn loads(&self) -> Vec<Loaded>;
+    /// Saves something, and returns its number.
+    fn save(&mut self, s: Save) -> Option<u32>;
+    fn load_do(&mut self, what: &str, no: u32);
+    /// The page in front as it is on the screen.
+    fn picture(&mut self) -> Option<Arc<Bitmap>>;
+    /// Does something that takes a while on the side. What comes of it is the answer to a call.
+    fn later(&mut self, who: Who, id: f64, f: Box<dyn FnOnce() -> Json + Send>);
+    /// Suggestions for the address bar, for the question with this number.
+    fn suggest(&mut self, no: u32, l: Json);
+    /// The size of the screen in CSS pixels, and how many real ones each of them has.
+    fn screen(&self) -> (f64, f64, f64);
 }
 
 pub(super) type Res<T> = Result<T, String>;
@@ -198,6 +215,8 @@ pub(super) struct Item {
     pub panel: Panel,
     pub idle: Idle,
     pub ruled: Ruled,
+    pub users: Users,
+    pub desk: Desk,
 }
 struct Ask {
     from: Who,
@@ -249,6 +268,10 @@ pub struct Hub {
     pub(super) tasting: bool,
     /// Who listens for requests, and for what.
     pub(super) watched: Vec<(Arc<Live>, String)>,
+    /// The downloads as they were the last time, if an extension wants to hear of them.
+    pub(super) loads: Option<Vec<Loaded>>,
+    /// Those that keep the computer on, and whether the screen as well.
+    pub(super) awake: BTreeMap<String, bool>,
     next: u32,
     /// Pictures that have been read, by extension and file.
     icons: std::cell::RefCell<BTreeMap<(String, String), String>>,
@@ -257,14 +280,14 @@ pub struct Hub {
 }
 impl Default for Hub {
     fn default() -> Hub {
-        Hub { shelf: Shelf(PathBuf::new()), items: vec![], ends: BTreeMap::new(), asks: BTreeMap::new(), ports: BTreeMap::new(), shots: BTreeMap::new(), wishes: BTreeMap::new(), lent: vec![], seen: vec![], began: HashMap::new(), flows: vec![], tasting: false, watched: vec![], next: 1, icons: Default::default(), changed: false }
+        Hub { shelf: Shelf(PathBuf::new()), items: vec![], ends: BTreeMap::new(), asks: BTreeMap::new(), ports: BTreeMap::new(), shots: BTreeMap::new(), wishes: BTreeMap::new(), lent: vec![], seen: vec![], began: HashMap::new(), flows: vec![], tasting: false, watched: vec![], loads: None, awake: BTreeMap::new(), next: 1, icons: Default::default(), changed: false }
     }
 }
 
 pub fn now() -> f64 {
     crate::shell::settings::now_ms().floor()
 }
-fn origin(u: &str) -> String {
+pub(super) fn origin(u: &str) -> String {
     Url::parse(u).map_or(String::new(), |u| u.origin())
 }
 pub(super) fn quoted(t: &str) -> String {
@@ -311,7 +334,7 @@ impl Hub {
     pub(super) fn find(&self, id: &str) -> Option<usize> {
         self.items.iter().position(|x| x.e.id == id)
     }
-    fn number(&mut self) -> u32 {
+    pub(super) fn number(&mut self) -> u32 {
         self.next += 1;
         self.next
     }
@@ -334,12 +357,15 @@ impl Hub {
         x.extra = kept.get("scripts").map_or(vec![], |l| l.as_arr().to_vec());
         x.alarms = kept.get("alarms").map_or(&[][..], Json::as_arr).iter().filter_map(Alarm::read).collect();
         x.panel.click = kept.b("panel");
+        x.desk = Desk::kept(kept.get("pages"));
+        self.users_read(i);
+        let x = &mut self.items[i];
         match self.shelf.manifest(&x.e.id) {
             Err(e) => x.trouble = e,
             Ok((m, _)) => {
                 x.m = Some(m);
                 if x.e.on {
-                    let extra = x.extra.iter().filter_map(|s| Script::from_json(s).ok()).collect();
+                    let extra = scripts(x);
                     match self.shelf.start(&x.e, extra) {
                         Ok(l) => x.live = Some(Arc::new(l)),
                         Err(e) => x.trouble = e,
@@ -354,7 +380,7 @@ impl Hub {
     pub(super) fn keep(&self, i: usize) {
         let x = &self.items[i];
         let scripts: Vec<Json> = x.extra.iter().filter(|s| s.get("persistAcrossSessions").is_none_or(|p| *p != Json::Bool(false))).cloned().collect();
-        let j = obj! {"menus": x.menus.iter().map(Menu::write).collect::<Vec<_>>(), "scripts": scripts, "alarms": x.alarms.iter().map(Alarm::write).collect::<Vec<_>>(), "panel": x.panel.click};
+        let j = obj! {"menus": x.menus.iter().map(Menu::write).collect::<Vec<_>>(), "scripts": scripts, "alarms": x.alarms.iter().map(Alarm::write).collect::<Vec<_>>(), "panel": x.panel.click, "pages": x.desk.pages.clone()};
         crate::shell::settings::write(&self.shelf.place(&x.e.id, "kept.json"), &j.to_string());
     }
     /// The first thing that a new version of an extension, or of the browser's session, hears.
@@ -365,6 +391,10 @@ impl Hub {
         let new = was != l.m.version || !start;
         if was != l.m.version && !was.is_empty() {
             self.rules_new(i);
+            self.users_new(i);
+            if let Err(e) = self.regrant(i) {
+                self.items[i].trouble = e;
+            }
             self.rule(i);
         }
         let x = &mut self.items[i];
@@ -568,7 +598,7 @@ impl Hub {
 }
 impl Item {
     fn new(e: Entry) -> Item {
-        Item { e, live: None, m: None, trouble: String::new(), back: Back::default(), queue: vec![], held: 0, areas: HashMap::new(), wide: false, alarms: vec![], menus: vec![], face: Face::default(), faces: HashMap::new(), extra: vec![], notes: vec![], log: VecDeque::new(), aside: None, panel: Panel::default(), idle: Idle::default(), ruled: Ruled::default() }
+        Item { e, live: None, m: None, trouble: String::new(), back: Back::default(), queue: vec![], held: 0, areas: HashMap::new(), wide: false, alarms: vec![], menus: vec![], face: Face::default(), faces: HashMap::new(), extra: vec![], notes: vec![], log: VecDeque::new(), aside: None, panel: Panel::default(), idle: Idle::default(), ruled: Ruled::default(), users: Users::default(), desk: Desk::default() }
     }
     /// Something is for the background script, and that is not there to hear it.
     fn sleeps(&self, name: &str) -> bool {
@@ -610,7 +640,7 @@ impl Hub {
     }
     fn opened(&mut self, i: usize, who: Who, mut e: End, env: &mut dyn Env) {
         let file = e.url.strip_prefix(&format!("{SCHEME}://{}/", e.ext)).map(String::from);
-        if e.kind != Kind::Content && file.is_none() || self.ends.range((who.0, 0)..=(who.0, u32::MAX)).count() >= ENDS {
+        if !e.kind.web() && file.is_none() || self.ends.range((who.0, 0)..=(who.0, u32::MAX)).count() >= ENDS {
             return;
         }
         if e.url.len() > 100_000 {
@@ -623,7 +653,7 @@ impl Hub {
             self.items[i].back.end = Some(who);
         }
         let tab = env.tabs().into_iter().find(|t| t.inst == who.0);
-        if let (Kind::Content, Some(f)) = (e.kind, file) {
+        if let (true, Some(f)) = (e.kind.web(), file) {
             // A page of the extension in a frame of a website, or something in there that says so. It can only be a page that is
             // lent to that site, and gets what is stored only where scripts of the extension would get it, too.
             let (l, at) = (self.live(i), tab.as_ref().and_then(|t| Url::parse(&t.url)));
@@ -634,7 +664,7 @@ impl Hub {
             if !lent {
                 e.url = tab.map_or(String::new(), |t| t.url);
             }
-        } else if let (Kind::Content, 0, Some(t)) = (e.kind, e.frame, tab) {
+        } else if let (true, 0, Some(t)) = (e.kind.web(), e.frame, tab) {
             // A frame can be of any site, but where the page itself is the window knows better.
             if origin(&t.url) != e.origin {
                 (e.origin, e.url) = (origin(&t.url), t.url);
@@ -646,7 +676,7 @@ impl Hub {
         if let Some(n) = m.get("on").and_then(Json::as_str) {
             let e = self.ends.get_mut(&who).unwrap();
             // Scripts in web pages do not hear what else the extension hears of.
-            let may = e.kind != Kind::Content || matches!(n, "runtime.onMessage" | "runtime.onConnect") || n.starts_with("storage.") && !e.shy;
+            let may = !e.kind.web() || e.kind == Kind::Content && matches!(n, "runtime.onMessage" | "runtime.onConnect") || e.kind == Kind::Content && n.starts_with("storage.") && !e.shy;
             if !m.b("yes") {
                 e.hears.remove(n);
             } else if may && n.len() <= if n.starts_with("webRequest.") { 20_000 } else { 100 } && e.hears.len() < 200 {
@@ -682,6 +712,10 @@ impl Hub {
                 r => self.reply(who, id, r, env),
             }
         }
+    }
+    /// What `Env::later` has brought.
+    pub fn late(&mut self, who: Who, id: f64, j: Json, env: &mut dyn Env) {
+        self.reply(who, id, Ok(Now(j)), env);
     }
     pub(super) fn reply(&self, who: Who, id: f64, r: Res<Got>, env: &mut dyn Env) {
         let id = Json::from(id);
@@ -920,6 +954,11 @@ impl Hub {
         }
         j
     }
+    /// Whether it is a script of the user that wants to say something. Only if the extension wants to hear that.
+    fn user(&self, i: usize, who: Who) -> Res<bool> {
+        let yes = self.ends[&who].kind == Kind::User;
+        if yes && !self.items[i].users.speak() { Err(NOBODY.into()) } else { Ok(yes) }
+    }
     /// The extension that something is for, and whether that is another one than it comes from.
     fn whom(&self, i: usize, to: &Json) -> Res<(usize, &'static str)> {
         let Some(id) = to.as_str().filter(|t| *t != self.items[i].e.id) else { return Ok((i, "")) };
@@ -952,8 +991,11 @@ impl Hub {
         Ok(Later)
     }
     pub(super) fn message(&mut self, i: usize, who: Who, id: f64, to: &Json, m: &Json, env: &mut dyn Env) -> Res<Got> {
+        if self.user(i, who)? {
+            return self.send(i, "runtime.onUserScriptMessage", who, id, m, &|_, e| !e.kind.web(), true, env);
+        }
         let (t, far) = self.whom(i, to)?;
-        self.send(t, &format!("runtime.onMessage{far}"), who, id, m, &|_, e| e.kind != Kind::Content, true, env)
+        self.send(t, &format!("runtime.onMessage{far}"), who, id, m, &|_, e| !e.kind.web(), true, env)
     }
     pub(super) fn message_tab(&mut self, i: usize, who: Who, id: f64, a: &[Json], env: &mut dyn Env) -> Res<Got> {
         let inst = env.tabs().iter().find(|t| Some(t.id as f64) == a.first().and_then(Json::as_f64)).map(|t| t.inst).ok_or(NOBODY)?;
@@ -987,11 +1029,12 @@ impl Hub {
         }
         let (first, how) = (a.first().unwrap_or(&Json::Null), a.get(1).unwrap_or(&Json::Null));
         let (t, name, inst) = match what {
+            "runtime.connect" if self.user(i, who)? => (i, "runtime.onUserScriptConnect".to_string(), None),
             "runtime.connect" => {
                 let (t, far) = self.whom(i, first)?;
                 (t, format!("runtime.onConnect{far}"), None)
             }
-            "tabs.connect" if self.ends[&who].kind != Kind::Content => {
+            "tabs.connect" if !self.ends[&who].kind.web() => {
                 let t = env.tabs().iter().find(|t| Some(t.id as f64) == first.as_f64()).map(|t| t.inst).ok_or(NOBODY)?;
                 (i, "runtime.onConnect".to_string(), Some(t))
             }
@@ -1000,7 +1043,7 @@ impl Hub {
         let frame = how.get("frameId").and_then(Json::as_f64);
         let to = self.those(t, &name, &|w, e| *w != who && match inst {
             Some(n) => w.0 == n && frame.is_none_or(|f| f == e.frame as f64),
-            None => e.kind != Kind::Content,
+            None => !e.kind.web(),
         });
         let held = inst.is_none() && self.items[t].sleeps(&name);
         if to.is_empty() && !held {
@@ -1055,6 +1098,10 @@ impl Hub {
 
 // ---------------------------------------------------------------- calls
 
+/// What an extension has added itself to be put into pages.
+fn scripts(x: &Item) -> Vec<Script> {
+    x.extra.iter().filter_map(|s| Script::from_json(s).ok()).chain(x.users.made()).collect()
+}
 pub(super) fn first(a: &[Json]) -> &Json {
     a.first().unwrap_or(&Json::Null)
 }
@@ -1065,12 +1112,18 @@ impl Hub {
     fn call(&mut self, i: usize, who: Who, what: &str, a: &[Json], id: f64, env: &mut dyn Env) -> Res<Got> {
         let (group, name) = what.split_once('.').unwrap_or((what, ""));
         let right = matches!(group, "storage" | "alarms" | "contextMenus" | "notifications" | "scripting" | "webNavigation"
-            | "cookies" | "history" | "topSites" | "sessions" | "search" | "bookmarks" | "idle" | "browsingData" | "identity" | "offscreen" | "sidePanel");
+            | "cookies" | "history" | "topSites" | "sessions" | "search" | "bookmarks" | "idle" | "browsingData" | "identity" | "offscreen" | "sidePanel" | "userScripts" | "downloads" | "declarativeContent" | "power");
+        if let Some(n) = name.split('.').next().filter(|n| group == "system" && !self.live(i).may(&format!("system.{n}"))) {
+            return Err(format!("This needs \"system.{n}\" in \"permissions\" of manifest.json"));
+        }
         if group == "declarativeNetRequest" && !traffic::rules_allowed(&self.live(i)) {
             return Err("This needs \"declarativeNetRequest\" in \"permissions\" of manifest.json".into());
         }
         if right && !self.live(i).may(group) {
             return Err(format!("This needs \"{group}\" in \"permissions\" of manifest.json"));
+        }
+        if self.ends[&who].kind == Kind::User && what != "runtime.sendMessage" {
+            return Err("Scripts of the user can only send messages".into());
         }
         if group == "storage" {
             let (n, what) = name.split_once('.').unwrap_or((name, ""));
@@ -1079,13 +1132,13 @@ impl Hub {
         if what == "runtime.sendMessage" {
             return self.message(i, who, id, first(a), a.get(1).unwrap_or(&Json::Null), env);
         }
-        if self.ends[&who].kind == Kind::Content {
+        if self.ends[&who].kind.web() {
             return Err("Only the extension itself can do this, not its scripts in web pages".into());
         }
         match group {
             "runtime" => self.runtime(i, name, a, env),
             "tabs" if name == "sendMessage" => self.message_tab(i, who, id, a, env),
-            "tabs" => self.tabs(i, who, name, a, env),
+            "tabs" if name != "captureVisibleTab" => self.tabs(i, who, name, a, env),
             "windows" => self.windows(i, name, a, env),
             "alarms" => {
                 let r = self.alarms(i, name, a);
@@ -1096,8 +1149,10 @@ impl Hub {
             }
             "contextMenus" => self.menu_call(i, name, a),
             "action" => self.action(i, name, a, env),
-            "notifications" => self.notes(i, name, a, env),
+            "tabs" if name == "captureVisibleTab" => self.picture(i, who, id, env),
+            "downloads" | "notifications" | "omnibox" | "declarativeContent" | "system" | "power" => self.desk(i, group, name, a, env),
             "scripting" => self.scripting(i, who, id, name, a, env),
+            "userScripts" => self.user_scripts(i, who, id, name, a, env),
             "webNavigation" => self.navigation(i, name, a, env),
             "declarativeNetRequest" => self.net_rules(i, name, a, env),
             "permissions" => self.rights(i, who, id, name, a, env),
@@ -1112,7 +1167,7 @@ impl Hub {
         if !area::NAMES.contains(&n) {
             return Err(format!("chrome.storage.{n} does not exist"));
         }
-        let content = self.ends[&who].kind == Kind::Content;
+        let content = self.ends[&who].kind.web();
         if self.ends[&who].shy || n == "session" && content && !self.items[i].wide {
             return Err("Access to storage is not allowed from this context.".into());
         }
@@ -1136,7 +1191,7 @@ impl Hub {
         };
         if let Some(d) = diff {
             let wide = n != "session" || self.items[i].wide;
-            let to = move |_: &Who, e: &End| wide || e.kind != Kind::Content;
+            let to = move |_: &Who, e: &End| wide || !e.kind.web();
             for (name, args) in [("storage.onChanged".to_string(), format!("[{d},{}]", quoted(n))), (format!("storage.{n}.onChanged"), format!("[{d},{}]", quoted(n)))] {
                 self.fire_to(i, &name, event(&name, &args), &to, env);
             }
@@ -1170,7 +1225,7 @@ impl Hub {
             }
             "getContexts" => {
                 let (id, tabs, f) = (&self.items[i].e.id, env.tabs(), first(a));
-                let l = self.ends.iter().filter(|(_, e)| e.ext == *id && e.kind != Kind::Content && !e.url.ends_with(BACK)).map(|(w, e)| {
+                let l = self.ends.iter().filter(|(_, e)| e.ext == *id && !e.kind.web() && !e.url.ends_with(BACK)).map(|(w, e)| {
                     let tab = tabs.iter().find(|t| t.inst == w.0);
                     let what = self.kind_of(i, w, e.kind, tab.is_some());
                     let mut j = obj! {
@@ -1247,41 +1302,6 @@ impl Hub {
         self.items[i].alarms.iter().map(|a| Instant::now() + Duration::from_millis((a.at - t).clamp(0., 86_400_000.) as u64)).min()
     }
 
-    // ---- messages for the user
-
-    fn notes(&mut self, i: usize, name: &str, a: &[Json], env: &mut dyn Env) -> Res<Got> {
-        let which = first(a).as_str().unwrap_or("").to_string();
-        Ok(Now(match name {
-            "create" | "update" => {
-                let o = a.get(1).unwrap_or(&Json::Null);
-                let had = self.items[i].notes.contains(&which);
-                if name == "update" && !had {
-                    return Ok(Now(false.into()));
-                }
-                if name == "create" && (o.s("title").is_empty() || o.get("message").is_none()) {
-                    return Err("Some of the required properties are missing: type, iconUrl, title and message.".into());
-                }
-                let id = if which.is_empty() { format!("n{}", self.number()) } else { which };
-                let who = self.live(i).m.name.clone();
-                env.note(&if o.s("title").is_empty() { who.clone() } else { format!("{who}: {}", o.s("title")) }, o.s("message"));
-                let l = &mut self.items[i].notes;
-                if !l.contains(&id) {
-                    l.push(id.clone());
-                }
-                if name == "create" { id.into() } else { true.into() }
-            }
-            "clear" => {
-                let l = &mut self.items[i].notes;
-                let n = l.len();
-                l.retain(|x| *x != which);
-                (l.len() < n).into()
-            }
-            "getAll" => Json::Obj(self.items[i].notes.iter().map(|n| (n.clone(), true.into())).collect()),
-            "getPermissionLevel" => "granted".into(),
-            _ => return Err(format!("chrome.notifications.{name} does not exist")),
-        }))
-    }
-
     // ---- scripts
 
     /// Whether an extension may read and change a page.
@@ -1293,15 +1313,6 @@ impl Hub {
         let o = first(a);
         match name {
             "executeScript" | "insertCSS" | "removeCSS" => {
-                let to = o.get("target").ok_or("target is missing: { tabId: … }")?;
-                let tab = to.get("tabId").and_then(Json::as_f64).ok_or("target.tabId is missing")?;
-                let t = env.tabs().into_iter().find(|t| t.id as f64 == tab).ok_or(format!("No tab with id: {tab}."))?;
-                if !self.reaches(i, &t) {
-                    return Err("Cannot access contents of the page. Extension manifest must request permission to access the respective host.".into());
-                }
-                if !t.awake {
-                    return Err("The tab is asleep.".into());
-                }
                 let l = self.live(i).clone();
                 let files = |what: &str| -> Res<Vec<(String, Arc<str>)>> {
                     o.get("files").map_or(&[][..], Json::as_arr).iter().map(|f| {
@@ -1323,13 +1334,8 @@ impl Hub {
                         return Err("Exactly one of 'css' and 'files' must be specified.".into());
                     }
                 }
-                let no = self.number();
-                let mut hosts: Vec<String> = l.hosts.iter().map(|h| h.text.clone()).collect();
-                hosts.extend(self.lent.iter().filter(|l| l.0 == self.items[i].e.id && l.1 == t.id).map(|l| format!("{}/*", l.2)));
-                let frames = to.get("frameIds").map(|l| l.as_arr().iter().filter_map(|f| f.as_f64().map(|f| f as u32)).collect());
-                env.inject(t.inst, Shot { no, ext: l.id.clone(), about: l.about.clone(), hosts, frames, all: to.b("allFrames"), now: o.b("injectImmediately"), main: o.s("world") == "MAIN", js, css, off: name == "removeCSS" });
-                self.shots.insert(no, Running { from: who, id, left: 1, inst: t.inst, got: vec![], err: None, since: Instant::now() });
-                Ok(Later)
+                let main = o.s("world") == "MAIN";
+                self.shoot(i, (who, id), o, |s| (s.main, s.js, s.css, s.off) = (main, js, css, name == "removeCSS"), env)
             }
             "registerContentScripts" | "updateContentScripts" => {
                 let mut l = self.items[i].extra.clone();
@@ -1368,12 +1374,31 @@ impl Hub {
             _ => Err(format!("chrome.scripting.{name} does not exist")),
         }
     }
+    /// Has something done in the page that `o` names. `f` says what.
+    pub(super) fn shoot(&mut self, i: usize, (who, id): (Who, f64), o: &Json, f: impl FnOnce(&mut Shot), env: &mut dyn Env) -> Res<Got> {
+        let to = o.get("target").ok_or("target is missing: { tabId: … }")?;
+        let tab = to.get("tabId").and_then(Json::as_f64).ok_or("target.tabId is missing")?;
+        let t = env.tabs().into_iter().find(|t| t.id as f64 == tab).ok_or(format!("No tab with id: {tab}."))?;
+        if !self.reaches(i, &t) {
+            return Err("Cannot access contents of the page. Extension manifest must request permission to access the respective host.".into());
+        }
+        if !t.awake {
+            return Err("The tab is asleep.".into());
+        }
+        let (l, no) = (self.live(i).clone(), self.number());
+        let mut hosts: Vec<String> = l.hosts.iter().map(|h| h.text.clone()).collect();
+        hosts.extend(self.lent.iter().filter(|x| x.0 == l.id && x.1 == t.id).map(|x| format!("{}/*", x.2)));
+        let frames = to.get("frameIds").map(|l| l.as_arr().iter().filter_map(|f| f.as_f64().map(|f| f as u32)).collect());
+        let mut s = Shot { no, ext: l.id.clone(), about: l.about.clone(), hosts, frames, all: to.b("allFrames"), now: o.b("injectImmediately"), main: false, user: None, js: vec![], css: vec![], off: false };
+        f(&mut s);
+        env.inject(t.inst, s);
+        self.shots.insert(no, Running { from: who, id, left: 1, inst: t.inst, got: vec![], err: None, since: Instant::now() });
+        Ok(Later)
+    }
     fn scripts(&mut self, i: usize, l: Vec<Json>) -> Res<Got> {
-        let read = l.iter().filter_map(|s| Script::from_json(s).ok()).collect();
         self.items[i].extra = l;
         self.keep(i);
-        self.items[i].live = Some(Arc::new(self.shelf.start(&self.items[i].e, read)?));
-        self.publish();
+        self.regrant(i)?;
         DONE
     }
     /// What has come of a script in one document. `kids`: how many frames in there were told as well.
@@ -1492,8 +1517,9 @@ impl Hub {
         let t = format!(r#"{{"rights":{},"hosts":{}}}"#, texts(l.rights.iter().map(|r| r.as_str()).collect()), texts(l.hosts.iter().map(|h| h.text.as_str()).collect()));
         self.ends.iter().filter(|e| e.1.ext == l.id).for_each(|e| env.tell(*e.0, t.clone()));
     }
-    fn regrant(&mut self, i: usize) -> Res<()> {
-        let extra = self.live(i).extra.clone();
+    /// Its rights or its scripts are not the same any more.
+    pub(super) fn regrant(&mut self, i: usize) -> Res<()> {
+        let extra = scripts(&self.items[i]);
         self.items[i].live = Some(Arc::new(self.shelf.start(&self.items[i].e, extra)?));
         self.publish();
         self.save();
@@ -1676,6 +1702,7 @@ impl Hub {
         }
         let old = std::mem::replace(&mut self.seen, new.clone());
         self.lent.retain(|l| new.iter().any(|t| t.id == l.1 && origin(&t.url) == l.2));
+        self.desks(&new);
         let was: HashMap<u32, &Tab> = old.iter().map(|t| (t.id, t)).collect();
         for x in &mut self.items {
             x.faces.retain(|t, _| new.iter().any(|n| n.id == *t));
@@ -1756,7 +1783,10 @@ pub(super) mod tests {
         wakes: u32,
         pub rests: Vec<u32>,
         pub pops: Vec<String>,
-        notes: Vec<String>,
+        pub notes: Vec<Notice>,
+        pub files: Vec<Loaded>,
+        pub saves: Vec<Save>,
+        pub words: Vec<(u32, String)>,
         asks: Vec<(u32, Vec<String>)>,
         pub jar: Jar,
         pub past: History,
@@ -1796,8 +1826,34 @@ pub(super) mod tests {
         fn pop(&mut self, _: &str, path: &str) {
             self.pops.push(path.into());
         }
-        fn note(&mut self, title: &str, text: &str) {
-            self.notes.push(format!("{title}|{text}"));
+        fn note(&mut self, n: Notice) {
+            self.notes.push(n);
+        }
+        fn unnote(&mut self, _: &str, _: &str) {}
+        fn loads(&self) -> Vec<Loaded> {
+            self.files.clone()
+        }
+        fn save(&mut self, s: Save) -> Option<u32> {
+            let no = self.files.len() as u32 + 1;
+            self.files.push(Loaded { no, url: s.url.clone(), path: s.name.clone(), state: "in_progress", by: Some(s.by.clone()), ..Default::default() });
+            self.saves.push(s);
+            Some(no)
+        }
+        fn load_do(&mut self, what: &str, no: u32) {
+            self.files.retain(|f| what != "forget" || f.no != no);
+        }
+        fn picture(&mut self) -> Option<Arc<Bitmap>> {
+            Some(Arc::new(Bitmap::new(2, 2)))
+        }
+        fn later(&mut self, who: Who, id: f64, f: Box<dyn FnOnce() -> Json + Send>) {
+            let text = format!(r#"{{"id":{id},"ok":{}}}"#, f());
+            self.said.push((who, text));
+        }
+        fn suggest(&mut self, no: u32, l: Json) {
+            self.words.push((no, l.to_string()));
+        }
+        fn screen(&self) -> (f64, f64, f64) {
+            (1920., 1080., 1.)
         }
         fn ask(&mut self, _: &str, _: &str, ticket: u32, wants: Vec<String>) {
             self.asks.push((ticket, wants));

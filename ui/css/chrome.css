@@ -431,6 +431,10 @@ body.bare :is(#omnibox-wrap, #win-chip) { visibility: hidden }
 .toast .ic { width: 13px; height: 13px; color: var(--ok); flex: none; }
 .toast .x { margin-left: auto; color: var(--text-faint); }
 .toast .x .ic { width: 10px; height: 10px; }
+/* The text of an extension has lines of its own, and its buttons are below it. */
+.ext-note { flex-wrap: wrap; }
+.ext-note div { flex-basis: 100%; display: flex; gap: 6px; padding-left: 20px; }
+.ext-note span { flex: 1; min-width: 0; white-space: pre-line; overflow-wrap: anywhere; cursor: pointer; }
 @keyframes toastIn { from { transform: translateY(8px); opacity: 0; } }
 
 #sidebar-footer { display: flex; flex-direction: column; gap: 6px; }

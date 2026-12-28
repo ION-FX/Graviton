@@ -1971,7 +1971,7 @@ pub fn base64_decode(s: &[u8]) -> Vec<u8> {
     out
 }
 
-fn data_url(u: &Url) -> Result<Response, String> {
+pub fn data_url(u: &Url) -> Result<Response, String> {
     let (meta, data) = u.path.split_once(',').ok_or("bad data url")?;
     let raw = url::percent_decode(data);
     let (mime, body) = match meta.strip_suffix(";base64") {

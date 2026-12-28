@@ -1,6 +1,8 @@
 //! Extensions in the window: what `ext/hub.rs` wants of the browser, and the hidden pages that run their
 //! background scripts. Each of those has a process of its own, like a tab.
 use super::*;
+use crate::gfx::Bitmap;
+use crate::ext::desk::{Loaded, Notice, Save};
 use crate::ext::folder::{self, Files};
 use crate::ext::face::Spot;
 use crate::ext::hub::{self, Env, Hub, TabDo, Who};
@@ -33,6 +35,8 @@ pub enum Note {
     Crumbs,
     /// So has something with the requests of pages.
     Traffic,
+    /// Something that took a while is the answer to a call.
+    Late(Who, f64, Json),
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Why {
@@ -78,6 +82,8 @@ pub struct Exts {
     pub(super) closed: Vec<Closed>,
     /// When the user has pressed a key or a button here last.
     pub(super) input: Option<Instant>,
+    /// What new tabs show, if an extension has something else for them.
+    pub(super) new_tab: Option<String>,
 }
 /// So many closed tabs are remembered.
 const CLOSED: usize = 25;
@@ -112,6 +118,7 @@ impl Browser {
                 self.toast("toast", &format!("The extension in {from} cannot be used: {e}"));
             }
         }
+        self.exts.new_tab = self.exts.hub.new_tab();
         outside::exts(!crate::ext::store::live().is_empty());
     }
     pub(super) fn exts_end(&mut self) {
@@ -157,6 +164,7 @@ impl Browser {
         let (from, files, sum, why) = match n {
             Note::Crumbs => return self.exts(|h, b| h.crumbs(b)),
             Note::Traffic => return self.exts(|h, b| h.traffic(b)),
+            Note::Late(who, id, j) => return self.exts(|h, b| h.late(who, id, j, b)),
             Note::Changed(p) => return if self.ext_from(&p).is_some() { self.exts_fetch(p, Why::Changed) },
             Note::Files { from, files, sum, why } => (from, files, sum, why),
         };
@@ -276,6 +284,7 @@ impl Browser {
     }
     fn exts_news(&mut self) {
         if std::mem::take(&mut self.exts.hub.changed) {
+            self.exts.new_tab = self.exts.hub.new_tab();
             outside::exts(!crate::ext::store::live().is_empty());
             self.exts_watch();
             self.exts.news = true;
@@ -337,6 +346,17 @@ impl Browser {
             "folder" => {
                 let from = self.exts.hub.folders().into_iter().find(|f| f.0 == id).ok_or("It has no folder")?.1;
                 let _ = helper::ask(&["extension", "show", &from]);
+            }
+            "words" => return Ok(self.exts.hub.words()),
+            "typed" => {
+                let (t, no) = (p.s("text").to_string(), p.n("no") as u32);
+                self.exts(|h, b| h.typed(&t, no, b));
+            }
+            "note" => {
+                if matches!(p.s("what"), "click" | "button") {
+                    self.exts_used(id.clone());
+                }
+                self.exts(|h, b| h.noted(&id, p.s("no"), p.s("what"), p.n("button") as usize, b));
             }
             "log" => return Ok(self.exts.hub.lines(&id)),
             "clear" => self.exts.hub.forget_lines(&id),
@@ -461,8 +481,38 @@ impl Env for Browser {
             self.pop_open(id, path, true);
         }
     }
-    fn note(&mut self, title: &str, text: &str) {
-        self.toast("toast", &if text.is_empty() { title.to_string() } else { format!("{title}: {text}") });
+    fn note(&mut self, n: Notice) {
+        let l = n.buttons.iter().map(|b| Json::from(b.as_str())).collect::<Vec<_>>();
+        self.emit("ui:notice", obj! {"kind": "ext", "ext": n.ext.as_str(), "no": n.no.as_str(), "msg": n.text.as_str(), "buttons": l, "stays": n.stays});
+    }
+    fn unnote(&mut self, id: &str, no: &str) {
+        self.emit("ui:notice", obj! {"kind": "ext-gone", "ext": id, "no": no});
+    }
+    fn loads(&self) -> Vec<Loaded> {
+        self.loaded()
+    }
+    fn save(&mut self, s: Save) -> Option<u32> {
+        self.save_for(s)
+    }
+    fn load_do(&mut self, what: &str, no: u32) {
+        match what {
+            "show" => drop(helper::ask(&["show", "downloads"])),
+            w => Browser::load_do(self, w, no),
+        }
+    }
+    fn picture(&mut self) -> Option<Arc<Bitmap>> {
+        if self.page == Some(self.active) { self.scr.picture(&mut *self.win) } else { None }
+    }
+    fn later(&mut self, who: Who, id: f64, f: Box<dyn FnOnce() -> Json + Send>) {
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new().name("extension".into()).spawn(move || tx.send(Ev::Exts(Note::Late(who, id, f()))));
+    }
+    fn suggest(&mut self, no: u32, l: Json) {
+        self.emit("ui:omni", obj! {"no": no as f64, "items": l});
+    }
+    fn screen(&self) -> (f64, f64, f64) {
+        let k = self.scale as f64;
+        (self.screen.0 as f64 / k, self.screen.1 as f64 / k, k)
     }
     fn ask(&mut self, id: &str, name: &str, ticket: u32, wants: Vec<String>) {
         // Not out of the blue, and not again and again until somebody gives in.

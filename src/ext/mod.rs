@@ -11,4 +11,6 @@ pub mod nav;
 pub mod pattern;
 pub mod rules;
 pub mod store;
+pub mod desk;
 pub mod traffic;
+mod user;

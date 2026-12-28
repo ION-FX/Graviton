@@ -1,10 +1,10 @@
 // What extensions know as `chrome`. The browser decides what they get: here is only what makes calls,
 // answers and events out of texts that go there and come back.
-// `kind`: 'content' for scripts in a web page, 'page' for a page of the extension and 'worker' for its background script.
+// `kind`: 'user' for scripts of the user, 'content' for those of the extension in a web page, 'page' for a page of the extension and 'worker' for its background script.
 (function (N, G, about, kind) {
 'use strict';
 about = JSON.parse(about);
-const { id, manifest, texts, language } = about, base = 'chrome-extension://' + id + '/', inside = kind !== 'content';
+const { id, manifest, texts, language } = about, base = 'chrome-extension://' + id + '/', inside = kind === 'page' || kind === 'worker';
 const parse = JSON.parse, write = JSON.stringify, source = Function.prototype.toString;
 const copy = v => v === undefined ? undefined : parse(write(v));
 // What a message can be made of.
@@ -110,6 +110,7 @@ const news = t => {
   const e = events.get(m.event); if (!e) { if (m.ask) say({ answer: m.ask, none: true }); return; }
   if (m.port) return void Event.fire(e, [new Port(m.port, m.name, m.sender)]);
   if (m.ask) return message(e, m.args, m.ask);
+  if (m.event === 'omnibox.onInputChanged') { const n = m.args[1]; m.args[1] = l => { if (!dead) say({ do: 'omnibox.suggest', args: [n, l ?? []] }); }; }
   for (const [f, how] of Event.list(e)) if (!m.filter || wanted(m.event, how[0], m.args)) run(f, m.args);
 };
 // `tabs.onUpdated` can be told which news are of interest.
@@ -154,6 +155,11 @@ const area = name => {
   o.onChanged = new Event('storage.' + name + '.onChanged');
   return o;
 };
+// Scripts of the user can send messages, if the extension wants that, and nothing else.
+if (kind === 'user') {
+  if (about.messages) { const { sendMessage, connect } = runtime, o = { id, sendMessage, connect }; Object.defineProperty(o, 'lastError', Object.getOwnPropertyDescriptor(runtime, 'lastError')); Object.defineProperty(G, 'chrome', { value: { runtime: o }, writable: true, enumerable: true, configurable: true }); }
+  return news;
+}
 const storage = { local: area('local'), sync: area('sync'), session: area('session'), managed: area('managed') };
 some(storage, 'storage', 'onChanged');
 storage.local.QUOTA_BYTES = storage.session.QUOTA_BYTES = 10485760;
@@ -166,7 +172,7 @@ let rights = new Set(about.rights);
 const parts = [], there = new Set();
 // `as`: what it is called, if not like the right.
 const part = (name, make, as = name) => parts.push([name, make, as]);
-const grow = () => { for (const [right, make, k] of parts) if (rights.has(right) && !there.has(k)) { there.add(k); Object.defineProperty(chrome, k, { value: make(), writable: true, enumerable: true, configurable: true }); } };
+const grow = () => { for (const [right, make, k] of parts) if (rights.has(right) && !there.has(k === 'system' ? right : k)) { there.add(k === 'system' ? right : k); Object.defineProperty(chrome, k, { value: make(), writable: true, enumerable: true, configurable: true }); } };
 let started = () => { };
 part('storage', () => storage);
 
@@ -179,7 +185,7 @@ if (inside) {
     ContextType: { TAB: 'TAB', POPUP: 'POPUP', BACKGROUND: 'BACKGROUND', OFFSCREEN_DOCUMENT: 'OFFSCREEN_DOCUMENT', SIDE_PANEL: 'SIDE_PANEL', DEVELOPER_TOOLS: 'DEVELOPER_TOOLS' },
     PlatformOs: { MAC: 'mac', WIN: 'win', ANDROID: 'android', CROS: 'cros', LINUX: 'linux', OPENBSD: 'openbsd' },
   });
-  some(runtime, 'runtime', 'onInstalled onStartup onSuspend onSuspendCanceled onUpdateAvailable onMessageExternal onConnectExternal');
+  some(runtime, 'runtime', 'onInstalled onStartup onSuspend onSuspendCanceled onUpdateAvailable onMessageExternal onConnectExternal onUserScriptMessage onUserScriptConnect');
   Object.assign(extension, { getViews: () => [], getBackgroundPage: () => null, isAllowedIncognitoAccess: own(() => false), isAllowedFileSchemeAccess: own(() => false) });
 
   const tabs = chrome.tabs = some(group('tabs', 'query get getCurrent create update remove reload duplicate goBack goForward highlight move group ungroup setZoom getZoom captureVisibleTab detectLanguage discard'), 'tabs', 'onCreated onUpdated onActivated onRemoved onHighlighted onMoved onReplaced onAttached onDetached onZoomChange');
@@ -252,6 +258,7 @@ if (inside) {
     for (const k of 'onBeforeRequest onBeforeSendHeaders onSendHeaders onHeadersReceived onAuthRequired onBeforeRedirect onResponseStarted onCompleted onErrorOccurred'.split(' ')) o[k] = new Watch(k);
     return o;
   });
+  part('userScripts', () => Object.assign(group('userScripts', 'register update unregister getScripts configureWorld getWorldConfigurations resetWorldConfiguration execute'), { ExecutionWorld: { MAIN: 'MAIN', USER_SCRIPT: 'USER_SCRIPT' } }));
   part('cookies', () => Object.assign(some(group('cookies', 'get getAll set remove getAllCookieStores'), 'cookies', 'onChanged'), {
     SameSiteStatus: { NO_RESTRICTION: 'no_restriction', LAX: 'lax', STRICT: 'strict', UNSPECIFIED: 'unspecified' },
     OnChangedCause: { EVICTED: 'evicted', EXPIRED: 'expired', EXPLICIT: 'explicit', EXPIRED_OVERWRITE: 'expired_overwrite', OVERWRITE: 'overwrite' },
@@ -273,6 +280,55 @@ if (inside) {
   // Everybody may ask about themselves.
   chrome.management = some(group('management', 'getSelf getAll get getPermissionWarningsById setEnabled uninstall uninstallSelf'), 'management', 'onInstalled onUninstalled onEnabled onDisabled');
   if (manifest.commands) chrome.commands = some(group('commands', 'getAll'), 'commands', 'onCommand');
+  part('downloads', () => {
+    const o = some(group('downloads', 'search pause resume cancel erase show showDefaultFolder open removeFile acceptDanger getFileIcon setUiOptions setShelfEnabled'), 'downloads', 'onCreated onChanged onErased onDeterminingFilename');
+    const ask = call('downloads.download');
+    // What only this page knows goes along as a whole.
+    const whole = async d => {
+      if (!String(d.url).startsWith('blob:')) return ask(d);
+      const b = await (await G.fetch(d.url)).blob(), t = await new Promise((ok, no) => { const r = new G.FileReader(); r.onload = () => ok(r.result); r.onerror = () => no(r.error); r.readAsDataURL(b); });
+      return ask({ ...d, url: t });
+    };
+    o.download = (...l) => { const cb = split(l), d = l[0]; if (!d || typeof d !== 'object') throw new TypeError('What to save is missing: { url: … }'); return settle(whole({ ...d }), cb); };
+    return Object.assign(o, { State: { IN_PROGRESS: 'in_progress', INTERRUPTED: 'interrupted', COMPLETE: 'complete' }, FilenameConflictAction: { UNIQUIFY: 'uniquify', OVERWRITE: 'overwrite', PROMPT: 'prompt' } });
+  });
+  if (manifest.omnibox) {
+    const o = chrome.omnibox = some(group('omnibox', 'setDefaultSuggestion'), 'omnibox', 'onInputStarted onInputChanged onInputEntered onInputCancelled onDeleteSuggestion');
+    o.OnInputEnteredDisposition = { CURRENT_TAB: 'currentTab', NEW_FOREGROUND_TAB: 'newForegroundTab', NEW_BACKGROUND_TAB: 'newBackgroundTab' };
+  }
+  part('declarativeContent', () => {
+    const make = (name, kind) => ({ [name]: class { constructor(o) { Object.assign(this, copy(o ?? {}), { instanceType: kind }); } } })[name];
+    const pages = group('declarativeContent', 'addRules removeRules getRules');
+    pages.removeRules = call('declarativeContent.removeRules', ids => [ids ?? null]); pages.getRules = call('declarativeContent.getRules', ids => [ids ?? null]);
+    return { onPageChanged: pages, PageStateMatcher: make('PageStateMatcher', 'declarativeContent.PageStateMatcher'), ShowAction: make('ShowAction', 'declarativeContent.ShowAction'), ShowPageAction: make('ShowPageAction', 'declarativeContent.ShowPageAction'), SetIcon: make('SetIcon', 'declarativeContent.SetIcon'), RequestContentScript: make('RequestContentScript', 'declarativeContent.RequestContentScript') };
+  });
+  part('power', () => { const o = group('power', 'requestKeepAwake releaseKeepAwake reportActivity'), quiet = k => l => { o[k](l).catch(e => N.log('warn', e.message)); }; return { requestKeepAwake: quiet('requestKeepAwake'), releaseKeepAwake: quiet('releaseKeepAwake'), reportActivity: o.reportActivity, Level: { DISPLAY: 'display', SYSTEM: 'system' } }; });
+  // Each part of `chrome.system` has a right of its own.
+  for (const k of ['cpu', 'memory', 'display']) part('system.' + k, () => {
+    const o = group('system.' + k, 'getInfo'), s = chrome.system ?? {}; if (k === 'display') some(o, 'system.display', 'onDisplayChanged');
+    return Object.defineProperty(s, k, { value: o, enumerable: true, configurable: true });
+  }, 'system');
+  // What cannot be changed here says so in the way that Chrome does when somebody else decides about it.
+  const fixed = value => ({ get: own(() => ({ value, levelOfControl: 'not_controllable' })), set: own(() => { throw new Error('Graviton does not let extensions change this setting.'); }), clear: own(() => undefined), onChange: new Event() });
+  const settings = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, fixed(v)])), wants = k => [...manifest.permissions ?? [], ...manifest.optional_permissions ?? []].includes(k), none = async () => [];
+  if (wants('privacy')) chrome.privacy = {
+    network: settings({ networkPredictionEnabled: false, webRTCIPHandlingPolicy: 'default' }), websites: settings({ thirdPartyCookiesAllowed: false, hyperlinkAuditingEnabled: false, referrersEnabled: true, doNotTrackEnabled: false, protectedContentEnabled: false, topicsEnabled: false, fledgeEnabled: false, adMeasurementEnabled: false, relatedWebsiteSetsEnabled: false }),
+    services: settings({ alternateErrorPagesEnabled: false, autofillAddressEnabled: false, autofillCreditCardEnabled: false, autofillEnabled: false, passwordSavingEnabled: true, safeBrowsingEnabled: false, safeBrowsingExtendedReportingEnabled: false, searchSuggestEnabled: true, spellingServiceEnabled: false, translationServiceEnabled: false }),
+    IPHandlingPolicy: { DEFAULT: 'default', DEFAULT_PUBLIC_AND_PRIVATE_INTERFACES: 'default_public_and_private_interfaces', DEFAULT_PUBLIC_INTERFACE_ONLY: 'default_public_interface_only', DISABLE_NON_PROXIED_UDP: 'disable_non_proxied_udp' },
+  };
+  if (wants('contentSettings')) {
+    const one = v => ({ get: own(() => ({ setting: v })), set: own(() => { throw new Error('Graviton does not let extensions change this setting.'); }), clear: own(() => undefined), getResourceIdentifiers: own(() => []) });
+    chrome.contentSettings = Object.fromEntries(Object.entries({ automaticDownloads: 'ask', autoVerify: 'allow', camera: 'block', clipboard: 'block', cookies: 'allow', images: 'allow', javascript: 'allow', location: 'block', microphone: 'block', notifications: 'block', popups: 'ask' }).map(([k, v]) => [k, one(v)]));
+  }
+  if (wants('fontSettings')) {
+    const o = chrome.fontSettings = some({}, 'fontSettings', 'onFontChanged onDefaultFontSizeChanged onDefaultFixedFontSizeChanged onMinimumFontSizeChanged'), level = { levelOfControl: 'not_controllable' };
+    const no = own(() => { throw new Error('Graviton does not let extensions change this setting.'); });
+    Object.assign(o, { getFontList: own(() => []), getFont: own(() => ({ fontId: '', ...level })), getDefaultFontSize: own(() => ({ pixelSize: 16, ...level })), getDefaultFixedFontSize: own(() => ({ pixelSize: 13, ...level })), getMinimumFontSize: own(() => ({ pixelSize: 0, ...level })) });
+    for (const k of ['Font', 'DefaultFontSize', 'DefaultFixedFontSize', 'MinimumFontSize']) { o['set' + k] = no; o['clear' + k] = own(() => undefined); }
+  }
+  // There are none here, so there are none to be found.
+  if (wants('tabGroups')) chrome.tabGroups = Object.assign(some({ query: own(() => []) }, 'tabGroups', 'onCreated onMoved onRemoved onUpdated'), Object.fromEntries(['get', 'move', 'update'].map(k => [k, own(() => { throw new Error('Graviton has no groups of tabs.'); })])), { TAB_GROUP_ID_NONE: -1, Color: Object.fromEntries('grey blue red yellow green pink purple cyan orange'.split(' ').map(c => [c.toUpperCase(), c])) });
+  if (wants('readingList')) chrome.readingList = Object.assign(some({ query: own(() => []) }, 'readingList', 'onEntryAdded onEntryRemoved onEntryUpdated'), Object.fromEntries(['addEntry', 'removeEntry', 'updateEntry'].map(k => [k, own(() => { throw new Error('Graviton has no reading list.'); })])));
   part('notifications', () => {
     const o = some(group('notifications', 'clear getAll getPermissionLevel'), 'notifications', 'onClicked onClosed onButtonClicked onPermissionLevelChanged onShowSettings');
     const named = l => typeof l[0] === 'string' ? l : [null, ...l];
@@ -302,11 +358,11 @@ grow();
 // Whoever builds an extension learns why something is not there. Asking whether it is does no harm.
 const told = new Set();
 const missing = (names, why) => { for (const k of names.split(' ')) if (!(k in chrome)) Object.defineProperty(chrome, k, { configurable: true, enumerable: false, get() { if (!told.has(k)) { told.add(k); N.log('warn', why(k)); } return undefined; }, set(value) { Object.defineProperty(chrome, k, { value, writable: true, enumerable: true, configurable: true }); } }); };
-missing('storage alarms notifications contextMenus scripting webNavigation cookies history topSites sessions search bookmarks idle browsingData identity offscreen sidePanel declarativeNetRequest webRequest', k => inside ? `chrome.${k} needs "${k}" in "permissions" of manifest.json.` : `chrome.${k} ${k === 'storage' ? 'needs "storage" in "permissions" of manifest.json.' : 'is not there for content scripts. Send a message to the background script, which can use it.'}`);
+missing('storage alarms notifications contextMenus scripting webNavigation cookies history topSites sessions search bookmarks idle browsingData identity offscreen sidePanel declarativeNetRequest webRequest userScripts downloads declarativeContent power system', k => inside ? `chrome.${k} needs "${k}" in "permissions" of manifest.json.` : `chrome.${k} ${k === 'storage' ? 'needs "storage" in "permissions" of manifest.json.' : 'is not there for content scripts. Send a message to the background script, which can use it.'}`);
 missing('commands', () => inside ? 'chrome.commands needs "commands" in manifest.json.' : 'chrome.commands is not there for content scripts. Send a message to the background script, which can use it.');
 missing('action', () => inside ? 'chrome.action needs "action" in manifest.json.' : 'chrome.action is not there for content scripts. Send a message to the background script, which can use it.');
 if (!inside) missing('tabs windows permissions management', k => `chrome.${k} is not there for content scripts. Send a message to the background script, which can use it.`);
-missing('accessibilityFeatures audio browserAction certificateProvider contentSettings debugger declarativeContent desktopCapture devtools dns dom downloads enterprise favicon fontSettings gcm input instanceID mdns_responder omnibox pageAction pageCapture power printerProvider privacy processes proxy readingList system tabCapture tabGroups tts ttsEngine types userScripts vpnProvider wallpaper webAuthenticationProxy webRequest', k => `chrome.${k} does not exist in Graviton.`);
+missing('accessibilityFeatures audio browserAction certificateProvider contentSettings debugger desktopCapture devtools dns dom enterprise favicon fontSettings gcm input instanceID mdns_responder omnibox pageAction pageCapture printerProvider privacy processes proxy readingList tabCapture tabGroups tts ttsEngine types vpnProvider wallpaper webAuthenticationProxy webRequest', k => `chrome.${k} does not exist in Graviton.`);
 
 Object.defineProperty(G, 'chrome', { value: chrome, writable: true, enumerable: true, configurable: true });
 // What Chrome's own rules for extensions say as well: only files of the extension are run, no texts.

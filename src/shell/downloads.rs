@@ -1,6 +1,8 @@
 //! Files that are saved. Each goes to the disk as it arrives, under a name that ends with `.part` until it
 //! is complete, so memory does not grow with it. After a break it goes on where it has stopped if the
 //! server can do that. The helper makes, names and deletes the files (`helper.rs`), as this process may not.
+use super::settings::now_ms;
+use crate::ext::desk::{Loaded, Save};
 use super::*;
 use crate::net::pieces::{Pieces, Sink as Taker};
 use crate::net::{Response, BLOCKED};
@@ -125,6 +127,8 @@ pub struct Load {
     run: AtomicU32,
     /// A page wants it, and the user has not agreed yet.
     hold: AtomicBool,
+    /// Whoever wants it has chosen its name.
+    named: AtomicBool,
     /// One that is here already.
     body: Mutex<Option<Arc<Vec<u8>>>>,
 }
@@ -167,7 +171,7 @@ impl Load {
     pub fn new(from: Source, wish: &str) -> Arc<Load> {
         static NEXT: AtomicU32 = AtomicU32::new(1);
         let s = Status { phase: Phase::New, name: crate::net::file_name(wish), size: None, lasts: false, tries: (0, 0), stop: Default::default() };
-        Arc::new(Load { id: NEXT.fetch_add(1, Ordering::Relaxed), from, wish: wish.into(), s: Mutex::new(s), to: Default::default(), got: Default::default(), run: Default::default(), hold: Default::default(), body: Default::default() })
+        Arc::new(Load { id: NEXT.fetch_add(1, Ordering::Relaxed), from, wish: wish.into(), s: Mutex::new(s), to: Default::default(), got: Default::default(), run: Default::default(), hold: Default::default(), named: Default::default(), body: Default::default() })
     }
     /// A file that a page has made, which arrives without a request.
     pub fn given(name: &str, size: u64) -> Arc<Load> {
@@ -330,7 +334,7 @@ impl Saver {
         }
         let (len, l) = (length(r), &self.load);
         let first = t.file.is_none();
-        let name = if first { r.file_name(&l.wish) } else { String::new() };
+        let name = if !first { String::new() } else if l.named.load(Ordering::Relaxed) { crate::net::file_name(&l.wish) } else { r.file_name(&l.wish) };
         // A weak tag only says that it looks the same.
         let tag = r.header("etag").map(str::trim).filter(|t| t.starts_with('"')).or(r.header("last-modified"));
         t.tag = tag.filter(|_| plain && l.from.again && r.header("accept-ranges").is_none_or(|a| !a.trim().eq_ignore_ascii_case("none"))).map(Into::into);
@@ -476,6 +480,9 @@ impl Taker for Saver {
 
 struct Item {
     load: Arc<Load>,
+    /// When it has begun, and the extension that wants it.
+    at: f64,
+    by: Option<String>,
     /// The page that wants it, by its tab.
     tab: u32,
     /// The user has to agree.
@@ -561,10 +568,45 @@ impl Browser {
             load.pause();
         }
         let got = load.got.load(Ordering::Relaxed);
-        self.loads.list.push(Item { load, tab: id, held, told: false, speed: 0., seen: (Instant::now(), got) });
+        self.loads.list.push(Item { load, at: now_ms(), by: None, tab: id, held, told: false, speed: 0., seen: (Instant::now(), got) });
         if held {
             self.ask_saving(id);
         }
+    }
+    /// Something is to be saved for an extension, which has the right to do that.
+    pub(super) fn save_for(&mut self, s: Save) -> Option<u32> {
+        if self.loads.open().0 >= MOST {
+            return None;
+        }
+        let load = if let Some(b) = s.data {
+            let l = Load::given(&s.name, b.len() as u64);
+            *lock(&l.body) = Some(Arc::new(b));
+            l
+        } else {
+            Load::new(Source { url: s.url, page: None, again: true }, &s.name)
+        };
+        load.named.store(s.named, Ordering::Relaxed);
+        load.allow();
+        let no = load.id;
+        self.loads.list.push(Item { load, at: now_ms(), by: Some(s.by), tab: 0, held: false, told: false, speed: 0., seen: (Instant::now(), 0) });
+        self.loads.news = true;
+        Some(no)
+    }
+    /// All of them, for extensions.
+    pub(super) fn loaded(&self) -> Vec<Loaded> {
+        let dir = helper::downloads_dir();
+        self.loads.list.iter().map(|i| {
+            let s = lock(&i.load.s);
+            let (state, error) = match &s.phase {
+                Phase::Done => ("complete", ""),
+                Phase::Failed(e) => ("interrupted", e.as_str()),
+                _ => ("in_progress", ""),
+            };
+            Loaded {
+                no: i.load.id, url: i.load.from.url.clone(), path: dir.join(&s.name).to_string_lossy().into_owned(), state, error: error.into(), paused: s.phase == Phase::Paused || i.held,
+                got: i.load.got.load(Ordering::Relaxed), size: s.size, at: i.at, by: i.by.clone(),
+            }
+        }).collect()
     }
     /// The user has said whether a page may save more.
     pub(super) fn may_save(&mut self, id: u32, yes: bool) {
@@ -620,12 +662,18 @@ impl Browser {
         let v: Vec<Json> = l.list.iter().rev().map(Item::json).collect();
         self.emit("ui:loads", v.into());
         say.into_iter().for_each(|(k, t)| self.toast(k, &t));
+        if self.exts.hub.hears_loads() {
+            self.exts(|h, b| h.loads(b));
+        }
     }
     /// What the user does with them.
     pub(super) fn load_do(&mut self, what: &str, id: u32) {
         self.loads.news = true;
         if what == "clear" {
             return self.loads.list.retain(|i| !i.told);
+        }
+        if what == "forget" {
+            return self.loads.list.retain(|i| !i.told || i.load.id != id);
         }
         let Some(i) = self.loads.list.iter_mut().find(|i| i.load.id == id) else { return };
         match what {

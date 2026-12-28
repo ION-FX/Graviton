@@ -75,12 +75,40 @@ async function own(tab) {
     await ask(['none.txt?w', 'blocked.txt?w', 'linked.css?w']); await new Promise(ok => setTimeout(ok, 100));
     for (const k of all) w[k].removeListener(f[k]); return l.join();
   });
+  await is('user scripts', async () => {
+    const u = chrome.userScripts, heard = new Promise(ok => chrome.runtime.onUserScriptMessage.addListener((m, from, answer) => { answer(m + '!'); ok(from.tab.id === tab.id); }));
+    await u.configureWorld({ messaging: true });
+    await u.register([{ id: 'one', matches: ['<all_urls>'], js: [{ code: 'var one = 1' }] }]);
+    const run = async (code, more) => (await u.execute({ target: { tabId: tab.id }, js: [{ code }], ...more }))[0].result;
+    const l = [(await u.getScripts()).length, await run('var kept = 5; eval("kept + 1")'), await run('[typeof kept, typeof chrome.tabs, typeof chrome.runtime.getURL].join()'), await run('typeof kept', { worldId: 'other' })];
+    l.push(await run('typeof kept', { world: 'MAIN' }), await run('chrome.runtime.sendMessage("hi")'), await heard); await u.unregister(); l.push((await u.getScripts()).length); return l.join();
+  });
+  await is('downloads', async () => {
+    const d = chrome.downloads, news = [], end = new Promise(ok => d.onChanged.addListener(function f(c) { if (c.state) { news.push(c.state.current); d.onChanged.removeListener(f); ok(); } })), made = new Promise(ok => d.onCreated.addListener(function f(x) { d.onCreated.removeListener(f); ok(x.byExtensionId === chrome.runtime.id); }));
+    const id = await d.download({ url: URL.createObjectURL(new Blob(['from a blob'])), filename: 'checks/of extensions.txt' }); await end;
+    const [x] = await d.search({ id }); news.push(await made, x.filename.split(/[/\\]/).pop(), x.bytesReceived, x.exists);
+    try { await d.download({ url: 'file:///etc/passwd' }); } catch (e) { news.push(e.message); }
+    news.push((await d.erase({ id })).length, (await d.search({ id })).length); return news.join();
+  });
+  await is('notes', async () => { const n = chrome.notifications, id = await n.create({ type: 'basic', iconUrl: 'icon.png', title: 'Hello', message: 'there', buttons: [{ title: 'One' }] }), l = [Object.keys(await n.getAll()).length, await n.update(id, { message: 'here' }), await n.clear(id), await n.clear(id)]; return l.join(); });
+  await is('shown on', async () => {
+    const c = chrome.declarativeContent, [r] = await c.onPageChanged.addRules([{ conditions: [new c.PageStateMatcher({ pageUrl: { pathSuffix: '/ext.html' } })], actions: [new c.ShowAction()] }]);
+    const l = [r.conditions[0].instanceType, (await c.onPageChanged.getRules()).length]; await c.onPageChanged.removeRules(); l.push((await c.onPageChanged.getRules()).length); return l.join();
+  });
+  await is('picture', async () => { const b = await createImageBitmap(await (await fetch(await chrome.tabs.captureVisibleTab())).blob()); return b.width > 300 && b.height > 300; });
+  await is('icon of a site', async () => (await fetch(chrome.runtime.getURL('_favicon/?pageUrl=https%3A%2F%2Fexample.org&size=32'))).headers.get('content-type'));
+  await is('computer', async () => { const s = chrome.system, [d] = await s.display.getInfo(); return [(await s.cpu.getInfo()).numOfProcessors > 0, (await s.memory.getInfo()).capacity > 1e8, d.bounds.width].join(); });
+  await is('fixed', async () => { const s = chrome.privacy.websites.thirdPartyCookiesAllowed, l = [JSON.stringify(await s.get({}))]; try { await s.set({ value: true }); } catch (e) { l.push(e.message); } return l.join(); });
   await is('icon file', async () => { await chrome.action.setIcon({ path: { 48: './in/../icon.png' } }); try { await chrome.action.setIcon({ path: 'none.png' }); } catch (e) { return e.message; } });
   await is('contexts', async () => [typeof window, typeof document, typeof self.registration, chrome.runtime.getManifest().version].join());
   await is('ask for nothing', () => chrome.permissions.contains({ permissions: ['bookmarks'] }));
   await is('missing', async () => typeof chrome.bookmarks);
   return out;
 }
+chrome.omnibox.setDefaultSuggestion({ description: 'Look for <match>%s</match>' });
+chrome.omnibox.onInputChanged.addListener((t, suggest) => suggest([{ content: t + ' one', description: `<match>${t}</match> &amp; one` }]));
+chrome.omnibox.onInputEntered.addListener((t, how) => say('entered', t, how));
+chrome.notifications.onClicked.addListener(id => say('clicked', id));
 chrome.runtime.onConnect.addListener(p => {
   p.onMessage.addListener(m => p.postMessage({ name: p.name, back: m * 2 }));
   p.onDisconnect.addListener(() => chrome.storage.local.set({ left: p.name }));

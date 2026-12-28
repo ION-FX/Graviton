@@ -261,7 +261,7 @@ names! {
     Role: Opened Opener Former;
     Coop: None Popups Same Alone NoOpener;
     When: Start End Idle;
-    Part: Content Page Worker;
+    Part: Content Page Worker User;
     Cursor: Auto Default Pointer Text Move Grab Grabbing NotAllowed ColResize RowResize Wait Crosshair Help None Other;
 }
 records! {
@@ -282,8 +282,8 @@ records! {
     Policy { coop, origin, first }
     Word { end, ext, what }
     Put { id, about, parts }
-    Piece { at, main, js, css }
-    Shot { no, ext, about, hosts, frames, all, now, main, js, css, off }
+    Piece { at, main, user, js, css }
+    Shot { no, ext, about, hosts, frames, all, now, main, user, js, css, off }
 }
 choices!(Say { 1 Open { url, frame, kind }, 2 Say(a), 3 Log(a, b), 4 Shut });
 choices!(At { 1 Blank, 2 Foreign, 3 Here(a), 4 Gone });

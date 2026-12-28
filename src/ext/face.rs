@@ -20,6 +20,12 @@ pub struct Face {
     icon: Option<String>,
     on: Option<bool>,
 }
+impl Face {
+    /// The button is of use, or it is as it was.
+    pub(super) fn light(&mut self, on: bool) {
+        self.on = on.then_some(true);
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
     /// A number or a text.

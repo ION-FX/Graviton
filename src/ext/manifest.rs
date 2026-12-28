@@ -35,6 +35,18 @@ pub struct Script {
     pub blank: bool,
     /// In the world of the page, where the page can get at it.
     pub main: bool,
+    /// One of the user, see `user.rs`.
+    pub user: Option<User>,
+}
+/// What there is to know about a script of the user.
+#[derive(Clone, Debug, PartialEq)]
+pub struct User {
+    /// It runs in the world with this name.
+    pub world: String,
+    /// Whether it can send messages to the extension.
+    pub messages: bool,
+    /// Files of the extension, or texts.
+    pub code: Vec<(String, Option<std::sync::Arc<str>>)>,
 }
 /// Files that web pages may use.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +80,10 @@ pub struct Manifest {
     /// Files with rules for `declarativeNetRequest`.
     pub rulesets: Vec<Ruleset>,
     pub commands: Vec<Command>,
+    /// What comes after this word in the address bar is for the extension.
+    pub keyword: String,
+    /// Its page for new tabs.
+    pub new_tab: String,
     /// Names like `storage`, only those that Graviton knows.
     pub rights: Vec<String>,
     pub hosts: Vec<Pattern>,
@@ -83,8 +99,8 @@ pub struct Manifest {
 
 /// Rights that do something here, or that need nothing.
 pub const RIGHTS: &[&str] = &[
-    "activeTab", "alarms", "bookmarks", "browsingData", "clipboardWrite", "contextMenus", "cookies", "declarativeNetRequest", "declarativeNetRequestFeedback", "declarativeNetRequestWithHostAccess", "history", "identity", "identity.email", "idle", "management", "notifications", "offscreen", "scripting",
-    "search", "sessions", "sidePanel", "storage", "tabs", "topSites", "unlimitedStorage", "webNavigation", "webRequest",
+    "activeTab", "alarms", "bookmarks", "browsingData", "clipboardWrite", "contextMenus", "cookies", "declarativeContent", "declarativeNetRequest", "declarativeNetRequestFeedback", "declarativeNetRequestWithHostAccess", "downloads", "downloads.open", "downloads.shelf", "downloads.ui", "favicon", "history", "identity", "identity.email", "idle", "management", "notifications", "offscreen", "power", "scripting",
+    "search", "sessions", "sidePanel", "storage", "system.cpu", "system.display", "system.memory", "tabs", "topSites", "unlimitedStorage", "userScripts", "webNavigation", "webRequest",
 ];
 /// Rights of Chrome for something that is not here, and what that is.
 const NOT_HERE: &[(&str, &str)] = &[
@@ -95,11 +111,7 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("clipboardRead", "reading the clipboard"),
     ("contentSettings", "settings for single websites"),
     ("debugger", "the debugger"),
-    ("declarativeContent", "chrome.declarativeContent"),
     ("desktopCapture", "recording the screen"),
-    ("downloads", "chrome.downloads"),
-    ("downloads.open", "chrome.downloads"),
-    ("favicon", "the icons of other websites"),
     ("fontSettings", "settings for fonts"),
     ("geolocation", "where the computer is"),
     ("nativeMessaging", "talking to other programs"),
@@ -107,18 +119,14 @@ const NOT_HERE: &[(&str, &str)] = &[
     ("privacy", "chrome.privacy"),
     ("proxy", "proxies"),
     ("readingList", "a reading list"),
-    ("system.display", "information about screens"),
     ("tabCapture", "recording a tab"),
     ("tabGroups", "groups of tabs"),
-    ("userScripts", "chrome.userScripts"),
 ];
 /// Whole parts of a manifest that are not looked at.
 const NO_PART: &[(&str, &str)] = &[
     ("chrome_settings_overrides", "changing the settings of the browser"),
-    ("chrome_url_overrides", "a new-tab page of its own"),
     ("devtools_page", "developer tools"),
     ("externally_connectable", "messages from websites and other extensions"),
-    ("omnibox", "a keyword in the address bar"),
     ("sandbox", "pages in a sandbox"),
 ];
 
@@ -273,6 +281,7 @@ impl Script {
             frames: p.flag(k("all_frames", "allFrames"))?,
             blank: p.flag("match_about_blank")? || p.flag(k("match_origin_as_fallback", "matchOriginAsFallback"))?,
             main,
+            user: None,
         };
         if s.matches.is_empty() {
             return Err(format!("{} is missing: it says on which pages the script runs, like [\"https://*.example.com/*\"]", p.name("matches")));
@@ -290,8 +299,10 @@ impl Script {
     /// that has made it.
     pub fn fits(&self, u: &Url, framed: bool, blank: bool) -> bool {
         let t = u.without_fragment().to_string();
-        (!framed || self.frames) && (!blank || self.blank) && pattern::any(&self.matches, u) && !pattern::any(&self.not, u)
-            && (self.globs.is_empty() || self.globs.iter().any(|g| pattern::glob(g, &t, true))) && !self.not_globs.iter().any(|g| pattern::glob(g, &t, true))
+        let (here, glob) = (pattern::any(&self.matches, u), self.globs.iter().any(|g| pattern::glob(g, &t, true)));
+        // For scripts of the user one of them is enough.
+        let fits = if self.user.is_some() { here || glob } else { here && (glob || self.globs.is_empty()) };
+        (!framed || self.frames) && (!blank || self.blank) && fits && !pattern::any(&self.not, u) && !self.not_globs.iter().any(|g| pattern::glob(g, &t, true))
     }
 }
 
@@ -364,7 +375,7 @@ impl Manifest {
             }
             Ok((l, hosts))
         };
-        let ((rights, _), (more_rights, mut more_hosts)) = (rights("permissions")?, rights("optional_permissions")?);
+        let ((mut rights, _), (more_rights, mut more_hosts)) = (rights("permissions")?, rights("optional_permissions")?);
         more_hosts.extend(p.patterns("optional_host_permissions")?);
         let hosts = p.patterns("host_permissions")?;
         let scripts: Vec<Script> = p.list("content_scripts")?.iter().map(Script::read).collect::<Res<_>>()?;
@@ -392,6 +403,18 @@ impl Manifest {
             }
             rulesets.push(Ruleset { id, path, on: r.0.b("enabled") });
         }
+        let keyword = p.part("omnibox")?.map_or(Ok(String::new()), |o| o.text("keyword").map(|t| t.trim().to_string()))?;
+        let over = p.part("chrome_url_overrides")?;
+        let new_tab = over.as_ref().map_or(Ok(String::new()), |o| o.file("newtab"))?;
+        if !new_tab.is_empty() {
+            // The user has to agree to that like to a right.
+            rights.push("chrome_url_overrides".into());
+        }
+        for (k, what) in [("history", "history"), ("bookmarks", "bookmarks")] {
+            if over.as_ref().is_some_and(|o| o.get(k).is_some()) {
+                missing.push(format!("It wants a page of its own for the {what} (\u{201c}chrome_url_overrides\u{201d}), which Graviton does not have"));
+            }
+        }
         let mut commands = vec![];
         if let Some(c) = p.part("commands")? {
             let Json::Obj(l) = c.0 else { unreachable!() };
@@ -404,7 +427,7 @@ impl Manifest {
             }
         }
         let about = p.text("description")?.into();
-        Ok(Manifest { name, version, about, icon, scripts, worker, action, options, panel, rulesets, commands, rights, hosts, more_rights, more_hosts, web, locale, missing, json: j })
+        Ok(Manifest { name, version, about, icon, scripts, worker, action, options, panel, rulesets, commands, keyword, new_tab, rights, hosts, more_rights, more_hosts, web, locale, missing, json: j })
     }
 
     /// Files that have to be there.
@@ -418,6 +441,9 @@ impl Manifest {
         }
         if !self.panel.is_empty() {
             l.push((self.panel.clone(), "side_panel.default_path"));
+        }
+        if !self.new_tab.is_empty() {
+            l.push((self.new_tab.clone(), "chrome_url_overrides.newtab"));
         }
         l.extend(self.rulesets.iter().map(|r| (r.path.clone(), "declarative_net_request.rule_resources")));
         l
@@ -444,12 +470,16 @@ impl Manifest {
 /// What a right means, if the user has to know of it.
 pub fn words(right: &str) -> Option<&'static str> {
     Some(match right {
+        "userScripts" => "Run scripts on websites that you, or somebody else, have written for it",
         "tabs" => "See the addresses and titles of all your tabs",
         "webNavigation" => "See the addresses of all pages that you open",
         "activeTab" => "Read and change the page you are on, when you click its button",
         "clipboardWrite" => "Put something into the clipboard",
         "notifications" => "Show messages",
         "cookies" => "Read and change the cookies of the websites that it may read, also those that keep you signed in",
+        "chrome_url_overrides" => "Replace the page that new tabs show",
+        "downloads" => "Save files, and see what you have downloaded",
+        "favicon" => "See the icons of the websites that you visit",
         "declarativeNetRequest" => "Decide what websites may load, and block it",
         "declarativeNetRequestFeedback" => "See which addresses its rules are used on",
         "history" => "See and change the list of all pages that you have visited",

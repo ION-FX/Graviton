@@ -1,5 +1,6 @@
 //! What extensions may do with what the browser knows: cookies, the pages that have been visited, closed tabs, keys, and
 //! pages of their own that nobody sees or that stand at the side.
+use super::desk::Notice;
 use super::hub::{first, now, Env, Got, Hub, Later, Now, Res, Tab, TabDo, Who, DONE};
 use super::store::SCHEME;
 use crate::json::Json;
@@ -230,7 +231,7 @@ impl Hub {
         }
     }
     /// Whether somebody listens for something that costs a little.
-    fn wanted(&self, name: &str) -> bool {
+    pub(super) fn wanted(&self, name: &str) -> bool {
         self.items.iter().any(|x| x.live.is_some() && (x.e.hears.iter().any(|h| h == name) || self.ends.values().any(|e| e.ext == x.e.id && e.hears.contains(name))))
     }
 
@@ -443,7 +444,7 @@ impl Hub {
         }
         env.clear(wants("cache"), wants("cookies"), wants("history") && since <= 0.);
         let who = self.live(i).m.name.clone();
-        env.note(&who, "It has deleted what you have asked it to: cookies, visited pages or stored files.");
+        env.note(Notice { text: format!("{who}: It has deleted what you have asked it to: cookies, visited pages or stored files."), ..Notice::default() });
         DONE
     }
 
@@ -600,6 +601,7 @@ impl Hub {
     /// Tells of whether somebody is there, and says when to look again.
     pub(super) fn attend(&mut self, env: &mut dyn Env) -> Option<Instant> {
         self.eyes();
+        self.desk_turn(env);
         let on = self.wanted("cookies.onChanged");
         if std::mem::replace(&mut self.tasting, on) != on {
             env.listen(on);

@@ -65,10 +65,20 @@ impl Screen {
     /// Takes the page out of the window, so that something else can be drawn there.
     fn lift(&mut self, win: &mut dyn Window) {
         if let Page::There = self.page {
-            let (r, buf) = (self.hole, win.buffer(self.size.0, self.size.1));
-            let mut px = Vec::with_capacity((r.w() * r.h()) as usize);
-            (r.y0..r.y1).for_each(|y| px.extend_from_slice(&buf[(y * self.size.0 + r.x0) as usize..][..r.w() as usize]));
-            self.page = Page::Own(Arc::new(Bitmap { w: r.w(), h: r.h(), px: px.into(), solid: false }));
+            self.page = self.picture(win).map_or(Page::None, Page::Own);
+        }
+    }
+    /// The page as it is now, for somebody who wants a picture of it.
+    pub fn picture(&self, win: &mut dyn Window) -> Option<Arc<Bitmap>> {
+        match &self.page {
+            Page::None => None,
+            Page::Own(b) => Some(b.clone()),
+            Page::There => {
+                let (r, buf) = (self.hole, win.buffer(self.size.0, self.size.1));
+                let mut px = Vec::with_capacity((r.w() * r.h()) as usize);
+                (r.y0..r.y1).for_each(|y| px.extend_from_slice(&buf[(y * self.size.0 + r.x0) as usize..][..r.w() as usize]));
+                Some(Arc::new(Bitmap { w: r.w(), h: r.h(), px: px.into(), solid: false }))
+            }
         }
     }
     pub fn drop_page(&mut self) {

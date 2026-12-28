@@ -368,6 +368,7 @@
     document.title = (S.nav.title ? S.nav.title + ' — ' : '') + 'Graviton';
   }
 
+  const freshOmni = () => { typed = false; setOmniFromNav(); };
   omni.addEventListener('focus', () => {
     omniWrap.classList.add('expanded');
     omni.select();
@@ -627,7 +628,7 @@
   }
 
   /** Advice stays until it is closed, everything else goes away by itself. */
-  function toast(ic, msg, stay, act) {
+  function toast(ic, msg, stay, act, more) {
     const el = document.createElement('div');
     el.className = 'toast';
     el.innerHTML = `${icon(ic)}<span>${escapeHtml(msg)}</span><button class="x">${icon('close')}</button>`;
@@ -640,8 +641,28 @@
     }
     el.querySelector('.x').addEventListener('click', () => el.remove());
     $('#toasts').appendChild(el);
-    if (stay) return;
-    setTimeout(() => { el.style.transition = 'opacity .3s'; el.style.opacity = '0'; setTimeout(() => el.remove(), 320); }, 4200);
+    if (!stay) setTimeout(() => { el.style.transition = 'opacity .3s'; el.style.opacity = '0'; setTimeout(() => { if (el.isConnected) more?.gone(); el.remove(); }, 320); }, more?.lasts ?? 4200);
+    return el;
+  }
+  // What an extension has to say. It hears what becomes of it.
+  const notes = new Map();
+  function extNote(n) {
+    const key = n.ext + ' ' + n.no, say = (what, button) => { if (n.ext) invoke('ext:note', { id: n.ext, no: n.no, what, button }); };
+    notes.get(key)?.remove();
+    const el = toast('puzzle', n.msg, n.stays, null, { lasts: 9000, gone: () => { notes.delete(key); say('gone'); } });
+    el.classList.add('ext-note');
+    el.querySelector('span').addEventListener('click', () => say('click'));
+    el.querySelector('.x').addEventListener('click', () => { notes.delete(key); say('close'); });
+    const row = document.createElement('div');
+    if (n.buttons.length) el.append(row);
+    n.buttons.forEach((t, i) => {
+      const b = document.createElement('button');
+      b.className = 'btn sm';
+      b.textContent = t;
+      b.addEventListener('click', () => say('button', i));
+      row.append(b);
+    });
+    if (n.ext) notes.set(key, el);
   }
 
   // ---------- window controls / resize ------------------------------------------------
@@ -743,6 +764,8 @@
     if (n.kind === 'suspend') toast('zap', `${n.count} background tab${n.count > 1 ? 's' : ''} put to sleep — memory released`);
     else if (n.kind === 'download') toast('check', n.msg);
     else if (n.kind === 'failed') toast('alert', n.msg);
+    else if (n.kind === 'ext') extNote(n);
+    else if (n.kind === 'ext-gone') { notes.get(n.ext + ' ' + n.no)?.remove(); notes.delete(n.ext + ' ' + n.no); }
     else toast('sparkle', n.msg || '', n.kind === 'advice');
   });
   sub('ui:pass', (p) => window.NTSETTINGS?.pass(p));
@@ -800,7 +823,7 @@
     renderTabs();
     setOmniFromNav();
     showShield();
-    window.NT = { S, enterFindMode, saveSettings, invoke, toast, toggleTheme, darkSite, blockSite, nextWebDark, openSettings, escapeHtml, giveBack, renderTabs, showMenu };
+    window.NT = { S, enterFindMode, saveSettings, invoke, toast, toggleTheme, darkSite, blockSite, nextWebDark, openSettings, escapeHtml, giveBack, renderTabs, showMenu, freshOmni };
     window.NTSHORTCUTS = { open: openShortcuts };
     invoke('app:ready');
   })();

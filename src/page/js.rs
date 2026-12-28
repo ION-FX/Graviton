@@ -1794,6 +1794,15 @@ fn canvas<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         };
         cvGet |n: u32, x: i32, y: i32, w: i32, k: i32| Nul(h.s.borrow().canvases.get(&n).filter(|c| !c.tainted && (w as i64 * k as i64) < 64 << 20).map(|c| Buf(c.get(x, y, w, k))));
         cvPut |n: u32, b: Buf, w: i32, r: Vec<f64>| if let (Some(c), Ok(r)) = (h.s.borrow_mut().canvases.get_mut(&n), <[f64; 6]>::try_from(r)) { c.put(&b.0, w, r.map(|v| v as i32)) };
+        cvLook |b: Buf| Nul(image::dimensions(&b.0).map(|(w, k)| vec![w, k]));
+        cvLoad |n: u32, b: Buf| {
+            // A picture that is broken in a new way must not end the worker.
+            let bm = std::panic::catch_unwind(|| image::decode(&b.0)).ok().flatten();
+            let mut s = h.s.borrow_mut();
+            let Some((c, bm)) = s.canvases.get_mut(&n).zip(bm).filter(|(c, b)| (c.c.bm.w, c.c.bm.h) == (b.w, b.h)) else { return false };
+            c.c.bm = bm;
+            true
+        };
         cvPng |n: u32| Nul(h.s.borrow().canvases.get(&n).filter(|c| !c.tainted).map(|c| Buf(image::encode_png(&c.c.bm))));
         blankPng |w: f64, k: f64| Buf(image::encode_png(&Bitmap::new((w as i32).clamp(1, 4096), (k as i32).clamp(1, 4096))));
     }

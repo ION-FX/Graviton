@@ -9,7 +9,8 @@ use super::{Msg, Out};
 use crate::ext::manifest::At;
 use crate::ext::pattern::Pattern;
 use crate::ext::store::{self, Piece, Put};
-use crate::json;
+use crate::json::{self, Json};
+use crate::obj;
 use crate::net::cache::Code;
 use crate::net::url::Url;
 use rquickjs::{Ctx, Function, Object, Value};
@@ -46,6 +47,14 @@ pub enum Kind {
     Content,
     Page,
     Worker,
+    /// A script of the user.
+    User,
+}
+impl Kind {
+    /// Whether it is in a web page, where it may do much less.
+    pub fn web(self) -> bool {
+        matches!(self, Kind::Content | Kind::User)
+    }
 }
 
 /// Something that an extension wants to have done in a page that is there already, `chrome.scripting`.
@@ -63,6 +72,8 @@ pub struct Shot {
     pub now: bool,
     /// In the page's own world.
     pub main: bool,
+    /// As in a `Piece`.
+    pub user: Option<(String, bool)>,
     pub js: Vec<(String, Arc<str>)>,
     pub css: Vec<Arc<str>>,
     /// Takes the style sheets away again.
@@ -179,8 +190,14 @@ pub fn run(js: &Js) {
         if p.main {
             js.cx.with(|cx| go(&cx));
         } else {
-            let about = h.ext.borrow().about.get(&id).cloned().unwrap_or_default();
-            match world(js, &id, &about) {
+            let w = match &p.user {
+                Some(u) => user_world(js, &id, u),
+                None => {
+                    let about = h.ext.borrow().about.get(&id).cloned().unwrap_or_default();
+                    world(js, &id, &about)
+                }
+            };
+            match w {
                 Ok(w) => w.with(go),
                 Err(e) => {
                     let e = format!("An extension cannot be in this page: {e}");
@@ -223,7 +240,7 @@ pub fn inject(js: &Js, s: Shot) {
     let at = if s.now { At::Start } else { At::Idle };
     e.about.insert(s.ext.clone(), s.about);
     let i = e.left.partition_point(|l| l.1.at <= at);
-    e.left.insert(i, (s.ext, Piece { at, main: s.main, js: s.js, css: vec![] }, Some((s.no, kids))));
+    e.left.insert(i, (s.ext, Piece { at, main: s.main, user: s.user, js: s.js, css: vec![] }, Some((s.no, kids))));
     if e.at == Some(At::End) {
         e.idle.get_or_insert(Instant::now() + IDLE);
     }
@@ -297,6 +314,18 @@ pub fn world(js: &Js, id: &str, about: &str) -> Result<Rc<worlds::World>, String
     Ok(w)
 }
 
+/// The world of scripts of the user. They learn nothing about the extension but its name.
+fn user_world(js: &Js, id: &str, u: &(String, bool)) -> Result<Rc<worlds::World>, String> {
+    let (h, name) = (&js.host, format!("{id}\n{}", u.0));
+    if let Some(w) = h.worlds.of(&name) {
+        return Ok(w);
+    }
+    let w = worlds::world(js, &name)?;
+    let about = obj! {"id": id, "manifest": Json::Obj(vec![]), "texts": Json::Obj(vec![]), "language": "", "rights": Json::Arr(vec![]), "messages": u.1}.to_string();
+    w.with(|cx| chrome(cx, h, id, &about, Kind::User))?;
+    Ok(w)
+}
+
 /// Puts `chrome` into a context.
 pub fn chrome(cx: &Ctx, h: &Rc<Host>, id: &str, about: &str, kind: Kind) -> Result<(), String> {
     static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -318,13 +347,14 @@ pub fn chrome(cx: &Ctx, h: &Rc<Host>, id: &str, about: &str, kind: Kind) -> Resu
             Kind::Content => "content",
             Kind::Page => "page",
             Kind::Worker => "worker",
+            Kind::User => "user",
         };
         let f = compile::builtin(cx, &CHROME, || CHROME_JS.into(), "graviton:chrome")?;
         let news: Function = f.call((n, cx.globals(), about, k))?;
         h.worlds.entry(h, cx, "ext").ok_or(rquickjs::Error::Unknown)?.set("ext", news)
     };
     h.ext.borrow_mut().ends.push(End { no, ext: id.into(), world: worlds::number(cx) });
-    if kind != Kind::Content {
+    if !kind.web() {
         free(h, about);
     }
     {

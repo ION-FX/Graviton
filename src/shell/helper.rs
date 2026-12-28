@@ -445,7 +445,8 @@ pub fn downloads_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("graviton-downloads-{}", std::process::id()));
     }
-    downloads_dir_inner()
+    // Tries of the whole browser must not leave anything among the files of the user.
+    std::env::var_os("GRAVITON_DOWNLOADS").map_or_else(downloads_dir_inner, PathBuf::from)
 }
 #[cfg(target_os = "linux")]
 fn downloads_dir_inner() -> PathBuf {

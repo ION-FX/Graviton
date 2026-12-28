@@ -2,8 +2,56 @@
 //! the page itself. Of the frames in there only those are known that have a script of the extension.
 use super::hub::{first, now, Env, Got, Hub, Now, Res, Tab};
 use crate::json::Json;
+use crate::net::url::Url;
+use crate::shell::regex::Regex;
 use crate::obj;
 use crate::page::ext::Kind;
+
+/// Which addresses something is about: an `UrlFilter`.
+#[derive(Default)]
+pub(super) struct Leads {
+    texts: Vec<(&'static str, &'static str, String)>,
+    rules: Vec<(bool, Option<Regex>)>,
+    schemes: Option<Vec<String>>,
+    ports: Option<Vec<(f64, f64)>>,
+}
+impl Leads {
+    pub(super) fn read(j: &Json) -> Leads {
+        let mut l = Leads::default();
+        for part in ["host", "path", "query", "url"] {
+            for how in ["Contains", "Equals", "Prefix", "Suffix"] {
+                l.texts.extend(j.get(&format!("{part}{how}")).and_then(Json::as_str).map(|t| (part, how, t.to_string())));
+            }
+        }
+        for (k, short) in [("urlMatches", false), ("originAndPathMatches", true)] {
+            l.rules.extend(j.get(k).and_then(Json::as_str).map(|t| (short, Regex::new(t, false))));
+        }
+        l.schemes = j.get("schemes").map(|s| s.as_arr().iter().filter_map(|t| t.as_str().map(String::from)).collect());
+        l.ports = j.get("ports").map(|s| s.as_arr().iter().filter_map(|p| p.as_f64().map(|n| (n, n)).or_else(|| Some((p.as_arr().first()?.as_f64()?, p.as_arr().get(1)?.as_f64()?)))).collect());
+        l
+    }
+    pub(super) fn fits(&self, u: &Url) -> bool {
+        let whole = u.without_fragment().to_string();
+        let port = u.port.unwrap_or(if u.scheme == "https" { 443 } else { 80 }) as f64;
+        self.texts.iter().all(|(part, how, t)| {
+            let of = match *part {
+                // With the dot in front `.example.com` finds `example.com` as well.
+                "host" if *how == "Contains" => format!(".{}", u.host),
+                "host" => u.host.clone(),
+                "path" => u.path.clone(),
+                "query" => u.query.clone().unwrap_or_default(),
+                _ => whole.clone(),
+            };
+            match *how {
+                "Contains" => of.contains(t),
+                "Equals" => of == *t,
+                "Prefix" => of.starts_with(t),
+                _ => of.ends_with(t),
+            }
+        }) && self.rules.iter().all(|(short, r)| r.as_ref().is_some_and(|r| r.is_match(if *short { whole.split('?').next().unwrap_or("") } else { &whole })))
+            && self.schemes.as_ref().is_none_or(|l| l.contains(&u.scheme)) && self.ports.as_ref().is_none_or(|l| l.iter().any(|p| p.0 <= port && port <= p.1))
+    }
+}
 
 /// What has happened to a tab since the last look, and at which address. `began`: how many documents it had had when it
 /// began to load.
@@ -62,7 +110,7 @@ impl Hub {
                 }
                 let name = format!("webNavigation.{what}");
                 for i in (0..self.items.len()).filter(|i| self.items[*i].live.as_ref().is_some_and(|l| l.may("webNavigation"))).collect::<Vec<_>>() {
-                    self.fire_to(i, &name, format!(r#"{{"event":"{name}","filter":true,"args":[{j}]}}"#), &|_, e| e.kind != Kind::Content, env);
+                    self.fire_to(i, &name, format!(r#"{{"event":"{name}","filter":true,"args":[{j}]}}"#), &|_, e| !e.kind.web(), env);
                 }
             }
         }
@@ -73,7 +121,7 @@ impl Hub {
         let Some(t) = tabs.iter().find(|t| t.id as f64 == which && t.awake) else { return Ok(Now(Json::Null)) };
         let id = &self.items[i].e.id;
         let mut l = vec![(0, t.url.clone())];
-        l.extend(self.ends.iter().filter(|(w, e)| w.0 == t.inst && e.ext == *id && e.kind == Kind::Content && e.frame != 0).map(|(_, e)| (e.frame, e.url.clone())));
+        l.extend(self.ends.iter().filter(|(w, e)| w.0 == t.inst && e.ext == *id && e.kind.web() && e.frame != 0).map(|(_, e)| (e.frame, e.url.clone())));
         l.sort();
         l.dedup_by_key(|f| f.0);
         let one = |f: &(u32, String)| {

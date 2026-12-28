@@ -45,6 +45,8 @@ pub struct Put {
 pub struct Piece {
     pub at: At,
     pub main: bool,
+    /// For a script of the user: the name of its world, and whether it can send messages.
+    pub user: Option<(String, bool)>,
     /// Addresses and texts.
     pub js: Vec<(String, Arc<str>)>,
     pub css: Vec<Arc<str>>,
@@ -115,21 +117,26 @@ impl Live {
     pub fn lends_to(&self, site: &str) -> bool {
         self.m.web.iter().any(|w| !w.files.is_empty() && w.matches.iter().any(|m| m.touches(site)))
     }
+    /// The scripts that can be in a page. Those that it has added itself need the right to see it.
+    fn scripts(&self, u: &Url) -> impl Iterator<Item = &Script> {
+        self.m.scripts.iter().chain(if self.reaches(u) { &self.extra[..] } else { &[] })
+    }
     /// Whether one of its scripts belongs into this page.
     pub fn writes(&self, u: &Url) -> bool {
-        self.m.scripts.iter().chain(&self.extra).any(|s| s.fits(u, false, false))
+        self.scripts(u).any(|s| s.user.is_none() && s.fits(u, false, false))
     }
     /// What a script is made of. Files that are not there are told about when it is loaded.
     pub fn piece(&self, s: &Script) -> Piece {
         let all = |l: &[String]| l.iter().filter_map(|f| Some((self.url(f), self.source(f)?))).collect::<Vec<_>>();
-        Piece { at: s.at, main: s.main, js: all(&s.js), css: all(&s.css).into_iter().map(|c| c.1).collect() }
+        let js = s.user.as_ref().map_or_else(|| all(&s.js), |u| self.sources(&s.id, u));
+        Piece { at: s.at, main: s.main, user: s.user.as_ref().map(|u| (u.world.clone(), u.messages)), js, css: all(&s.css).into_iter().map(|c| c.1).collect() }
     }
     #[cfg(test)]
     pub fn at(&self, u: &Url) -> Option<Put> {
         self.put(u, false, false)
     }
     fn put(&self, u: &Url, framed: bool, blank: bool) -> Option<Put> {
-        let parts: Vec<Piece> = self.m.scripts.iter().chain(&self.extra).filter(|s| s.fits(u, framed, blank)).map(|s| self.piece(s)).collect();
+        let parts: Vec<Piece> = self.scripts(u).filter(|s| s.fits(u, framed, blank)).map(|s| self.piece(s)).collect();
         (!parts.is_empty()).then(|| Put { id: self.id.clone(), about: self.about.clone(), parts })
     }
 }
@@ -139,6 +146,10 @@ impl Live {
 pub fn serve(u: &Url, from: Option<&Url>, page: bool) -> Result<Response, String> {
     let l = by_id(&u.host).ok_or("There is no such extension, or it is off")?;
     let own = from.map_or(page, |f| f.scheme == SCHEME && f.host == u.host);
+    if u.path == "/_favicon/" && own && l.may("favicon") {
+        let (body, kind) = super::desk::icon(u);
+        return Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), kind)], body: Arc::new(body), redirected: false });
+    }
     let path = String::from_utf8_lossy(&crate::net::url::percent_decode(&u.path)).into_owned();
     let path = super::manifest::path(&path).filter(|p| !p.is_empty()).ok_or("There is no such file in the extension")?;
     if !own && !from.is_some_and(|f| l.lends(&path, f)) {
