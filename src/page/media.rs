@@ -165,7 +165,7 @@ fn fetcher(d: &Doc, url: &Url, cors: bool, stop: &Arc<AtomicBool>, foreign: &Arc
                 });
             }))
         }
-        "http" | "https" => {
+        "http" | "https" | crate::ext::store::SCHEME => {
             let (url, from, stop, foreign) = (url.clone(), d.site(), stop.clone(), foreign.clone());
             Ok(Box::new(move |a, b, answer: Answer| {
                 let mut r = Request::get(url.clone(), Kind::Media, Some(from.clone()));

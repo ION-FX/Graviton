@@ -500,6 +500,10 @@ impl Url {
     pub fn is_http(&self) -> bool {
         self.scheme == "http" || self.scheme == "https"
     }
+    /// A file of an extension.
+    pub fn is_ext(&self) -> bool {
+        self.scheme == crate::ext::store::SCHEME
+    }
 
     /// The host of the page that this document belongs to: its own, unless it is in a frame.
     pub fn page(&self) -> &str {
@@ -508,7 +512,8 @@ impl Url {
 
     /// Registrable domain approximation: last two labels, three for `co.uk`-style suffixes.
     pub fn site(&self) -> String {
-        site_of(&self.host)
+        // An extension is no website, whatever name it has.
+        if self.is_ext() { format!("{}://{}", self.scheme, self.host) } else { site_of(&self.host) }
     }
 }
 

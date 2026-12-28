@@ -188,6 +188,7 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
     };
     js.cx.with(|cx| {
         let name = r.url.to_string();
+        super::ext::own_worker(&cx, &h);
         if module {
             h.src_done(name.clone(), Loaded::new(Ok(r), &name, true, &h.origin()).map(Box::new));
             call::<_, ()>(&cx, &h, "workerModule", (name,));
@@ -195,6 +196,8 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
             let text = r.into_text();
             js::eval(&cx, &h, &text, &name);
             h.worker.as_ref().unwrap().ready.set(true);
+            js::checkpoint(&cx, &h);
+            super::ext::started(&cx, &h);
         }
         js::checkpoint(&cx, &h);
     });
@@ -341,10 +344,13 @@ fn news(cx: &Ctx, h: &Host, id: u32, ev: Ev) {
 /// `importScripts()` for one address. Errors of the script itself are thrown.
 pub fn import(cx: &Ctx, h: &Host, url: &str) -> rquickjs::Result<Option<String>> {
     let Some(u) = Url::parse(url) else { return Ok(Some(format!("The URL '{url:.200}' is invalid."))) };
+    if !h.trusts(url) {
+        return Ok(Some(format!("Extensions only run their own files, not '{url:.200}'.")));
+    }
     let known = h.doc.borrow().blob(&u);
     let r = match (known, u.scheme.as_str()) {
         (Some(r), _) => Ok(r),
-        (_, "http" | "https" | "data") => {
+        (_, "http" | "https" | "data" | crate::ext::store::SCHEME) => {
             let mut q = Request::get(u, Kind::Script, Some(h.site()));
             q.cancel = Some(h.stop.clone());
             net().fetch_blocking(q)

@@ -6,6 +6,7 @@ use super::manifest::{At, Manifest, Script};
 use super::pattern::{self, Pattern};
 use crate::json::{self, Json};
 use crate::net::url::Url;
+use crate::net::Response;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -78,7 +79,7 @@ impl Live {
         std::fs::read(self.from.join(p)).ok()
     }
     /// A script or a style sheet.
-    fn text(&self, path: &str) -> Option<Arc<str>> {
+    pub fn source(&self, path: &str) -> Option<Arc<str>> {
         if let Some(t) = self.read.lock().unwrap().get(path) {
             return t.clone();
         }
@@ -106,7 +107,7 @@ impl Live {
     }
     /// What a script is made of. Files that are not there are told about when it is loaded.
     pub fn piece(&self, s: &Script) -> Piece {
-        let all = |l: &[String]| l.iter().filter_map(|f| Some((self.url(f), self.text(f)?))).collect::<Vec<_>>();
+        let all = |l: &[String]| l.iter().filter_map(|f| Some((self.url(f), self.source(f)?))).collect::<Vec<_>>();
         Piece { at: s.at, main: s.main, js: all(&s.js), css: all(&s.css).into_iter().map(|c| c.1).collect() }
     }
     #[cfg(test)]
@@ -119,9 +120,41 @@ impl Live {
     }
 }
 
+/// A file of an extension for somebody: the extension itself, whoever the manifest lends it to, or the user
+/// who opens a page of it, for which there is no `from`.
+pub fn serve(u: &Url, from: Option<&Url>, page: bool) -> Result<Response, String> {
+    let l = by_id(&u.host).ok_or("There is no such extension, or it is off")?;
+    let own = from.map_or(page, |f| f.scheme == SCHEME && f.host == u.host);
+    let path = String::from_utf8_lossy(&crate::net::url::percent_decode(&u.path)).into_owned();
+    let path = super::manifest::path(&path).filter(|p| !p.is_empty()).ok_or("There is no such file in the extension")?;
+    if !own && !from.is_some_and(|f| l.lends(&path, f)) {
+        return Err(format!("\"{path}\" has to be in \"web_accessible_resources\" of the extension's manifest.json for this page to use it"));
+    }
+    // Style sheets may have texts of the extension's languages in them.
+    let mut body = if path.ends_with(".css") { l.source(&path).map(|t| t.as_bytes().to_vec()) } else { l.file(&path) };
+    if let (None, true, Some(w)) = (&body, own, &l.m.worker) {
+        let start = format!("new Worker({}, {{ type: {} }});", Json::from(format!("/{}", w.0)), if w.1 { "\"module\"" } else { "\"classic\"" });
+        body = [(super::hub::BACK, r#"<!DOCTYPE html><script src="/_graviton_background.js"></script>"#.to_string()), ("_graviton_background.js", start)].into_iter().find(|b| b.0 == path).map(|b| b.1.into_bytes());
+    }
+    let body = body.ok_or(format!("There is no \"{path}\" in the extension"))?;
+    let mut kind = crate::given::mime(&path).to_string();
+    if kind.starts_with("text/") || kind.ends_with("json") {
+        kind += "; charset=utf-8";
+    }
+    let mut headers = vec![("content-type".into(), if kind.is_empty() { "application/octet-stream".into() } else { kind })];
+    if !own {
+        headers.push(("access-control-allow-origin".into(), "*".into()));
+    }
+    Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers, body: Arc::new(body), redirected: false })
+}
+
 /// What a document gets from all extensions. `blank`: it has no address of its own, and `u` is that of the
 /// page that has made it.
 pub fn puts(u: &Url, framed: bool, blank: bool) -> Vec<Put> {
+    // Its own pages only have to know who they are.
+    if u.scheme == SCHEME {
+        return by_id(&u.host).map(|l| Put { id: l.id.clone(), about: l.about.clone(), parts: vec![] }).into_iter().collect();
+    }
     // Nobody but the browser itself writes the others.
     if !u.is_http() && u.scheme != "file" {
         return vec![];
@@ -252,9 +285,15 @@ pub fn is_folder(p: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::folder::tests::place;
     use super::*;
+
+    /// Which extensions are on is the same for the whole process, so only one test at a time changes that.
+    pub fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn u(s: &str) -> Url {
         Url::parse(s).unwrap()
     }
@@ -307,5 +346,38 @@ mod tests {
         let (r, h) = granted(&m, &Agreed { rights: vec!["cookies".into()], hosts: vec!["https://z.example/*".into()], more_rights: vec!["notifications".into(), "scripting".into()], more_hosts: vec!["https://x.b.example/*".into(), "https://z.example/*".into()] });
         assert_eq!(r, ["storage", "notifications"]);
         assert_eq!(h.iter().map(|h| h.text.as_str()).collect::<Vec<_>>(), ["https://x.b.example/*"]);
+    }
+
+    #[test]
+    fn who_gets_a_file() {
+        let _alone = alone();
+        let (dir, id) = (place("serve"), "b".repeat(32));
+        let s = Shelf(dir);
+        let m = r#""background": {"service_worker": "bg.js", "type": "module"}, "web_accessible_resources": [{"resources": ["img/*", "a.css"], "matches": ["https://c.example/*"]}]"#;
+        let mut l = files(m);
+        l.extend(["bg.js", "img/x.png", "page.html"].map(|f| (f.to_string(), b"x".to_vec())));
+        s.keep(&id, &l).unwrap();
+        let e = Entry { id: id.clone(), on: true, agreed: Some(Default::default()), ..Default::default() };
+        set_live(vec![Arc::new(s.start(&e, vec![]).unwrap())]);
+        let get = |path: &str, from: Option<&str>, page: bool| serve(&u(&format!("{SCHEME}://{id}/{path}")), from.map(u).as_ref(), page);
+        let own = format!("{SCHEME}://{id}/page.html");
+        // The extension itself gets everything, also the page that the browser writes for it.
+        let r = get("page.html", Some(&own), false).unwrap();
+        assert_eq!((r.headers, &**r.body), (vec![("content-type".into(), "text/html; charset=utf-8".into())], &b"x"[..]));
+        assert!(get("_graviton_background.js", Some(&own), false).unwrap().text().contains(r#"new Worker("/bg.js", { type: "module" })"#));
+        assert!(get(super::super::hub::BACK, None, true).is_ok());
+        // The user can open a page of it, but only as a page.
+        assert!(get("page.html", None, true).is_ok() && get("page.html", None, false).is_err());
+        // Others get what the manifest lends them.
+        for (path, from, ok) in [("img/x.png", "https://c.example/y", true), ("img/x.png", "https://d.example/", false), ("page.html", "https://c.example/", false), ("bg.js", "https://c.example/", false), ("img/../bg.js", "https://c.example/", false), ("img/%2e%2e/bg.js", "https://c.example/", false), ("img%2f..%2fbg.js", "https://c.example/", false), ("..%5c..%5clist.json", &own, false), ("img/x.png", "about:blank", false), (super::super::hub::BACK, "https://c.example/", false)] {
+            let r = get(path, Some(from), false);
+            assert_eq!(r.is_ok(), ok, "{path} {from}");
+            assert!(!ok || r.unwrap().header("access-control-allow-origin") == Some("*"));
+        }
+        // There the names of texts have been replaced.
+        assert!(get("a.css", Some("https://c.example/"), false).unwrap().text().contains(&id));
+        let none = "c".repeat(32);
+        assert!(serve(&u(&format!("{SCHEME}://{none}/page.html")), None, true).is_err());
+        set_live(vec![]);
     }
 }

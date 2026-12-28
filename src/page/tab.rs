@@ -969,7 +969,7 @@ impl Tab {
             fire(cx, h, -1, "UIEvent", "resize", false, false, None);
         }
         if media {
-            h.worlds.each(cx, |cx| drop(call::<_, ()>(cx, h, "media", ())));
+            h.worlds.each(cx, |cx| _ = call::<_, ()>(cx, h, "media", ()));
         }
         let lost = {
             let d = h.doc.borrow();
@@ -1001,7 +1001,7 @@ impl Tab {
                 let _ = o.set("pseudoElement", e.pseudo.map_or(String::new(), |p| format!("::{}", format!("{p:?}").to_lowercase())));
                 fire(cx, h, e.node as i64, if tr { "TransitionEvent" } else { "AnimationEvent" }, e.kind, true, false, Some(o));
             } else {
-                h.worlds.each(cx, |cx| drop(call::<_, ()>(cx, h, "anim", (e.id,))));
+                h.worlds.each(cx, |cx| _ = call::<_, ()>(cx, h, "anim", (e.id,)));
                 js::checkpoint(cx, h);
             }
         }
@@ -1014,7 +1014,7 @@ impl Tab {
             js::checkpoint(cx, h);
         }
         if std::mem::take(&mut h.s.borrow_mut().show) {
-            h.worlds.each(cx, |cx| drop(call::<_, ()>(cx, h, "glShow", ())));
+            h.worlds.each(cx, |cx| _ = call::<_, ()>(cx, h, "glShow", ()));
         }
         for _ in 0..4 {
             // Boxes only move when something needs painting: frames without that have nothing to observe.
@@ -1198,6 +1198,12 @@ impl Tab {
     fn command(&mut self, c: Cmd) {
         if let Cmd::Ext { end, text } = c {
             return super::ext::pass(end, text);
+        }
+        if let Cmd::Inject(s) = c {
+            return match &self.page {
+                Some(p) => super::ext::inject(&p.js, *s),
+                None => (self.out)(Out::Ran { no: s.no, frame: self.win, kids: 0, what: None }),
+            };
         }
         if let Cmd::Kin { win, .. } | Cmd::Said { win, .. } = c {
             if win != 0 && win != self.win {
@@ -1506,7 +1512,7 @@ impl Tab {
         }
         // What cannot be shown must not cost the user the page.
         if let (Some(p), Some(c), true) = (&self.page, &cur, from_page) {
-            let ok = u.is_http() || u.scheme == c.scheme || matches!(u.scheme.as_str(), "about" | "blob") || u.scheme == "data" && self.cfg.within.is_some() || (u.scheme == "graviton-cert" && self.cfg.within.is_none() && n.post.is_none());
+            let ok = u.is_http() || u.is_ext() || u.scheme == c.scheme || matches!(u.scheme.as_str(), "about" | "blob") || u.scheme == "data" && self.cfg.within.is_some() || (u.scheme == "graviton-cert" && self.cfg.within.is_none() && n.post.is_none());
             if !ok {
                 p.host.log("error", format!("Web pages cannot open this address: {:.200}", n.url));
                 if !matches!(u.scheme.as_str(), "data" | "file" | "graviton") && p.host.ui.borrow().last_input.is_some() {
@@ -1602,7 +1608,7 @@ impl Tab {
             let save = |m: &str| framed.is_none() && ["image/", "video/", "audio/"].iter().any(|t| m.starts_with(t));
             return send(b.and_then(|(b, mime)| Some((b.whole().ok()?, mime))).map(|(body, mime)| Response { url: u, status: 200, status_text: "OK".into(), headers: [save(&mime).then(|| ("content-disposition".into(), "attachment".into())), Some(("content-type".into(), mime))].into_iter().flatten().collect(), body, redirected: false }).ok_or("The address does not exist any more.".into()));
         }
-        if !u.is_http() && u.scheme != "data" && !(u.scheme == "graviton-cert" && framed.is_none() && post.is_none()) {
+        if !u.is_http() && !u.is_ext() && u.scheme != "data" && !(u.scheme == "graviton-cert" && framed.is_none() && post.is_none()) {
             // Web pages must not open local files.
             let ok = from.as_ref().is_none_or(|f| f.scheme == u.scheme) || u.scheme == "about";
             return send(if ok { local(&u) } else { Err("Web pages cannot open this address.".into()) });
@@ -2073,6 +2079,9 @@ impl Tab {
         }
         films(&early);
         (self.out)(Out::Committed);
+        if let Some(p) = &self.page {
+            super::ext::own_page(&p.js);
+        }
         (self.out)(Out::Url(shown));
         self.nav_state();
     }
@@ -2166,7 +2175,7 @@ pub fn external_url_ok(s: &str) -> bool {
     if !(2..=32).contains(&b.len()) || !b[0].is_ascii_lowercase() || !letters || rest.is_empty() {
         return false;
     }
-    if scheme.starts_with("graviton") || matches!(scheme, "http" | "https" | "ws" | "wss" | "file" | "javascript" | "data" | "blob" | "about" | "view-source" | "chrome" | "resource") {
+    if scheme.starts_with("graviton") || matches!(scheme, "http" | "https" | "ws" | "wss" | "file" | "javascript" | "data" | "blob" | "about" | "view-source" | "chrome" | "resource" | crate::ext::store::SCHEME) {
         return false;
     }
     Url::parse(s).is_some_and(|u| u.scheme == scheme)

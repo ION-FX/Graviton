@@ -193,17 +193,26 @@ pub fn checkpoint(cx: &Ctx, h: &Host) {
 
 /// Runs a classic script; errors go to `window.onerror` and the console.
 pub fn eval(cx: &Ctx, h: &Host, text: &str, name: &str) {
+    match Scripts::run(&h.scripts, cx, name) {
+        Some(Err(e)) => failed(cx, h, e, name),
+        Some(Ok(())) => {}
+        None => drop(eval_value(cx, h, text, name)),
+    }
+}
+/// The same for a script that is not kept. Returns what comes out in the end, unless there was an error.
+pub fn eval_value<'js>(cx: &Ctx<'js>, h: &Host, text: &str, name: &str) -> Option<Value<'js>> {
     let mut o = rquickjs::context::EvalOptions::default();
     o.strict = false;
     o.filename = Some(name.into());
-    if let Err(e) = Scripts::run(&h.scripts, cx, name).unwrap_or_else(|| cx.eval_with_options::<Value, _>(text, o).map(|_| ())) {
-        let v = match CaughtError::from_error(cx, e) {
-            CaughtError::Exception(x) => x.into_object().into_value(),
-            CaughtError::Value(v) => v,
-            CaughtError::Error(e) => return h.log("error", e.to_string()),
-        };
-        call::<_, ()>(cx, h, "report", (v, name));
-    }
+    cx.eval_with_options::<Value, _>(text, o).map_err(|e| failed(cx, h, e, name)).ok()
+}
+fn failed(cx: &Ctx, h: &Host, e: Error, name: &str) {
+    let v = match CaughtError::from_error(cx, e) {
+        CaughtError::Exception(x) => x.into_object().into_value(),
+        CaughtError::Value(v) => v,
+        CaughtError::Error(e) => return h.log("error", e.to_string()),
+    };
+    call::<_, ()>(cx, h, "report", (v, name));
 }
 
 /// Evaluates an expression and describes the result (`--eval`).
@@ -338,7 +347,7 @@ fn url_parts(u: &Url) -> Vec<String> {
         u.path.clone(),
         u.query.as_ref().filter(|q| !q.is_empty()).map_or(String::new(), |q| format!("?{q}")),
         u.fragment.as_ref().filter(|q| !q.is_empty()).map_or(String::new(), |q| format!("#{q}")),
-        if u.opaque || crate::net::url::is_special(&u.scheme) || u.scheme == "graviton" { u.origin() } else { "null".into() },
+        if u.opaque || crate::net::url::is_special(&u.scheme) || u.scheme == "graviton" || u.is_ext() { u.origin() } else { "null".into() },
     ]
 }
 fn url_set(u: &mut Url, i: u32, v: &str) -> bool {
@@ -1546,7 +1555,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             Some(w) if id == 0 => w.say(worker::Ev::Post(b)),
             _ => { h.workers.borrow().get(&id).inspect(|w| w.post(b)); }
         });
-        workerReady | | { h.worker.as_ref().inspect(|w| w.ready.set(true)); };
+        workerReady |c: Ctx<'js>| { h.worker.as_ref().inspect(|w| w.ready.set(true)); super::ext::started(&c, &h) };
         workerError |text: S, file: S, line: u32, all: S| { h.worker.as_ref().inspect(|w| w.say(worker::Ev::Error(text.0, file.0, line, all.0))); };
         runScript |c: Ctx<'js>, u: S| worker::import(&c, &h, &u.0).map(Nul);
         fetch |a: Rest<Value<'js>>| (|| -> rquickjs::Result<()> {

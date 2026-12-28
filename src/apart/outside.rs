@@ -20,6 +20,7 @@ use crate::net::url::Url;
 use crate::net::ws::{Ev, Ws};
 use crate::net::{kept_apart, net, Away, Kind, Request, Response};
 use crate::page::ask::short;
+use crate::page::ext::{Do as Say, Kind as Script};
 use crate::page::host::Nav;
 use crate::page::rest::Rest;
 use crate::page::windows::{At, Do};
@@ -218,7 +219,7 @@ fn of_process(pid: u32) -> f64 {
 
 /// The site that a process belongs to if it shows this page.
 pub fn site(u: &Url) -> String {
-    if u.is_http() { u.site() } else { format!("{}:", u.scheme) }
+    if u.is_http() || u.is_ext() { u.site() } else { format!("{}:", u.scheme) }
 }
 
 /// Starts a tab that shows nothing yet. One with a new-tab page is only for that.
@@ -492,7 +493,7 @@ impl Kid {
     /// Who sends the user somewhere. It speaks only for itself, or does not say who it is.
     fn speaker(&self, u: Url) -> Url {
         let me = self.site();
-        if *site(&u) == *me || u.scheme == "about" { u } else { Url::parse(&format!("https://{me}/")).unwrap_or(u) }
+        if *site(&u) == *me || u.scheme == "about" { u } else { Url::parse(&if me.contains("://") { format!("{me}/") } else { format!("https://{me}/") }).unwrap_or(u) }
     }
     /// The same for a page in another tab. Only on its own site it can be as if the user had typed the address.
     fn sender(&self, from: Option<Url>, to: &str) -> Option<Url> {
@@ -521,8 +522,17 @@ impl Kid {
             return no("too many requests at once");
         }
         let page = req.kind == Kind::Document;
+        // Only an extension itself gets all of its files. A page of it in a frame is in the process of the page around it.
+        if req.url.is_ext() && *req.url.site() != *self.site() && self.bound.get().is_some() {
+            let known = self.exts.lock().unwrap().contains(&req.url.host);
+            req.initiator = match req.initiator.take() {
+                Some(i) if !page && (!i.is_ext() || i.host == req.url.host && known) => Some(i),
+                Some(i) if i.is_http() => Some(self.speaker(i)),
+                _ => Url::parse("about:blank"),
+            };
+        }
         // All others are pages that a site cannot send the user to.
-        if page && !req.url.is_http() && req.url.scheme != "graviton-cert" {
+        if page && !req.url.is_http() && !req.url.is_ext() && req.url.scheme != "graviton-cert" {
             return no(&format!("unsupported scheme {}", req.url.scheme));
         }
         if page && req.url.scheme != "graviton-cert" && self.bound.get().is_some_and(|b| **b != *site(&req.url)) {
@@ -835,6 +845,16 @@ impl Kid {
             }
             // It can only speak for extensions that are in there.
             Out::Ext(ref w) if !self.exts.lock().unwrap().contains(&w.ext) => return,
+            // In web pages there is nothing of them but scripts.
+            Out::Ext(mut w) => {
+                let own = *format!("{}://{}", store::SCHEME, w.ext) == *self.site();
+                if let Say::Open { kind, .. } = &mut w.what {
+                    if !own {
+                        *kind = Script::Content;
+                    }
+                }
+                Out::Ext(w)
+            }
             Out::OpenWin { ref name, .. } if name.len() > LONG_NAME => return,
             Out::OpenWin { no, win, name, nav, from, policy } => Out::OpenWin { no, win, name, from: self.sender(from, &nav.url), nav, policy },
             Out::WinDo { no, what: Do::Go { nav, from } } => Out::WinDo { no, what: Do::Go { from: self.sender(from, &nav.url), nav } },

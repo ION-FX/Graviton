@@ -7,10 +7,12 @@ use super::js::{self, call, Js, S};
 use super::worlds;
 use super::{Msg, Out};
 use crate::ext::manifest::At;
+use crate::ext::pattern::Pattern;
 use crate::ext::store::{self, Piece, Put};
+use crate::json;
 use crate::net::cache::Code;
 use crate::net::url::Url;
-use rquickjs::{Ctx, Function, Object};
+use rquickjs::{Ctx, Function, Object, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -46,6 +48,29 @@ pub enum Kind {
     Worker,
 }
 
+/// Something that an extension wants to have done in a page that is there already, `chrome.scripting`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shot {
+    pub no: u32,
+    pub ext: String,
+    pub about: Arc<str>,
+    /// Where it may do anything at all. Every document looks at that itself: the page may be another one by now.
+    pub hosts: Vec<String>,
+    /// Only these, by their numbers.
+    pub frames: Option<Vec<u32>>,
+    pub all: bool,
+    /// Does not wait until the document is there.
+    pub now: bool,
+    /// In the page's own world.
+    pub main: bool,
+    pub js: Vec<(String, Arc<str>)>,
+    pub css: Vec<Arc<str>>,
+    /// Takes the style sheets away again.
+    pub off: bool,
+}
+/// The number of a shot, and how many frames have been told about it.
+type Shots = (u32, u32);
+
 /// Whether there is any extension that is on. Without one nobody has to be asked.
 pub static ON: AtomicBool = AtomicBool::new(false);
 /// Where the ends in this process are.
@@ -58,12 +83,16 @@ const IDLE: Duration = Duration::from_millis(200);
 #[derive(Default)]
 pub struct Here {
     /// What is still to run, in the order in which it does.
-    left: Vec<(String, Piece)>,
+    left: Vec<(String, Piece, Option<Shots>)>,
+    /// Shots whose scripts have run, but have promised to say more.
+    open: Vec<Shots>,
     about: HashMap<String, Arc<str>>,
     /// How far the document is.
     at: Option<At>,
     idle: Option<Instant>,
     ends: Vec<End>,
+    /// The websites that a page of an extension may read, which the browser looks at as well.
+    pub free: Arc<Vec<Pattern>>,
 }
 struct End {
     no: u32,
@@ -89,7 +118,7 @@ impl Here {
             for mut x in p.parts {
                 css.append(&mut x.css);
                 if !x.js.is_empty() {
-                    h.left.push((p.id.clone(), x));
+                    h.left.push((p.id.clone(), x, None));
                 }
             }
         }
@@ -130,14 +159,20 @@ pub fn run(js: &Js) {
             let mut e = h.ext.borrow_mut();
             e.waits().then(|| e.left.remove(0))
         };
-        let Some((id, p)) = next else { return };
+        let Some((id, p, shot)) = next else { return };
         if h.stop.load(Ordering::Relaxed) {
             return;
         }
+        h.ext.borrow_mut().open.extend(shot);
         let go = |cx: &Ctx| {
+            let mut last = None;
             for (name, text) in &p.js {
                 h.arm();
-                js::eval(cx, h, text, name);
+                last = js::eval_value(cx, h, text, name);
+                js::checkpoint(cx, h);
+            }
+            if let Some(s) = shot {
+                result(cx, h, s.0, last);
                 js::checkpoint(cx, h);
             }
         };
@@ -147,9 +182,103 @@ pub fn run(js: &Js) {
             let about = h.ext.borrow().about.get(&id).cloned().unwrap_or_default();
             match world(js, &id, &about) {
                 Ok(w) => w.with(go),
-                Err(e) => h.log("error", format!("An extension cannot be in this page: {e}")),
+                Err(e) => {
+                    let e = format!("An extension cannot be in this page: {e}");
+                    h.log("error", e.clone());
+                    shot.iter().for_each(|s| ran(h, s.0, Some(Err(e.clone()))));
+                }
             }
         }
+    }
+}
+
+/// Does what an extension wants in this document, and passes it on to the frames.
+pub fn inject(js: &Js, s: Shot) {
+    let h = &js.host;
+    let kids = if s.all || s.frames.is_some() {
+        super::frames::tell(h, super::Cmd::Inject(Box::new(s.clone())));
+        h.frames.borrow().kids.len() as u32
+    } else {
+        0
+    };
+    let say = |what| h.send(Out::Ran { no: s.no, frame: h.win, kids, what });
+    if !s.frames.as_ref().map_or(s.all || h.within.is_none(), |l| l.contains(&h.win)) {
+        return say(None);
+    }
+    let site = h.site();
+    if !s.hosts.iter().filter_map(|p| Pattern::parse(p).ok()).any(|p| p.reaches(&site)) {
+        return say((!s.all).then(|| Err("Cannot access contents of the page. Extension manifest must request permission to access the respective host.".into())));
+    }
+    if !s.css.is_empty() {
+        let mut d = h.doc.borrow_mut();
+        for c in &s.css {
+            let name = format!("{}\n{c}", s.ext);
+            if s.off { d.st.take_away(&name); } else { d.st.add(&name, c); }
+        }
+        (d.sheets_dirty, d.need_paint) = (true, true);
+        drop(d);
+        return say(Some(Ok("null".into())));
+    }
+    let mut e = h.ext.borrow_mut();
+    let at = if s.now { At::Start } else { At::Idle };
+    e.about.insert(s.ext.clone(), s.about);
+    let i = e.left.partition_point(|l| l.1.at <= at);
+    e.left.insert(i, (s.ext, Piece { at, main: s.main, js: s.js, css: vec![] }, Some((s.no, kids))));
+    if e.at == Some(At::End) {
+        e.idle.get_or_insert(Instant::now() + IDLE);
+    }
+}
+/// Waits for what a script has promised, and says it.
+fn result<'js>(cx: &Ctx<'js>, h: &Rc<Host>, no: u32, v: Option<Value<'js>>) {
+    static CODE: OnceLock<Option<Code>> = OnceLock::new();
+    const TEXT: &str = "(function (v, say) { const text = e => String(e && e.message || e), out = v => { let t; try { t = JSON.stringify(v); } catch (e) { return say(false, text(e)); } say(true, t === undefined ? 'null' : t); }; if (v && typeof v.then === 'function') v.then(out, e => say(false, text(e))); else out(v); })";
+    // An error has been told about already.
+    let Some(v) = v else { return ran(h, no, Some(Ok("null".into()))) };
+    let me = Rc::downgrade(h);
+    let go = || {
+        let say = Function::new(cx.clone(), move |ok: bool, t: S| {
+            if let Some(h) = me.upgrade() {
+                ran(&h, no, Some(if ok { Ok(t.0) } else { Err(t.0) }));
+            }
+        })?;
+        compile::builtin(cx, &CODE, || TEXT.into(), "graviton:result")?.call::<_, ()>((v, say))
+    };
+    if go().is_err() {
+        cx.catch();
+        ran(h, no, Some(Ok("null".into())));
+    }
+}
+fn ran(h: &Host, no: u32, what: Option<Result<String, String>>) {
+    let mut e = h.ext.borrow_mut();
+    let Some(i) = e.open.iter().position(|s| s.0 == no) else { return };
+    let (no, kids) = e.open.swap_remove(i);
+    drop(e);
+    h.send(Out::Ran { no, frame: h.win, kids, what });
+}
+/// A page of an extension gets its `chrome`. In a frame of a web page it is no more than a script in there, as
+/// that shares its process with the page around it.
+pub fn own_page(js: &Js) {
+    let h = &js.host;
+    let site = h.site();
+    let about = h.ext.borrow().about.get(&site.host).cloned().filter(|_| site.is_ext());
+    let Some(about) = about else { return };
+    let own = h.within.as_ref().is_none_or(|w| w.above.iter().all(|a| a.1.origin() == site.origin()));
+    if let Err(e) = js.cx.with(|cx| chrome(&cx, h, &site.host, &about, if own { Kind::Page } else { Kind::Content })) {
+        h.log("error", e);
+    }
+}
+/// The background script gets its `chrome` before it runs.
+pub fn own_worker(cx: &Ctx, h: &Rc<Host>) {
+    let page = h.worker.as_ref().map(|w| w.site.clone()).filter(|u| u.is_ext() && u.path.trim_start_matches('/') == crate::ext::hub::BACK);
+    let Some(l) = page.and_then(|u| puts(&u, false, false).pop()) else { return };
+    if let Err(e) = chrome(cx, h, &l.id, &l.about, Kind::Worker) {
+        h.log("error", e);
+    }
+}
+/// It has run, and now hears what it has asked for.
+pub fn started(cx: &Ctx, h: &Host) {
+    if !h.ext.borrow().ends.is_empty() {
+        call::<_, ()>(cx, h, "ext", (r#"{"started":true}"#,));
     }
 }
 /// The world of an extension, with what it needs in there.
@@ -190,6 +319,9 @@ pub fn chrome(cx: &Ctx, h: &Rc<Host>, id: &str, about: &str, kind: Kind) -> Resu
         h.worlds.entry(h, cx, "ext").ok_or(rquickjs::Error::Unknown)?.set("ext", news)
     };
     h.ext.borrow_mut().ends.push(End { no, ext: id.into(), world: worlds::number(cx) });
+    if kind != Kind::Content {
+        free(h, about);
+    }
     {
         let d = h.doc.borrow();
         ENDS.lock().unwrap().get_or_insert_default().insert(no, (d.tx.clone(), d.gen));
@@ -199,6 +331,12 @@ pub fn chrome(cx: &Ctx, h: &Rc<Host>, id: &str, about: &str, kind: Kind) -> Resu
     make().map_err(|e| js::error_text(cx, e))
 }
 
+/// Takes in which websites it may read, out of something that says so.
+fn free(h: &Host, t: &str) {
+    if let Some(l) = json::parse(t).as_ref().and_then(|j| j.get("hosts")) {
+        h.ext.borrow_mut().free = Arc::new(l.as_arr().iter().filter_map(|p| Pattern::parse(p.as_str()?).ok()).collect());
+    }
+}
 fn say(h: &Host, no: u32, text: String) {
     let ext = h.ext.borrow().ends.iter().find(|e| e.no == no).map(|e| e.ext.clone());
     if let Some(ext) = ext {
@@ -223,6 +361,10 @@ pub fn pass(end: u32, text: String) {
 pub fn came(cx: &Ctx, h: &Host, end: u32, text: String) {
     let w = h.ext.borrow().ends.iter().find(|e| e.no == end).map(|e| e.world);
     if let Some(w) = w {
+        // Only its own pages have been given any before.
+        if text.starts_with(r#"{"rights":"#) && h.site().is_ext() {
+            free(h, &text);
+        }
         let cx = &h.worlds.at(cx, w);
         h.arm();
         call::<_, ()>(cx, h, "ext", (text,));
@@ -231,17 +373,18 @@ pub fn came(cx: &Ctx, h: &Host, end: u32, text: String) {
 }
 /// The document goes.
 pub fn close(h: &Host) {
-    let l = std::mem::take(&mut h.ext.borrow_mut().ends);
-    for e in l {
+    let l = std::mem::take(&mut *h.ext.borrow_mut());
+    for (no, kids) in l.left.iter().filter_map(|l| l.2).chain(l.open) {
+        h.send(Out::Ran { no, frame: h.win, kids, what: None });
+    }
+    for e in l.ends {
         if let Some(m) = ENDS.lock().unwrap().as_mut() {
             m.remove(&e.no);
         }
         h.send(Out::Ext(Word { end: e.no, ext: e.ext, what: Do::Shut }));
     }
-    *h.ext.borrow_mut() = Here::default();
 }
 
-/// Whether nothing of an extension is here, so that the host can be made anew.
 pub type Cell = RefCell<Here>;
 
 #[cfg(test)]

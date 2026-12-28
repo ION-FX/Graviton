@@ -4,6 +4,7 @@ use super::host::Host;
 use super::js::{call, Buf};
 use super::Msg;
 use crate::given::{Body, Gone, PIECE};
+use crate::ext::pattern::Pattern;
 use crate::net::url::Url;
 use crate::net::ws::{Ev, Ws};
 use crate::net::pieces::{Piece, Pieces};
@@ -48,8 +49,13 @@ pub struct Info {
     /// 0 as long as only the page's own origin is asked. From the first other one on the rules for those
     /// apply until the end (1), also if it leads back. With 2, sent on by another one, no server hears any more who asks.
     far: Arc<AtomicU8>,
+    /// For an extension: the websites that the user lets it read as if they were its own.
+    free: Arc<Vec<Pattern>>,
 }
 impl Info {
+    fn own(&self, u: &Url) -> bool {
+        same(&self.page, u) || self.free.iter().any(|p| p.reaches(u))
+    }
     fn far(&self) -> u8 {
         self.far.load(Ordering::Relaxed)
     }
@@ -131,7 +137,8 @@ fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
     if matches!(u.scheme.as_str(), "file" | "graviton") && page.scheme != u.scheme {
         return Err("not allowed to load local resource".into());
     }
-    let own = same(&page, &u);
+    let free = h.ext.borrow().free.clone();
+    let own = same(&page, &u) || free.iter().any(|p| p.reaches(&u));
     if !own && c.mode == "same-origin" {
         return Err("cross-origin request in same-origin mode".into());
     }
@@ -154,7 +161,7 @@ fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
     if matches!(c.cache.as_str(), "no-store" | "reload" | "no-cache") {
         r.kept = Kept::Never;
     }
-    Ok((r, Info { page, include, mode: c.mode.clone(), redirect: c.redirect.clone(), far: Arc::new(AtomicU8::new(!own as u8)) }))
+    Ok((r, Info { page, include, mode: c.mode.clone(), redirect: c.redirect.clone(), far: Arc::new(AtomicU8::new(!own as u8)), free }))
 }
 
 /// What another origin has to be asked before it may get the request.
@@ -231,7 +238,7 @@ fn turn(mut q: Request, r: &Response, info: &Info, hops: u8) -> Result<Request, 
     if mixed(&info.page, &next) {
         return Err("mixed content blocked".into());
     }
-    let own = same(&info.page, &next);
+    let own = info.own(&next);
     if !own && info.mode == "same-origin" {
         return Err("cross-origin redirect in same-origin mode".into());
     }
@@ -350,7 +357,7 @@ fn check(r: Response, i: &Info) -> Done {
         }
         return if i.redirect == "manual" { opaque(r.url.to_string()) } else { Done::fail("unexpected redirect") };
     }
-    let own = i.far() == 0 && same(&i.page, &r.url);
+    let own = i.far() == 0 && i.own(&r.url);
     if !own && i.mode == "no-cors" {
         return opaque(String::new());
     }
@@ -374,7 +381,7 @@ pub fn sync(h: &Host, c: Call) -> Done {
     };
     let r = if req.url.scheme == "blob" {
         h.doc.borrow().blob(&req.url).ok_or("blob not found".to_string())
-    } else if req.url.is_http() || req.url.scheme == "data" {
+    } else if req.url.is_http() || req.url.is_ext() || req.url.scheme == "data" {
         let (tx, rx) = std::sync::mpsc::channel();
         send(req, info.clone(), 0, Box::new(move |r| drop(tx.send(r))));
         rx.recv().unwrap_or_else(|e| Err(e.to_string()))
@@ -433,7 +440,7 @@ mod tests {
         Response { url: Url::parse(url).unwrap(), status, status_text: String::new(), headers: h.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), body: Arc::new(b"x".to_vec()), redirected: false }
     }
     fn info(include: bool, mode: &str) -> Info {
-        Info { page: Url::parse("https://a.test/p").unwrap(), include, mode: mode.into(), redirect: "follow".into(), far: Arc::new(AtomicU8::new(1)) }
+        Info { page: Url::parse("https://a.test/p").unwrap(), include, mode: mode.into(), redirect: "follow".into(), far: Arc::new(AtomicU8::new(1)), free: Default::default() }
     }
     fn near(mode: &str) -> Info {
         Info { far: Default::default(), ..info(false, mode) }

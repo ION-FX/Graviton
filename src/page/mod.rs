@@ -186,6 +186,9 @@ pub enum Cmd {
     Redraw,
     /// For something of an extension in this process, see `ext::Word`.
     Ext { end: u32, text: String },
+    /// An extension wants to do something in the page or in its frames. Each document that hears it answers
+    /// with `Out::Ran`.
+    Inject(Box<ext::Shot>),
 }
 
 /// A login, or a one-time code, for the field with this ticket. Overwritten when it is no longer needed.
@@ -425,6 +428,9 @@ pub enum Out {
     Load(Arc<crate::shell::downloads::Load>),
     /// Something of an extension in the page has something to say.
     Ext(ext::Word),
+    /// What came of `Cmd::Inject` with this number in one document: JSON, an error, or nothing if it was not for
+    /// that one. `kids`: how many frames in there have been told as well.
+    Ran { no: u32, frame: u32, kids: u32, what: Option<Result<String, String>> },
     Closed,
     Crashed(String),
 }

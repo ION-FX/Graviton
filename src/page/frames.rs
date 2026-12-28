@@ -261,7 +261,7 @@ fn source(d: &Doc, n: NodeId) -> Option<Source> {
     has_page(d, &u).then_some(Source::At(u))
 }
 fn has_page(d: &Doc, u: &Url) -> bool {
-    matches!(u.scheme.as_str(), "http" | "https" | "data" | "blob") || u.scheme == "file" && d.url.scheme == "file"
+    matches!(u.scheme.as_str(), "http" | "https" | "data" | "blob") || u.is_ext() || u.scheme == "file" && d.url.scheme == "file"
 }
 
 /// Makes the frame of an element, unless there is one or it stays empty. Returns its window.
@@ -621,7 +621,7 @@ pub fn news(cx: &Ctx, h: &Host, n: NodeId, win: u32, ev: Out) {
         }
         // The policy that counts is that of the page around.
         Out::OpenWin { no, win, name, nav, from, .. } => h.send(Out::OpenWin { no, win, name, nav, from, policy: h.policy() }),
-        Out::Ext(_) | Out::OpenTab { .. } | Out::OpenExternal(_) | Out::Ask { .. } | Out::Load(_) | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
+        Out::Ext(_) | Out::Ran { .. } | Out::OpenTab { .. } | Out::OpenExternal(_) | Out::Ask { .. } | Out::Load(_) | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
         _ => {}
     }
 }

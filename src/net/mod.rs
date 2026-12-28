@@ -176,14 +176,25 @@ impl Request {
         let from = self.initiator.as_ref().map(|i| i.site()).filter(|_| self.kind != Kind::Frame);
         kept_apart(part, &self.url.site(), self.bound.as_deref(), from.as_deref())
     }
+    /// Whether it comes from an extension that the user has allowed to get at this website. Nobody but its own
+    /// process can speak for it.
+    fn granted(&self) -> bool {
+        let from = self.initiator.as_ref().filter(|i| i.is_ext() && !matches!(self.kind, Kind::Document | Kind::Frame));
+        from.is_some_and(|i| {
+            let me = i.site();
+            let own = self.bound.as_ref().is_none_or(|b| **b == *me) && i.around.top.as_ref().is_none_or(|t| **t == *me);
+            own && crate::ext::store::by_id(&i.host).is_some_and(|l| l.reaches(&self.url))
+        })
+    }
     /// Whether the user does not want cookies to go along.
     fn stranger(&self) -> bool {
-        self.initiator.as_ref().is_some_and(|i| i.site() != self.url.site()) && !matches!(self.kind, Kind::Document | Kind::Frame)
+        !self.granted() && self.initiator.as_ref().is_some_and(|i| i.site() != self.url.site()) && !matches!(self.kind, Kind::Document | Kind::Frame)
     }
     /// For the `SameSite` rules of cookies.
     fn reach(&self) -> cookies::Reach {
         match &self.initiator {
             Some(i) if i.around.origin.as_deref() == Some("null") => cookies::Reach::Any,
+            Some(_) if self.granted() => cookies::Reach::Same,
             Some(_) if !self.part().is_empty() => cookies::Reach::Any,
             Some(i) if i.scheme != "graviton" && i.site() != self.url.site() => if self.kind == Kind::Document && matches!(self.method.as_str(), "GET" | "HEAD") { cookies::Reach::Link } else { cookies::Reach::Any },
             _ => cookies::Reach::Same,
@@ -1214,6 +1225,9 @@ impl Net {
         let req = &job.req;
         if req.cancelled() {
             return Some(Err("aborted".into()));
+        }
+        if req.url.is_ext() {
+            return Some(crate::ext::store::serve(&req.url, req.initiator.as_ref(), req.kind == Kind::Document));
         }
         if !req.url.is_http() {
             return Some(Err(format!("unsupported scheme {}", req.url.scheme)));

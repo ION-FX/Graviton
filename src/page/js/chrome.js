@@ -29,12 +29,12 @@ const back = (f, e, l) => {
   if (x && !x.seen) N.log('error', 'Unchecked runtime.lastError: ' + e.message);
 };
 const settle = (p, cb) => { if (!cb) return p; p.then(v => back(cb, null, v === undefined ? [] : [v]), e => back(cb, e, [])); };
-const ask = (what, args) => new Promise((ok, no) => { if (dead) throw lost(); const n = ++calls; say({ id: n, do: what, args }); open.set(n, [ok, no]); });
+const ask = (what, args, back) => new Promise((ok, no) => { if (dead) throw lost(); const n = ++calls; say({ id: n, do: what, args }); open.set(n, [ok, no, back]); });
 const split = l => { const f = l.length && typeof l[l.length - 1] === 'function' ? l.pop() : null; while (l.length && l[l.length - 1] === undefined) l.pop(); return f; };
 // `make` turns the arguments into those that the browser wants, and what comes back into what the caller wants.
 const call = (what, make, then) => (...l) => {
   const cb = split(l); let p;
-  try { const a = make ? make(...l) : l; p = a instanceof Promise ? a.then(a => ask(what, a)) : ask(what, a); } catch (e) { if (e instanceof TypeError) throw e; p = Promise.reject(e); }
+  try { const a = make ? make(...l) : l; p = ask(what, a, !!cb); } catch (e) { if (e instanceof TypeError) throw e; p = Promise.reject(e); }
   return settle(then ? p.then(then) : p, cb);
 };
 const own = (f, args) => (...l) => { const cb = split(l); return settle(new Promise(ok => ok(f(...l))), cb); };
@@ -98,7 +98,14 @@ const news = t => {
     for (const [, no] of open.values()) no(lost()); open.clear();
     for (const p of [...live.values()]) Port.shut(p); return;
   }
-  if (m.id) { const w = open.get(m.id); open.delete(m.id); if (w) 'err' in m ? w[1](new Error(m.err)) : w[0](m.ok); return; }
+  if (m.id) {
+    const w = open.get(m.id); open.delete(m.id); if (!w) return;
+    // Nobody has answered. With a callback that is an error, as in Chrome.
+    if (m.none) return w[2] ? w[1](new Error('The message port closed before a response was received.')) : w[0]();
+    return 'err' in m ? w[1](new Error(m.err)) : w[0](m.ok);
+  }
+  if (m.rights) { rights = new Set(m.rights); grow(); return; }
+  if (m.started) return started();
   if (m.port && !m.event) { const p = live.get(m.port); if (p) 'msg' in m ? Port.got(p, m.msg) : Port.shut(p, m.err); return; }
   const e = events.get(m.event); if (!e) { if (m.ask) say({ answer: m.ask, none: true }); return; }
   if (m.port) return void Event.fire(e, [new Port(m.port, m.name, m.sender)]);
@@ -124,7 +131,7 @@ const i18n = {
 };
 Object.assign(runtime, {
   id, getManifest: () => copy(manifest), getURL: p => base + String(p).replace(/^\/+/, ''),
-  sendMessage(...l) { const cb = split(l), [to, m, how] = toWhom(l); if (m === undefined && !l.length) throw new TypeError('There is no message'); return settle(ask('runtime.sendMessage', [to ?? null, m === undefined ? null : m, how ?? null]), cb); },
+  sendMessage(...l) { const cb = split(l), [to, m, how] = toWhom(l); if (m === undefined && !l.length) throw new TypeError('There is no message'); return settle(ask('runtime.sendMessage', [to ?? null, m === undefined ? null : m, how ?? null], !!cb), cb); },
   connect(a, b) { return isId(a) ? connect('runtime.connect', a ?? null, b) : connect('runtime.connect', null, a); },
 });
 some(runtime, 'runtime', 'onMessage onConnect');
@@ -142,8 +149,13 @@ Object.assign(storage.sync, { QUOTA_BYTES: 102400, QUOTA_BYTES_PER_ITEM: 8192, M
 storage.AccessLevel = { TRUSTED_CONTEXTS: 'TRUSTED_CONTEXTS', TRUSTED_AND_UNTRUSTED_CONTEXTS: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' };
 const extension = { inIncognitoContext: false };
 const chrome = { runtime, i18n, extension };
-const may = r => about.rights.includes(r);
-if (may('storage')) chrome.storage = storage;
+// Parts that need a right can be granted later, too.
+let rights = new Set(about.rights);
+const parts = [], there = new Set();
+const part = (name, make) => parts.push([name, make]);
+const grow = () => { for (const [k, make] of parts) if (rights.has(k) && !there.has(k)) { there.add(k); Object.defineProperty(chrome, k, { value: make(), writable: true, enumerable: true, configurable: true }); } };
+let started = () => { };
+part('storage', () => storage);
 
 // ---- what only the extension's own pages and its background script have
 
@@ -164,7 +176,7 @@ if (inside) {
   chrome.windows = some(group('windows', 'get getCurrent getLastFocused getAll create update remove'), 'windows', 'onCreated onRemoved onFocusChanged onBoundsChanged');
   Object.assign(chrome.windows, { WINDOW_ID_NONE: -1, WINDOW_ID_CURRENT: -2 });
 
-  if (may('scripting')) {
+  part('scripting', () => {
     // A function goes there as its text, and what it gets as JSON.
     const script = d => {
       if (!d || typeof d !== 'object') throw new TypeError('What to run is missing');
@@ -172,29 +184,50 @@ if (inside) {
       if (func !== undefined) { if (typeof func !== 'function') throw new TypeError('func has to be a function'); o.code = '(' + source.call(func) + ')(...' + write(args ?? []) + ')'; }
       return [o];
     };
-    chrome.scripting = group('scripting', 'insertCSS removeCSS registerContentScripts getRegisteredContentScripts unregisterContentScripts updateContentScripts');
-    chrome.scripting.executeScript = call('scripting.executeScript', script);
-    chrome.scripting.ExecutionWorld = { ISOLATED: 'ISOLATED', MAIN: 'MAIN' }; chrome.scripting.StyleOrigin = { AUTHOR: 'AUTHOR', USER: 'USER' };
-  }
+    const o = group('scripting', 'insertCSS removeCSS registerContentScripts getRegisteredContentScripts unregisterContentScripts updateContentScripts');
+    o.executeScript = call('scripting.executeScript', script);
+    o.ExecutionWorld = { ISOLATED: 'ISOLATED', MAIN: 'MAIN' }; o.StyleOrigin = { AUTHOR: 'AUTHOR', USER: 'USER' };
+    return o;
+  });
   if (manifest.action) {
     const action = chrome.action = some(group('action', 'setTitle getTitle setBadgeText getBadgeText setBadgeBackgroundColor getBadgeBackgroundColor setBadgeTextColor getBadgeTextColor setPopup getPopup enable disable isEnabled openPopup getUserSettings'), 'action', 'onClicked onUserSettingsChanged');
     // Pictures are files of the extension, or what a canvas has given.
     const pixels = d => ({ width: d.width, height: d.height, data: G.btoa(Array.from(d.data, b => String.fromCharCode(b)).join('')) });
     action.setIcon = call('action.setIcon', d => { const o = { ...d }, i = o.imageData; if (i) o.imageData = 'data' in i ? { [i.width]: pixels(i) } : Object.fromEntries(Object.entries(i).map(([k, v]) => [k, pixels(v)])); return [o]; });
   }
-  if (may('alarms')) { chrome.alarms = some(group('alarms', 'create get getAll clear clearAll'), 'alarms', 'onAlarm'); }
-  if (may('contextMenus')) {
-    const m = chrome.contextMenus = some(group('contextMenus', 'update remove removeAll'), 'contextMenus', 'onClicked'); let made = 0;
+  part('alarms', () => some(group('alarms', 'create get getAll clear clearAll'), 'alarms', 'onAlarm'));
+  part('contextMenus', () => {
+    const m = some(group('contextMenus', 'update remove removeAll'), 'contextMenus', 'onClicked'); let made = 0;
     m.create = (o, cb) => { const p = { ...o }; p.id ??= ++made; if (typeof p.onclick === 'function') throw new Error('Extensions using event pages or Service Workers cannot pass an onclick parameter to chrome.contextMenus.create. Instead, use the chrome.contextMenus.onClicked event.'); const r = ask('contextMenus.create', [p]); settle(r, cb || (() => { })); return p.id; };
     Object.assign(m, { ACTION_MENU_TOP_LEVEL_LIMIT: 6, ItemType: { NORMAL: 'normal', CHECKBOX: 'checkbox', RADIO: 'radio', SEPARATOR: 'separator' }, ContextType: Object.fromEntries('all page frame selection link editable image video audio launcher browser_action page_action action'.split(' ').map(c => [c.toUpperCase(), c])) });
-  }
-  if (may('notifications')) {
-    chrome.notifications = some(group('notifications', 'clear getAll getPermissionLevel'), 'notifications', 'onClicked onClosed onButtonClicked onPermissionLevelChanged onShowSettings');
+    return m;
+  });
+  part('notifications', () => {
+    const o = some(group('notifications', 'clear getAll getPermissionLevel'), 'notifications', 'onClicked onClosed onButtonClicked onPermissionLevelChanged onShowSettings');
     const named = l => typeof l[0] === 'string' ? l : [null, ...l];
-    chrome.notifications.create = call('notifications.create', (...l) => named(l)); chrome.notifications.update = call('notifications.update');
-  }
+    o.create = call('notifications.create', (...l) => named(l)); o.update = call('notifications.update');
+    return o;
+  });
   chrome.permissions = some(group('permissions', 'contains getAll request remove'), 'permissions', 'onAdded onRemoved');
 }
+if (kind === 'worker') {
+  // It is a worker like any other here. What only service workers have is there as far as extensions use it.
+  const none = async () => { };
+  Object.assign(G, {
+    skipWaiting: none, ServiceWorkerGlobalScope: G.WorkerGlobalScope || class { },
+    clients: { claim: none, matchAll: async () => [], get: none, openWindow: async url => { await chrome.tabs.create({ url: String(url) }); return null; } },
+    registration: { scope: base, active: { state: 'activated', scriptURL: String(G.location) }, installing: null, waiting: null, update: none, unregister: async () => false, addEventListener() { }, removeEventListener() { } },
+  });
+  // The browser may start it at any time, and always as if for the first.
+  started = () => {
+    for (const t of ['install', 'activate']) {
+      const e = new G.Event(t); e.waitUntil = p => { Promise.resolve(p).catch(e => N.log('error', String(e && e.stack || e))); };
+      G.dispatchEvent(e); if (typeof G['on' + t] === 'function') run(G['on' + t], [e]);
+    }
+    say({ ready: true });
+  };
+}
+grow();
 // Whoever builds an extension learns why something is not there. Asking whether it is does no harm.
 const told = new Set();
 const missing = (names, why) => { for (const k of names.split(' ')) if (!(k in chrome)) Object.defineProperty(chrome, k, { configurable: true, enumerable: false, get() { if (!told.has(k)) { told.add(k); N.log('warn', why(k)); } return undefined; }, set(value) { Object.defineProperty(chrome, k, { value, writable: true, enumerable: true, configurable: true }); } }); };

@@ -545,6 +545,11 @@ impl Host {
         self.resolve_module(&base, spec)
     }
 
+    /// Whether a script may be from there.
+    pub fn trusts(&self, url: &str) -> bool {
+        let site = self.site();
+        !site.is_ext() || Url::parse(url).is_some_and(|u| u.is_ext() && u.host == site.host)
+    }
     fn want_src(&self, url: &str, module: bool) {
         let imported = match self.s.borrow().src.get(url) {
             None => None,
@@ -562,7 +567,7 @@ impl Host {
         self.s.borrow_mut().src.insert(url.into(), Src::Loading);
         let (site, name, from) = (self.site(), url.to_string(), self.origin());
         let mut d = self.doc.borrow_mut();
-        let Some(u) = Url::parse(url) else {
+        let Some(u) = Url::parse(url).filter(|_| self.trusts(url)) else {
             drop(d);
             self.s.borrow_mut().src.insert(url.into(), Src::Failed);
             return;
@@ -651,9 +656,9 @@ impl Host {
     /// Synchronous fallback for `import()` in code that was not rewritten (such as `eval`).
     pub fn fetch_module(&self, url: &str) -> Option<Arc<String>> {
         if !self.s.borrow().src.contains_key(url) {
-            let u = Url::parse(url)?;
+            let u = Url::parse(url).filter(|_| self.trusts(url))?;
             let from = self.site();
-            let r = if u.is_http() || u.scheme == "data" { crate::net::net().fetch_blocking(Request::get(u, Kind::Script, Some(from))) } else { super::local(&u) };
+            let r = if u.is_http() || u.is_ext() || u.scheme == "data" { crate::net::net().fetch_blocking(Request::get(u, Kind::Script, Some(from))) } else { super::local(&u) };
             self.src_done(url.into(), Loaded::new(r, url, true, &self.origin()).map(Box::new));
         }
         self.take_module(url)
@@ -744,6 +749,11 @@ impl Host {
             return None;
         }
         if !module && !classic || classic && nomodule {
+            return None;
+        }
+        // Pages of extensions only run files of the extension, as Chrome's own rules for them say.
+        if self.site().is_ext() && !matches!(&full, Some(Some(u)) if self.trusts(u)) {
+            self.log("error", format!("Pages of extensions only run scripts that are files of the extension, not {}", if let Some(Some(u)) = &full { u } else { "scripts that are part of the page" }));
             return None;
         }
         if by_parser {
