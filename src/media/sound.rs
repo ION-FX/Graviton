@@ -854,7 +854,7 @@ mod tests {
         (from..from + n).map(|i| [(i as f32 * 440. * std::f32::consts::TAU / HZ as f32).sin() * 0.9; 2])
     }
     /// A tab gets the same answers through the memory that both see.
-    #[cfg(target_os = "linux")] // elsewhere tabs are in the same process
+    #[cfg(any(target_os = "linux", windows))] // elsewhere tabs are in the same process
     #[test]
     fn seen_from_a_tab() {
         let (map, fd) = Map::for_others(4096).unwrap();

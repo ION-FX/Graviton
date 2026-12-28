@@ -24,7 +24,17 @@ pub struct SysFont {
 impl SysFont {
     fn data(&self) -> &'static [u8] {
         // Kept for good.
-        self.data.get_or_init(|| crate::util::Bytes::map(&self.path).map_or(&[], |b| Box::leak(Box::new(b))))
+        self.data.get_or_init(|| crate::util::Bytes::map(&self.path).or_else(|| self.lent()).map_or(&[], |b| Box::leak(Box::new(b))))
+    }
+    /// A tab cannot open the fonts that only this user has. The browser lends it those from its list.
+    #[cfg(windows)]
+    fn lent(&self) -> Option<crate::util::Bytes> {
+        let (me, no) = (crate::apart::inside::me()?, system_fonts().iter().position(|f| std::ptr::eq(f, self))?);
+        crate::util::Bytes::keep(&me.font(no)?)
+    }
+    #[cfg(not(windows))]
+    fn lent(&self) -> Option<crate::util::Bytes> {
+        None
     }
 }
 
@@ -125,6 +135,10 @@ fn folders() -> Vec<std::path::PathBuf> {
 pub fn system_fonts() -> &'static [SysFont] {
     static DB: OnceLock<Vec<SysFont>> = OnceLock::new();
     DB.get_or_init(|| {
+        #[cfg(windows)]
+        if let Some(l) = LISTED.get().and_then(|t| fonts_of(t)) {
+            return l;
+        }
         let mut dirs = folders();
         let old = LIST.get().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
         if let Some(l) = known(&old, &dirs) {
@@ -155,6 +169,23 @@ pub fn system_fonts() -> &'static [SysFont] {
     })
 }
 
+/// The process of a tab has them from the browser, and does not look for them.
+#[cfg(windows)]
+static LISTED: OnceLock<String> = OnceLock::new();
+#[cfg(windows)]
+pub fn listed(l: String) {
+    let _ = LISTED.set(l);
+}
+#[cfg(windows)]
+pub fn list() -> String {
+    system_fonts().iter().filter_map(line_of).collect()
+}
+/// The file of the one on this line of the list.
+#[cfg(windows)]
+pub fn nth(no: usize) -> Option<std::fs::File> {
+    std::fs::File::open(&system_fonts().iter().filter(|f| line_of(f).is_some()).nth(no)?.path).ok()
+}
+
 /// A folder and when something was last added to it or removed.
 fn stamp(d: &std::path::Path) -> String {
     let t = std::fs::metadata(d).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
@@ -163,8 +194,10 @@ fn stamp(d: &std::path::Path) -> String {
 /// Nothing if some name does not fit into a line of text.
 fn listing(dirs: &[String], l: &[SysFont]) -> Option<String> {
     let dirs = dirs.iter().map(|d| Some(format!("{d}\n")));
-    let font = |f: &SysFont| Some(format!("{}\t{}\t{}\t{}\t{}\t{}\n", f.index, f.weight.0, f.weight.1, f.italic as u8, f.family.replace(['\t', '\n', '\r'], " "), f.path.to_str().filter(|p| !p.contains('\n'))?));
-    dirs.chain([Some("\n".to_string())]).chain(l.iter().map(font)).collect()
+    dirs.chain([Some("\n".to_string())]).chain(l.iter().map(line_of)).collect()
+}
+fn line_of(f: &SysFont) -> Option<String> {
+    Some(format!("{}\t{}\t{}\t{}\t{}\t{}\n", f.index, f.weight.0, f.weight.1, f.italic as u8, f.family.replace(['\t', '\n', '\r'], " "), f.path.to_str().filter(|p| !p.contains('\n'))?))
 }
 /// The fonts from the list, unless a folder has changed since.
 fn known(t: &str, roots: &[std::path::PathBuf]) -> Option<Vec<SysFont>> {
@@ -173,12 +206,15 @@ fn known(t: &str, roots: &[std::path::PathBuf]) -> Option<Vec<SysFont>> {
     if !roots.iter().all(|r| dirs.lines().any(|l| dir(l).as_ref() == Some(r))) || !dirs.lines().all(|l| dir(l).is_some_and(|d| stamp(&d) == l)) {
         return None;
     }
+    fonts_of(fonts)
+}
+fn fonts_of(t: &str) -> Option<Vec<SysFont>> {
     let font = |l: &str| {
         let f: Vec<&str> = l.splitn(6, '\t').collect();
         let n = |i: usize| f.get(i)?.parse::<u16>().ok();
         Some(SysFont { index: n(0)? as u32, weight: (n(1)?, n(2)?), italic: n(3)? != 0, family: f.get(4)?.to_string(), path: f.get(5)?.into(), data: OnceLock::new() })
     };
-    fonts.lines().map(font).collect()
+    t.lines().map(font).collect()
 }
 
 /// Preference lists for generic names and common proprietary families.

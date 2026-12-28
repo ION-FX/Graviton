@@ -199,8 +199,20 @@ pub fn clear() {
     }
 }
 
+/// The process of a tab has it from the browser: Windows says less to somebody who is locked in.
+#[cfg(windows)]
+static ZONE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+#[cfg(windows)]
+pub fn settled(zone: String) {
+    let _ = ZONE.set(zone);
+}
+
 /// Name of the system time zone.
 pub fn local_zone() -> String {
+    #[cfg(windows)]
+    if let Some(z) = ZONE.get() {
+        return z.clone();
+    }
     if let Ok(z) = std::env::var("TZ") {
         let z = z.trim_start_matches(':').to_string();
         if !z.is_empty() && zone_offset(&z, 0.).is_some() {

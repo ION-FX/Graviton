@@ -52,8 +52,14 @@ fn address(x: String) -> String {
 fn main() {
     page::set_up_heap();
     #[cfg(windows)]
-    system::console();
-    #[cfg(target_os = "linux")]
+    {
+        system::careful();
+        if let Some(l) = apart::cage::line() {
+            apart::inside::run(l)
+        }
+        system::console();
+    }
+    #[cfg(any(target_os = "linux", windows))]
     apart::start();
     let mut a: Vec<String> = std::env::args().skip(1).collect();
     // Links that other programs hand over are from anybody. One with a quotation mark in it could add options of its own.
@@ -67,8 +73,8 @@ fn main() {
     let dir = a.iter().position(|x| x == "--profile").and_then(|i| a.get(i + 1)).map_or_else(shell::profile_dir, |d| std::path::absolute(d).unwrap_or(d.into()));
     let all = |k: &str| a.iter().enumerate().filter(|(_, x)| *x == k).filter_map(|(i, _)| a.get(i + 1).cloned()).collect::<Vec<_>>();
     let allow = all("--allow").iter().filter_map(|d| std::path::Path::new(d).canonicalize().map_err(|e| eprintln!("{d}: {e}")).ok()).collect();
-    // Elsewhere tabs run on threads in this process, and nothing claims a sandbox.
-    let mut s = shell::Start { dir, urls: vec![], allow, locked: cfg!(target_os = "linux") && !has("--unlocked") };
+    // On macOS tabs run on threads in this process, and nothing claims a sandbox.
+    let mut s = shell::Start { dir, urls: vec![], allow, locked: cfg!(any(target_os = "linux", windows)) && !has("--unlocked") };
     if let Some(to) = all("--fetch-pass-cli").first() {
         shell::pass::install_and_exit(to)
     } else if a.len() == 3 && a[0] == "--update" {

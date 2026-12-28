@@ -100,6 +100,9 @@ impl Entry {
 pub enum Code {
     New(Vec<u8>),
     Kept(Vec<u8>),
+    /// In the process of a tab: the browser has made it for all of them.
+    #[cfg(windows)]
+    Shared(&'static [u8]),
 }
 impl Deref for Code {
     type Target = [u8];
@@ -107,6 +110,8 @@ impl Deref for Code {
         match self {
             Code::New(b) => b,
             Code::Kept(b) => &b[..b.len() - TAG],
+            #[cfg(windows)]
+            Code::Shared(b) => b,
         }
     }
 }
@@ -226,12 +231,18 @@ fn tag(key: &str, code: &[u8]) -> [u8; TAG] {
 }
 
 /// Tells builds of the browser apart: bytecode is only good for the engine that made it.
-fn build() -> &'static str {
-    static B: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    B.get_or_init(|| {
+pub fn build() -> &'static str {
+    BUILD.get_or_init(|| {
         let m = std::env::current_exe().and_then(|p| p.metadata());
         m.map_or(String::new(), |m| format!("{}.{}", m.len(), m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())))
     })
+}
+
+static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The process of a tab cannot look at the program, but is told.
+#[cfg(windows)]
+pub fn built(b: String) {
+    let _ = BUILD.set(b);
 }
 
 /// Whether the cache may answer a request at all.

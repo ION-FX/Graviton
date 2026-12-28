@@ -2,8 +2,10 @@
 //! (`opengl32.dll` and WGL). All drivers of the last ten years have OpenGL ES 3 in them as well
 //! (`WGL_EXT_create_context_es2_profile`). Without a driver, as on some servers, there is no WebGL.
 //!
-//! Pages are not locked in here, so only contexts that do not read or write beyond a buffer are made, whatever a
-//! page draws (`WGL_ARB_create_context_robustness`); a driver without them does not get to see a page.
+//! The driver is in the process of the tab, which is locked in (`apart::cage`). A large part of it is in the kernel,
+//! though, where no lock helps, and a page cannot always be locked in. So only contexts that do not read or write beyond
+//! a buffer are made, whatever a page draws (`WGL_ARB_create_context_robustness`); a driver without them does not get to
+//! see a page.
 use super::webgl::{EglConfig, EglContext, EglDisplay, EglSurface};
 use crate::media::av::Dl;
 use std::ffi::{c_char, c_void, CStr};
@@ -101,6 +103,9 @@ struct Surface {
 /// Finds out what the driver can do, and has `make` do the rest while there is a context for it. The thread and its
 /// window stay if that has worked: others need them.
 pub fn start<T: Send + 'static>(make: impl FnOnce(EglDisplay) -> Option<T> + Send + 'static) -> Option<T> {
+    if crate::apart::inside::me().is_some_and(|m| !m.draws()) {
+        return None;
+    }
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new().name("webgl".into()).stack_size(4 << 20).spawn(move || {
         // SAFETY: the window belongs to this thread, and gets its messages for as long as it is there.

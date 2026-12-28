@@ -557,7 +557,9 @@ impl Browser {
         b.load_lists(false, None);
         b.restore();
         for u in o.urls {
-            b.create(&address(&u, &b.set), None, None, true);
+            let u = address(&u, &b.set);
+            helper::allow(&u);
+            b.create(&u, None, None, true);
         }
         b.focus_side(if b.tab().is_some_and(|t| t.url == NEW_TAB) { Side::Ui } else { Side::Page });
         b
@@ -697,6 +699,7 @@ impl Browser {
 
             "tabs:create" => {
                 let url = if p.s("url").is_empty() { NEW_TAB.to_string() } else { address(p.s("url"), &self.set) };
+                helper::allow(&url);
                 let id = self.create(&url, Some(p.s("category")).filter(|c| !c.is_empty()), None, true);
                 out = id.to_string().into();
             }
@@ -741,6 +744,7 @@ impl Browser {
 
             "nav:goto" => {
                 let u = address(p.s("url"), &self.set);
+                helper::allow(&u);
                 self.goto(&u);
                 self.focus_side(Side::Page);
             }
@@ -1145,6 +1149,10 @@ impl Browser {
             .iter()
             .map(|t| {
                 let mut v = obj! {"id": t.id.to_string(), "url": t.url.as_str(), "title": t.title.as_str(), "favicon": t.icon.as_str(), "category": t.category.as_str(), "parked": t.parked || t.live.is_none() && !lazy};
+                // A page could say that it is some other file, only to be let at that after the next start.
+                if self.apart && t.url.starts_with("file:") && !helper::allowed(&t.url) {
+                    v.set("stray", true.into());
+                }
                 if let Some(r) = t.rest.as_ref().filter(|r| r.url() == t.url) {
                     v.set("scroll", (r.scroll().1 as f64).into());
                     v.set("film", r.film.as_str().into());
@@ -1167,6 +1175,10 @@ impl Browser {
                 }
                 // Tabs in Waste stay listed but never load by themselves.
                 let parked = e.b("parked") || self.set.is_waste(&cat) || allow.as_ref().is_some_and(|a| !a.contains(&cat));
+                // It was the user who has opened it, unless it is said there that it was not.
+                if !e.b("stray") {
+                    helper::allow(e.s("url"));
+                }
                 let id = self.add(e.s("url"), &cat, None);
                 let was = e.s("id") == s.s("activeId");
                 let t = self.get_mut(id).unwrap();
@@ -1838,6 +1850,7 @@ impl Browser {
             Ev::Open(urls) => {
                 for u in urls {
                     let u = address(&u, &self.set);
+                    helper::allow(&u);
                     self.create(&u, None, None, true);
                 }
                 self.win.raise();
@@ -2611,7 +2624,7 @@ pub fn run(s: Start) -> Result<(), String> {
     Ok(())
 }
 
-/// The same on Windows, where tabs run on threads and a second start finds the window instead of a socket.
+/// The same on Windows, where a second start finds the window instead of a socket.
 #[cfg(windows)]
 pub fn run(s: Start) -> Result<(), String> {
     std::fs::create_dir_all(&s.dir).map_err(|e| format!("{}: {e}", s.dir.display()))?;
@@ -2631,9 +2644,10 @@ pub fn run(s: Start) -> Result<(), String> {
         return Ok(());
     }
     close_in(&s, false, vec![], || Ok(()))?;
+    let apart = s.locked && outside::works();
     let (tx, rx) = channel();
     let (win, size, scale, screen) = win32::open(&s.dir, tx.clone())?;
-    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart: false });
+    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart });
     b.run(None);
     b.shut_down();
     // The next start would only wait for this one as long as it has the profile.

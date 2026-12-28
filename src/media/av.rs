@@ -207,6 +207,12 @@ fn avcodec_major(f: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
+/// Whether there is an FFmpeg in this folder.
+#[cfg(windows)]
+pub fn is_in(dir: &Path) -> bool {
+    NAMES.iter().any(|n| dir.join(n.0).is_file())
+}
+
 /// The number in the name of a library that is newer than all those known here.
 fn newer(files: impl Iterator<Item = String>) -> Option<u32> {
     let known = avcodec_major(NAMES[0].0)?;
@@ -297,6 +303,10 @@ pub fn state() -> String {
     if lib().is_some() {
         return NAMES.iter().find(|n| Dl::open(n.0).is_some()).map_or("FFmpeg".into(), |n| format!("FFmpeg {} ({}), {own}", n.2, n.0));
     }
+    // The browser only tells a tab about folders with an FFmpeg in them.
+    if crate::apart::cage::inside() && std::env::var_os("PATH").is_some() {
+        return format!("{own}; the FFmpeg on this computer is not used, as tabs that are locked in cannot open it");
+    }
     let mut why = vec![];
     for (c, u, version) in NAMES {
         let (a, b) = (Dl::open(c).is_some(), Dl::open(u).is_some());
@@ -316,11 +326,16 @@ pub fn lib() -> Option<&'static Lib> {
     LIB.get_or_init(|| crate::util::timed("loading FFmpeg", || NAMES.iter().find_map(|(c, u, version)| Lib::load(&[Dl::open(c)?, Dl::open(u)?], &format!("{c} of FFmpeg {version}"))))).as_ref()
 }
 
+static AT: OnceLock<Option<PathBuf>> = OnceLock::new();
+/// A tab hears from the browser where it can open it.
+#[cfg(windows)]
+pub fn ours_is(at: Option<PathBuf>) {
+    let _ = AT.set(at);
+}
 /// Where the file with the free decoders is, if Graviton came with it: next to the program, or in the
 /// folder for libraries that belongs to the one with the program. Asked before the lock closes, as
 /// that has to leave it open.
 pub fn ours_at() -> Option<&'static Path> {
-    static AT: OnceLock<Option<PathBuf>> = OnceLock::new();
     AT.get_or_init(|| ours_of(std::env::current_exe().ok()?.parent()?)).as_deref()
 }
 pub fn ours_of(dir: &Path) -> Option<PathBuf> {

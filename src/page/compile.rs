@@ -50,8 +50,20 @@ fn bytecode(text: &str, name: &str, module: bool, keep_text: bool) -> Option<Vec
 /// Where the bytecode of the browser's own scripts is kept between starts.
 pub static OWN: OnceLock<PathBuf> = OnceLock::new();
 
+/// The same in the process of a tab, which gets it from the browser.
+#[cfg(windows)]
+static MADE: Mutex<std::collections::BTreeMap<String, &'static [u8]>> = Mutex::new(std::collections::BTreeMap::new());
+#[cfg(windows)]
+pub fn made(name: String, code: &'static [u8]) {
+    MADE.lock().unwrap().insert(name, code);
+}
+
 /// Bytecode of a script of the browser itself. Compiling them all takes a good part of a start.
 fn own(text: impl FnOnce() -> String, name: &str, keep_text: bool) -> Option<Code> {
+    #[cfg(windows)]
+    if let Some(c) = MADE.lock().unwrap().get(name) {
+        return Some(Code::Shared(c));
+    }
     let make = || catch_unwind(AssertUnwindSafe(|| bytecode(&text(), name, false, keep_text))).unwrap_or(None);
     match OWN.get() {
         Some(dir) => Code::own(dir, name, make),

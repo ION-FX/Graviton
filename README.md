@@ -84,8 +84,7 @@ $env:RUSTFLAGS = "-Ctarget-feature=+crt-static"
 cargo +stable-x86_64-pc-windows-gnullvm build --release
 ```
 
-That is a single `graviton.exe` that needs nothing else; videos are decoded by Windows. On Windows, the lock described
-under [Security](#security) is missing.
+That is a single `graviton.exe` that needs nothing else; videos are decoded by Windows.
 
 It opens an X11 window; on Wayland it runs through XWayland. Settings, tabs,
 cookies, history and the cache are kept in `~/.local/share/graviton`.
@@ -226,13 +225,12 @@ fonts of the system, and sound. Even a bug that lets a page run native code does
 your files or start programs, on Linux 5.13 or newer; with version 9 of Landlock it is also kept from the desktop's
 other services. The settings say at the bottom whether the lock is on, and `GRAVITON_LOG=lock` why not.
 
-Windows has none of this yet. There, all tabs are threads of one process that may do whatever you may, so a bug that
-lets a page run native code gives it your files. The same goes for a bug in the graphics driver, which WebGL hands the
-shaders of pages to; only contexts that the driver itself keeps within their buffers are used.
+On Windows, the browser itself is not locked in, but its tabs are, and those are what runs pages. More on that below.
 
-A second, very small process stays outside. It creates downloads (always new files, never over one
+On Linux, a second, very small process stays outside. It creates downloads (always new files, never over one
 that is there), names and deletes only those that are not complete, opens folders, runs Proton's program, and opens the pages from your disk that you
-started Graviton with: `graviton page.html`, also while it is running, or `--allow DIR` for a folder.
+started Graviton with: `graviton page.html`, also while it is running, or `--allow DIR` for a folder. On Windows, the
+browser does that itself.
 
 Every tab is a process of its own, locked in much further: it can read the libraries and fonts of the
 system and nothing else, and has no network. All it has is a line to the browser, which fetches what
@@ -242,9 +240,22 @@ that finds a bug in the engine gets what it could have had anyway. If a tab cras
 Pages that have opened each other can exchange messages. The browser passes them on: only between those
 two, only with the sender's real site, and only to a page of the site that the message is meant for.
 
+On Windows, a tab is in an app container of its own, without your name and groups, in a job that lets it start nothing, and
+on a desktop that nobody sees. So it gets at none of your files and settings, no other program or tab, nothing on the screen
+or in the clipboard, and no network, not even this computer. Tests start such a process and try all of that. If Windows
+refuses the lock, tabs have processes without one, and the settings say so and why. What it does not cover there:
+
+- What is open to every program from the store is open to a tab as well, like the names of installed programs and the
+  settings that are the same for all users.
+- Windows has no filter for system calls that the drivers of graphics cards could live with. A bug in Windows itself,
+  or in the part of such a driver that belongs to it, can still open the lock. WebGL runs in the tab, and only with
+  contexts that the driver itself keeps within their buffers. It has been tried with a card from NVIDIA; if a driver does
+  not get along with the lock, there is no WebGL.
+- The browser around the tabs reads what comes over the network, and does what you may do.
+
 Websites get the files that you choose, drop or paste, and nothing else: their process receives each
 as an open file that it can only read, with its name, never where it is. The dialog that lets you
-choose belongs to the small process outside. If the desktop has none, the browser shows one of its own, and
+choose belongs to the small process outside, or on Windows to the browser. If the desktop has none, the browser shows one of its own, and
 so could look for files itself if somebody took it over; hidden files, where keys and passwords are, are
 never given to it that way.
 
@@ -279,8 +290,8 @@ with changes), `ttf-parser` (font outlines),
 | `src/idb`    | IndexedDB: files, trees, transactions                    |
 | `src/page`   | a tab: scripts, DOM bindings, input, event loop          |
 | `src/shell`  | the window, tabs, settings, ad blocker; `helper.rs` is the process outside of the lock |
-| `src/lock.rs` | the lock: Landlock and the filter for system calls      |
-| `src/apart`  | tabs in processes of their own, and the line between them and the browser |
+| `src/lock.rs` | the lock on Linux: Landlock and the filter for system calls |
+| `src/apart`  | tabs in processes of their own, and the line between them and the browser; `cage.rs` is the lock on Windows |
 | `ui`         | the interface, plain HTML, CSS and JavaScript            |
 | `third_party` | the JavaScript engine with our changes, see its README  |
 | `tests/pages`, `tests/train` | pages that check the engine, and one that makes it work |

@@ -89,29 +89,33 @@ extern "system" {
 impl Bytes {
     /// Maps a file that nobody is going to replace: Windows refuses that as long as it is mapped.
     pub fn map(file: &std::path::Path) -> Option<Bytes> {
-        let f = std::fs::File::open(file).ok()?;
-        #[cfg(unix)]
-        return Bytes::of(&f);
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            let len = f.metadata().ok()?.len() as usize;
-            if len == 0 {
+        Bytes::keep(&std::fs::File::open(file).ok()?)
+    }
+    /// The same with one that is open.
+    #[cfg(unix)]
+    fn keep(f: &std::fs::File) -> Option<Bytes> {
+        Bytes::of(f)
+    }
+    /// The same with one that is open.
+    #[cfg(windows)]
+    pub fn keep(f: &std::fs::File) -> Option<Bytes> {
+        use std::os::windows::io::AsRawHandle;
+        let len = f.metadata().ok()?.len() as usize;
+        if len == 0 {
+            return None;
+        }
+        // SAFETY: a new read-only view of a file that is open; PAGE_READONLY=2, FILE_MAP_READ=4. The
+        // view keeps what it needs, so both handles can be closed.
+        let p = unsafe {
+            let m = CreateFileMappingW(f.as_raw_handle(), std::ptr::null(), 2, 0, 0, std::ptr::null());
+            if m.is_null() {
                 return None;
             }
-            // SAFETY: a new read-only view of a file that is open; PAGE_READONLY=2, FILE_MAP_READ=4. The
-            // view keeps what it needs, so both handles can be closed.
-            let p = unsafe {
-                let m = CreateFileMappingW(f.as_raw_handle(), std::ptr::null(), 2, 0, 0, std::ptr::null());
-                if m.is_null() {
-                    return None;
-                }
-                let p = MapViewOfFile(m, 4, 0, 0, len);
-                CloseHandle(m);
-                p
-            };
-            (!p.is_null()).then_some(Bytes::Map(p, len))
-        }
+            let p = MapViewOfFile(m, 4, 0, 0, len);
+            CloseHandle(m);
+            p
+        };
+        (!p.is_null()).then_some(Bytes::Map(p, len))
     }
     /// The content of an open file: mapped, or a copy on Windows.
     pub fn of(f: &std::fs::File) -> Option<Bytes> {

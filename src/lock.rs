@@ -2,6 +2,8 @@
 //! seccomp filter for system calls. A bug that lets a page run its own machine code then does not give
 //! it the files of the user, or a way to start programs. What the browser still needs from outside, a
 //! second process does, see `shell/helper.rs`.
+//!
+//! On Windows, only tabs are locked in, see `apart/cage.rs`.
 #[cfg(target_os = "linux")]
 mod imp {
     use std::ffi::{c_int, c_long, c_ulong};
@@ -446,8 +448,8 @@ mod imp {
 #[cfg(target_os = "linux")]
 pub use imp::*;
 
-/// Other systems have no Landlock or seccomp here. Tabs then run on threads without a sandbox, and the
-/// settings page and crash reports say so.
+/// Other systems have no Landlock or seccomp. On Windows, tabs are locked in from outside when their process starts.
+/// Elsewhere they run on threads without a sandbox. The settings page and crash reports say what there is.
 #[cfg(not(target_os = "linux"))]
 mod fallback {
     use std::path::PathBuf;
@@ -460,9 +462,15 @@ mod fallback {
     }
 
     pub fn state() -> String {
+        #[cfg(windows)]
+        return crate::apart::cage::state();
+        #[cfg(not(windows))]
         "Not locked in: this system has no Landlock sandbox, and tabs run on threads in the browser process".into()
     }
     pub fn brief() -> String {
+        #[cfg(windows)]
+        return crate::apart::cage::brief();
+        #[cfg(not(windows))]
         "no".into()
     }
     pub fn lock(_r: &Rooms) {}

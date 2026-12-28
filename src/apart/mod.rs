@@ -1,8 +1,8 @@
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 //! Tabs in processes of their own. The browser itself has the window, the network with the cookies,
 //! what pages have stored, and the sound; the process of a tab has a web page and nothing else, not even
-//! the right to open a file or a connection (`lock::tab`). It asks the browser for all of that, on a
-//! line that belongs to it.
+//! the right to open a file or a connection (`lock::tab`, or `cage.rs` on Windows). It asks the browser
+//! for all of that, on a line that belongs to it.
 //!
 //! Such a process belongs to one website. It is the browser that notes which one, from the first page
 //! that it hands over, and from then on nothing of any other site that needs its cookies goes
@@ -12,9 +12,13 @@
 //! for that page.
 //!
 //! `outside.rs` is the browser's end of the line and `inside.rs` the tab's.
+#[cfg(windows)]
+pub mod cage;
 pub mod inside;
 pub mod line;
 pub mod outside;
+#[cfg(windows)]
+mod pipe;
 pub mod shared;
 pub mod wire;
 
@@ -39,8 +43,31 @@ use wire::{choices, records, Wire};
 
 /// An instant that all processes know, if this is called before there is more than one.
 pub fn start() -> Instant {
-    static START: OnceLock<Instant> = OnceLock::new();
     *START.get_or_init(Instant::now)
+}
+static START: OnceLock<Instant> = OnceLock::new();
+/// This process has not been there then, but has been told.
+#[cfg(windows)]
+fn started(t: Instant) {
+    let _ = START.set(t);
+}
+
+/// What all tabs have in common and would otherwise do again and again. On Linux they are copies of a process
+/// that has done it. On Windows they get it as memory that they share: this, and then the scripts, each with
+/// some room behind it, see `room`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Kit {
+    /// See `net::cache::build`.
+    pub build: String,
+    /// See `gfx::font`.
+    pub fonts: String,
+    /// The bytecode of the browser's own scripts: what they are called, and how long they are.
+    pub code: Vec<(String, usize)>,
+}
+/// The script engine reads numbers in there where they are.
+#[cfg(windows)]
+fn room(n: usize) -> usize {
+    n.next_multiple_of(16)
 }
 
 /// The answer to a request for a page that another process gets instead.
@@ -101,6 +128,10 @@ pub enum Up {
     Keep(String),
     Trouble { ask: u32, origin: String },
     File { ask: u32, path: String },
+    /// The font with this number in the list that the tab has got.
+    Font { ask: u32, no: u32 },
+    /// Whether WebGL works in a process like this one.
+    Draws(u32),
     Socket { id: u32, url: Url, page: Option<Url>, protocols: Vec<String> },
     /// With the message as its tail.
     Say { id: u32, text: bool },
@@ -165,18 +196,21 @@ pub enum Down {
     Lend(u32),
     /// So much of the body of a request has gone out.
     Sent { id: u32, n: u64 },
+    /// What all tabs have in common comes along, and the time zone that the user is in.
+    Kit(String),
 }
 
 records! {
     Settings { blocks, hides, avoid_av1 }
     Start { size, look, visible, screen, headless, around, home }
     Part { at, size, no }
+    Kit { build, fonts, code }
 }
 choices!(Sound { 1 Add, 2 Seam, 3 Play(a), 4 Pause { ask }, 5 End, 6 Cut, 7 Drop });
 choices!(Up {
     1 Hello(a), 2 Out(a), 3 Frame { size, full, moved, parts, film }, 4 Memory(a), 5 Forget(a), 6 Fetch { id, req, flows, lasts }, 7 Cancel(a), 8 Warm { url, page }, 9 Cookies { ask, url, reach, part },
     10 Cookie { url, text, reach, part }, 11 Storage { ask, origin }, 12 Store { origin, key, value }, 13 Code { ask, key }, 14 Keep(a), 15 Trouble { ask, origin }, 16 File { ask, path },
-    17 Socket { id, url, page, protocols }, 18 Say { id, text }, 19 Seen { id, n }, 20 Hang { id, code, reason }, 21 Unsent { ask, id }, 22 Drop(a), 23 Voice { ask, id, hz }, 24 Sound { id, what }, 25 Blocked, 26 Cast { origin, name },
+    17 Socket { id, url, page, protocols }, 18 Say { id, text }, 19 Seen { id, n }, 20 Hang { id, code, reason }, 21 Unsent { ask, id }, 22 Drop(a), 23 Voice { ask, id, hz }, 24 Sound { id, what }, 25 Blocked, 26 Cast { origin, name }, 27 Font { ask, no }, 28 Draws(a),
     65 Bases { id, origin }, 66 BasesDo(a), 67 BasesEnd(a),
     75 Save(a),
     55 Lend(a),
@@ -186,6 +220,7 @@ choices!(Down {
     13 Stored { origin, key, value, mine }, 14 Done(a), 15 Socket { id, ev }, 16 Cast { origin, name },
     65 Bases(a),
     55 Lend(a), 56 Sent { id, n },
+    17 Kit(a),
 });
 
 /// Files go by their numbers, and separately before this.

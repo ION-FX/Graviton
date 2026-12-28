@@ -276,6 +276,9 @@ jobs:
           grep 'title: It works' log.txt; test -s page.png
           cp tests/media/small.webm tests/pages
           GRAVITON_LOG=media "$at/graviton.exe" --allow tests/pages --headless "file:///$(cygpath -m "$PWD")/tests/pages/plays.html" --wait 6000 2>&1 | tee log.txt; grep 'title: Played' log.txt
+          # Tabs of the real browser are locked in, and have to get at the decoders all the same.
+          GRAVITON_LOG=media "$at/graviton.exe" --ui --profile try --open "file:///$(cygpath -m "$PWD")/tests/pages/plays.html" --do wait:6000 --do "ui:NT.invoke('page:report')" --do wait:2000 --do state:x 2>&1 | tee log.txt
+          grep 'title="Played' log.txt; grep 'Locked in: app container' log.txt
           "$at/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
           for i in {1..20}; do [ -e "$at/graviton.exe" ] || break; sleep 1; done; test ! -e "$at/graviton.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

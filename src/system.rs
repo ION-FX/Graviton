@@ -17,7 +17,7 @@ pub fn name() -> String {
     os::name().unwrap_or_else(|| std::env::consts::OS.into())
 }
 #[cfg(windows)]
-pub use os::{console, tell, zone_offset, zone_of_user, zones};
+pub use os::{careful, console, memory_of, tell, zone_offset, zone_of_user, zones};
 
 /// The numbers of errors that say that the disk is full, or the user's part of it.
 pub const FULL: &[i32] = if cfg!(windows) { &[112, 39, 1295] } else if cfg!(target_os = "macos") { &[28, 69] } else { &[28, 122] };
@@ -245,6 +245,16 @@ mod os {
         // SAFETY: the structures say how large they are, here and below.
         (unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.size) } != 0).then_some((c.now, c.peak))
     }
+    /// How much another process has for itself.
+    pub fn memory_of(p: &std::os::windows::io::OwnedHandle) -> Option<usize> {
+        // `PROCESS_MEMORY_COUNTERS_EX2`, which older systems do not know, begins like `Counters`. That has what the
+        // process has asked for, and the longer one how much of that is in memory.
+        [(96, 10), (72, 7)].into_iter().find_map(|(size, at)| {
+            let mut b = [size as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            // SAFETY: as above; the process is open.
+            (unsafe { K32GetProcessMemoryInfo(p.as_raw_handle().cast(), b.as_mut_ptr().cast(), size) } != 0).then_some(b[at] as usize)
+        })
+    }
     pub fn computer() -> Option<(u64, u64)> {
         let mut s = Status { size: size_of::<Status>() as u32, ..Default::default() };
         (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some((s.free, s.all))
@@ -296,20 +306,25 @@ mod os {
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
-    /// What has to be set before anything else happens. Also has what is printed appear in the terminal that
-    /// this was started from, if there is one: a program with windows does not get that by itself. Whoever
-    /// wants to read the output has already said where it goes.
-    pub fn console() {
-        const OUT: u32 = -11i32 as u32;
-        const ERR: u32 = -12i32 as u32;
-        const PARENT: u32 = u32::MAX;
-        // SAFETY: only calls. The file stays open for as long as the program runs.
+    /// What has to be set before anything else happens.
+    pub fn careful() {
+        // SAFETY: only calls.
         unsafe {
             // No boxes for libraries or drives that are not there.
             SetErrorMode(1);
             // Libraries never come from the folder that this happens to be started in: that may be one with
             // downloads, where a file with the right name would run.
             SetDllDirectoryW([0].as_ptr());
+        }
+    }
+    /// Has what is printed appear in the terminal that this was started from, if there is one: a program with
+    /// windows does not get that by itself. Whoever wants to read the output has already said where it goes.
+    pub fn console() {
+        const OUT: u32 = -11i32 as u32;
+        const ERR: u32 = -12i32 as u32;
+        const PARENT: u32 = u32::MAX;
+        // SAFETY: only calls. The file stays open for as long as the program runs.
+        unsafe {
             if [OUT, ERR].iter().all(|h| GetStdHandle(*h).is_null()) && AttachConsole(PARENT) != 0 {
                 if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open("CONOUT$") {
                     let h = std::os::windows::io::IntoRawHandle::into_raw_handle(f);

@@ -32,7 +32,7 @@ pub mod storage;
 pub mod tab;
 pub mod windows;
 pub mod worker;
-mod webgl;
+pub mod webgl;
 #[cfg(windows)]
 mod wgl;
 

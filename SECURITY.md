@@ -21,18 +21,18 @@ What helps:
 - the version (Settings → Updates & About, or `graviton --version`) and your system
 - what somebody who uses the hole could do, and what they need for it: a page that is opened, a click, the same network
 - a page or a file that shows it, as small as it can be
-- on Linux, whether the lock was on; the settings say that at the bottom
+- whether the lock was on; the settings say that at the bottom
 
 Please keep it to yourself until there is a release with a fix.
 
 ## What counts
 
 Above all, anything that lets a website do more than a website may: read files or another site's cookies, logins and stored
-data, start programs, run native code, get out of the lock on Linux, or make Graviton take a wrong certificate or a wrong
+data, start programs, run native code, get out of the lock, or make Graviton take a wrong certificate or a wrong
 update. The same goes for holes in the packages, the workflow and `tools`.
 
 [Security](README.md#security) in the README describes how Graviton protects you and what is known to be missing, such as
-the lock on Windows. That these things are missing is no news, but a way to make use of them is.
+a lock around the browser itself on Windows. That these things are missing is no news, but a way to make use of them is.
 
 A hole in the JavaScript engine may be in [QuickJS-ng](https://github.com/quickjs-ng/quickjs) too, and not only in our copy
 of it. Please say so if you know.

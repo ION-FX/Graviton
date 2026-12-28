@@ -1,6 +1,8 @@
 //! The browser's end of the line to the process of a tab. It does what the page there asks for as far
 //! as that is the business of the page's site, and believes nothing of what the process says about itself:
 //! a page may have taken it over.
+#[cfg(windows)]
+use super::cage;
 use super::line::Line;
 use super::shared::{Map, Piece};
 use super::wire::Wire;
@@ -58,6 +60,8 @@ struct Kid {
     talk: Mutex<(VecDeque<(usize, Out)>, VecDeque<usize>)>,
     heard: Condvar,
     pid: AtomicU32,
+    #[cfg(windows)]
+    own: Mutex<Option<cage::Child>>,
     /// The site whose pages it shows, once there has been one.
     bound: OnceLock<Arc<str>>,
     /// The browser does not want it any more.
@@ -96,7 +100,7 @@ struct Job {
 struct All {
     kids: Vec<Weak<Kid>>,
     settings: Settings,
-    rules: Option<(File, u64)>,
+    rules: Option<(OwnedFd, u64)>,
 }
 static ALL: Mutex<All> = Mutex::new(All { kids: vec![], settings: Settings { blocks: false, hides: false, avoid_av1: false }, rules: None });
 /// Whoever changes stored data and tells others about it does that alone, so that everybody hears
@@ -120,10 +124,41 @@ pub fn settings(s: Settings) {
 }
 /// There are new filter rules, in this file.
 pub fn rules(f: File, stamp: u64) {
+    // It could not be replaced there as long as a tab has it, so they all get the same copy.
+    #[cfg(windows)]
+    let f = match crate::util::Bytes::of(&f).map(|b| Map::of(&b)) {
+        Some(Ok(m)) => m,
+        _ => return,
+    };
+    #[cfg(not(windows))]
+    let f = OwnedFd::from(f);
     for k in kids() {
-        k.send(&Down::Rules(stamp), None, f.try_clone().ok().map(Into::into), false);
+        k.send(&Down::Rules(stamp), None, f.try_clone().ok(), false);
     }
     ALL.lock().unwrap().rules = Some((f, stamp));
+}
+/// Whether tabs can have processes of their own here.
+#[cfg(windows)]
+pub fn works() -> bool {
+    // What all of them need is made on another thread, so that the first one does not have to wait for all of it.
+    let _ = std::thread::Builder::new().name("kit".into()).spawn(kit);
+    crate::util::timed("the first process", cage::works)
+}
+#[cfg(windows)]
+fn kit() -> Option<&'static OwnedFd> {
+    static KIT: OnceLock<Option<OwnedFd>> = OnceLock::new();
+    let make = || {
+        let l = crate::page::js::code();
+        let k = super::Kit { build: crate::net::cache::build().into(), fonts: crate::gfx::font::list(), code: l.iter().map(|c| (c.0.into(), c.1.len())).collect() };
+        let mut b = vec![];
+        k.put(&mut b);
+        for (_, c) in l {
+            b.resize(super::room(b.len()), 0);
+            b.extend_from_slice(c);
+        }
+        Map::of(&b).ok()
+    };
+    KIT.get_or_init(|| crate::util::timed("what all tabs need", make)).as_ref()
 }
 /// The user has cleared what pages have stored.
 pub fn cleared() {
@@ -162,9 +197,16 @@ pub fn cookies_changed() {
 }
 
 /// How much memory the processes of all tabs have for themselves, in MB.
+#[cfg(windows)]
+pub fn memory_mb() -> f64 {
+    let of = |k: &Arc<Kid>| k.own.lock().unwrap().as_ref().and_then(|c| crate::system::memory_of(&c.process));
+    kids().iter().filter_map(of).sum::<usize>() as f64 / 1048576.
+}
+#[cfg(not(windows))]
 pub fn memory_mb() -> f64 {
     kids().iter().map(|k| of_process(k.pid.load(Ordering::Relaxed))).sum()
 }
+#[cfg(not(windows))]
 fn of_process(pid: u32) -> f64 {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     // Pictures are in the memory of the browser as well.
@@ -181,26 +223,35 @@ pub fn site(u: &Url) -> String {
 pub fn spawn(start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
     #[cfg(target_os = "linux")]
     return adopt(helper::tab()?, start, sessions, out);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let (end, own) = cage::tab()?;
+        let p = adopt(end, start, sessions, out)?;
+        *p.0.own.lock().unwrap() = Some(own);
+        Ok(p)
+    }
+    #[cfg(target_os = "macos")]
     {
         let _ = (start, sessions, out);
-        Err(std::io::Error::other("process tabs are not used on Windows"))
+        Err(std::io::Error::other("process tabs are not used on macOS"))
     }
 }
-#[cfg(target_os = "linux")]
-fn adopt(fd: OwnedFd, start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
-    let line = Line::new(fd, false);
-    let k = Arc::new(Kid { line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), bound: OnceLock::new(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default() });
+#[cfg(any(target_os = "linux", windows))]
+fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
+    let line = Line::new(end, false);
+    let k = Arc::new(Kid { line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default() });
 
     k.grow(start.size);
     if start.home.is_some() {
         let _ = k.bound.set("graviton:".into());
     }
+    #[cfg(windows)]
+    k.send(&Down::Kit(storage::local_zone()), None, kit().and_then(|m| m.try_clone().ok()), false);
     {
         let mut a = ALL.lock().unwrap();
         k.say(&Down::Settings(a.settings.clone()));
         if let Some((f, stamp)) = &a.rules {
-            k.send(&Down::Rules(*stamp), None, f.try_clone().ok().map(Into::into), false);
+            k.send(&Down::Rules(*stamp), None, f.try_clone().ok(), false);
         }
         a.kids.push(Arc::downgrade(&k));
     }
@@ -269,15 +320,21 @@ impl Peer {
         self.0.told.notify_all();
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl Drop for Peer {
     fn drop(&mut self) {
         self.0.over.store(true, Ordering::Relaxed);
         let left = self.0.talk.lock().map(|mut l| std::mem::take(&mut l.0));
         self.0.heard.notify_all();
         drop(left);
-        // It says goodbye to its page. If that takes too long, the helper ends it.
+        // It says goodbye to its page. If that takes too long, it is ended from outside.
         self.0.say(&Down::End);
+        #[cfg(windows)]
+        match self.0.own.lock().ok().and_then(|mut o| o.take()) {
+            Some(c) => c.end(),
+            None => self.0.line.close(),
+        }
+        #[cfg(target_os = "linux")]
         match self.0.pid.load(Ordering::Relaxed) {
             0 => self.0.line.close(),
             pid => helper::end_tab(pid),
@@ -624,12 +681,19 @@ impl Kid {
                 self.reply(ask, l.join("\n").into_bytes(), None);
             }
             Up::File { ask, path } => {
-                let r = if Url::parse("file:///").is_some_and(|u| self.bind(&u)) { helper::open(&path) } else { Err(std::io::Error::other("Web pages cannot open files.")) };
+                let r = if Url::parse("file:///").is_some_and(|u| self.bind(&u)) { helper::open_for_tab(&path) } else { Err(std::io::Error::other("Web pages cannot open files.")) };
                 match r {
                     Ok(f) => self.reply(ask, vec![], Some(f.into())),
                     Err(e) => self.reply(ask, e.to_string().into_bytes(), None),
                 }
             }
+            #[cfg(windows)]
+            Up::Draws(ask) => self.reply(ask, vec![super::cage::draws() as u8], None),
+            #[cfg(windows)]
+            Up::Font { ask, no } => self.reply(ask, vec![], crate::gfx::font::nth(no as usize).map(Into::into)),
+            // Elsewhere the lock leaves the folders with fonts open, and the driver runs all the same.
+            #[cfg(not(windows))]
+            Up::Font { ask, .. } | Up::Draws(ask) => self.reply(ask, vec![], None),
             Up::Socket { id, url, page, protocols } => self.socket(id, &url, page.as_ref(), protocols),
             Up::Say { id, text } => self.with(id, |w| w.send(text, tail)),
             Up::Seen { id, n } => self.with(id, |w| w.seen(n)),
@@ -809,25 +873,27 @@ impl Kid {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::super::line::Reader;
     use super::*;
     use crate::net::cookies::Reach;
-    use std::os::unix::net::UnixStream;
     use std::sync::mpsc::{channel, Receiver};
 
     /// The end of the line that a page has taken over, and what the window hears of it.
     struct Bad(Arc<Line>, Reader, Peer, Receiver<Out>);
     impl Bad {
         fn new(site: Option<&str>) -> Bad {
-            let (a, b) = UnixStream::pair().unwrap();
+            #[cfg(unix)]
+            let [a, b] = <[_; 2]>::from(std::os::unix::net::UnixStream::pair().unwrap()).map(crate::apart::line::End::from);
+            #[cfg(windows)]
+            let [a, b] = super::super::pipe::tests::ends();
             let (tx, rx) = channel();
             let tx = Mutex::new(tx);
             let start = Start { size: (100., 100., 1.), look: Default::default(), visible: true, screen: (100., 100.), headless: true, around: (0, 0), home: None };
-            let p = adopt(a.into(), start, Some(HashMap::new()), Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
+            let p = adopt(a, start, Some(HashMap::new()), Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
             site.map(|s| assert!(p.0.bind(&Url::parse(s).unwrap())));
-            let l = Line::new(b.into(), true);
+            let l = Line::new(b, true);
             Bad(l.clone(), l.reader(), p, rx)
         }
         fn say(&self, m: Up) {
@@ -885,6 +951,12 @@ mod tests {
         b.say(Up::Store { origin: "https://bank.example^evil.example".into(), key: Some("k".into()), value: Some("v".into()) });
         assert_eq!(b.stored("https://bank.example^evil.example").len(), 1);
         assert!(b.text(Up::File { ask: 1, path: "/etc/passwd".into() }).contains("cannot open files"));
+        // Fonts have numbers, and there are only those from the list.
+        for no in [1 << 20, u32::MAX] {
+            assert_eq!(b.text(Up::Font { ask: 1, no }), "");
+        }
+        #[cfg(windows)]
+        assert!(crate::gfx::font::nth(0).is_some() && crate::gfx::font::nth(1 << 20).is_none());
 
         // It cannot show another address, or ask for logins there.
         b.say(Up::Out(Out::Url("https://bank.example/".into())));
@@ -903,6 +975,22 @@ mod tests {
         let Out::Beyond(away) = b.3.recv().unwrap() else { panic!() };
         assert_eq!((away.nav.url.as_str(), away.from.unwrap().site()), ("https://bank.example/pay", "evil.example".into()));
         assert_eq!(&away.nav.post.unwrap().1.whole().unwrap()[..], b"to=me");
+    }
+
+    /// What can be sent like a file, but is none that could be read like one.
+    fn no_files() -> Vec<File> {
+        #[cfg(unix)]
+        return ["/dev/zero", "/"].map(|p| File::open(p).unwrap()).into();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const LATER: u32 = 0x4000_0000;
+            const FOLDER: u32 = 0x0200_0000;
+            let windows = std::env::var("SystemRoot").unwrap();
+            let open = |p: &str, how| File::options().read(true).custom_flags(how).open(p).unwrap();
+            let [pipe, _] = super::super::pipe::pair().unwrap();
+            vec![open("NUL", 0), open(&windows, FOLDER), open(&format!("{windows}\\win.ini"), LATER), pipe.into(), Map::of(b"x").unwrap().into()]
+        }
     }
 
     #[test]
@@ -933,10 +1021,10 @@ mod tests {
         lend(&b, 6, file(b"0123456789"));
         ask(&b, 3, 6, 8, 3);
         assert_eq!(answer(&mut b, 3), "a file is missing");
-        for (i, p) in ["/dev/zero", "/"].iter().enumerate() {
-            lend(&b, 7, File::open(p).unwrap());
-            ask(&b, 4 + i as u32, 7, 0, 1);
-            assert_eq!(answer(&mut b, 4 + i as u32), "a file is missing", "{p}");
+        for (i, f) in no_files().into_iter().enumerate() {
+            lend(&b, 7, f);
+            ask(&b, 10 + i as u32, 7, 0, 1);
+            assert_eq!(answer(&mut b, 10 + i as u32), "a file is missing", "{i}");
         }
         // They count, until they are not used any more.
         let t = std::env::temp_dir().join(format!("graviton-lent-{}", std::process::id()));

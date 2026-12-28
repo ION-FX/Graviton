@@ -448,7 +448,7 @@ pub use imp::*;
 
 /// Elsewhere tabs run on threads and no lines pass open files between processes. These types keep the
 /// same shape for code that also builds in process mode, and never carry anything.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 mod imp {
     use crate::apart::OwnedFd;
     use std::sync::Arc;
@@ -488,5 +488,11 @@ mod imp {
         }
     }
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub use imp::*;
+#[cfg(windows)]
+pub use super::pipe::*;
+
+/// What one end of a line is made of.
+#[cfg(not(windows))]
+pub type End = super::OwnedFd;
