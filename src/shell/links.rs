@@ -200,7 +200,8 @@ impl Links {
                 let Some(i) = find(&self.l, no) else { return vec![] };
                 let l = &mut self.l[i];
                 let (side, n) = ((l.b == id) as usize, text.len() + data.len());
-                if n > MOST || l.flying[side] + n + EACH > FLYING {
+                // A page that has set its `opener` to null has no window there. Only its own code kept to that.
+                if n > MOST || l.flying[side] + n + EACH > FLYING || side == 1 && l.role == Role::Former {
                     return vec![];
                 }
                 l.flying[side] += n + EACH;
@@ -218,6 +219,10 @@ impl Links {
             Out::WinDo { no, what } => {
                 let Some(i) = find(&self.l, no) else { return vec![] };
                 let mine = self.l[i].a == id;
+                // The page here has set its `opener` to null, and the process does not get it back.
+                if !mine && self.l[i].role == Role::Former {
+                    return vec![];
+                }
                 let far = if mine { self.l[i].b } else { self.l[i].a };
                 let (url, first) = self.place(far);
                 match what {
@@ -234,9 +239,10 @@ impl Links {
                     Do::Close if mine || self.l.iter().any(|l| l.b == far) => vec![Act::Close(far)],
                     Do::Focus => vec![Act::Show(id, far)],
                     Do::Reload if site(url).is_some_and(|s| site(self.place(id).0) == Some(s)) => vec![Act::Reload(far)],
-                    Do::Disown if !mine => {
-                        self.l[i].role = Role::Former;
-                        vec![]
+                    // Either end may say so. The page there hears of it if it was not its own doing.
+                    Do::Disown => {
+                        let was = std::mem::replace(&mut self.l[i].role, Role::Former);
+                        if mine && was != Role::Former { vec![Act::Tell(far, self.kin(&self.l[i], far))] } else { vec![] }
                     }
                     _ => vec![],
                 }
@@ -358,5 +364,24 @@ mod tests {
         assert!(matches!(&go(&mut l, 2, FAR | 1, Do::Reload)[..], [Act::Reload(1)]));
         go(&mut l, 2, FAR | 1, Do::Disown);
         assert!(matches!(&l.meet(2)[..], [Cmd::Kin { role: Role::Former, .. }]));
+        // A page without an opener has nothing to say there, whatever its process tries.
+        for what in [Do::Close, Do::Focus, Do::Reload, Do::Go { nav: nav(SHOP), from: None }] {
+            assert!(go(&mut l, 2, FAR | 1, what).is_empty());
+        }
+        assert!(l.said(2, say(FAR | 1, 1)).is_empty());
+        // The one that has opened it still has its window.
+        assert!(matches!(&go(&mut l, 1, 7, Do::Focus)[..], [Act::Show(1, 2)]) && !l.said(1, say(7, 1)).is_empty());
+    }
+    #[test]
+    fn the_opener_lets_go() {
+        let mut l = two(Coop::None);
+        let go = |l: &mut Links, id, no, what| l.said(id, Out::WinDo { no, what });
+        // `w.opener = null` in the page that has opened it: the page there hears that it has no opener, once.
+        assert!(matches!(&go(&mut l, 1, 7, Do::Disown)[..], [Act::Tell(2, Cmd::Kin { no, role: Role::Former, .. })] if *no == FAR | 1));
+        assert!(go(&mut l, 1, 7, Do::Disown).is_empty());
+        // So does a process that takes over there, and nothing gets through that it tries.
+        assert!(matches!(&l.meet(2)[..], [Cmd::Kin { role: Role::Former, .. }]));
+        assert!(go(&mut l, 2, FAR | 1, Do::Go { nav: nav(SHOP), from: None }).is_empty() && l.said(2, say(FAR | 1, 1)).is_empty());
+        assert!(matches!(&go(&mut l, 1, 7, Do::Go { nav: nav(SHOP), from: None })[..], [Act::Go(2, ..)]));
     }
 }
