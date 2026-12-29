@@ -534,4 +534,19 @@ mod tests {
         assert!(!ok(&[("access-control-allow-origin", "*"), ("access-control-allow-methods", "*"), ("access-control-allow-headers", "*")], true));
         assert!(!ok(&[("access-control-allow-methods", "PUT"), ("access-control-allow-headers", "x-a")], false));
     }
+    /// What the blocker puts in the place of an answer gets through, however the page has asked.
+    #[test]
+    fn stand_ins_may_be_read() {
+        for (method, include, origin) in [("POST", true, None), ("PUT", true, None), ("DELETE", false, None), ("POST", true, Some("null"))] {
+            let mut q = Request::get(Url::parse("https://b.test/log?format=json").unwrap(), Kind::Fetch, Url::parse("https://a.test/p"));
+            (q.method, q.cors, q.credentials) = (method.into(), true, include);
+            q.headers = vec![("X-Goog-AuthUser".into(), "0".into()), ("Content-Encoding".into(), "gzip".into())];
+            q.headers.extend(origin.map(|o| ("Origin".to_string(), o.to_string())));
+            let i = info(include, "cors");
+            i.far.store(1 + origin.is_some() as u8, Ordering::Relaxed);
+            let give = |q: &Request| crate::net::stand_in(q, "text/plain", b"");
+            assert_eq!(preflight_ok(&Ok(give(&preflight(&q).unwrap())), &q, &i), Ok(()));
+            assert!(i.allowed(&give(&q)) && !allowed(&give(&q), "https://c.test", include));
+        }
+    }
 }

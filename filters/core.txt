@@ -307,6 +307,11 @@
 /taboola-body$script
 /prebid$script
 
+! ---- What pages need instead ----
+! These do not block anything. Where another list blocks the address, the page gets an empty answer.
+! Google: the page with the question about cookies does not take an answer before its log has got one.
+||play.google.com/log?$xhr,redirect-rule=noop.txt
+
 ! ---- Cosmetic: generic hide ----
 ##.ad
 ##.ads

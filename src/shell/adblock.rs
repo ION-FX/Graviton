@@ -595,5 +595,9 @@ mod tests {
         assert!(b("https://www.googletagmanager.com/gtag/js?id=1") && b("https://sdkconfig.ad.xiaomi.com/x"));
         assert!(!b("https://cdn.jsdelivr.net/npm/vue"));
         assert!(e.shield(&Url::parse("https://www.youtube.com/watch?v=1").unwrap(), true).run.contains("adPlacements"));
+        // Google's question about cookies: EasyPrivacy blocks the log that it waits for.
+        let log = |more: &str, k| Engine::of(&(include_str!("../../filters/core.txt").to_string() + more)).request(&Url::parse("https://play.google.com/log?format=json&hasfast=true").unwrap(), k, Url::parse("https://consent.google.com/c/o").as_ref());
+        assert!(matches!(log("", Kind::Fetch), Verdict::Pass) && matches!(log("\n/log?format=", Kind::Fetch), Verdict::Give("text/plain", b"")));
+        assert!(matches!(log("\n/log?format=", Kind::Image), Verdict::Block));
     }
 }

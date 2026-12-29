@@ -706,6 +706,19 @@ pub enum Verdict {
     Give(&'static str, &'static [u8]),
 }
 
+/// The answer to a request that the blocker answers itself. Whoever has asked may read it, also with
+/// cookies and after a preflight, or the page would see the same error as without an answer. Nothing
+/// in it comes from the server.
+pub fn stand_in(req: &Request, mime: &str, body: &[u8]) -> Response {
+    let sent = |k: &str| req.headers.iter().find(|h| h.0.eq_ignore_ascii_case(k)).map(|h| h.1.clone());
+    // A request that another site has sent on says itself that it comes from nowhere.
+    let from = sent("origin").or_else(|| req.initiator.as_ref().map(Url::origin)).unwrap_or("*".into());
+    let mut headers = vec![("content-type".into(), mime.into()), ("access-control-allow-origin".into(), from), ("access-control-allow-credentials".into(), "true".into())];
+    let asked = [("access-control-allow-methods", sent("access-control-request-method")), ("access-control-allow-headers", sent("access-control-request-headers"))];
+    headers.extend(asked.into_iter().filter_map(|(k, v)| Some((k.into(), v?))));
+    Response { url: req.url.clone(), status: 200, status_text: "OK".into(), headers, body: Arc::new(body.into()), redirected: false }
+}
+
 /// A request that is under way or has failed, for reports.
 struct Trail {
     id: u64,
@@ -1462,10 +1475,7 @@ impl Net {
         match self.verdict(&req.url, req.kind, req.initiator.as_ref()) {
             Verdict::Pass => {}
             Verdict::Block => return Some(Err(BLOCKED.into())),
-            Verdict::Give(mime, body) => {
-                let headers = vec![("content-type".into(), mime.into()), ("access-control-allow-origin".into(), "*".into())];
-                return Some(Ok(Response { url: req.url.clone(), status: 200, status_text: "OK".into(), headers, body: Arc::new(body.into()), redirected: false }));
-            }
+            Verdict::Give(mime, body) => return Some(Ok(stand_in(req, mime, body))),
         }
         job.old = self.cache.get(req);
         // If it cannot be unpacked, the server has to be asked after all.
