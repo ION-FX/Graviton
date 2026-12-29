@@ -19,6 +19,8 @@ use std::sync::Arc;
 const NEAR: usize = 2 << 10;
 /// A transaction keeps so much in memory.
 const SPILL: usize = 4 << 20;
+/// So many bytes of what was found go to a tab at once, at most, whatever it asks for.
+const ENOUGH: u32 = 1 << 20;
 /// The last key that a store makes.
 const LAST: u64 = 1 << 53;
 
@@ -110,12 +112,15 @@ fn taken(t: &Tree, f: &mut File, k: &[u8], prime: &[u8]) -> Result<bool> {
 /// Whether one more can come.
 fn roomy(d: &Defs, name: &[u8], path: &Path) -> bool {
     let size = |name: &[u8], p: &Path| name.len() + match p { Path::None => 0, Path::One(s) => s.len(), Path::Many(l) => l.iter().map(|s| s.len() + 8).sum() } + 16;
-    let (mut n, mut all) = (0, size(name, path));
+    // Every step of a path counts like a store or an index of its own: for each of them a value that is stored may be
+    // looked through once more, and without this a path could have a few million of them.
+    let steps = |p: &Path| match p { Path::None => 1, Path::One(s) => s.split('.').count(), Path::Many(l) => l.iter().map(|s| s.split('.').count()).sum::<usize>().max(1) };
+    let (mut n, mut all) = (steps(path), size(name, path));
     for s in &d.stores {
-        n += 1 + s.indexes.len();
+        n += steps(&s.path) + s.indexes.iter().map(|x| steps(&x.path)).sum::<usize>();
         all += size(&s.name, &s.path) + s.indexes.iter().map(|x| size(&x.name, &x.path)).sum::<usize>();
     }
-    n < DEFS.0 && all < DEFS.1
+    n <= DEFS.0 && all < DEFS.1
 }
 
 impl Base {
@@ -235,6 +240,11 @@ impl Base {
         roots.retain(|id, _| defs.stores.iter().any(|s| s.id == *id || s.indexes.iter().any(|x| x.id == *id)));
         let b = write_roots(&mut roots, &mut self.file, &mut tx.c)?;
         let new = tx.defs.is_some().then(|| defs.bytes());
+        // What describes the stores takes room like everything else, also that of a database that is new. Only more of it
+        // is refused: a site that is full can still take stores away.
+        if new.as_ref().is_some_and(|n| n.len() > self.file.head().defs.len as usize && self.group.used.load(Relaxed) + n.len() as u64 > self.group.most.load(Relaxed)) {
+            return Err(Fail::Full);
+        }
         self.file.commit(&mut tx.c, tx.version.unwrap_or(self.version()), new.as_deref(), &b)?;
         (self.roots, self.defs) = (roots, defs);
         tx.c.fresh = 0;
@@ -250,7 +260,8 @@ impl Base {
 
     pub fn add_store(&mut self, tx: &mut Tx, s: Store) -> Answer<()> {
         let defs = Rc::make_mut(tx.defs.get_or_insert_with(|| self.defs.clone()));
-        if s.id < defs.next || s.id == u32::MAX || !key::name(&s.name) || !s.indexes.is_empty() || defs.stores.iter().any(|o| o.name == s.name) {
+        // A list of no paths cannot be written down: it would be read as one path (`talk.rs`), and nothing after it would fit.
+        if s.id < defs.next || s.id == u32::MAX || !key::name(&s.name) || !s.indexes.is_empty() || s.path == Path::Many(vec![]) || defs.stores.iter().any(|o| o.name == s.name) {
             return Ok(Err(TAKEN));
         }
         if !roomy(defs, &s.name, &s.path) {
@@ -285,6 +296,10 @@ impl Base {
         if !key::name(&name) || defs.stores.iter().any(|s| s.name == name) {
             return Ok(Err(TAKEN));
         }
+        // A new name counts like the name of something new, or there would be no end to how long names can get.
+        if !roomy(defs, &name, &Path::None) {
+            return Ok(Err(MANY));
+        }
         defs.stores.iter_mut().filter(|s| s.id == id).for_each(|s| s.name = name.clone());
         Ok(Ok(()))
     }
@@ -293,7 +308,7 @@ impl Base {
         let defs = Rc::make_mut(tx.defs.get_or_insert_with(|| self.defs.clone()));
         let (next, roomy) = (defs.next, roomy(defs, &x.name, &x.path));
         let Some(s) = defs.stores.iter_mut().find(|s| s.id == store) else { return Ok(Err(GONE)) };
-        if x.id < next || x.id == u32::MAX || !key::name(&x.name) || x.path == Path::None || s.indexes.iter().any(|o| o.name == x.name) {
+        if x.id < next || x.id == u32::MAX || !key::name(&x.name) || x.path == Path::None || x.path == Path::Many(vec![]) || s.indexes.iter().any(|o| o.name == x.name) {
             return Ok(Err(TAKEN));
         }
         if !roomy {
@@ -334,9 +349,13 @@ impl Base {
     }
     pub fn name_index(&mut self, tx: &mut Tx, id: u32, name: Vec<u8>) -> Answer<()> {
         let defs = Rc::make_mut(tx.defs.get_or_insert_with(|| self.defs.clone()));
+        let roomy = roomy(defs, &name, &Path::None);
         let Some(s) = defs.stores.iter_mut().find(|s| s.indexes.iter().any(|x| x.id == id)) else { return Ok(Ok(())) };
         if !key::name(&name) || s.indexes.iter().any(|x| x.name == name) {
             return Ok(Err(TAKEN));
+        }
+        if !roomy {
+            return Ok(Err(MANY));
         }
         s.indexes.iter_mut().filter(|x| x.id == id).for_each(|x| x.name = name.clone());
         Ok(Ok(()))
@@ -347,7 +366,9 @@ impl Base {
     pub fn room(&mut self, tx: &mut Tx, no: u32, len: u32) -> Result<()> {
         // First the question whether it is too much, then the room.
         let most = self.group.most.load(Relaxed).saturating_sub(self.group.used.load(Relaxed));
-        if len as u64 > most || tx.far.contains_key(&no) {
+        // One without bytes would take a block of the file and be a piece that has none, so the block would never be given
+        // back as its own. Tabs send only large ones.
+        if len == 0 || len as u64 > most || tx.far.contains_key(&no) {
             return Err(Fail::Full);
         }
         let piece = self.file.room(&mut tx.c, len as usize)?;
@@ -523,6 +544,8 @@ impl Base {
         }
         let (store, t) = (&tx.roots[&q.store].tree, &tx.roots[&of].tree);
         let (mut q, mut n) = (q.clone(), 0);
+        // The tab says how much it wants at once, and tabs ask for half of this at most. More is not put together here.
+        q.enough = q.enough.min(ENOUGH);
         while q.most > 0 && q.range.lo < q.range.hi {
             // As many as fit, but values that are elsewhere only when it is their turn.
             let (mut l, mut size) = (vec![], 0);
@@ -781,6 +804,13 @@ mod tests {
         assert!(b.put(&mut t, 1, false, Some(num(3.)), value(3, 6), &[]).unwrap().is_ok());
         assert!(b.put(&mut t, 1, true, Some(num(3.)), value(3, 6), &[]).unwrap().is_err());
         b.name_store(&mut t, 4, txt("new")).unwrap().unwrap();
+        // Names count for what may be there, also new ones for what is there already, and so does every step of a path.
+        let long = txt(&"n".repeat(5 << 20));
+        assert_eq!(b.name_store(&mut t, 4, long.clone()).unwrap(), Err(MANY));
+        assert_eq!(b.name_index(&mut t, 5, long).unwrap(), Err(MANY));
+        assert_eq!(b.add_index(&mut t, 1, x(7, &"a.".repeat(10_000))).unwrap(), Err(MANY));
+        // A list of no paths is no path.
+        assert_eq!(b.add_index(&mut t, 1, Index { path: Path::Many(vec![]), ..x(7, "none") }).unwrap(), Err(TAKEN));
         b.commit(&mut t).unwrap();
         assert_eq!((b.version(), b.defs.stores[1].name.clone(), b.defs.stores[0].indexes.len()), (2, txt("new"), 2));
         assert_eq!(all(&mut b, &mut Tx::default(), every(1, 5)).len(), 7);
@@ -802,6 +832,8 @@ mod tests {
         b.put(&mut t, 1, false, Some(num(1.)), whole(vec![value::FAR, 0, 5]), &[9]).unwrap().unwrap();
         // One that nobody takes.
         b.room(&mut t, 10, 1 << 20).unwrap();
+        // One without bytes is none.
+        assert!(matches!(b.room(&mut t, 11, 0), Err(Fail::Full)));
         b.commit(&mut t).unwrap();
         let (mut o, mut l) = (vec![], vec![]);
         b.find(&mut Tx::default(), &every(1, 0), &mut o, &mut |p| (l.push(p), 7).1).unwrap().unwrap();
@@ -813,6 +845,11 @@ mod tests {
         assert!(matches!(b.room(&mut Tx::default(), 1, 100_000), Err(Fail::Full)));
         let mut t = Tx::default();
         assert!((0..100).any(|i| matches!(b.put(&mut t, 1, false, Some(num(i as f64)), value(1, 1000), &[]), Err(Fail::Full))));
+        b.abort(&mut t);
+        // Also for a store that would have to be described.
+        let mut t = b.upgrade(2);
+        b.add_store(&mut t, Store { id: 9, name: txt(&"n".repeat(6000)), path: Path::None, auto: false, indexes: vec![] }).unwrap().unwrap();
+        assert!(matches!(b.commit(&mut t), Err(Fail::Full)));
         b.abort(&mut t);
         // A bit that has turned.
         let at = l[0].at as u64 * 1024 + 200_000;

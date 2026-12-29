@@ -413,6 +413,11 @@ impl File {
         Ok(Piece { sum: Sum::of(b), ..p })
     }
     pub fn free(&mut self, c: &mut Change, p: Piece) {
+        // One without bytes has no blocks to give back. Files of before may have such in the place of empty buffers, and
+        // where they say they begin there can be something else by now.
+        if p.blocks() == 0 {
+            return;
+        }
         if let Some(n) = c.made.remove(&p.at) {
             self.space.give(p.at, n);
             self.forget(p.at);
