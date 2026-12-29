@@ -20,6 +20,8 @@ pub struct Home {
     pub web: OnceCell<super::nodes::Web>,
     pub cx: Ctx<'static>,
     pub h: Rc<Host>,
+    /// The number of its world, which is 0 for that of the page (`worlds`).
+    pub world: u32,
 }
 thread_local! {
     /// The contexts of this thread; nearly always there is just one.
@@ -27,10 +29,10 @@ thread_local! {
     static LAST: Cell<*const Home> = const { Cell::new(null()) };
 }
 
-pub fn enter(cx: &Ctx, h: &Rc<Host>) {
+pub fn enter(cx: &Ctx, h: &Rc<Host>, world: u32) {
     // SAFETY: only used during calls from this context, and gone before it is (`leave`).
     let own = unsafe { std::mem::transmute::<Ctx<'_>, Ctx<'static>>(cx.clone()) };
-    HOMES.with(|l| l.borrow_mut().push(Box::new(Home { web: OnceCell::new(), cx: own, h: h.clone() })));
+    HOMES.with(|l| l.borrow_mut().push(Box::new(Home { web: OnceCell::new(), cx: own, h: h.clone(), world })));
 }
 pub fn leave(cx: NonNull<qjs::JSContext>) {
     LAST.set(null());

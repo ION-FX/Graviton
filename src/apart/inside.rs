@@ -4,6 +4,7 @@ use super::line::{End, Line, Reader};
 use super::shared::{self, Map};
 use super::wire::Wire;
 use super::{files_of, Down, Lent, Settings, Sound, Up};
+use crate::ext::store::Put;
 use crate::given::Gone;
 use crate::media::sound::Voice;
 use crate::net::cache::Code;
@@ -185,6 +186,11 @@ impl Me {
     }
     pub fn warm(&self, url: Url, page: &Url) {
         self.say(&Up::Warm { url, page: page.clone() });
+    }
+    /// What extensions put into a document.
+    pub fn puts(&self, u: &Url, framed: bool, blank: bool) -> Vec<Put> {
+        let b = self.ask(|ask| Up::Puts { ask, url: u.clone(), framed, blank }).0;
+        Wire::get(&mut &b[..]).unwrap_or_default()
     }
     pub fn trouble(&self, origin: &str) -> Vec<String> {
         self.text(|ask| Up::Trouble { ask, origin: origin.into() }).lines().map(String::from).collect()
@@ -413,6 +419,7 @@ fn unpack(b: &'static [u8], zone: String) -> Option<()> {
 fn settle(s: Settings) {
     adblock::set(s.blocks, s.hides, s.spared);
     crate::page::media::AVOID_AV1.store(s.avoid_av1, Ordering::Relaxed);
+    crate::page::ext::ON.store(s.exts, Ordering::Relaxed);
 }
 
 /// Forgets the variables that a page does not need: people keep passwords and keys in there.
@@ -527,7 +534,7 @@ fn listen(me: &'static Me, mut r: Reader) {
             Down::Stored { origin, key, value, mine } => storage::changed(&origin, key, value, mine),
             Down::Cast { origin, name } => {
                 let data = Arc::new(tail);
-                ports::tell(&ports::channel_of(&origin, &name), None, |gen| Msg::Cast { gen, name: name.clone(), data: data.clone() });
+                ports::tell(&ports::channel_of(&origin, &name), None, |gen| Msg::Cast { gen, name: name.clone(), data: data.clone(), by: None });
             }
             Down::Bases(id) => drop(me.bases.lock().unwrap().get(&id).map(|f| f(tail))),
             Down::Done(no) => me.landed(no),

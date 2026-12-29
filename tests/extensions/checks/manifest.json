@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_name__",
+  "description": "Checks what Graviton does for extensions, together with tests/pages/ext.html.",
+  "version": "1.3",
+  "default_locale": "en",
+  "icons": { "48": "icon.png" },
+  "permissions": ["storage", "tabs", "scripting", "alarms", "contextMenus", "notifications", "activeTab", "clipboardRead", "clipboardWrite", "webNavigation", "cookies", "history", "topSites", "sessions", "idle", "identity", "offscreen", "sidePanel", "declarativeNetRequest", "webRequest", "userScripts", "downloads", "declarativeContent", "favicon", "power", "privacy", "system.cpu", "system.memory", "system.display"],
+  "optional_permissions": ["bookmarks"],
+  "optional_host_permissions": ["https://example.org/*"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "back.js", "type": "module" },
+  "action": { "default_popup": "popup.html", "default_title": "__MSG_press__" },
+  "declarative_net_request": { "rule_resources": [{ "id": "rules", "enabled": true, "path": "rules.json" }] },
+  "externally_connectable": { "matches": ["http://127.0.0.1/talk.html*"] },
+  "sandbox": { "pages": ["boxed.html"] },
+  "omnibox": { "keyword": "check" },
+  "chrome_url_overrides": { "newtab": "new.html" },
+  "side_panel": { "default_path": "panel.html" },
+  "commands": {
+    "say": { "suggested_key": { "default": "Ctrl+Shift+Y" }, "description": "Says that it was pressed" },
+    "side": { "suggested_key": { "default": "Alt+Shift+S" }, "description": "Opens the page at the side" },
+    "_execute_action": { "suggested_key": { "default": "Alt+Shift+P" } }
+  },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "content_scripts": [
+    { "matches": ["http://127.0.0.1/*"], "js": ["start.js"], "css": ["look.css"], "run_at": "document_start", "all_frames": true },
+    { "matches": ["http://127.0.0.1/*"], "js": ["main.js"], "run_at": "document_start", "world": "MAIN" },
+    { "matches": ["http://127.0.0.1/ext.html*", "http://127.0.0.1/*/ext.html*"], "js": ["lib.js", "content.js"] },
+    { "matches": ["http://127.0.0.1/*"], "exclude_matches": ["*://*/*ext.html*"], "js": ["never.js"] }
+  ],
+  "web_accessible_resources": [
+    { "resources": ["seen.txt", "seen.html", "seen.js", "mod.js"], "matches": ["http://127.0.0.1/*"] }
+  ]
+}

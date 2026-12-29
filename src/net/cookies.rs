@@ -37,7 +37,17 @@ const MOST: usize = 180;
 #[derive(Default)]
 pub struct Jar {
     pub list: Vec<Cookie>,
+    /// What has changed, as long as an extension wants to know.
+    pub news: Option<News>,
 }
+pub struct News {
+    /// Cookies, whether they are gone, and why, in the words of `chrome.cookies`.
+    pub list: Vec<(Cookie, bool, &'static str)>,
+    /// Hears that there is something in a list that was empty.
+    pub tell: Box<dyn Fn() + Send>,
+}
+/// So many of them are kept until somebody looks.
+const NEWS: usize = 1000;
 
 pub fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
@@ -86,7 +96,38 @@ fn on_path(path: &str, of: &str) -> bool {
     path == of || path.starts_with(of) && (of.ends_with('/') || path.as_bytes().get(of.len()) == Some(&b'/'))
 }
 
+impl Cookie {
+    /// Whether it is for this address. Who asks, and from where, is another question.
+    pub fn fits(&self, url: &Url) -> bool {
+        (url.host == self.domain || !self.host_only && url.host.ends_with(&format!(".{}", self.domain))) && on_path(&url.path, &self.path) && (!self.secure || safe(url))
+    }
+}
+
 impl Jar {
+    fn note(&mut self, c: &Cookie, gone: bool, why: &'static str) {
+        let Some(n) = self.news.as_mut().filter(|n| n.list.len() < NEWS) else { return };
+        n.list.push((c.clone(), gone, why));
+        if n.list.len() == 1 {
+            (n.tell)();
+        }
+    }
+    /// Takes those away for which `f` says so.
+    pub fn remove(&mut self, why: &'static str, f: impl Fn(&Cookie) -> bool) -> Vec<Cookie> {
+        let (gone, left): (Vec<_>, Vec<_>) = std::mem::take(&mut self.list).into_iter().partition(f);
+        self.list = left;
+        gone.iter().for_each(|c| self.note(c, true, why));
+        if !gone.is_empty() {
+            crate::apart::outside::cookies_changed();
+        }
+        gone
+    }
+    /// Takes those away whose time is over.
+    pub fn tidy(&mut self) {
+        let t = now();
+        if self.list.iter().any(|c| c.expires.is_some_and(|e| e <= t)) {
+            self.remove("expired", |c| c.expires.is_some_and(|e| e <= t));
+        }
+    }
     /// `from` is where the request came from that this answers.
     pub fn set(&mut self, url: &Url, header: &str, from_js: bool, from: Reach, part: &str) {
         // They would get lost on the way through the profile, or do harm there.
@@ -182,7 +223,8 @@ impl Jar {
             if from_js && self.list[i].http_only {
                 return;
             }
-            self.list.remove(i);
+            let old = self.list.remove(i);
+            self.note(&old, true, if c.expires.is_some_and(|e| e <= now()) { "expired_overwrite" } else { "overwrite" });
         }
         if c.expires.map_or(true, |e| e > now()) {
             let site = site_of(&c.domain);
@@ -192,26 +234,20 @@ impl Jar {
                 // never for one that did not: whoever sits on the line would make room for a cookie of that name.
                 let first = |secure: bool| same.clone().filter(|o| o.1.secure == secure).min_by_key(|o| o.1.http_only).map(|o| o.0);
                 let Some(i) = first(false).or_else(|| first(true).filter(|_| safe)) else { return };
-                self.list.remove(i);
+                let old = self.list.remove(i);
+                self.note(&old, true, "evicted");
             }
+            self.note(&c, false, "explicit");
             self.list.push(c);
         }
     }
 
     pub fn get(&mut self, url: &Url, from_js: bool, from: Reach, part: &str) -> String {
-        let t = now();
-        self.list.retain(|c| c.expires.map_or(true, |e| e > t));
+        self.tidy();
         let mut m: Vec<&Cookie> = self
             .list
             .iter()
-            .filter(|c| {
-                (url.host == c.domain || !c.host_only && url.host.ends_with(&format!(".{}", c.domain)))
-                    && on_path(&url.path, &c.path)
-                    && (!c.secure || safe(url))
-                    && !(from_js && c.http_only)
-                    && from <= c.same_site
-                    && c.part == part
-            })
+            .filter(|c| c.fits(url) && !(from_js && c.http_only) && from <= c.same_site && c.part == part)
             .collect();
         m.sort_by_key(|c| std::cmp::Reverse(c.path.len()));
         m.iter()
@@ -254,7 +290,7 @@ impl Jar {
                 })
             })
             .collect();
-        Jar { list }
+        Jar { list, news: None }
     }
 }
 

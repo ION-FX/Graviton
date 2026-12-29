@@ -43,6 +43,15 @@ pub type Tiles = HashMap<u64, (Arc<Bitmap>, bool)>;
 /// Pictures by address, with what stands in for them on darkened pages, and a mark for those in use.
 pub type Icons = HashMap<usize, (Arc<Bitmap>, Option<Arc<Bitmap>>, bool)>;
 
+/// A part of a text with a look of its own, in rendered text offsets.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    pub from: u32,
+    pub to: u32,
+    pub behind: Rgba,
+    pub ink: Option<Rgba>,
+}
+
 pub struct Painter<'a> {
     pub d: &'a Dom,
     pub st: &'a mut Stylist,
@@ -54,6 +63,8 @@ pub struct Painter<'a> {
     pub caret: (bool, bool),
     /// Selected range per text box: (box, start, end) in rendered text offsets.
     pub sel: Vec<(BoxId, u32, u32)>,
+    /// What script has marked, by text box. What comes later is above the others.
+    pub marks: HashMap<BoxId, Vec<Mark>>,
     /// Box that anchors the current matrix, and where it sits in that space.
     troot: BoxId,
     torg: (f32, f32),
@@ -192,7 +203,7 @@ impl<'a> Painter<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(d: &'a Dom, st: &'a mut Stylist, l: &'a Layout, fonts: &'a mut Fonts, pics: &'a mut dyn Pics, c: Canvas) -> Self {
         let base = c.clip.clone();
-        Painter { d, st, l, fonts, pics, c, caret: (false, false), sel: vec![], troot: 0, torg: (0., 0.), base, tiles: Tiles::default(), icons: Icons::default() }
+        Painter { d, st, l, fonts, pics, c, caret: (false, false), sel: vec![], marks: HashMap::default(), troot: 0, torg: (0., 0.), base, tiles: Tiles::default(), icons: Icons::default() }
     }
 
     // Every colour goes through one of these, depending on what it is used for.
@@ -822,7 +833,8 @@ impl<'a> Painter<'a> {
         }
         let sel = self.sel.iter().find(|q| q.0 == f.b).copied();
         // Text alone does not need them.
-        let m = if deco.is_empty() && sel.is_none() { Metrics::default() } else {
+        let marks = if self.marks.is_empty() { vec![] } else { self.marks.get(&f.b).cloned().unwrap_or_default() };
+        let m = if deco.is_empty() && sel.is_none() && marks.is_empty() { Metrics::default() } else {
             let set = self.fonts.set(&s.font_family, s.font_weight, s.italic);
             self.fonts.metrics(&set, s.font_size)
         };
@@ -851,9 +863,10 @@ impl<'a> Painter<'a> {
                 line(self, st, (base - m.asc).round(), th);
             }
         }
-        if let Some((_, a, z)) = sel {
-            // Highlight behind the selected glyphs.
-            let own = self.item_start(f.b);
+        let own = if sel.is_none() && marks.is_empty() { 0 } else { self.item_start(f.b) };
+        // Behind the glyphs of those parts.
+        let behind = marks.iter().filter(|m| m.behind.a > 0.).map(|m| (m.from, m.to, m.behind)).chain(sel.map(|(_, a, z)| (a, z, Rgba::u8(76, 141, 255, 0.45))));
+        for (a, z, color) in behind {
             let (mut x0, mut x1, mut cx) = (None, 0., x);
             for q in g {
                 let at = start + q.cl - own;
@@ -864,14 +877,22 @@ impl<'a> Painter<'a> {
                 cx += q.adv;
             }
             if let Some(x0) = x0 {
-                self.c.fill_rect(&Rect::new(x0, base - m.asc, x1 - x0, m.asc + m.desc), &Paint::color(Rgba::u8(76, 141, 255, 0.45)));
+                self.c.fill_rect(&Rect::new(x0, base - m.asc, x1 - x0, m.asc + m.desc), &Paint::color(color));
             }
         }
         let around = s.ink.text_line > 0.;
         if around && s.ink.line_first {
             self.glyph_lines(g, x, base, &s);
         }
-        if color.a > 0. {
+        if marks.iter().any(|m| m.ink.is_some()) {
+            let ink = |q: &Glyph| marks.iter().rev().filter(|m| (m.from..m.to).contains(&(start + q.cl - own))).find_map(|m| m.ink);
+            let mut at = x;
+            for g in g.chunk_by(|a, b| ink(a) == ink(b)) {
+                let paint = ink(&g[0]).map_or_else(|| self.ink(color), Paint::color);
+                self.glyphs(g, at, base, s.font_size, &paint);
+                at += g.iter().map(|q| q.adv).sum::<f32>();
+            }
+        } else if color.a > 0. {
             self.glyphs(g, x, base, s.font_size, &self.ink(color));
         }
         if around && !s.ink.line_first {

@@ -7,6 +7,7 @@ pub mod caret;
 pub mod doc;
 pub mod drag;
 mod early;
+pub mod ext;
 pub mod fetch;
 pub mod files;
 pub mod frame_doc;
@@ -32,6 +33,7 @@ pub mod storage;
 pub mod tab;
 pub mod windows;
 pub mod worker;
+pub mod worlds;
 pub mod webgl;
 #[cfg(windows)]
 mod wgl;
@@ -71,8 +73,8 @@ pub enum Msg {
     Port { gen: u32, id: u32 },
     /// Another document has changed what is stored. Without a key everything is gone.
     Stored { gen: u32, session: bool, key: Option<String>, old: Option<String>, new: Option<String>, url: String },
-    /// Another document has said something in a `BroadcastChannel`.
-    Cast { gen: u32, name: String, data: std::sync::Arc<Vec<u8>> },
+    /// Another document has said something in a `BroadcastChannel`, or the world `by` of this one.
+    Cast { gen: u32, name: String, data: std::sync::Arc<Vec<u8>>, by: Option<u32> },
     /// Something from the databases of a document (`idb.rs`).
     Idb { gen: u32, data: Vec<u8> },
     /// `postMessage()` from the window `from`, for a page of the origin `to`.
@@ -81,6 +83,8 @@ pub enum Msg {
     Bridge,
     /// The frame was removed, but some script still has its window.
     Detached,
+    /// The browser has something for the end of an extension with this number.
+    Ext { gen: u32, end: u32, text: String },
     Cmd(Cmd),
 }
 
@@ -124,6 +128,8 @@ pub enum Cmd {
     Open(Box<frames::Open>),
     /// For frames: whether any of it can be seen in the page around it.
     Seen(bool),
+    /// For frames: whether the page around it is dark where the frame is.
+    Ground(bool),
     /// For frames: the Tab key has come in, from behind or not.
     TabIn(bool),
     Reload(bool),
@@ -178,8 +184,15 @@ pub enum Cmd {
     Answer { ticket: u32, ok: bool, text: String, hush: bool },
     /// Asks whether the page would rather be kept, `Out::Object`, because somebody wants to leave it.
     Leaving,
+    /// The window is made for the page: `Out::Size` tells how large it wants to be.
+    Fit,
     /// Nobody has the picture any more.
     Redraw,
+    /// For something of an extension in this process, see `ext::Word`.
+    Ext { end: u32, text: String },
+    /// An extension wants to do something in the page or in its frames. Each document that hears it answers
+    /// with `Out::Ran`.
+    Inject(Box<ext::Shot>),
 }
 
 /// A login, or a one-time code, for the field with this ticket. Overwritten when it is no longer needed.
@@ -340,6 +353,10 @@ impl Open {
         v.iter().chain(&new).flat_map(|a| seen.iter().map(move |s| s.and(a))).filter(|r| !r.is_empty()).collect()
     }
 }
+/// Whether there is something everywhere in `r`. If they are in too many pieces to say so, it is not.
+pub fn covers(r: IRect, by: impl IntoIterator<Item = IRect>) -> bool {
+    by.into_iter().try_fold(vec![r], |v, b| Some(cut(v, &[b])).filter(|v| v.len() <= 1000)).is_some_and(|v| v.is_empty())
+}
 /// What is left of rectangles without others.
 fn cut(v: Vec<IRect>, by: &[IRect]) -> Vec<IRect> {
     by.iter().fold(v, |v, b| v.iter().flat_map(|r| r.minus(b)).filter(|r| !r.is_empty()).collect())
@@ -417,6 +434,13 @@ pub enum Out {
     Login(Box<crate::net::login::Login>),
     /// A file has begun to arrive, or the page has made one. This does not come from a page itself either.
     Load(Arc<crate::shell::downloads::Load>),
+    /// How much room the page needs, see `Cmd::Fit`.
+    Size(f32, f32),
+    /// Something of an extension in the page has something to say.
+    Ext(ext::Word),
+    /// What came of `Cmd::Inject` with this number in one document: JSON, an error, or nothing if it was not for
+    /// that one. `kids`: how many frames in there have been told as well.
+    Ran { no: u32, frame: u32, kids: u32, what: Option<Result<String, String>> },
     Closed,
     Crashed(String),
 }
@@ -506,7 +530,7 @@ fn builtin(host: &str, path: &str) -> Option<(Vec<u8>, String)> {
         ($($f:literal),*) => { &[$(($f, include_str!(concat!("../../ui/", $f)))),*] };
     }
     const FILES: &[(&str, &str)] = files!(
-        "index.html", "css/theme-vars.css", "css/chrome.css", "css/settings2.css", "css/ntp.css", "js/icons.js", "js/galaxy-bg.js", "js/palette.js", "js/files.js", "js/settings-ui.js", "js/ask.js", "js/renderer.js", "js/loads.js", "ntp/index.html", "js/omni-extra.js", "css/omni-pop.css"
+        "index.html", "css/theme-vars.css", "css/chrome.css", "css/settings2.css", "css/ntp.css", "js/icons.js", "js/galaxy-bg.js", "js/palette.js", "js/files.js", "js/settings-ui.js", "js/ask.js", "js/renderer.js", "js/loads.js", "js/exts.js", "ntp/index.html", "js/omni-extra.js", "css/omni-pop.css"
     );
     let name = match (host, path) {
         ("newtab", "") => "ntp/index.html",

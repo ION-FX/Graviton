@@ -224,6 +224,18 @@ impl Lx<'_> {
         }
     }
 
+    /// How much room the page needs, for a window that is made for it. What is outside the flow does not make it wider.
+    pub(super) fn needs(&mut self, pos: &[BoxId]) -> (f32, f32) {
+        let r = self.root;
+        let x = &self.b[r as usize];
+        let (edges, low) = ((x.bw, x.pad, x.m), x.y + x.h + x.m[2]);
+        let w = self.contrib(r).0;
+        let x = &mut self.b[r as usize];
+        (x.bw, x.pad, x.m) = edges;
+        let low = low.max(x.over.bottom() + x.y);
+        let over = pos.iter().map(|&b| &self.b[b as usize]).filter(|x| x.abs && x.cp == 0 && x.style.position != Position::Fixed).map(|x| x.over.bottom() + x.y);
+        (w, over.fold(low, f32::max))
+    }
     /// Computes the bounds of `b`. Returns whether they matter to the box around it.
     fn reach(&mut self, b: BoxId, far: impl Iterator<Item = BoxId>) -> bool {
         let x = &self.b[b as usize];

@@ -141,6 +141,28 @@ pub fn parse(s: &str) -> Option<Json> {
     (p.i == p.b.len()).then_some(v)
 }
 
+/// The same, or what is wrong and where, for people who have written it themselves.
+pub fn read(s: &str) -> Result<Json, String> {
+    let mut p = P { b: s.as_bytes(), i: 0 };
+    let v = p.value(0);
+    p.ws();
+    match v {
+        Some(v) if p.i == p.b.len() => return Ok(v),
+        _ if p.i >= p.b.len() => return Err("the file ends too early: something is not closed".into()),
+        _ => {}
+    }
+    let before = String::from_utf8_lossy(&p.b[..p.i]).into_owned();
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    let what = match p.b[p.i] {
+        b'}' | b']' if before.trim_end().ends_with(',') => "there is a comma too many before this",
+        b'"' => "a comma or a colon is missing before this",
+        b'\'' => "texts are between \" and \", not between ' and '",
+        _ => "this is not JSON",
+    };
+    Err(format!("line {line}, column {column}: {what}"))
+}
+
 struct P<'a> {
     b: &'a [u8],
     i: usize,
@@ -274,6 +296,10 @@ mod tests {
         assert_eq!(parse(r#""\ud83d\ude00\u00e9""#), Some(Json::Str("😀é".into())));
         for bad in ["", "{", "[1,]", "{\"a\"}", "tru", "1 2", "\"a"] {
             assert_eq!(parse(bad), None, "{bad}");
+        }
+        assert_eq!(read(t).unwrap().to_string(), t);
+        for (bad, why) in [("{", "ends"), ("{\"a\": 1,\n }", "line 2, column 2: there is a comma too many"), ("{\"a\" \"b\"}", "column 6: a comma or a colon"), ("{'a': 1}", "column 2: texts are"), ("{\"é\": x}", "column 7"), ("1 2", "column 3")] {
+            assert!(read(bad).unwrap_err().contains(why), "{bad}: {:?}", read(bad));
         }
         assert_eq!(obj! {"n": 3usize, "s": "q"}.to_string(), r#"{"n":3,"s":"q"}"#);
     }

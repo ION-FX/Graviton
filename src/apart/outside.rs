@@ -7,8 +7,9 @@ use super::line::Line;
 use super::shared::{Map, Piece};
 use super::wire::Wire;
 use super::{Beyond, Down, Lent, Part, Settings, Sound, Start, Up, ELSEWHERE, SAVED};
+use crate::ext::store;
 use crate::gfx::px::Px;
-use crate::gfx::Bitmap;
+use crate::gfx::{Bitmap, IRect};
 use crate::idb;
 use crate::given::{self, Gone};
 use crate::media::sound;
@@ -18,6 +19,7 @@ use crate::net::url::Url;
 use crate::net::ws::{Ev, Ws};
 use crate::net::{kept_apart, net, Away, Kind, Request, Response};
 use crate::page::ask::short;
+use crate::page::ext::{Do as Say, Kind as Script};
 use crate::page::host::Nav;
 use crate::page::rest::Rest;
 use crate::page::windows::{At, Do};
@@ -64,7 +66,18 @@ const PNG: &str = "iVBORw0KGgo";
 /// A tab in a process of its own. Dropping this ends it.
 pub struct Peer(Arc<Kid>);
 
+/// What there is of an extension in a process of web pages.
+#[derive(Clone, Copy, Default)]
+struct In {
+    scripts: bool,
+    /// Those of the user, which may do less.
+    user: bool,
+    /// A page there may send messages to it.
+    outer: bool,
+}
 struct Kid {
+    /// The number that the window has for it.
+    who: u32,
     line: Arc<Line>,
     out: Sink,
     /// What the window is to hear next, and how much each of those is that it has been given and not heard yet.
@@ -107,6 +120,8 @@ struct Kid {
     /// What the tab has in `sessionStorage`, of all sites. `None` while that is still to come.
     sessions: Mutex<Option<Sessions>>,
     told: Condvar,
+    /// The extensions that have something in its pages, and whether that is more than a page of theirs in a frame.
+    exts: Mutex<HashMap<String, In>>,
 }
 type Sessions = HashMap<String, storage::Map>;
 /// A request that is under way: how to stop it, and whether it goes on when the page has gone.
@@ -122,7 +137,7 @@ struct All {
     settings: Settings,
     rules: Option<(OwnedFd, u64)>,
 }
-static ALL: Mutex<All> = Mutex::new(All { kids: vec![], settings: Settings { blocks: false, hides: false, spared: vec![], avoid_av1: false }, rules: None });
+static ALL: Mutex<All> = Mutex::new(All { kids: vec![], settings: Settings { blocks: false, hides: false, spared: vec![], avoid_av1: false, exts: false }, rules: None });
 /// Whoever changes stored data and tells others about it does that alone, so that everybody hears
 /// of it in the same order.
 static ORDER: Mutex<()> = Mutex::new(());
@@ -141,6 +156,11 @@ pub fn settings(s: Settings) {
         a.settings = s.clone();
         l.iter().for_each(|k| k.say(&Down::Settings(s.clone())));
     }
+}
+/// Whether there are extensions, so that pages have to ask for what those put into them.
+pub fn exts(on: bool) {
+    let s = ALL.lock().unwrap().settings.clone();
+    settings(Settings { exts: on, ..s });
 }
 /// There are new filter rules, in this file.
 pub fn rules(f: File, stamp: u64) {
@@ -235,31 +255,31 @@ fn of_process(pid: u32) -> f64 {
 
 /// The site that a process belongs to if it shows this page.
 pub fn site(u: &Url) -> String {
-    if u.is_http() { u.site() } else { format!("{}:", u.scheme) }
+    if u.is_http() || u.is_ext() { u.site() } else { format!("{}:", u.scheme) }
 }
 
 /// Starts a tab that shows nothing yet. One with a new-tab page is only for that.
 /// Without `sessions` those will follow.
-pub fn spawn(start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
+pub fn spawn(start: Start, sessions: Option<Sessions>, who: u32, out: Sink) -> Result<Peer> {
     #[cfg(target_os = "linux")]
-    return adopt(helper::tab()?, start, sessions, out);
+    return adopt(helper::tab()?, start, sessions, who, out);
     #[cfg(windows)]
     {
         let (end, own) = cage::tab()?;
-        let p = adopt(end, start, sessions, out)?;
+        let p = adopt(end, start, sessions, who, out)?;
         *p.0.own.lock().unwrap() = Some(own);
         Ok(p)
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = (start, sessions, out);
+        let _ = (start, sessions, who, out);
         Err(std::io::Error::other("process tabs are not used on macOS"))
     }
 }
 #[cfg(any(target_os = "linux", windows))]
-fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
+fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, who: u32, out: Sink) -> Result<Peer> {
     let line = Line::new(end, false);
-    let k = Arc::new(Kid { line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), http: AtomicBool::new(false), aims: Default::default(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), warmed: Default::default(), acted: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default() });
+    let k = Arc::new(Kid { who, line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), http: AtomicBool::new(false), aims: Default::default(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), warmed: Default::default(), acted: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default(), exts: Default::default() });
 
     k.grow(start.size);
     if start.home.is_some() {
@@ -557,10 +577,21 @@ impl Kid {
         self.stores(origin) && (l.contains(origin) || l.len() < 1000 && l.insert(origin.into()))
     }
 
+    /// Whether an extension lends something to its site.
+    fn borrows(&self, ext: &str) -> bool {
+        store::by_id(ext).is_some_and(|l| l.lends_to(&self.site()))
+    }
+
     /// What this process may hear of windows in other tabs. Messages have to be for a page of its site, or for
     /// any; one that has no page yet gets none, as it could be of any site afterwards.
     fn fit(&self, c: Cmd) -> Option<Cmd> {
         match &c {
+            Cmd::Inject(s) => {
+                let mut l = self.exts.lock().unwrap();
+                let has = l.entry(s.ext.clone()).or_default();
+                *if s.user.is_some() { &mut has.user } else { &mut has.scripts } = true;
+                Some(c)
+            }
             Cmd::Said { to, .. } => (self.bound.get().is_some() && (to == "*" || self.own(to))).then_some(c),
             Cmd::Kin { .. } => {
                 let mut l = self.kin.lock().unwrap();
@@ -601,7 +632,7 @@ impl Kid {
         u.around.origin = null;
         // Only the process of a site has a name of its own to give instead.
         let web = self.bound.get().is_some_and(|b| !b.ends_with(':'));
-        if *site(&u) == *me && self.kind(&u) || u.scheme == "about" { u } else { Url::parse(&format!("{}://{me}/", self.scheme())).filter(|_| web).or_else(|| Url::parse("about:blank")).unwrap_or(u) }
+        if *site(&u) == *me && self.kind(&u) || u.scheme == "about" { u } else { Url::parse(&if me.contains("://") { format!("{me}/") } else { format!("{}://{me}/", self.scheme()) }).filter(|_| web).or_else(|| Url::parse("about:blank")).unwrap_or(u) }
     }
     /// The same for a page in another tab. Only on its own site it can be as if the user had typed the address.
     fn sender(&self, from: Option<Url>, to: &str) -> Option<Url> {
@@ -635,8 +666,18 @@ impl Kid {
             return no("too many requests at once");
         }
         let page = req.kind == Kind::Document;
+        // Only an extension itself gets all of its files. A page of it in a frame is in the process of the page around it.
+        if req.url.is_ext() && *req.url.site() != *self.site() && self.bound.get().is_some() {
+            // One that lends nothing has no pages in frames either.
+            let known = self.exts.lock().unwrap().contains_key(&req.url.host) && self.borrows(&req.url.host);
+            req.initiator = match req.initiator.take() {
+                Some(i) if !page && (!i.is_ext() || i.host == req.url.host && known) => Some(i),
+                Some(i) if i.is_http() => Some(self.speaker(i)),
+                _ => Url::parse("about:blank"),
+            };
+        }
         // All others are pages that a site cannot send the user to.
-        if page && !req.url.is_http() && req.url.scheme != "graviton-cert" {
+        if page && !req.url.is_http() && !req.url.is_ext() && req.url.scheme != "graviton-cert" {
             return no(&format!("unsupported scheme {}", req.url.scheme));
         }
         // Nor is it one for what its own site has over `https` if its pages come without that. One that has no
@@ -649,7 +690,7 @@ impl Kid {
             self.away(req, n);
             return no(ELSEWHERE);
         }
-        req.bound = Some(self.site());
+        (req.bound, req.who) = (Some(self.site()), self.who);
         // One whose pages come without `https` does not bring along what a site has with it, as it does not get those
         // cookies when it asks for them.
         if !self.eats(&req.url) {
@@ -723,6 +764,8 @@ impl Kid {
             Up::Save(_) => {}
             Up::Frame { size, full, moved, parts, film } => {
                 let inside = moved.is_none_or(|(r, d)| 0 <= r.x0 && r.x0 <= r.x1 && r.x1 <= size.0 && 0 <= r.y0 && r.y0 <= r.y1 && r.y1 <= size.1 && d.0.unsigned_abs() <= 1 << 14 && d.1.unsigned_abs() <= 1 << 14);
+                // Where nothing is in it, the page of another tab would stay on the screen as if it was this one.
+                let full = full && crate::page::covers(IRect { x0: 0, y0: 0, x1: size.0, y1: size.1 }, parts.iter().map(|p| IRect { x0: p.at.0, y0: p.at.1, x1: p.at.0.saturating_add(p.size.0), y1: p.at.1.saturating_add(p.size.1) }));
                 let f = self.frame(size, &parts, tail).filter(|_| inside).map(|parts| Frame { size, full, moved, parts, hole: None, over: vec![], dim: 0., film });
                 f.into_iter().for_each(|f| self.tell(Out::Frame(f), n));
             }
@@ -819,6 +862,23 @@ impl Kid {
                 let l: Vec<String> = if self.own(&origin) { net().trouble(&origin).into_iter().map(tokenless).collect() } else { vec![] };
                 self.reply(ask, l.join("\n").into_bytes(), None);
             }
+            Up::Puts { ask, url, framed, blank } => {
+                // Frames of all sites are in the process of the page around them.
+                let u = clean(&url).filter(|u| framed || *site(u) == *self.site());
+                // Only those that lend something have pages in frames of others.
+                let l = u.filter(|u| !u.is_ext() || *u.site() == *self.site() || self.borrows(&u.host)).map_or(vec![], |u| store::puts(&u, framed, blank));
+                let mut known = self.exts.lock().unwrap();
+                l.iter().for_each(|p| {
+                    let k = known.entry(p.id.clone()).or_default();
+                    k.scripts |= p.parts.iter().any(|x| x.user.is_none());
+                    k.user |= p.parts.iter().any(|x| x.user.is_some());
+                    k.outer |= p.outer;
+                });
+                drop(known);
+                let mut b = vec![];
+                l.put(&mut b);
+                self.reply(ask, b, None);
+            }
             Up::File { ask, path } => {
                 // One that has no page yet shows the user's files if the browser has sent it to one, see `aimed`.
                 let own = Url::parse("file:///").is_some_and(|u| (self.bound.get().is_some() || self.aimed(&u)) && self.bind(&u));
@@ -902,7 +962,7 @@ impl Kid {
             }
         };
         let ok = page.map(asker).unwrap_or(None).zip(clean(url)).filter(|_| protocols.iter().all(|p| token(p)) && free && self.sockets.lock().unwrap().len() < 256);
-        let r = ok.ok_or(std::io::ErrorKind::InvalidInput.into()).and_then(|(page, u)| Ws::open(net(), u, Some(page), protocols, Some(self.site()), say.clone()));
+        let r = ok.ok_or(std::io::ErrorKind::InvalidInput.into()).and_then(|(page, u)| Ws::open(net(), u, Some(page), protocols, (Some(self.site()), self.who), say.clone()));
         match r {
             Ok(w) => drop(self.sockets.lock().unwrap().insert(id, Arc::new(w))),
             Err(e) => say(Ev::Closed { code: 1006, reason: e.to_string(), clean: false }),
@@ -972,6 +1032,27 @@ impl Kid {
                 let own = from.is_empty() || plain(&from) && self.own(&at) && Url::parse(&at).is_some_and(|u| u.host_port() == from);
                 Out::Ask { ticket, kind, from: if own { from } else { String::new() }, framed: framed || !own, text: short(&text, 10_001), default: short(&default, 100_001) }
             }
+            // It can only speak for extensions that are in there.
+            Out::Ext(mut w) => {
+                let Some(has) = self.exts.lock().unwrap().get(&w.ext).copied() else { return };
+                let at = format!("{}://{}", store::SCHEME, w.ext);
+                if let (Say::Open { kind, url, .. }, true) = (&mut w.what, *at != *self.site()) {
+                    // In web pages there is nothing of them but scripts, pages that they lend, and what the page itself says.
+                    let there = match kind {
+                        Script::Outer => has.outer,
+                        Script::User => has.user,
+                        _ => has.scripts || url.strip_prefix(&at).is_some_and(|r| r.starts_with('/')) && self.borrows(&w.ext),
+                    };
+                    if !there {
+                        return;
+                    }
+                    // Scripts of the user and the page may do even less, so that can be believed.
+                    if !matches!(kind, Script::User | Script::Outer) {
+                        *kind = Script::Content;
+                    }
+                }
+                Out::Ext(w)
+            }
             Out::OpenWin { ref name, .. } if name.len() > LONG_NAME => return,
             // What it says of the page that opens the window is of a page of its own site, and not as if that
             // had none yet: the new one would keep in touch with it where it has asked to be on its own.
@@ -991,7 +1072,8 @@ impl Kid {
                 Out::Title(t)
             }
             // The clipboard belongs to the user, who has just done something there or does not expect it to change.
-            Out::Copy(_) if !self.acted.lock().unwrap().is_some_and(|t| t.elapsed() < RECENT) => return,
+            // Or it is what the user lets an extension do, in a process of its own.
+            Out::Copy(_) if !self.acted.lock().unwrap().is_some_and(|t| t.elapsed() < RECENT) && !store::copies(&self.site()) => return,
             // These are shown as the browser's own words: a line of the page's, and of advice none but its own.
             Out::Notify(t) => Out::Notify(short(&t, 300)),
             Out::Advise(_) => {
@@ -1057,7 +1139,7 @@ mod tests {
             let (tx, rx) = channel();
             let tx = Mutex::new(tx);
             let start = Start { size: (100., 100., 1.), look: Default::default(), visible: true, screen: (100., 100.), headless: true, around: (0, 0), home: None };
-            let p = adopt(a, start, Some(HashMap::new()), Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
+            let p = adopt(a, start, Some(HashMap::new()), 1, Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
             site.map(|s| assert!(p.0.bind(&Url::parse(s).unwrap())));
             let l = Line::new(b, true);
             Bad(l.clone(), l.reader(), p, rx)
@@ -1147,6 +1229,154 @@ mod tests {
         let Out::Beyond(away) = b.3.recv().unwrap() else { panic!() };
         assert_eq!((away.nav.url.as_str(), away.from.unwrap().site()), ("https://bank.example/pay", "evil.example".into()));
         assert_eq!(&away.nav.post.unwrap().1.whole().unwrap()[..], b"to=me");
+    }
+
+    /// Scripts of extensions are in the same process as the page. Whoever takes that over is one of those scripts, and
+    /// no more.
+    #[test]
+    fn a_tab_is_no_extension() {
+        use crate::ext::{folder, store::tests::alone, store::Agreed, store::Entry, store::Shelf};
+        let _alone = alone();
+        let shelf = Shelf(folder::tests::place("tab"));
+        let (here, away, open) = ("d".repeat(32), "e".repeat(32), "f".repeat(32));
+        let live = |id: &str, site: &str, more: &str| {
+            let m = format!(r#"{{"manifest_version": 3, "name": "x", "version": "1", "content_scripts": [{{"matches": ["https://{site}/*"], "js": ["a.js"]}}] {more}}}"#);
+            shelf.keep(id, &vec![("manifest.json".into(), m.into_bytes()), ("a.js".into(), b"1".to_vec()), ("in/b.js".into(), b"2".to_vec())]).unwrap();
+            let e = Entry { id: id.into(), on: true, agreed: Some(Agreed::to(&shelf.manifest(id).unwrap().0)), ..Default::default() };
+            Arc::new(shelf.start(&e, vec![]).unwrap())
+        };
+        store::set_live(vec![live(&here, "*.evil.example", ""), live(&away, "bank.example", ""), live(&open, "evil.example", r#", "web_accessible_resources": [{"resources": ["in/*"], "matches": ["https://evil.example/*"]}]"#)]);
+
+        let mut b = Bad::new(Some("https://evil.example/"));
+        let word = |ext: &str, kind| Up::Out(Out::Ext(crate::page::ext::Word { end: 1, ext: ext.into(), what: Say::Open { url: format!("chrome-extension://{ext}/_graviton_background.html"), frame: 0, kind } }));
+        // It has not asked for the scripts of any yet.
+        b.say(word(&here, Script::Worker));
+        let puts = |b: &mut Bad, url: &str| -> Vec<String> {
+            b.say(Up::Puts { ask: 1, url: Url::parse(url).unwrap(), framed: false, blank: false });
+            let l: Vec<store::Put> = b.hear(|d, tail| matches!(d, Down::Reply(1)).then(|| Vec::get(&mut &tail[..]).unwrap()));
+            l.into_iter().map(|p| p.id).collect()
+        };
+        assert!(puts(&mut b, "https://bank.example/").is_empty());
+        assert_eq!(puts(&mut b, "https://evil.example/"), [here.clone(), open.clone()]);
+        for (ext, kind) in [(&away, Script::Content), (&here, Script::Worker), (&open, Script::Page)] {
+            b.say(word(ext, kind));
+        }
+        for ext in [&here, &open] {
+            let Out::Ext(w) = b.3.recv().unwrap() else { panic!() };
+            assert!(w.ext == *ext && matches!(w.what, Say::Open { kind: Script::Content, .. }));
+        }
+
+        // Files are lent, not given. Only one with pages for frames has to be believed what is in there.
+        let get = |b: &mut Bad, url: &str, from: Option<&str>, kind| {
+            b.say(Up::Fetch { id: 7, req: Box::new(Request::get(Url::parse(url).unwrap(), kind, from.map(|f| Url::parse(f).unwrap()))), flows: false, lasts: false });
+            b.hear(|d, _| if let Down::Answer { id: 7, res } = d { Some(res.map(|r| r.text())) } else { None })
+        };
+        let u = |id: &str, f: &str| format!("chrome-extension://{id}/{f}");
+        for (id, file, ok) in [(&here, "a.js", [false; 3]), (&away, "a.js", [false; 3]), (&open, "a.js", [false, true, false]), (&open, "in/b.js", [true, true, false]), (&open, "manifest.json", [false, true, false])] {
+            for (from, ok) in ["https://evil.example/", &u(id, "in/x.html"), &u(&"a".repeat(32), "")].into_iter().zip(ok) {
+                for kind in [Kind::Fetch, Kind::Script, Kind::Frame] {
+                    assert_eq!(get(&mut b, &u(id, file), Some(from), kind).is_ok(), ok, "{file} for {from}");
+                }
+            }
+            assert!(get(&mut b, &u(id, file), None, Kind::Fetch).is_err());
+        }
+        // It cannot say that the user wants a page of one either.
+        for from in [None, Some(u(&open, "in/x.html")), Some(u(&here, ""))] {
+            assert_eq!(get(&mut b, &u(&open, "a.js"), from.as_deref(), Kind::Document).unwrap_err(), ELSEWHERE);
+            let Out::Beyond(x) = b.3.recv().unwrap() else { panic!() };
+            assert_eq!(x.from.unwrap().to_string(), "about:blank");
+        }
+        // Nor have what an extension has stored, or the rights that it has on other sites.
+        b.say(Up::Store { origin: format!("chrome-extension://{open}"), key: Some("k".into()), value: Some("v".into()) });
+        assert!(b.stored(&format!("chrome-extension://{open}")).is_empty());
+        store::set_live(vec![]);
+    }
+
+    #[test]
+    fn a_tab_speaks_for_extensions_that_are_in_there() {
+        use crate::ext::{folder, store::tests::alone, store::Agreed, store::Entry, store::Shelf};
+        let _alone = alone();
+        let shelf = Shelf(folder::tests::place("speaks"));
+        let live = |c: char, more: &str| {
+            let id = c.to_string().repeat(32);
+            shelf.keep(&id, &vec![("manifest.json".into(), format!(r#"{{"manifest_version": 3, "name": "x", "version": "1", {more}}}"#).into_bytes()), ("a.js".into(), b"1".to_vec())]).unwrap();
+            let e = Entry { id: id.clone(), on: true, agreed: Some(Agreed::to(&shelf.manifest(&id).unwrap().0)), ..Default::default() };
+            (Arc::new(shelf.start(&e, vec![]).unwrap()), id)
+        };
+        // One lends a page to this site, one to another site, and one to nobody. None has a script here.
+        let lend = |site: &str| format!(r#""web_accessible_resources": [{{"resources": ["x.html"], "matches": ["https://{site}/*"]}}]"#);
+        let l = [live('d', &lend("*.evil.example")), live('e', &lend("bank.example")), live('f', r#""permissions": ["storage"]"#)];
+        store::set_live(l.iter().map(|x| x.0.clone()).collect());
+        let ids = l.map(|x| x.1);
+        let mut b = Bad::new(Some("https://evil.example/"));
+        let page = |id: &str| format!("chrome-extension://{id}/x.html");
+        let puts = |b: &mut Bad, id: &str| {
+            b.say(Up::Puts { ask: 1, url: Url::parse(&page(id)).unwrap(), framed: true, blank: false });
+            b.hear(|d, tail| matches!(d, Down::Reply(1)).then(|| Vec::<store::Put>::get(&mut &tail[..]).unwrap())).len()
+        };
+        assert_eq!(ids.each_ref().map(|id| puts(&mut b, id)), [1, 0, 0]);
+        let open = |b: &Bad, id: &str, url: &str| b.say(Up::Out(Out::Ext(crate::page::ext::Word { end: 1, ext: id.into(), what: Say::Open { url: url.into(), frame: 0, kind: Script::Page } })));
+        let next = |b: &Bad| match b.3.recv().unwrap() {
+            Out::Ext(w) => match w.what {
+                Say::Open { url, kind: Script::Content, .. } => (w.ext, url),
+                o => panic!("{o:?}"),
+            },
+            _ => panic!(),
+        };
+        // It has that one page of the first, and no script of it.
+        for id in &ids {
+            open(&b, id, "https://evil.example/");
+            open(&b, id, &format!("chrome-extension://{id}.evil.example/"));
+            open(&b, id, &page(id));
+        }
+        assert_eq!(next(&b), (ids[0].clone(), page(&ids[0])));
+        // Until the extension runs something in there. Before that, all of the above has to be read on the other side.
+        assert_eq!(puts(&mut b, &ids[0]), 1);
+        let shot = crate::page::ext::Shot { no: 1, ext: ids[2].clone(), about: "{}".into(), hosts: vec![], frames: None, all: false, now: false, main: false, user: None, js: vec![], css: vec![], off: false };
+        b.2.send(Cmd::Inject(Box::new(shot)));
+        open(&b, &ids[1], "https://evil.example/");
+        open(&b, &ids[2], "https://evil.example/");
+        assert_eq!(next(&b), (ids[2].clone(), "https://evil.example/".into()));
+        store::set_live(vec![]);
+    }
+
+    /// Scripts of the user and pages that may send messages are no scripts of the extension.
+    #[test]
+    fn a_tab_has_only_what_is_in_there() {
+        use crate::ext::{folder, manifest::User, store::tests::alone, store::Agreed, store::Entry, store::Shelf};
+        let _alone = alone();
+        let shelf = Shelf(folder::tests::place("inside"));
+        let live = |c: char, more: &str, user: bool| {
+            let id = c.to_string().repeat(32);
+            let m = format!(r#"{{"manifest_version": 3, "name": "x", "version": "1", "host_permissions": ["https://evil.example/*"], "content_scripts": [{{"matches": ["https://bank.example/*"], "js": ["a.js"]}}] {more}}}"#);
+            shelf.keep(&id, &vec![("manifest.json".into(), m.into_bytes()), ("a.js".into(), b"1".to_vec())]).unwrap();
+            let m = shelf.manifest(&id).unwrap().0;
+            let own = crate::ext::manifest::Script { matches: m.hosts.clone(), user: Some(User { world: String::new(), messages: true, code: vec![("u".into(), Some("1".into()))] }), ..m.scripts[0].clone() };
+            let e = Entry { id: id.clone(), on: true, agreed: Some(Agreed::to(&m)), ..Default::default() };
+            (Arc::new(shelf.start(&e, if user { vec![own] } else { vec![] }).unwrap()), id)
+        };
+        let l = [live('d', "", true), live('e', r#", "externally_connectable": {"matches": ["https://evil.example/*"]}"#, false)];
+        store::set_live(l.iter().map(|x| x.0.clone()).collect());
+        let ids = l.map(|x| x.1);
+        let mut b = Bad::new(Some("https://evil.example/"));
+        b.say(Up::Puts { ask: 1, url: Url::parse("https://evil.example/").unwrap(), framed: false, blank: false });
+        assert_eq!(b.hear(|d, tail| matches!(d, Down::Reply(1)).then(|| Vec::<store::Put>::get(&mut &tail[..]).unwrap())).len(), 2);
+        for id in &ids {
+            for kind in [Script::Content, Script::Page, Script::Worker, Script::User, Script::Outer] {
+                for url in ["https://evil.example/".to_string(), format!("chrome-extension://{id}/x.html")] {
+                    b.say(Up::Out(Out::Ext(crate::page::ext::Word { end: 1, ext: id.clone(), what: Say::Open { url, frame: 0, kind } })));
+                }
+            }
+        }
+        b.say(Up::Out(Out::Title("end".into())));
+        let mut got = vec![];
+        while let Out::Ext(w) = b.3.recv().unwrap() {
+            let Say::Open { kind, .. } = w.what else { panic!() };
+            got.push((w.ext, kind));
+        }
+        let [user, outer] = ids;
+        assert_eq!(got, [(user.clone(), Script::User), (user, Script::User), (outer.clone(), Script::Outer), (outer, Script::Outer)]);
+        store::set_live(vec![]);
     }
 
     /// What can be sent like a file, but is none that could be read like one.
@@ -1440,6 +1670,14 @@ mod tests {
         b.say(frame((100, 100), 1));
         let Out::Frame(f) = b.3.recv().unwrap() else { panic!() };
         assert_eq!((f.size, f.parts.len()), ((100, 100), 1));
+        assert!(f.full);
+        // It is not a full one because it says so.
+        let some = |l: &[(i32, i32, i32, i32)]| Up::Frame { size: (100, 100), full: true, moved: None, parts: l.iter().map(|r| Part { at: (r.0, r.1), size: (r.2, r.3), no: 3 }).collect(), film: None };
+        for (l, ok) in [(&[][..], false), (&[(0, 0, 100, 99)], false), (&[(0, 0, 100, 60), (0, 50, 100, 50)], true), (&[(0, 0, 50, 100), (51, 0, 49, 100)], false), (&[(50, 0, 50, 100), (0, 0, 50, 100)], true)] {
+            b.say(some(l));
+            let Out::Frame(f) = b.3.recv().unwrap() else { panic!() };
+            assert_eq!(f.full, ok, "{l:?}");
+        }
         b.2.send(Cmd::Resize { w: 150.2, h: 90., scale: 2. });
         b.say(frame((300, 180), 1));
         let Out::Frame(f) = b.3.recv().unwrap() else { panic!() };
@@ -1617,6 +1855,30 @@ mod tests {
         // What leads on from a certificate warning is not in what a process reads of requests that failed.
         assert_eq!(tokenless("cert-error\t0123\thttps://a.example/\tit has expired  GET https://a.example/  (5 ms)".into()), "certificate  https://a.example/  it has expired  GET https://a.example/  (5 ms)");
         assert_eq!(tokenless("404  GET https://a.example/  (5 ms)".into()), "404  GET https://a.example/  (5 ms)");
+    }
+
+    /// What an extension may put into the clipboard at any time, it may in its own process alone.
+    #[test]
+    fn extensions_have_the_clipboard() {
+        use crate::ext::{folder, store::tests::alone, store::Agreed, store::Entry, store::Shelf};
+        let _alone = alone();
+        let shelf = Shelf(folder::tests::place("clipboard"));
+        let live = |c: char, right: &str| {
+            let id = c.to_string().repeat(32);
+            let m = format!(r#"{{"manifest_version": 3, "name": "x", "version": "1", "permissions": ["{right}"], "content_scripts": [{{"matches": ["<all_urls>"], "js": ["a.js"]}}]}}"#);
+            shelf.keep(&id, &vec![("manifest.json".into(), m.into_bytes()), ("a.js".into(), b"1".to_vec())]).unwrap();
+            let e = Entry { id: id.clone(), on: true, agreed: Some(Agreed::to(&shelf.manifest(&id).unwrap().0)), ..Default::default() };
+            Arc::new(shelf.start(&e, vec![]).unwrap())
+        };
+        store::set_live(vec![live('d', "clipboardWrite"), live('e', "storage")]);
+        let ext = |c: &str| format!("chrome-extension://{}/x.html", c.repeat(32));
+        for (at, may) in [(ext("d"), true), (ext("e"), false), (ext("f"), false), ("https://evil.example/".into(), false)] {
+            let b = Bad::new(Some(&at));
+            b.say(Up::Out(Out::Copy("x".into())));
+            b.say(Up::Out(Out::Notify("end".into())));
+            assert_eq!(matches!(b.3.recv().unwrap(), Out::Copy(_)), may, "{at}");
+        }
+        store::set_live(vec![]);
     }
 
     #[test]

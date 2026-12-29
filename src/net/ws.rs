@@ -2,7 +2,7 @@
 //! queues what it has to say and is told what happens through a callback.
 use super::cookies::Reach;
 use super::sock::{poll, Poll, Sock, READ, WRITE};
-use super::{log_enabled, url::Url, Kind, Net, MAX_BODY, USER_AGENT};
+use super::{log_enabled, url::Url, Fate, Kind, Net, Request, Track, MAX_BODY, USER_AGENT};
 use std::io::{self, Read, Write};
 #[cfg(windows)]
 use std::net::TcpStream;
@@ -109,8 +109,8 @@ fn bell_pair() -> io::Result<(Wake, Wake)> {
 }
 
 impl Ws {
-    /// `bound` is the site of the process that asks, as in a `Request`.
-    pub fn open(net: &'static Net, url: Url, page: Option<Url>, protocols: Vec<String>, bound: Option<Arc<str>>, out: impl Fn(Ev) + Send + 'static) -> io::Result<Ws> {
+    /// `bound` is the site of the process that asks, and `who` its instance, as in a `Request`.
+    pub fn open(net: &'static Net, url: Url, page: Option<Url>, protocols: Vec<String>, (bound, who): (Option<Arc<str>>, u32), out: impl Fn(Ev) + Send + 'static) -> io::Result<Ws> {
         if let Some(t) = crate::apart::inside::me() {
             return Ok(Ws::There(t.socket(url, page, protocols, out)));
         }
@@ -119,9 +119,9 @@ impl Ws {
         bell.set_nonblocking(true)?;
         let sh = Arc::new(Shared::default());
         let s = sh.clone();
-        std::thread::Builder::new().name("ws".into()).stack_size(256 << 10).spawn(move || {
+        std::thread::Builder::new().name("ws".into()).stack_size(512 << 10).spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (link, proto, rest) = link(net, &url, page.as_ref(), &protocols, bound.as_deref())?;
+                let (link, proto, rest) = link(net, &url, page.as_ref(), &protocols, bound.as_deref(), who)?;
                 if log_enabled() {
                     eprintln!("net websocket open  {:.110}", url.to_string());
                 }
@@ -291,10 +291,17 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 /// Connects and shakes hands. Returns the chosen protocol and what the server has said since.
-fn link(net: &'static Net, url: &Url, page: Option<&Url>, protocols: &[String], bound: Option<&str>) -> Result<(Link, String, Vec<u8>), String> {
+fn link(net: &'static Net, url: &Url, page: Option<&Url>, protocols: &[String], bound: Option<&str>, who: u32) -> Result<(Link, String, Vec<u8>), String> {
     // To a server that wants safe connections only, this is one as well.
     let safe = net.safely(url);
     let url = safe.as_ref().unwrap_or(url);
+    let req = Request { who, ..Request::get(url.clone(), Kind::Fetch, page.cloned()) };
+    let track = Track::new(&req);
+    // Sockets cannot be led elsewhere.
+    if track.as_ref().is_some_and(|t| t.begin(&req, 0) != Fate::Pass) {
+        track.into_iter().for_each(|t| _ = t.end(Err(super::BLOCKED.into())));
+        return Err("blocked".into());
+    }
     if !matches!(net.verdict(url, Kind::Fetch, page), super::Verdict::Pass) {
         return Err("blocked".into());
     }
@@ -653,7 +660,7 @@ mod tests {
         let u = |s: &str| Url::parse(&format!("{s}://{}/chat?a=1", l.local_addr().unwrap())).unwrap();
         net.jar.lock().unwrap().set(&u("http"), "k=v; HttpOnly", false, Reach::Same, "");
         let (tx, rx) = channel();
-        let w = Ws::open(net, u("ws"), Some(u("http")), protocols.iter().map(|p| p.to_string()).collect(), None, move |e| drop(tx.send(e))).unwrap();
+        let w = Ws::open(net, u("ws"), Some(u("http")), protocols.iter().map(|p| p.to_string()).collect(), (None, 0), move |e| drop(tx.send(e))).unwrap();
         (l, w, rx)
     }
     fn next(rx: &Receiver<Ev>) -> Ev {
@@ -702,7 +709,7 @@ mod tests {
         let mut page = u("http");
         page.around.origin = Some("null".into());
         let (tx, rx) = channel();
-        let _w = Ws::open(net, u("ws"), Some(page), vec![], None, move |e| drop(tx.send(e))).unwrap();
+        let _w = Ws::open(net, u("ws"), Some(page), vec![], (None, 0), move |e| drop(tx.send(e))).unwrap();
         let (_p, head) = Peer::new(&l, "");
         for h in ["Origin: null\r\n", "Sec-Fetch-Site: cross-site\r\n", "Cookie: open=1\r\n"] {
             assert!(head.contains(h), "{h} in {head}");

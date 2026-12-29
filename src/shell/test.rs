@@ -149,6 +149,7 @@ pub fn run(a: &[String], start: Start) -> i32 {    let dir = start.dir.clone();
     let _ = std::fs::create_dir_all(&dir);
     // Pictures are saved where the command line says.
     let shots = a.iter().filter_map(|x| std::path::absolute(x.strip_prefix("shot:")?).ok()?.parent().map(PathBuf::from)).collect();
+    let guests = exts::guests(&start.exts);
     if let Err(e) = close_in(&start, false, shots, || Ok(())) {
         eprintln!("{e}");
         return 1;
@@ -160,7 +161,7 @@ pub fn run(a: &[String], start: Start) -> i32 {    let dir = start.dir.clone();
     let shown = Arc::new(Mutex::new(Shown::default()));
     let screen = val("--screen").and_then(|s| size(&s)).unwrap_or((1920, 1080));
     let win = Memory(shown.clone(), tx.clone(), screen);
-    let mut b = Browser::new(Box::new(win), tx.clone(), rx, Options { dir, size: val("--size").and_then(|s| size(&s)).unwrap_or((1400, 880)), scale, screen, urls: start.urls, apart: start.locked, headless: true });
+    let mut b = Browser::new(Box::new(win), tx.clone(), rx, Options { dir, size: val("--size").and_then(|s| size(&s)).unwrap_or((1400, 880)), scale, screen, urls: start.urls, apart: start.locked, headless: true, guests });
     let ms = |n: u64| Some(Instant::now() + Duration::from_millis(n));
     b.run(ms(700));
     for (i, x) in a.iter().enumerate() {
@@ -284,6 +285,14 @@ pub fn run(a: &[String], start: Start) -> i32 {    let dir = start.dir.clone();
                 let s = shown.lock().unwrap();
                 println!("title={:?} clip={:?} frames={} rss={:.0}MB focus={:?} cursor={}", s.title, s.clip, s.frames, used_mb(), b.focus, s.cursor);
                 b.tabs.iter().for_each(|t| println!("  tab {} {:?} {} live={} active={}", t.id, t.title, t.url, t.live.is_some(), t.id == b.active));
+                settle = 0;
+            }
+            // The extensions, and what they have said.
+            "exts" => {
+                for x in b.exts.hub.list().as_arr() {
+                    println!("  extension {} {:?} {} on={} runs={} {}", x.s("id"), x.s("name"), x.s("version"), x.b("on"), x.b("runs"), x.s("trouble"));
+                    b.exts.hub.lines(x.s("id")).as_arr().iter().for_each(|l| println!("    {}: {}", l.s("level"), l.s("text")));
+                }
                 settle = 0;
             }
             _ => eprintln!("unknown action {kind}"),

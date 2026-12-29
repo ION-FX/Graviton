@@ -12,6 +12,7 @@ use super::{local, windows, Cmd, Frame, Look, Msg, Out, Sink};
 use crate::gfx::font::Fonts;
 use crate::gfx::{Canvas, Rect};
 use crate::dom::escape;
+use crate::ext::traffic;
 use crate::given::Body;
 use crate::html::Parser;
 use crate::net::url::Url;
@@ -99,11 +100,12 @@ pub fn spawn_until(cfg: Config, out: Sink, end: impl FnOnce() + Send + 'static) 
     let stop = Arc::new(AtomicBool::new(false));
     let away = Arc::new(AtomicU64::new(0));
     let (t, s, a) = (tx.clone(), stop.clone(), away.clone());
-    let crash = out.clone();
+    let (crash, who) = (out.clone(), traffic::me());
     std::thread::Builder::new()
         .name("tab".into())
         .stack_size(16 << 20)
         .spawn(move || {
+            traffic::be(who);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Tab::new(cfg, out, t, rx, s, a).run()));
             if let Err(e) = r {
                 let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
@@ -247,6 +249,8 @@ pub struct Tab {
     pointer: (f32, f32),
     /// Geometry sent with the last frame of the browser page.
     geo: Geo,
+    /// The window is made for the page, which has said that it wants to be so large.
+    fit: Option<(f32, f32)>,
     /// The browser page, while the tab's page fills the window.
     bare: bool,
     blink: Instant,
@@ -375,7 +379,7 @@ impl Tab {
         super::frame_doc::register(win, above, &bridge_tx, &tx);
         let focused = cfg.within.is_none();
         let calm = Calm { since: Instant::now(), ran: (0, 0), hold: Instant::now(), pause: Instant::now(), spent: Duration::ZERO, packed: 0 };
-        Tab { win, bridge_rx, bridge_tx, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![], cert: None, agreed: false }
+        Tab { win, bridge_rx, bridge_tx, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), fit: None, bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![], cert: None, agreed: false }
     }
 
     fn run(mut self) {
@@ -455,6 +459,9 @@ impl Tab {
         let Some(p) = &self.page else { return long };
         let mut w = if self.slow(p) { self.slow_wait(p) } else { p.host.next_timer(Due::All) }.unwrap_or(long);
         if let Some(t) = self.pack_in(p) {
+            w = w.min(t);
+        }
+        if let Some(t) = p.host.ext.borrow().due() {
             w = w.min(t);
         }
         if self.cfg.visible {
@@ -634,6 +641,7 @@ impl Tab {
         if let Some(p) = &self.page {
             let h = &p.host;
             let timers = !slow && h.next_timer(Due::All).is_some_and(|t| t.is_zero());
+            timed("extensions", || super::ext::run(&p.js));
             more = p.js.cx.with(|cx| {
                 h.arm();
                 super::frame_doc::pump(&cx, h);
@@ -956,7 +964,15 @@ impl Tab {
                 }
             }
         }
+        if self.fit.is_some() && !d.l.fit {
+            (d.l.fit, d.d.relayout) = (true, true);
+        }
         d.flush();
+        if self.fit.is_some_and(|s| s != d.l.needs) {
+            // Before the picture, which may be of the wrong size.
+            self.fit = Some(d.l.needs);
+            (self.out)(Out::Size(d.l.needs.0, d.l.needs.1));
+        }
         let layout = self.last_frame.elapsed();
         if !d.need_paint {
             self.still += 1;
@@ -1030,7 +1046,7 @@ impl Tab {
             fire(cx, h, -1, "UIEvent", "resize", false, false, None);
         }
         if media {
-            call::<_, ()>(cx, h, "media", ());
+            h.worlds.each(cx, |cx| _ = call::<_, ()>(cx, h, "media", ()));
         }
         let lost = {
             let d = h.doc.borrow();
@@ -1062,18 +1078,20 @@ impl Tab {
                 let _ = o.set("pseudoElement", e.pseudo.map_or(String::new(), |p| format!("::{}", format!("{p:?}").to_lowercase())));
                 fire(cx, h, e.node as i64, if tr { "TransitionEvent" } else { "AnimationEvent" }, e.kind, true, false, Some(o));
             } else {
-                call::<_, ()>(cx, h, "anim", (e.id,));
+                h.worlds.each(cx, |cx| _ = call::<_, ()>(cx, h, "anim", (e.id,)));
                 js::checkpoint(cx, h);
             }
         }
         if std::mem::take(&mut h.s.borrow_mut().raf) {
-            if call::<_, bool>(cx, h, "raf", (now,)) == Some(true) {
-                h.s.borrow_mut().raf = true;
-            }
+            h.worlds.each(cx, |cx| {
+                if call::<_, bool>(cx, h, "raf", (now,)) == Some(true) {
+                    h.s.borrow_mut().raf = true;
+                }
+            });
             js::checkpoint(cx, h);
         }
         if std::mem::take(&mut h.s.borrow_mut().show) {
-            call::<_, ()>(cx, h, "glShow", ());
+            h.worlds.each(cx, |cx| _ = call::<_, ()>(cx, h, "glShow", ()));
         }
         for _ in 0..4 {
             // Boxes only move when something needs painting: frames without that have nothing to observe.
@@ -1082,7 +1100,12 @@ impl Tab {
                 d.flush();
                 !d.need_paint && !d.animating() && !moved && !resized
             };
-            if !std::mem::take(&mut h.s.borrow_mut().watch) && same || call::<_, bool>(cx, h, "observe", ()) != Some(true) {
+            if !std::mem::take(&mut h.s.borrow_mut().watch) && same {
+                break;
+            }
+            let mut more = false;
+            h.worlds.each(cx, |cx| more |= call::<_, bool>(cx, h, "observe", ()) == Some(true));
+            if !more {
                 break;
             }
             js::checkpoint(cx, h);
@@ -1122,7 +1145,7 @@ impl Tab {
                     timed("new page", || self.commit(l, res));
                 }
             }
-            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Files { gen, .. } => self.arrived(gen, m),
+            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
             Msg::Net { gen, id, .. } if self.page.as_ref().is_some_and(|p| matches!(p.host.doc.borrow().wants.get(&id), Some((Want::Js(_), _)))) => self.arrived(gen, m),
             Msg::Net { gen, id, res } => {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
@@ -1130,7 +1153,7 @@ impl Tab {
                 let Some((w, _)) = h.doc.borrow_mut().wants.remove(&id) else { return };
                 let body = |r: Result<Response, String>| r.ok().filter(|r| r.status < 400);
                 match w {
-                    Want::Sheet(n) => h.doc.borrow_mut().sheet_done(n, res),
+                    Want::Sheet(n, how) => h.doc.borrow_mut().sheet_done(n, how.as_deref(), res),
                     Want::Import(u, layer) => h.doc.borrow_mut().import_done(u, layer, res),
                     // Some servers send a picture that says "not found", with that status.
                     Want::Image(u) => {
@@ -1253,6 +1276,15 @@ impl Tab {
     }
 
     fn command(&mut self, c: Cmd) {
+        if let Cmd::Ext { end, text } = c {
+            return super::ext::pass(end, text);
+        }
+        if let Cmd::Inject(s) = c {
+            return match &self.page {
+                Some(p) => super::ext::inject(&p.js, *s),
+                None => (self.out)(Out::Ran { no: s.no, frame: 0, kids: 0, what: None }),
+            };
+        }
         if let Cmd::Kin { win, .. } | Cmd::Said { win, .. } = c {
             if win != 0 && win != self.win {
                 return frames::tell_window(win, c);
@@ -1279,6 +1311,15 @@ impl Tab {
                 self.rest_from_now();
                 if let Some(p) = &self.page {
                     p.host.frames.borrow_mut().hidden = !on;
+                }
+                return;
+            }
+            Cmd::Ground(dark) => {
+                let Some(w) = &self.cfg.within else { return };
+                w.dark.store(dark, Ordering::Relaxed);
+                if let Some(p) = &self.page {
+                    let mut d = p.host.doc.borrow_mut();
+                    (d.framed, d.need_paint) = (Some(dark), true);
                 }
                 return;
             }
@@ -1334,6 +1375,7 @@ impl Tab {
                 return self.shed();
             }
             Cmd::Restore(r) => return self.restore(*r),
+            Cmd::Fit => return self.fit = Some((0., 0.)),
             Cmd::Leaving => return (self.out)(Out::Object(self.warn())),
             Cmd::Redraw => {
                 if let Some(p) = &self.page {
@@ -1573,7 +1615,7 @@ impl Tab {
         let agreed = clicked && n.post.is_none() && self.cfg.within.is_none() && self.cert.as_ref().is_some_and(|c| *c == u.to_string()) && self.page.as_ref().is_some_and(|p| p.since.elapsed() >= MEANT);
         // What cannot be shown must not cost the user the page.
         if let (Some(p), Some(c)) = (&self.page, &from) {
-            let ok = u.is_http() || u.scheme == c.scheme || matches!(u.scheme.as_str(), "about" | "blob") || u.scheme == "data" && self.cfg.within.is_some() || agreed;
+            let ok = u.is_http() || u.is_ext() || u.scheme == c.scheme || matches!(u.scheme.as_str(), "about" | "blob") || u.scheme == "data" && self.cfg.within.is_some() || agreed;
             if !ok {
                 p.host.log("error", format!("Web pages cannot open this address: {:.200}", n.url));
                 if !matches!(u.scheme.as_str(), "data" | "file" | "graviton" | "graviton-cert") && p.host.ui.borrow().last_input.is_some() {
@@ -1672,7 +1714,7 @@ impl Tab {
             let save = |m: &str| framed.is_none() && ["image/", "video/", "audio/"].iter().any(|t| m.starts_with(t));
             return send(b.and_then(|(b, mime)| Some((b.whole().ok()?, mime))).map(|(body, mime)| Response { url: u, status: 200, status_text: "OK".into(), headers: [save(&mime).then(|| ("content-disposition".into(), "attachment".into())), Some(("content-type".into(), mime))].into_iter().flatten().collect(), body, redirected: false }).ok_or("The address does not exist any more.".into()));
         }
-        if !u.is_http() && u.scheme != "data" && !(u.scheme == "graviton-cert" && agreed && framed.is_none() && post.is_none()) {
+        if !u.is_http() && !u.is_ext() && u.scheme != "data" && !(u.scheme == "graviton-cert" && agreed && framed.is_none() && post.is_none()) {
             // Web pages must not open local files.
             let ok = from.as_ref().is_none_or(|f| f.scheme == u.scheme) || u.scheme == "about";
             return send(if ok { local(&u) } else { Err("Web pages cannot open this address.".into()) });
@@ -2071,7 +2113,7 @@ impl Tab {
         }
         let mut d = Doc::new(url, self.env(), self.tx.clone(), doc);
         blobs.into_iter().for_each(|b| d.blobs = b);
-        d.framed = within.as_ref().map(|w| w.dark);
+        d.framed = within.as_ref().map(|w| w.dark.load(Ordering::Relaxed));
         d.d.no_scroll = within.as_ref().is_some_and(|w| w.no_scroll);
         d.d.aside = within.is_some() && !self.focused;
         d.from = from;
@@ -2107,6 +2149,14 @@ impl Tab {
         let look = self.cfg.look.frames(d.force_dark);
         d.stage.open(self.out.clone());
         self.stop.store(false, Ordering::Relaxed);
+        // They have no business where the browser itself says something.
+        let ext = if failed || self.cfg.privileged {
+            Default::default()
+        } else {
+            super::ext::puts(&d.site(), within.is_some(), d.from.is_some())
+        };
+        let (ext, css) = super::ext::Here::new(ext);
+        css.iter().for_each(|c| d.st.add("", c));
         let mut shield = super::Shield::default();
         if let Some(v) = r.header("refresh") {
             d.refresh_from(v);
@@ -2135,7 +2185,11 @@ impl Tab {
         host.doc.borrow_mut().t0 = host.start;
         host.allow.set(allow);
         {
-            let (mut s, parser) = (host.s.borrow_mut(), Parser::new(src));
+            let (mut s, mut parser) = (host.s.borrow_mut(), Parser::new(src));
+            if ext.early() {
+                parser = parser.root_first();
+            }
+            *host.ext.borrow_mut() = ext;
             s.parser = Some(if open { parser.open() } else { parser });
             s.fragment = !matches!(l.how, How::To(_)) && r.url.fragment.is_some();
         }
@@ -2164,7 +2218,11 @@ impl Tab {
         }
         films(&early);
         (self.out)(Out::Committed);
+        // Before anything in there speaks: it is asked where it is.
         (self.out)(Out::Url(shown));
+        if let Some(p) = &self.page {
+            super::ext::own_page(&p.js);
+        }
         self.nav_state();
     }
 }
@@ -2257,7 +2315,7 @@ pub fn external_url_ok(s: &str) -> bool {
     if !(2..=32).contains(&b.len()) || !b[0].is_ascii_lowercase() || !letters || rest.is_empty() {
         return false;
     }
-    if scheme.starts_with("graviton") || matches!(scheme, "http" | "https" | "ws" | "wss" | "file" | "javascript" | "data" | "blob" | "about" | "view-source" | "chrome" | "resource") {
+    if scheme.starts_with("graviton") || matches!(scheme, "http" | "https" | "ws" | "wss" | "file" | "javascript" | "data" | "blob" | "about" | "view-source" | "chrome" | "resource" | crate::ext::store::SCHEME) {
         return false;
     }
     Url::parse(s).is_some_and(|u| u.scheme == scheme)

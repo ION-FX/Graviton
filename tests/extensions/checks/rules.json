@@ -1,0 +1,4 @@
+[
+  { "id": 1, "action": { "type": "block" }, "condition": { "urlFilter": "/blocked.txt" } },
+  { "id": 2, "action": { "type": "redirect", "redirect": { "extensionPath": "/seen.txt" } }, "condition": { "urlFilter": "/moved.txt" } }
+]

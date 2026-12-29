@@ -67,9 +67,9 @@ const someUse = (l, type) => { if (type !== 'public' && !l.length) throw cryptoE
 const keyFor = (o, a, use) => { const k = keyOf(o); if (k.name !== a.name) throw cryptoError('InvalidAccessError', 'key.algorithm does not match that of operation'); if (!k.uses.includes(use)) throw cryptoError('InvalidAccessError', 'key.usages does not permit this operation'); return k; };
 
 // Long work goes to another thread, and its answer comes later. Answers are lists, or nothing if it went wrong.
-const works = new Map(); let workNo = 0;
+const works = new Map(); let workNo = BASE;
 const answered = (id, r) => { const f = works.get(id); works.delete(id); if (f) f(r && bare(r, null)); };
-const work = (op, name, hash, n, a, b, c, d) => { const id = ++workNo, u = v => v === undefined || v instanceof ArrayBuffer ? v : bytes(v), r = N.crypt(id, op, name, hash || '', n, a, u(b), u(c), u(d)); return r && r.length === 0 ? new Promise(ok => works.set(id, ok)) : r && bare(r, null); };
+const work = (op, name, hash, n, a, b, c, d) => { const id = workNo = after(workNo), u = v => v === undefined || v instanceof ArrayBuffer ? v : bytes(v), r = N.crypt(id, op, name, hash || '', n, a, u(b), u(c), u(d)); return r && r.length === 0 ? new Promise(ok => works.set(id, ok)) : r && bare(r, null); };
 const worked = (r, e = failed) => { if (!r) throw e(); return r[0]; };
 
 const b64url = b => btoa(Array.from(new Uint8Array(b), c => String.fromCharCode(c)).join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -107,7 +107,7 @@ async function readKey(format, d, a, ext, uses) {
     if (format === 'raw') throw noAlg('Unsupported import key format for algorithm'); checkUses(uses, name, k.type); k.hash = a.hash;
     if (jwk) {
       checkJwk(d, 'RSA', a, ext, uses, [jwkAlg(k)]); if (own && d.oth !== undefined) throw noAlg('The JWK contains more than two primes'); const l = rsaParts.slice(0, own ? 8 : 2).map(p => fromB64url(d, p));
-      r = N.crypt(++workNo, 'join', 'RSA', '', [l.length], ...l); if (r && !r.length) r = await new Promise(ok => works.set(workNo, ok));
+      r = N.crypt(workNo = after(workNo), 'join', 'RSA', '', [l.length], ...l); if (r && !r.length) r = await new Promise(ok => works.set(workNo, ok));
     } else r = await work('in', 'RSA', format, [], d);
     if (!r) throw badData(''); k.bits = +String.fromCharCode(...new Uint8Array(r[1])); k.e = new Uint8Array(r[2]);
   } else {

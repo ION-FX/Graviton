@@ -19,6 +19,7 @@
   const CATS = [
     { id: 'general', label: 'General', ic: 'gear', desc: 'Appearance, startup, search engine and new-tab customization' },
     { id: 'privacy', label: 'Privacy & security', ic: 'shield', desc: 'Ads and trackers, cookies and site data, and password manager integration' },
+    { id: 'extensions', label: 'Extensions', ic: 'puzzle', desc: 'Small programs that add something to Graviton or to websites, made like those for Chrome' },
     { id: 'performance', label: 'Performance', ic: 'zap', desc: 'Sleeping background tabs and memory limits' },
     { id: 'downloads', label: 'Downloads', ic: 'download', desc: 'Where downloaded files are saved' },
     { id: 'videos', label: 'Videos & sound', ic: 'volume', desc: 'Video decoding and playback preferences' },
@@ -27,6 +28,7 @@
   const GROUPS = {
     general: ['appearance', 'startup', 'quicklinks', 'categories'],
     privacy: ['blocking', 'data', 'pass'],
+    extensions: ['extensions', 'build'],
     performance: ['memory'],
     downloads: ['downloads'],
     videos: ['videos'],
@@ -36,6 +38,13 @@
 
   // Synonyms add extra needles for a query token; rows themselves only ever come from the DOM.
   const SYNONYMS = {
+    extension: ['extensions', 'chrome', 'developer'],
+    extensions: ['extension', 'chrome', 'developer'],
+    addon: ['extensions'],
+    addons: ['extensions'],
+    plugin: ['extensions'],
+    plugins: ['extensions'],
+    developer: ['extensions', 'folder', 'example'],
     password: ['pass', 'login', 'proton', 'vault'],
     passwords: ['pass', 'login', 'proton', 'vault'],
     pass: ['password', 'login', 'proton', 'vault'],
@@ -595,6 +604,25 @@
     blk.appendChild(upd);
     secs.blocking = blk;
 
+    // ---- Extensions ----
+    const ex = section('Extensions', 'extensions', 'extensions chrome addons plugins installed');
+    ex.appendChild(document.createElement('div'));
+    secs.extensions = ex;
+    const build = section('Load or build one', 'build', 'extensions developer mode unpacked folder build example guide');
+    const buildRow = (title, sub, label, fn, cls = '') => {
+      const row = document.createElement('div');
+      row.className = 'set-row';
+      row.innerHTML = `<div class="grow">${title}<span class="sub">${sub}</span></div><button class="btn ${cls}">${label}</button>`;
+      row.querySelector('button').addEventListener('click', fn);
+      build.appendChild(row);
+    };
+    buildRow('Load an extension from a folder', 'The one with manifest.json in it. Graviton keeps a copy, and takes the new files whenever something changes there', 'Choose the folder', () => NT.invoke('ext:load'), 'primary');
+    buildRow('Load an extension from a .zip file', 'As many who make extensions offer it, for example with their releases on GitHub. Graviton keeps a copy', 'Choose the file', () => NT.invoke('ext:zip'));
+    buildRow('Begin with an example', 'Puts a small extension into a new folder, for you to change', 'Make an example', () => NT.invoke('ext:example'));
+    buildRow('How it is done', 'What extensions can do in Graviton, and what they cannot do yet', 'Open the guide', () => { closeDrawer(); NT.invoke('tabs:create', { url: 'https://github.com/ION-FX/Graviton/blob/main/docs/extensions.md' }); });
+    secs.build = build;
+    renderExts();
+
     // ---- Data & privacy ----
     const data = section('Data & privacy', 'data', 'cookies cache history site data clear privacy exit');
     const exitSec = document.createElement('div');
@@ -735,6 +763,90 @@
       box.insertAdjacentHTML('beforeend', '<div class="set-row"><button class="btn" data-news>What is new</button></div>');
     }
     box.querySelectorAll('[data-news]').forEach(b => b.addEventListener('click', () => { closeDrawer(); NT.invoke('tabs:create', { url: 'https://github.com/ION-FX/Graviton/releases' }); }));
+    scheduleIndex();
+  }
+
+  /** The extensions that are there. What they have logged is shown for one of them at a time. */
+  let extLog = null;
+  let extSure = null;
+  const extRows = new Map();
+  function extRow(x) {
+    const esc = NT.escapeHtml;
+    const note = (cls, t) => t ? `<span class="sub ${cls}">${t}</span>` : '';
+    const btn = (what, label, cls = '') => `<button class="btn sm ${cls}" data-x="${what}">${label}</button>`;
+    const el = document.createElement('div');
+    el.className = 'ext';
+    el.innerHTML = `
+      <div class="set-row" data-search="extension ${esc(x.name)}">
+        ${x.icon ? `<img class="ext-pic" src="${esc(x.icon)}" alt="">` : `<span class="ext-pic">${icon('puzzle')}</span>`}
+        <div class="grow">${esc(x.name)} <span class="ext-v">${esc(x.version || '')}</span>
+          ${note('', esc(x.about || ''))}
+          ${note('bad', esc(x.trouble))}
+          ${note('bad', x.asks ? 'It needs your permission before it can be used' : '')}
+          ${note('', x.wants?.length ? 'Can: ' + esc(x.wants.join(' · ')) : '')}
+          ${note('warn', esc((x.missing || []).join('. ')))}
+          ${note('mono', esc(x.from) + (x.guest ? ' (only this time, from the command line)' : ''))}
+        </div>
+        <label class="switch"><input type="checkbox"><span class="track"></span></label>
+      </div>
+      <div class="ext-do">
+        ${x.options ? btn('options', 'Options') : ''}${btn('reload', 'Load again')}${btn('folder', 'Open folder')}${btn('log', '')}
+        ${btn('remove', extSure === x.id ? 'Remove it and its data?' : 'Remove', 'danger')}
+      </div>
+      <div class="ext-log" hidden></div>`;
+    el.querySelector('input').addEventListener('change', async (e) => { await NT.invoke('ext:on', { id: x.id, on: e.target.checked }); renderExts(); });
+    el.querySelector('.ext-do').addEventListener('click', (e) => {
+      const what = e.target.closest('button')?.dataset.x;
+      if (!what) return;
+      if (what === 'options') closeDrawer();
+      if (what === 'log') extLog = extLog === x.id ? null : x.id;
+      const sure = extSure === x.id;
+      extSure = what === 'remove' && !sure ? x.id : null;
+      if (what !== 'log' && (what !== 'remove' || sure)) NT.invoke('ext:' + what, { id: x.id });
+      renderExts();
+    });
+    return el;
+  }
+  async function renderExts() {
+    const box = () => $('#sec-extensions')?.lastElementChild;
+    const { list, failed } = await NT.invoke('ext:list');
+    const lines = extLog && list.some(x => x.id === extLog) ? await NT.invoke('ext:log', { id: extLog }) : [];
+    if (!box()) return;
+    const esc = NT.escapeHtml;
+    const known = failed && list.find(x => x.from === failed.from);
+    if (known) known.trouble ||= `The files in its folder cannot be used, so it goes on with those from before. ${failed.why}`;
+    const rows = list.map(x => {
+      // What is the same stays where it is, or nobody could press a button while an extension logs something.
+      const key = JSON.stringify([{ ...x, lines: 0, errors: 0, runs: 0, on: 0 }, extSure === x.id]);
+      if (extRows.get(x.id)?.key !== key) extRows.set(x.id, { key, el: extRow(x) });
+      const el = extRows.get(x.id).el;
+      el.querySelector('input').checked = x.on;
+      const b = el.querySelector('[data-x="log"]'), log = el.querySelector('.ext-log');
+      b.textContent = `Log${x.lines ? ` (${x.lines})` : ''}`;
+      b.classList.toggle('danger', !!x.errors);
+      log.hidden = extLog !== x.id;
+      const at = (t) => new Date(t).toLocaleTimeString([], { hour12: false });
+      const text = log.hidden ? '' : lines.map(l => `<div class="${esc(l.level)}"><time>${at(l.at)}</time><span>${esc(l.text)}${l.from ? `<small>${esc(l.from)}</small>` : ''}</span></div>`).join('');
+      if (!log.hidden && log.shown !== text) {
+        // The newest is at the end, and stays in sight.
+        const end = log.scrollTop + log.clientHeight > log.scrollHeight - 20;
+        log.innerHTML = text ? text + '<button class="btn sm">Clear</button>' : '<div>Nothing yet. What the extension writes with console.log and every error are shown here.</div>';
+        log.querySelector('button')?.addEventListener('click', () => NT.invoke('ext:clear', { id: x.id }));
+        if (end) log.scrollTop = log.scrollHeight;
+      }
+      log.shown = text;
+      return el;
+    });
+    const plain = (html) => {
+      const el = document.createElement('div');
+      el.className = 'set-row';
+      el.innerHTML = `<div class="grow">${html}</div>`;
+      rows.push(el);
+    };
+    if (failed && !known) plain(`An extension could not be loaded<span class="sub bad">${esc(failed.why)}</span><span class="sub mono">${esc(failed.from)}</span>`);
+    if (!rows.length) plain('There are none yet<span class="sub">Load one from a folder, or make your own</span>');
+    const now = [...box().children];
+    if (!list.length || now.length !== rows.length || rows.some((r, i) => r !== now[i])) box().replaceChildren(...rows);
     scheduleIndex();
   }
 
@@ -1198,6 +1310,7 @@
     openState = true;
     const d = $('#settings-drawer');
     d.hidden = false;
+    window.NTASK?.settle();
     $('#settings-close').innerHTML = icon('close');
     document.body.classList.remove('drawer');
     if (sectionId !== undefined && sectionId !== null && sectionId !== '') {
@@ -1219,6 +1332,7 @@
     openState = false;
     const d = $('#settings-drawer');
     if (d) d.hidden = true;
+    window.NTASK?.settle();
     document.body.classList.remove('drawer');
     const a = document.activeElement;
     if (a && d && d.contains(a)) a.blur();
@@ -1243,5 +1357,5 @@
     }, 500);
   });
 
-  window.NTSETTINGS = { open: openDrawer, close: closeDrawer, isOpen: () => openState, render, pass: renderPass, update: renderUpdate };
+  window.NTSETTINGS = { open: openDrawer, close: closeDrawer, isOpen: () => openState, render, pass: renderPass, update: renderUpdate, exts: () => { if (openState) renderExts(); } };
 })();

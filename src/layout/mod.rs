@@ -284,6 +284,10 @@ pub struct Layout {
     pass: u32,
     /// The root and body elements that the boxes were made for.
     ends: (NodeId, NodeId),
+    /// Whether somebody wants to know how much room the page needs, and that: its least width, and its height in the
+    /// width that it has.
+    pub fit: bool,
+    pub needs: (f32, f32),
     /// While all boxes at a point are looked for: those found so far.
     every: std::cell::RefCell<Option<Vec<BoxId>>>,
 }

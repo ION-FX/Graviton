@@ -2,6 +2,9 @@
 //! same program, so there are no versions; but the browser must not trust what a tab sends, so
 //! nothing here panics or takes memory for something that has not arrived.
 use crate::css::style::Cursor;
+use crate::ext::manifest::At as When;
+use crate::ext::store::{Piece, Put};
+use crate::page::ext::{Do as Say, Kind as Part, Shot, Word};
 use crate::gfx::{IRect, Rect};
 use crate::given::Picked;
 use crate::page::drag::{Drag, Step};
@@ -257,6 +260,8 @@ names! {
     Asked: Alert Confirm Prompt Leave;
     Role: Opened Opener Former;
     Coop: None Popups Same Alone NoOpener;
+    When: Start End Idle;
+    Part: Content Page Worker User Outer;
     Cursor: Auto Default Pointer Text Move Grab Grabbing NotAllowed ColResize RowResize Wait Crosshair Help None Other;
 }
 records! {
@@ -275,7 +280,12 @@ records! {
     Entry { url, title, state, doc, scroll, post }
     Rest { hist, at, sessions, film, back }
     Policy { coop, origin, first }
+    Word { end, ext, what }
+    Put { id, about, parts, outer, boxed }
+    Piece { at, main, user, js, css }
+    Shot { no, ext, about, hosts, frames, all, now, main, user, js, css, off }
 }
+choices!(Say { 1 Open { url, frame, kind }, 2 Say(a), 3 Log(a, b), 4 Shut });
 choices!(At { 1 Blank, 2 Foreign, 3 Here(a), 4 Gone });
 choices!(Do { 1 Go { nav, from }, 2 Write(a, b), 3 Close, 4 Focus, 5 Reload, 6 Disown });
 choices!(Cmd {
@@ -284,6 +294,7 @@ choices!(Cmd {
     26 Reply { id, ok, json }, 27 AskLogins, 28 Logins { ticket, head, rows }, 29 Fill(a), 30 Report, 31 Mem, 32 Bare(a), 33 Verify, 34 Close, 35 Around(a, b),
     75 Answer { ticket, ok, text, hush }, 76 Leaving, 77 Redraw,
     55 Chosen { ticket, files }, 56 Drag(a), 57 PasteFiles { text, files },
+    85 Ext { end, text }, 86 Inject(a), 87 Fit, 88 Ground(a),
     45 Kin { win, no, name, role, at, was },
     46 Said { win, no, origin, to, text, data },
 });
@@ -300,6 +311,7 @@ choices!(Out {
     48 Heard { no, n },
     49 Here { url, coop, new },
     50 OpenExternal(a),
+    85 Ext(a), 86 Ran { no, frame, kids, what }, 87 Size(a, b),
 } rest);
 choices!(Step { 1 Over(a), 2 Leave, 3 Drop(a) });
 choices!(Ev { 1 Open(a), 2 Text(a), 3 Binary(a), 4 Closed { code, reason, clean } });

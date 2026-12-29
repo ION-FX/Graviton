@@ -74,6 +74,8 @@ struct Asked {
     tx: ch::Sender<Json>,
     /// The dialog is that of the interface.
     own: bool,
+    /// It is not for a page but for an extension: `load` its folder or its `zip`, or a folder for the `example`.
+    ext: Option<&'static str>,
 }
 pub enum Note {
     /// Something for the dialog in the interface.
@@ -82,6 +84,8 @@ pub enum Note {
     Done(Option<Vec<Picked>>),
     /// What was dropped on a page or could not be read, for the user.
     Trouble(String),
+    /// The folder of an extension that the user has chosen.
+    Folder(String),
 }
 
 /// How the user knows a page.
@@ -90,6 +94,15 @@ fn site(url: &str) -> String {
         Some(u) if u.is_http() && !u.host.is_empty() => u.host.strip_prefix("www.").unwrap_or(&u.host).to_string(),
         Some(u) if u.scheme == "file" => "a page on your computer".into(),
         _ => "this page".into(),
+    }
+}
+
+/// What the dialog for an extension is called, and which files it shows.
+fn title(what: &str) -> (&'static str, &'static str) {
+    match what {
+        "example" => ("Choose a folder to put the example in", ""),
+        "zip" => ("Choose the .zip file of an extension", ".zip"),
+        _ => ("Choose the folder of an extension", ""),
     }
 }
 
@@ -108,12 +121,23 @@ impl Browser {
         let what = if folder { "a folder" } else if many { "files" } else { "a file" };
         let on = |b: bool| if b { "1" } else { "" };
         let accept: String = accept.chars().filter(|c| !c.is_control()).take(2000).collect();
-        let Ok(s) = helper::ask(&["choose", &self.win.name(), &format!("Choose {what} for {site}"), on(many), on(folder), &accept]) else {
-            return self.toast("error", "Graviton cannot ask for files: its helper does not answer.");
-        };
+        let s = helper::ask(&["choose", &self.win.name(), &format!("Choose {what} for {site}"), on(many), on(folder), &accept]);
+        self.choosing(s, inst, ticket, site, None);
+    }
+    /// Lets the user choose an extension, or a folder to make the example in.
+    #[cfg(target_os = "linux")]
+    pub(super) fn choose_ext(&mut self, what: &'static str) {
+        if self.give.open.is_none() {
+            let s = helper::ask(&["extension", "choose", &self.win.name(), what]);
+            self.choosing(s, 0, 0, String::new(), Some(what));
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn choosing(&mut self, s: std::io::Result<helper::HelperStream>, inst: u32, ticket: u32, site: String, ext: Option<&'static str>) {
+        let Ok(s) = s else { return self.toast("error", "Graviton cannot ask for files: its helper does not answer.") };
         self.give.next += 1;
         let (no, line, tx) = (self.give.next, Line::new(s.into(), true), self.tx.clone());
-        self.give.open = Some(Asked { no, inst, ticket, site, line: line.clone(), own: false });
+        self.give.open = Some(Asked { no, inst, ticket, site, line: line.clone(), own: false, ext });
         listen(line, no, tx);
     }
 
@@ -180,8 +204,8 @@ impl Browser {
         }
     }
     pub(super) fn paste_files(&mut self, text: String, uris: Vec<String>, png: Option<Vec<u8>>) {
-        if self.focus == Side::Ui {
-            return self.to(Side::Ui, Cmd::Paste(text));
+        if self.focus != Side::Page {
+            return self.to(self.focus, Cmd::Paste(text));
         }
         if !uris.is_empty() {
             // The text would say where the files are.
@@ -203,6 +227,7 @@ impl Browser {
         match n {
             Note::Show(mut j) => {
                 j.set("site", a.site.as_str().into());
+                a.ext.into_iter().for_each(|e| j.set("ext", e.into()));
                 if !std::mem::replace(&mut a.own, true) {
                     // It must be possible to see it.
                     self.full.tab = None;
@@ -211,7 +236,11 @@ impl Browser {
                 self.emit("ui:files", j);
             }
             Note::Done(l) => self.give_end(l),
-            Note::Trouble(_) => {}
+            Note::Folder(p) if a.ext.is_some() => {
+                self.give_end(None);
+                self.exts_fetch(p, exts::Why::Add);
+            }
+            Note::Trouble(_) | Note::Folder(_) => {}
         }
     }
     /// The user has decided, or does not have to any more.
@@ -229,6 +258,9 @@ impl Browser {
     /// Nobody needs the dialog when its page has gone.
     pub(super) fn give_look(&mut self) {
         let Some(a) = &self.give.open else { return };
+        if a.ext.is_some() {
+            return;
+        }
         let there = |t: &Tab| t.inst == a.inst && t.live.is_some() && site(&t.url) == a.site && !(a.own && t.id != self.active);
         if !self.tabs.iter().any(there) {
             self.give_end(None);
@@ -275,6 +307,7 @@ fn listen(line: Arc<Line>, no: u32, tx: Sender<Ev>) {
             match j.s("kind") {
                 "file" => l.extend(fd.and_then(|fd| Given::new(fd.into(), None).ok()).map(|g| Picked::new(j.s("name").into(), j.s("path").into(), g))),
                 "end" => break Some(l),
+                "folder" => _ = tx.send(Ev::Give(no, Note::Folder(j.s("path").into()))),
                 "trouble" => _ = tx.send(Ev::Give(no, Note::Trouble(j.s("text").into()))),
                 _ => _ = tx.send(Ev::Give(no, Note::Show(j))),
             }
@@ -627,9 +660,27 @@ fn filter(accept: &str) -> Option<(String, Vec<String>)> {
 /// Lets the user choose files, and sends them to the window: `how` is what `choose` above has asked for.
 #[cfg(target_os = "linux")]
 pub fn serve(own: &Path, how: &[&str], s: UnixStream) {
-    use std::ffi::OsString;
     let [window, title, many, folder, accept] = how[..] else { return };
     let (many, folder) = (!many.is_empty(), !folder.is_empty());
+    if let Some((line, l, rooms)) = asked(own, window, title, many, folder, accept, s) {
+        hand_over(&line, if many { l } else { l.into_iter().take(1).collect() }, folder, rooms.as_ref());
+    }
+}
+/// The same for the folder of an extension. The window only gets its name, and may have it read from then on.
+#[cfg(target_os = "linux")]
+pub fn serve_folder(own: &Path, how: &[&str], s: UnixStream) {
+    let [window, what] = how[..] else { return };
+    let (title, accept) = title(what);
+    let Some((line, l, _)) = asked(own, window, title, false, accept.is_empty(), accept, s) else { return };
+    let Some(p) = l.first() else { return };
+    let r = super::unpacked::choose(own, p, what);
+    say(&line, r.map_or_else(|e| obj! {"kind": "trouble", "text": e}, |p| obj! {"kind": "folder", "path": p}), None);
+    say(&line, obj! {"kind": "end"}, None);
+}
+/// Shows the dialog, and waits for the user.
+#[cfg(target_os = "linux")]
+fn asked(own: &Path, window: &str, title: &str, many: bool, folder: bool, accept: &str, s: UnixStream) -> Option<(Arc<Line>, Vec<PathBuf>, Option<Rooms>)> {
+    use std::ffi::OsString;
     let last = own.join("last-folder");
     let start = std::fs::read(&last).ok().map(|b| PathBuf::from(OsString::from_vec(b))).filter(|p| p.is_dir());
     let boss = s.as_raw_fd();
@@ -638,7 +689,7 @@ pub fn serve(own: &Path, how: &[&str], s: UnixStream) {
     let mut rooms = None;
     let l = match portal::choose(&ask, boss) {
         Ok(l) => l,
-        Err(e) if e.kind() == ErrorKind::Interrupted => return,
+        Err(e) if e.kind() == ErrorKind::Interrupted => return None,
         Err(_) => {
             let r = Rooms::new(own);
             let mut t = LineTalk::new(&line);
@@ -651,12 +702,11 @@ pub fn serve(own: &Path, how: &[&str], s: UnixStream) {
             l
         }
     };
-    let Some(l) = l else { return };
+    let l = l?;
     if let Some(d) = l.first().and_then(|p| p.parent()) {
-        #[cfg(target_os = "linux")]
         let _ = std::fs::write(last, d.as_os_str().as_bytes());
     }
-    hand_over(&line, if many { l } else { l.into_iter().take(1).collect() }, folder, rooms.as_ref());
+    Some((line, l, rooms))
 }
 
 /// Opens files that were dropped on a page or pasted, going by their addresses.
@@ -713,11 +763,25 @@ impl Browser {
             return;
         }
         self.give.used.set(None);
+        let title = format!("Choose {} for {site}", if folder { "a folder" } else if many { "files" } else { "a file" });
+        let asked = |no, tx| Asked { no, inst, ticket, site, tx, own: false, ext: None };
+        self.choosing(title, many, folder, accept.chars().filter(|c| !c.is_control()).take(2000).collect(), asked);
+    }
+    /// Lets the user choose an extension, or a folder to make the example in.
+    pub(super) fn choose_ext(&mut self, what: &'static str) {
+        if self.give.open.is_none() {
+            let asked = |no, tx| Asked { no, inst: 0, ticket: 0, site: String::new(), tx, own: false, ext: Some(what) };
+            let (title, accept) = title(what);
+            self.choosing(title.into(), false, accept.is_empty(), accept.into(), asked);
+        }
+    }
+    #[cfg_attr(not(windows), allow(unused_variables))] // `title`: only Windows has a dialog of its own
+    fn choosing(&mut self, title: String, many: bool, folder: bool, accept: String, asked: impl FnOnce(u32, ch::Sender<Json>) -> Asked) {
         self.give.next += 1;
-        let (no, own, tx, accept) = (self.give.next, self.dir.clone(), self.tx.clone(), accept.chars().filter(|c| !c.is_control()).take(2000).collect::<String>());
+        let (no, own, tx) = (self.give.next, self.dir.clone(), self.tx.clone());
         let (utx, urx) = ch::channel::<Json>();
         #[cfg(windows)]
-        let (window, title) = (self.win.handle(), format!("Choose {} for {site}", if folder { "a folder" } else if many { "files" } else { "a file" }));
+        let window = self.win.handle();
         struct ChanTalk {
             ev: Sender<Ev>,
             no: u32,
@@ -731,7 +795,9 @@ impl Browser {
                 self.rx.recv().ok()
             }
         }
-        self.give.open = Some(Asked { no, inst, ticket, site, tx: utx, own: false });
+        let a = asked(no, utx);
+        let ext = a.ext;
+        self.give.open = Some(a);
         let _ = std::thread::Builder::new().name("files".into()).stack_size(4 << 20).spawn(move || {
             let mut talk = ChanTalk { ev: tx, no, rx: urx };
             let last = own.join("last-folder");
@@ -764,6 +830,12 @@ impl Browser {
             };
             if let Some(dir) = l.first().and_then(|p| p.parent()) {
                 let _ = std::fs::write(&last, dir.to_string_lossy().as_bytes());
+            }
+            if let Some(what) = ext {
+                let r = l.first().map(|p| super::unpacked::choose(&own, p, what));
+                r.into_iter().for_each(|r| _ = talk.ev.send(Ev::Give(no, r.map_or_else(Note::Trouble, Note::Folder))));
+                let _ = talk.ev.send(Ev::Give(no, Note::Done(None)));
+                return;
             }
             let (picked, trouble) = pick_files(if many { l } else { l.into_iter().take(1).collect() }, folder, rooms.as_ref());
             trouble.into_iter().for_each(|t| _ = talk.ev.send(Ev::Give(no, Note::Trouble(t))));

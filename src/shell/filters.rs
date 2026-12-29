@@ -184,7 +184,7 @@ fn options(o: &str) -> Option<Options> {
 }
 
 /// The complete words that every address matching `p` contains.
-fn words(p: &str, start: bool, end: bool) -> Vec<&str> {
+pub fn words(p: &str, start: bool, end: bool) -> Vec<&str> {
     let c = p.as_bytes();
     let mut v = vec![];
     let mut i = 0;

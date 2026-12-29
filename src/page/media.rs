@@ -166,7 +166,7 @@ fn fetcher(d: &Doc, url: &Url, cors: bool, include: bool, stop: &Arc<AtomicBool>
                 });
             }))
         }
-        "http" | "https" => {
+        "http" | "https" | crate::ext::store::SCHEME => {
             let (url, from, stop, foreign) = (url.clone(), d.site(), stop.clone(), foreign.clone());
             // With `crossorigin` cookies go to the page's own site only, unless it says `use-credentials`:
             // then `*` is no leave, as for pictures and `fetch`.

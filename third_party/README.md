@@ -53,9 +53,14 @@ Changes to the C code are marked with `graviton:`:
   (`js_proto_changed`); code that changes such an object in another way than `add_property`,
   `js_shape_prepare_update` or `js_change_shape` has to call it. What a new property or prototype
   does to a shape is remembered too (`js_next_shape`), until the next garbage collection.
-- The interpreter calls functions that are not written in JavaScript without a frame of its own.
+- The interpreter calls functions that are not written in JavaScript without a frame of its own. With Clang on
+  x86-64 it always begins at the same place in a line of the cache, as simple loops are slower at others.
 - The garbage collector fetches objects into the cache before it looks at them, and
   `JS_FreeRuntime` does not look for garbage first: everything is.
+- `RegExp.$1` to `$9`, `lastMatch` and the others that all browsers have (`js_regexp_remember`). Scripts of the
+  browser itself, whose names begin with `graviton:`, do not change them.
+- Handlers of a `Proxy` do not hear of private symbols (`JS_NewPrivateSymbol`), which go to the target
+  (`get_proxy_method_for`). The host marks its objects with them, and scripts must not learn them.
 - `for`-`of`, destructuring and spread go over arrays without an iterator while nobody has changed how
   that works. The place of `next` on the stack then holds the index (`js_is_array_iteration`).
 - The methods of `RegExp.prototype` do not ask a regular expression for its flags and `exec` if
@@ -79,6 +84,8 @@ Changes to the C code are marked with `graviton:`:
   is added when `stack` is read (`js_error_stack_text`).
 - A function of another window that runs in this one is one line in the `stack`, not all that leads there
   (`js_frame_kind`).
+- Functions of another context of the same runtime are not in the `stack`: the scripts of a page must not get at
+  those of an extension that way (`js_frame_elsewhere`).
 - A `FinalizationRegistry` does not keep an object alive that is registered as its own token.
 
 `tests/props.js` checks that none of these shortcuts can be noticed.

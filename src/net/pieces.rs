@@ -93,14 +93,20 @@ impl Pieces {
             return;
         }
         let State::Waiting(mut f, _) = std::mem::replace(&mut *s, State::Off) else { return };
+        // As extensions have changed them, except for how the body is packed.
+        let changed = req.track.as_ref().map(|t| {
+            let h = t.over(headers);
+            t.head(status, text, &h);
+            h
+        });
         let enc = headers.iter().find(|h| h.0 == "content-encoding").map_or("", |h| &h.1);
         let Some(un) = Unpacker::new(enc) else { return };
-        let mut resp = Response { url: req.url.clone(), status, status_text: text.into(), headers: headers.to_vec(), body: Default::default(), redirected: false };
+        let mut resp = Response { url: req.url.clone(), status, status_text: text.into(), headers: changed.as_deref().unwrap_or(headers).to_vec(), body: Default::default(), redirected: false };
         if !matches!(un, Unpacker::Plain) {
             resp.headers.retain(|(k, _)| k != "content-encoding" && k != "content-length");
         }
         // What the page asks for next needs them.
-        net.take_cookies(req, headers);
+        net.take_cookies(req, changed.as_deref().unwrap_or(headers));
         let endless = resp.mime() == "text/event-stream";
         match f(Piece::Head(resp)) {
             Took::No => {}

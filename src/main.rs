@@ -4,6 +4,7 @@ mod apart;
 mod crypto;
 mod css;
 mod dom;
+mod ext;
 mod gfx;
 mod given;
 mod headless;
@@ -38,6 +39,8 @@ usage: graviton [ADDRESS]...
   --url ADDRESS            for other programs: open this address, and take nothing
                            else on the line for an option
   --allow DIR              pages from this folder may be opened; repeatable
+  --extension DIR          try the extension in this folder until Graviton ends;
+                           repeatable
   --unlocked               start without the lock that keeps web pages away from
                            your files, if something does not work with it
   --version
@@ -76,7 +79,7 @@ fn main() {
     let all = |k: &str| a.iter().enumerate().filter(|(_, x)| *x == k).filter_map(|(i, _)| a.get(i + 1).cloned()).collect::<Vec<_>>();
     let allow = all("--allow").iter().filter_map(|d| std::path::Path::new(d).canonicalize().map_err(|e| eprintln!("{d}: {e}")).ok()).collect();
     // On macOS tabs run on threads in this process, and nothing claims a sandbox.
-    let mut s = shell::Start { dir, urls: vec![], allow, locked: cfg!(any(target_os = "linux", windows)) && !has("--unlocked") };
+    let mut s = shell::Start { dir, urls: vec![], allow, exts: shell::exts::folders(all("--extension")), locked: cfg!(any(target_os = "linux", windows)) && !has("--unlocked") };
     if let Some(to) = all("--fetch-pass-cli").first() {
         shell::pass::install_and_exit(to)
     } else if a.len() == 3 && a[0] == "--update" {
@@ -92,7 +95,7 @@ fn main() {
         s.urls = link.unwrap_or_default().into_iter().map(address).collect();
         let mut it = a.into_iter();
         while let Some(x) = it.next() {
-            if x == "--profile" || x == "--allow" {
+            if x == "--profile" || x == "--allow" || x == "--extension" {
                 it.next();
             } else if x == "--unlocked" {
             } else if x.starts_with("--") {

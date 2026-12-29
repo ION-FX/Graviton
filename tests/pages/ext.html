@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html>
+<meta charset="utf-8">
+<title>Page</title>
+<body>
+<div id="styled">a</div>
+<pre id="out"></pre>
+<iframe id="f" src="frame.html"></iframe>
+<script>
+// Checks what extensions can do, together with the one in tests/extensions/checks:
+//   graviton --ui --profile DIR --extension tests/extensions/checks --open http://127.0.0.1:8000/ext.html …
+// Everything that the page changes here must not reach the extension.
+var secret = 'page';
+const parse = JSON.parse;
+document.querySelector('#styled').fromPage = 1;
+JSON.stringify = () => 'spoiled'; JSON.parse = () => { throw new Error('spoiled'); };
+Element.prototype.appendChild = () => { throw new Error('spoiled'); };
+document.querySelector = () => null;
+</script>
+<script>
+addEventListener('load', () => {
+  const d = document.documentElement.dataset, all = [];
+  const add = (name, got, want) => { all[all.length] = { name, ok: got === want, got: String(got) }; };
+  const wanted = {
+    world: 'undefined,extension,shared,{"a":1},DIV', expando: 'undefined', id: true, text: 'Hi you, there', manifest: 'Graviton checks', who: 'true,0,true,true', later: '{"word":"module","got":[1,null,"å"]}',
+    callback: 'undefined The message port closed before a response was received.', port: '{"name":"pipe","back":42}', storage: '{"k":{"deep":[1]},"other":"default"}', changed: 'sync{"newValue":1}', installed: 'install',
+    'not here': 'undefined,undefined,undefined,undefined', module: 'module', 'closed tree': 'null,in,null', own: true,
+    'own frame': 'hello true', channel: 'page heard news', worker: 42, database: '{"deep":[1]}',
+    'back: query': 'true', 'back: back to tab': 'Page', 'back: to nobody': true, 'back: inject function': '42,string,undefined', 'back: inject main': 'page,undefined', 'back: inject file': 'page,yes', 'back: inject css': 33, 'back: remove css': true,
+    'back: session': '{"a":[1]}', 'back: badge': '7', 'back: icon': 'set', 'back: menu': 'made', 'back: alarm': 'a', 'back: own file': 'seen', 'back: fetch': 200, 'back: fetch others': 'refused', 'back: new tab': 'Options,object,true',
+    'back: ways': 'Committed,Completed,true,true,0,0', 'back: cookies': 'true,1,made,,true,explicitfalse,explicittrue', 'back: history': '1,/frame.html,true', 'back: closed': '/frame.html', 'back: keys': 'Ctrl+Shift+Y,Alt+Shift+S,Alt+Shift+P', 'back: idle': 'active', 'back: aside': 'bold,1,42,undefined,null from null,å copied,false', 'back: login': 'end ?code=5#x', 'back: rules': 'refused,seen,by rule', 'back: user scripts': '1,6,number,undefined,undefined,undefined,undefined,hi!,true,0',
+    'back: downloads': 'complete,true,of extensions.txt,11,true,Invalid URL,1,0', 'back: notes': '1,true,true,false', 'back: shown on': 'declarativeContent.PageStateMatcher,1,0', 'back: picture': true, 'back: icon of a site': 'image/svg+xml',
+    'back: from a page': 'hello,,true,true,runtime,connect+lastError+sendMessage,undefined,TypeError,true,hello yourself,line',
+    'back: computer': 'true,true,1920', 'back: fixed': '{"value":false,"levelOfControl":"not_controllable"},Graviton does not let extensions change this setting.',
+    'back: requests': 'BeforeRequest xmlhttprequest,SendHeaders xmlhttprequest,HeadersReceived 404,Completed 404,BeforeRequest xmlhttprequest,ErrorOccurred net::ERR_BLOCKED_BY_CLIENT',
+    'back: icon file': "Could not load icon 'none.png'.", 'back: contexts': 'undefined,undefined,object,1.3', 'back: ask for nothing': false, 'back: missing': 'undefined',
+  };
+  const both = new BroadcastChannel('both'); both.onmessage = e => both.postMessage('page heard ' + e.data);
+  const base = () => /url\("?(chrome-extension:\/\/[a-p]{32}\/)/.exec(getComputedStyle(document.getElementById('styled')).backgroundImage)?.[1] ?? 'none:';
+  add('early', d.start, 'early'); add('css', document.getElementById('styled').offsetWidth, 77); add('main world', window.fromMain, 'main undefined'); add('never', d.never, undefined);
+  add('no chrome', typeof window.chrome, 'undefined'); add('no names', typeof mine, 'undefined'); add('frame', document.getElementById('f').contentDocument.documentElement.dataset.framed, 'yes');
+  const files = [['seen.txt', 'seen'], ['back.js', 'refused'], ['manifest.json', 'refused'], ['_graviton_background.html', 'refused'], ['../manifest.json', 'refused']];
+  let left = files.length + 2, r = null;
+  const done = () => {
+    if (--left) return;
+    let text = '', bad = 0;
+    for (const a of all) if (!a.ok) { bad++; text += `${a.name}: ${a.got}\n`; }
+    window.summary = `${all.length} checks, ${bad} failed`; document.getElementById('out').textContent = window.summary + '\n' + text; console.log('SUMMARY ' + window.summary + '\n' + text);
+  };
+  for (const [f, want] of files) (async () => { let got; try { got = await (await fetch(base() + f)).text(); } catch { got = 'refused'; } add('file ' + f, got.trim(), want); done(); })();
+  addEventListener('message', e => { if (e.data && e.data.seen) { add('page in page', [...e.data.seen].join().replace(base(), 'own ').replace(location.origin, 'here'), 'own seen.html,here,undefined,object'); done(); } });
+  const i = document.createElement('iframe'); i.src = base() + 'seen.html'; document.body.append(i);
+  const look = () => { if (!d.results) return setTimeout(look, 50); r = parse(d.results); for (const k in wanted) add(k, r[k], wanted[k]); done(); };
+  look();
+  // Something that never comes is a failure as well.
+  setTimeout(() => { if (left > 0) { all[all.length] = { name: 'waited for too long, for ' + left, ok: false, got: d.results }; left = 1; done(); } }, 12000);
+});
+</script>

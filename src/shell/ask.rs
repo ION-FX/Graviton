@@ -1,6 +1,7 @@
 //! Questions that wait for the user: those of pages (see `page/ask.rs`), whether something may be lost,
 //! and the logins that servers ask for. The interface shows one at a time, over the page that it is
 //! about. Which page that is and who asks is decided here.
+use super::exts::Said;
 use super::*;
 use crate::net::login::Login;
 use crate::page::ask::Kind as Asked;
@@ -33,6 +34,11 @@ enum About {
     Save,
     /// Whether a program on this computer may open this address. The address is kept here, never trusted from an answer.
     External(String),
+    /// An extension wants to do so much, and works only with things that Graviton does not have. The user has just
+    /// added it, or wants to use it.
+    Extension(String, Json),
+    /// It wants to do more than before. The hub knows by this number what for.
+    Grant(u32, Vec<String>),
 }
 struct Ask {
     no: u32,
@@ -90,8 +96,11 @@ impl Browser {
     fn host_of(&self, id: u32) -> String {
         let t = self.get(id);
         match t.and_then(|t| t.live.as_ref()) {
-            Some(Page::Process(p)) => p.site().filter(|s| !s.ends_with(':') && *s != "?").unwrap_or("").into(),
-            _ => t.and_then(|t| Url::parse(&t.url)).filter(|u| u.is_http()).map_or(String::new(), |u| u.host_port()),
+            Some(Page::Process(p)) => {
+                let s = p.site().filter(|s| !s.ends_with(':') && *s != "?").unwrap_or("");
+                Url::parse(s).filter(|u| u.is_ext()).map_or(s.into(), |u| self.exts.hub.name_of(&u.host))
+            }
+            _ => t.and_then(|t| Url::parse(&t.url)).filter(|u| u.is_http() || u.is_ext()).map_or(String::new(), |u| if u.is_ext() { self.exts.hub.name_of(&u.host) } else { u.host_port() }),
         }
     }
 
@@ -125,7 +134,7 @@ impl Browser {
 
     /// Offers to open a link for another program. Only within a bounded time after the user did something,
     /// only one at a time per tab, and never on its own. Escape, closing or cancelling runs nothing.
-    pub(super) fn ask_external(&mut self, id: u32, url: &str) {
+    pub(super) fn ask_external(&mut self, id: u32, url: &str, who: Option<String>) {
         if !crate::page::tab::external_url_ok(url) {
             return;
         }
@@ -141,7 +150,7 @@ impl Browser {
             return;
         }
         let Some(u) = Url::parse(url) else { return };
-        let who = self.host_of(id);
+        let who = who.unwrap_or_else(|| self.host_of(id));
         let text = format!("Protocol: {}\n\n{}", u.scheme, crate::page::ask::short(url, 600));
         let a = self.ask(id, About::External(url.to_string()));
         (a.who, a.framed, a.text, a.default, a.more) = (who, false, text, String::new(), more);
@@ -181,6 +190,17 @@ impl Browser {
         }
     }
 
+    /// Asks whether an extension may be used, and tells what it wants. `known`: it is not a new one.
+    pub(super) fn ask_extension(&mut self, x: &Json) {
+        let id = x.s("id").to_string();
+        if !self.asks.list.iter().any(|a| matches!(&a.about, About::Extension(i, _) if *i == id)) {
+            self.ask(self.active, About::Extension(id, x.clone()));
+        }
+    }
+    pub(super) fn ask_grant(&mut self, name: &str, ticket: u32, wants: Vec<String>) {
+        self.ask(self.active, About::Grant(ticket, wants)).who = name.into();
+    }
+
     /// The questions of a tab are not of interest any more.
     pub(super) fn unask(&mut self, id: u32) {
         let (gone, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.asks.list).into_iter().partition(|a| a.tab == id);
@@ -190,6 +210,8 @@ impl Browser {
             match (&a.about, self.get(id).and_then(|t| t.live.as_ref())) {
                 (About::Page(ticket, _), Some(p)) => p.send(Cmd::Answer { ticket: *ticket, ok: false, text: String::new(), hush: false }),
                 (About::Save, _) => self.may_save(id, false),
+                (About::Extension(x, _), _) => self.exts.said(Said::Agreed(x.clone(), None)),
+                (About::Grant(t, _), _) => self.exts.said(Said::Granted(*t, false)),
                 _ => {}
             }
         }
@@ -327,6 +349,8 @@ impl Browser {
                 self.get_mut(a.tab).into_iter().for_each(|t| t.told.saver = Some(ok));
                 self.may_save(a.tab, ok);
             }
+            About::Extension(x, _) => self.exts.said(Said::Agreed(x, Some(ok))),
+            About::Grant(t, _) => self.exts.said(Said::Granted(t, ok)),
             About::External(url) => {
                 // As with what pages ask: who asks again soon can be told to stop.
                 if let Some(t) = self.get_mut(a.tab) {
@@ -365,6 +389,8 @@ impl Ask {
             About::Login(_) => "login",
             About::Save => "save",
             About::External(_) => "external",
+            About::Extension(..) => "extension",
+            About::Grant(..) => "grant",
         }.into());
         match &self.about {
             About::Quit(pages, loads, runs) => {
@@ -372,6 +398,14 @@ impl Ask {
                 v.set("pages", (*pages).into());
                 v.set("loads", (*loads).into());
             }
+            About::Extension(_, j) => {
+                v.set("who", j.s("name").into());
+                v.set("known", j.b("known").into());
+                for k in ["wants", "missing"] {
+                    v.set(k, j.get(k).cloned().unwrap_or(Json::Null));
+                }
+            }
+            About::Grant(_, l) => v.set("wants", l.iter().map(|t| Json::from(t.as_str())).collect::<Vec<_>>().into()),
             About::Login(l) => {
                 v.set("who", l.host.as_str().into());
                 v.set("text", l.realm.as_str().into());

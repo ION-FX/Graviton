@@ -54,15 +54,16 @@
   function layoutTopBar(on) {
     const topbar = $('#topbar');
     const omniWrap = $('#omnibox-wrap');
-    const navRow = $('#nav-row');
+    const navRow = $('#nav-row'), extRow = $('#ext-row');
     topbar.hidden = !on;
     // Moving it would take the keyboard away from it.
     if (omniWrap.parentElement === (on ? topbar : $('#sidebar'))) return;
     if (on) {
-      topbar.replaceChildren(omniWrap, navRow);
+      topbar.replaceChildren(omniWrap, navRow, extRow);
     } else {
       const sidebar = $('#sidebar');
-      sidebar.insertBefore(navRow, $('#sidebar-main'));
+      sidebar.insertBefore(extRow, $('#sidebar-main'));
+      sidebar.insertBefore(navRow, extRow);
       sidebar.insertBefore(omniWrap, navRow);
     }
   }
@@ -367,6 +368,7 @@
     document.title = (S.nav.title ? S.nav.title + ' — ' : '') + 'Graviton';
   }
 
+  const freshOmni = () => { typed = false; setOmniFromNav(); };
   omni.addEventListener('focus', () => {
     omniWrap.classList.add('expanded');
     omni.select();
@@ -576,6 +578,7 @@
     else items.push({ ic: 'moon', label: 'Always dark websites', fn: () => saveSettings({ webDark: 'force' }) });
     const web = webSite(S.tabs.find(t => t.id === p.tabId)?.url);
     if (web) items.push(blockItem(web));
+    items.push(...window.NTEXTS.menu(p.exts));
     items.push(
       { sep: true },
       { ic: 'zoom', label: 'Zoom in', fn: () => invoke('nav:action', { action: 'zoomIn' }) },
@@ -595,16 +598,23 @@
     const menu = $('#ctx-menu');
     menu.innerHTML = items.map((it, i) => it.sep
       ? '<div class="mi-sep"></div>'
-      : `<div class="mi${it.danger ? ' danger' : ''}" data-i="${i}">${it.dot ? `<span class="cat-dot" style="--c:${it.dot};width:8px;height:8px"></span>` : icon(it.ic)}<span>${escapeHtml(it.label)}</span></div>`
+      : `<div class="mi${it.danger ? ' danger' : ''}${it.off ? ' off' : ''}" data-i="${i}">${it.dot ? `<span class="cat-dot" style="--c:${it.dot};width:8px;height:8px"></span>` : icon(it.ic)}<span>${escapeHtml(it.label)}</span>${it.items ? `<span class="mi-more">${icon('fwd')}</span>` : ''}</div>`
     ).join('');
     menu.hidden = false;
     const mw = menu.offsetWidth, mh = menu.offsetHeight;
     menu.style.left = Math.max(8, Math.min(x, innerWidth - mw - 8)) + 'px';
     menu.style.top = Math.max(8, Math.min(y, innerHeight - mh - 8)) + 'px';
     menu.scrollTop = 0;
-    menu.querySelectorAll('.mi').forEach(el => el.addEventListener('click', () => {
+    menu.querySelectorAll('.mi').forEach(el => el.addEventListener('click', (e) => {
+      const it = items[+el.dataset.i];
+      if (it.off || it.items) {
+        // The menu stays, or shows what is behind this.
+        e.stopPropagation();
+        if (it.items) showMenu(x, y, it.items);
+        return;
+      }
       hideMenu();
-      items[+el.dataset.i].fn?.();
+      it.fn?.();
     }));
   }
   function hideMenu() { $('#ctx-menu').hidden = true; }
@@ -622,7 +632,7 @@
   }
 
   /** Advice stays until it is closed, everything else goes away by itself. */
-  function toast(ic, msg, stay, act) {
+  function toast(ic, msg, stay, act, more) {
     const el = document.createElement('div');
     el.className = 'toast';
     el.innerHTML = `${icon(ic)}<span>${escapeHtml(msg)}</span><button class="x">${icon('close')}</button>`;
@@ -635,8 +645,28 @@
     }
     el.querySelector('.x').addEventListener('click', () => el.remove());
     $('#toasts').appendChild(el);
-    if (stay) return;
-    setTimeout(() => { el.style.transition = 'opacity .3s'; el.style.opacity = '0'; setTimeout(() => el.remove(), 320); }, 4200);
+    if (!stay) setTimeout(() => { el.style.transition = 'opacity .3s'; el.style.opacity = '0'; setTimeout(() => { if (el.isConnected) more?.gone(); el.remove(); }, 320); }, more?.lasts ?? 4200);
+    return el;
+  }
+  // What an extension has to say. It hears what becomes of it.
+  const notes = new Map();
+  function extNote(n) {
+    const key = n.ext + ' ' + n.no, say = (what, button) => { if (n.ext) invoke('ext:note', { id: n.ext, no: n.no, what, button }); };
+    notes.get(key)?.remove();
+    const el = toast('puzzle', n.msg, n.stays, null, { lasts: 9000, gone: () => { notes.delete(key); say('gone'); } });
+    el.classList.add('ext-note');
+    el.querySelector('span').addEventListener('click', () => say('click'));
+    el.querySelector('.x').addEventListener('click', () => { notes.delete(key); say('close'); });
+    const row = document.createElement('div');
+    if (n.buttons.length) el.append(row);
+    n.buttons.forEach((t, i) => {
+      const b = document.createElement('button');
+      b.className = 'btn sm';
+      b.textContent = t;
+      b.addEventListener('click', () => say('button', i));
+      row.append(b);
+    });
+    if (n.ext) notes.set(key, el);
   }
 
   // ---------- window controls / resize ------------------------------------------------
@@ -738,6 +768,8 @@
     if (n.kind === 'suspend') toast('zap', `${n.count} background tab${n.count > 1 ? 's' : ''} put to sleep — memory released`);
     else if (n.kind === 'download') toast('check', n.msg);
     else if (n.kind === 'failed') toast('alert', n.msg);
+    else if (n.kind === 'ext') extNote(n);
+    else if (n.kind === 'ext-gone') { notes.get(n.ext + ' ' + n.no)?.remove(); notes.delete(n.ext + ' ' + n.no); }
     else {
       // Some of these are a tab's words: never long, and what only tabs say does not look like news of the browser.
       const msg = String(n.msg || '');
@@ -799,7 +831,7 @@
     renderTabs();
     setOmniFromNav();
     showShield();
-    window.NT = { S, enterFindMode, saveSettings, invoke, toast, toggleTheme, darkSite, blockSite, nextWebDark, openSettings, escapeHtml, giveBack, renderTabs, showMenu };
+    window.NT = { S, enterFindMode, saveSettings, invoke, toast, toggleTheme, darkSite, blockSite, nextWebDark, openSettings, escapeHtml, giveBack, renderTabs, showMenu, freshOmni };
     window.NTSHORTCUTS = { open: openShortcuts };
     invoke('app:ready');
   })();

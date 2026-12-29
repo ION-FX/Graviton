@@ -120,7 +120,10 @@ pub fn written(d: &Doc, n: NodeId, byte: u32) -> Place {
 
 /// The selected parts of text, in tree order.
 pub fn ranges(d: &Doc) -> Vec<(BoxId, u32, u32)> {
-    let (a, z) = d.d.sel;
+    between(d, d.d.sel, false)
+}
+/// The parts of texts that are between two places, as they are shown. `all`: also those that nobody can select.
+pub fn between(d: &Doc, (a, z): (Place, Place), all: bool) -> Vec<(BoxId, u32, u32)> {
     if a.0 == 0 || a == z || !d.d.connected(a.0) || !d.d.connected(z.0) {
         return vec![];
     }
@@ -134,7 +137,7 @@ pub fn ranges(d: &Doc) -> Vec<(BoxId, u32, u32)> {
     let mut out = vec![];
     while n != 0 && (n != end || text(z)) {
         let b = d.l.box_of(n);
-        if b != 0 && matches!(d.l.b[b as usize].kind, Kind::Text(_)) && d.l.b[b as usize].style.user_select {
+        if b != 0 && matches!(d.l.b[b as usize].kind, Kind::Text(_)) && (all || d.l.b[b as usize].style.user_select) {
             out.push((b, if n == a.0 { shown(d, n, a.1) } else { 0 }, if n == z.0 { shown(d, n, z.1) } else { u32::MAX }));
         }
         if n == end {

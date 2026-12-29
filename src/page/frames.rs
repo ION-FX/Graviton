@@ -16,7 +16,7 @@ use crate::net::url::Url;
 use crate::net::{net, Kind, Response, Verdict};
 use rquickjs::{Ctx, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,8 +74,8 @@ pub struct Within {
     pub blobs: Blobs,
     /// `scrolling="no"`
     pub no_scroll: bool,
-    /// The page around it is dark.
-    pub dark: bool,
+    /// The page around it is dark where the frame is.
+    pub dark: AtomicBool,
 }
 impl Within {
     /// The site that a page of `site` in this frame is part of: the top one, or one in between
@@ -110,6 +110,8 @@ pub struct Kid {
     referenced: bool,
     size: (f32, f32, f32),
     seen: bool,
+    /// The same as in its `Within`.
+    dark: bool,
     loading: bool,
     cursor: Cursor,
     status: String,
@@ -267,7 +269,7 @@ fn source(d: &Doc, n: NodeId) -> Option<Source> {
     has_page(d, &u).then_some(Source::At(u))
 }
 fn has_page(d: &Doc, u: &Url) -> bool {
-    matches!(u.scheme.as_str(), "http" | "https" | "data" | "blob") || u.scheme == "file" && d.url.scheme == "file"
+    matches!(u.scheme.as_str(), "http" | "https" | "data" | "blob") || u.is_ext() || u.scheme == "file" && d.url.scheme == "file"
 }
 
 /// Makes the frame of an element, unless there is one or it stays empty. Returns its window.
@@ -315,12 +317,11 @@ fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Body)>) -> u32 {
     let name = attr("name").unwrap_or_default();
     let no_scroll = attr("scrolling").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "no" | "off" | "noscroll"));
     let doc = &mut *d;
-    let html = doc.d.html();
-    let dark = doc.force_dark || html != 0 && doc.st.style_of(&doc.d, html).dark;
+    let dark = doc.force_dark || doc.st.style_of(&doc.d, n).dark;
     d.flush();
     let (r, z) = place(&d, n).unwrap_or((Rect::default(), 1.));
     let (win, gen, tx) = (NEXT.fetch_add(1, Ordering::Relaxed), d.gen, d.tx.clone());
-    let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark };
+    let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark: dark.into() };
     let cfg = Config { w: r.w / z, h: r.h / z, scale: d.scale, look: fr.look.clone(), visible: d.visible, screen: h.screen, privileged: false, headless: h.headless, within: Some(Arc::new(w)), around: (0, 0), sessions: Default::default() };
     let up = fr.held_up.clone();
     let handle = tab::spawn(cfg, Arc::new(move |ev| {
@@ -333,7 +334,7 @@ fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Body)>) -> u32 {
     o.nav.post = post;
     handle.send(Cmd::Open(Box::new(o)));
     d.imgs.frames.insert(n, Arc::new(Bitmap::new(0, 0)));
-    fr.kids.insert(n, Kid { handle, win, referenced: false, size: (r.w / z, r.h / z, d.scale), seen: true, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false, allow });
+    fr.kids.insert(n, Kid { handle, win, referenced: false, size: (r.w / z, r.h / z, d.scale), seen: true, dark, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false, allow });
     win
 }
 /// What `sandbox` on the element of a frame leaves it, and what this page is left itself.
@@ -494,6 +495,12 @@ pub fn look(h: &Host) {
             k.seen = seen;
             k.handle.send(Cmd::Seen(seen));
         }
+        // Without a box nobody can tell, nor see it.
+        let dark = if b == 0 { k.dark } else { d.force_dark || d.l.b[b as usize].style.dark };
+        if dark != k.dark {
+            k.dark = dark;
+            k.handle.send(Cmd::Ground(dark));
+        }
     }
 }
 
@@ -645,7 +652,7 @@ pub fn news(cx: &Ctx, h: &Host, n: NodeId, win: u32, ev: Out) {
         }
         // The policy that counts is that of the page around.
         Out::OpenWin { no, win, name, nav, from, .. } => h.send(Out::OpenWin { no, win, name, nav, from, policy: h.policy() }),
-        Out::OpenTab { .. } | Out::OpenExternal(_) | Out::Ask { .. } | Out::Load(_) | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
+        Out::Ext(_) | Out::Ran { .. } | Out::OpenTab { .. } | Out::OpenExternal(_) | Out::Ask { .. } | Out::Load(_) | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
         _ => {}
     }
 }
@@ -824,7 +831,7 @@ mod tests {
     fn who_may_embed() {
         let u = |s: &str| Url::parse(s).unwrap();
         let ok = |head: (&str, &str), above: &[&str]| {
-            let w = Within { win: 1, above: above.iter().map(|a| (0, u(a))).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: false };
+            let w = Within { win: 1, above: above.iter().map(|a| (0, u(a))).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default() };
             let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![(head.0.into(), head.1.into())], body: Default::default(), redirected: false };
             may_show(&r, &w)
         };
@@ -863,7 +870,7 @@ mod tests {
     }
     #[test]
     fn site_around() {
-        let w = |l: &[&str]| Within { win: 1, above: l.iter().map(|a| (0, Url::parse(a).unwrap())).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: false };
+        let w = |l: &[&str]| Within { win: 1, above: l.iter().map(|a| (0, Url::parse(a).unwrap())).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default() };
         assert_eq!(&*w(&["https://b.org/", "https://a.org/"]).top_for("b.org"), "a.org");
         assert_eq!(&*w(&["https://x.a.org/", "https://a.org/"]).top_for("a.org"), "a.org");
         // The page around knows more than the one in the middle of the same site.

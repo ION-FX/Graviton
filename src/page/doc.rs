@@ -17,7 +17,7 @@ use crate::given::Body;
 use crate::layout::{BoxId, LBox, Layout, Res};
 use crate::net::url::Url;
 use crate::net::{self, Kind, Request, Response};
-use crate::paint::{Icons, Painter, Tiles};
+use crate::paint::{Icons, Mark, Painter, Tiles};
 
 /// What dark pages show where they paint nothing.
 pub const DARK: u32 = 0xff12_1212;
@@ -32,7 +32,8 @@ use std::time::Instant;
 /// What a finished request is for.
 #[derive(Clone, Debug)]
 pub enum Want {
-    Sheet(NodeId),
+    /// With what `crossorigin` said when it was asked for. The page may have changed that since.
+    Sheet(NodeId, Option<Arc<str>>),
     /// Address and cascade layer of an `@import`.
     Import(String, Option<u32>),
     Image(Rc<str>),
@@ -48,6 +49,12 @@ fn hash(t: &(impl Hash + ?Sized)) -> u64 {
     h.finish()
 }
 
+/// The request for a style sheet. `how`: what `crossorigin` says, if it is there.
+pub fn style_request(u: Url, how: Option<&str>, site: Url) -> Request {
+    let credentials = how.is_none_or(|h| h.eq_ignore_ascii_case("use-credentials")) || super::fetch::same(&site, &u);
+    Request { cors: how.is_some(), credentials, ..Request::get(u, Kind::Style, Some(site)) }
+}
+
 #[derive(Default)]
 struct Source {
     /// URL of a `<link>`, or empty for `<style>`.
@@ -57,7 +64,11 @@ struct Source {
     /// The same text, if it is in one piece: comparing the address is enough for most.
     seen: Option<Rc<str>>,
     rules: Option<Rc<Vec<Rule>>>,
-    /// Rules after CSSOM edits; replaces the text of `<style>`, extends a `<link>`.
+    /// The text of a `<link>` and where it is from, if scripts may read it.
+    css: Option<(Rc<str>, Url)>,
+    /// It is of another site, which has not said that scripts may read it.
+    shut: bool,
+    /// Rules after CSSOM edits, which replace the others.
     edited: Option<Vec<String>>,
     /// Those rules, parsed on their own so that a change concerns just one of them.
     parts: Vec<Rc<Vec<Rule>>>,
@@ -136,7 +147,8 @@ pub struct Doc {
     loose: HashSet<NodeId>,
     /// New elements come from the parser at the moment.
     pub parsing: bool,
-    pub adopted: HashMap<NodeId, Vec<Rc<Vec<Rule>>>>,
+    /// By the world of the scripts that have put them there.
+    pub adopted: HashMap<NodeId, Vec<(u32, Vec<Rc<Vec<Rule>>>)>>,
     /// Rules in use by a hash of their text.
     parsed: HashMap<u64, std::rc::Weak<Vec<Rule>>>,
     parsed_max: usize,
@@ -175,6 +187,16 @@ pub struct Doc {
     pub layouts: u32,
     /// Highlighted find-in-page matches: text node ranges.
     pub finds: Vec<(NodeId, u32, u32)>,
+    /// What script has marked (`CSS.highlights`), in the order in which it is drawn.
+    pub marks: Vec<Marked>,
+}
+/// Places of the document that a style sheet knows by a name.
+pub struct Marked {
+    /// The world of the script.
+    pub world: u32,
+    pub name: Atom,
+    pub priority: f64,
+    pub places: Vec<(super::caret::Place, super::caret::Place)>,
 }
 
 /// The seconds and the address in `5; url=/next`.
@@ -291,6 +313,7 @@ impl Doc {
             glides: HashMap::default(),
             layouts: 0,
             finds: vec![],
+            marks: vec![],
         }
     }
 
@@ -447,7 +470,7 @@ impl Doc {
     /// Stylesheets still loading: these hold back scripts and the first paint.
     pub fn sheets_pending(&self) -> bool {
         self.wants.values().any(|(w, _)| match w {
-            Want::Sheet(n) => !self.loose.contains(n),
+            Want::Sheet(n, _) => !self.loose.contains(n),
             w => matches!(w, Want::Import(..)),
         })
     }
@@ -720,7 +743,9 @@ impl Doc {
             self.loose.insert(n);
         }
         let late = self.loose.contains(&n);
-        self.request(Request { late, ..Request::get(u, Kind::Style, Some(self.site())) }, Want::Sheet(n));
+        let how = self.d.attr(n, "crossorigin");
+        let (r, how) = (style_request(u, how, self.site()), how.map(Arc::from));
+        self.request(Request { late, ..r }, Want::Sheet(n, how));
     }
 
     /// Whether an answer may be read as a style sheet, going by what the server calls it: the rules that
@@ -730,13 +755,20 @@ impl Doc {
         let (mime, own) = (r.mime(), !r.url.is_http() || super::fetch::same(&self.site(), &r.url));
         r.status < 400 && (mime == "text/css" || !super::fetch::nosniff(r) && (mime.is_empty() || self.d.quirks && own))
     }
-    pub fn sheet_done(&mut self, n: NodeId, r: Result<Response, String>) {
-        let ok = matches!(&r, Ok(r) if self.is_sheet(r));
+    pub fn sheet_done(&mut self, n: NodeId, how: Option<&str>, r: Result<Response, String>) {
+        let page = self.site();
+        let own = |u: &Url| super::fetch::same(&page, u);
+        let near = self.sources.get(&n).and_then(|s| Url::parse(&s.url)).is_some_and(|u| own(&u)) && matches!(&r, Ok(r) if own(&r.url));
+        // With `crossorigin` it only counts if its site agrees, and then scripts may read it as well.
+        let agreed = |r: &Response| how.is_some_and(|h| super::fetch::allowed(r, &page.origin(), h.eq_ignore_ascii_case("use-credentials")));
+        let ok = matches!(&r, Ok(r) if self.is_sheet(r) && (near || how.is_none() || agreed(r)));
+        let open = near || how.is_some();
         if let (true, Ok(r)) = (ok, r) {
-            let rules = timed(format_args!("parse {}", r.url), || linked_sheet(&r.text(), &r.url, &mut self.st.layers, None));
+            let text = r.text();
+            let rules = timed(format_args!("parse {}", r.url), || linked_sheet(&text, &r.url, &mut self.st.layers, None));
             self.find_imports(&rules);
             if let Some(s) = self.sources.get_mut(&n) {
-                s.rules = Some(rules);
+                *s = Source { url: std::mem::take(&mut s.url), rules: Some(rules), css: open.then(|| (text.into(), r.url)), shut: !open, off: s.off, ..Default::default() };
             }
             self.sheets_dirty = true;
         }
@@ -770,14 +802,22 @@ impl Doc {
         if let Some(e) = self.sources.get(&n).and_then(|s| s.edited.clone()) {
             return e;
         }
-        if self.d.tag(n) == "style" { split_rules(&self.d.text_content(n)) } else { vec![] }
+        if self.d.tag(n) == "style" {
+            return split_rules(&self.d.text_content(n));
+        }
+        self.sources.get(&n).and_then(|s| s.css.as_ref()).map_or(vec![], |c| split_rules(&c.0))
+    }
+    /// Whether scripts may neither read nor change a sheet.
+    pub fn sheet_shut(&self, n: NodeId) -> bool {
+        self.sources.get(&n).is_some_and(|s| s.shut)
     }
     pub fn sheet_edit(&mut self, n: NodeId, f: impl FnOnce(&mut Vec<String>)) {
-        let mut l = self.sheet_list(n);
-        // Move the list out and back so appending many rules stays linear.
-        if let Some(s) = self.sources.get_mut(&n) {
-            s.edited = None;
+        if self.sheet_shut(n) {
+            return;
         }
+        // Move the list out and back so appending many rules stays linear.
+        let own = self.sources.get_mut(&n).and_then(|s| s.edited.take());
+        let mut l = own.unwrap_or_else(|| self.sheet_list(n));
         f(&mut l);
         let s = self.sources.entry(n).or_default();
         s.edited = Some(l);
@@ -817,14 +857,14 @@ impl Doc {
             }
             n = self.d.next_in(n, root);
         }
-        for r in self.adopted.get(&scope).cloned().unwrap_or_default() {
+        for r in self.adopted.get(&scope).cloned().unwrap_or_default().into_iter().flat_map(|a| a.1) {
             r.iter().for_each(|r| self.st.name_layers(r));
             out.push(Sheet { scope, rules: r, media: vec![] });
         }
     }
     /// Parses CSS from script. Components bring the same text along again and again.
     pub fn parse_shared(&mut self, t: &str, base: Option<&Url>) -> Rc<Vec<Rule>> {
-        let k = hash(&(t, base.is_some()));
+        let k = hash(&(t, base.map(|b| b.to_string())));
         if let Some(r) = self.parsed.get(&k).and_then(|w| w.upgrade()) {
             return r;
         }
@@ -866,15 +906,15 @@ impl Doc {
             }
         }
         let Some(s) = self.sources.get_mut(&n).filter(|s| !s.off) else { return };
-        // Scripts change the rules of a `<style>` one by one, and only add to linked sheets.
-        let whole = s.rules.clone().filter(|_| !style || s.edited.is_none());
+        // Scripts change the rules one by one.
+        let whole = s.rules.clone().filter(|_| s.edited.is_none());
         if let (Some(l), true) = (s.edited.clone(), s.dirty) {
             s.dirty = false;
             if style {
                 s.rules = None;
             }
-            let base = self.base.clone();
-            let parts: Vec<_> = l.iter().map(|t| self.parse_shared(t, Some(&base).filter(|_| style))).collect();
+            let base = s.css.as_ref().map_or_else(|| self.base.clone(), |c| c.1.clone());
+            let parts: Vec<_> = l.iter().map(|t| self.parse_shared(t, Some(&base))).collect();
             parts.iter().for_each(|r| self.find_imports(r));
             self.sources.get_mut(&n).unwrap().parts = parts;
         }
@@ -1208,9 +1248,11 @@ impl Doc {
     }
 
     fn record(&mut self, c: &mut Canvas, sel: &[(crate::layout::BoxId, u32, u32)], extra: &dyn Fn(&mut Canvas, &mut Fonts)) {
+        let marks = self.shown_marks();
         let mut p = Painter::new(&self.d, &mut self.st, &self.l, &mut self.fonts, &mut self.imgs, std::mem::replace(c, Canvas::new(0, 0)));
         p.caret = (self.focused, self.caret_on);
         p.sel = sel.to_vec();
+        p.marks = marks;
         p.tiles = std::mem::take(&mut self.tiles);
         p.icons = std::mem::take(&mut self.icons);
         p.run(self.scale);
@@ -1224,6 +1266,28 @@ impl Doc {
             }
         }
         extra(c, &mut self.fonts);
+    }
+
+    /// Which parts of the texts look different because of `CSS.highlights`.
+    fn shown_marks(&mut self) -> HashMap<BoxId, Vec<Mark>> {
+        let (mut out, mut looks) = (HashMap::<BoxId, Vec<Mark>>::default(), HashMap::default());
+        for k in 0..self.marks.len() {
+            let name = self.marks[k].name;
+            for i in 0..self.marks[k].places.len() {
+                for (b, from, to) in super::caret::between(self, self.marks[k].places[i], true) {
+                    let el = self.d.flat_parent(self.l.b[b as usize].node);
+                    let look = looks.entry((el, name)).or_insert_with(|| {
+                        let s = self.st.marked(&self.d, el, name)?;
+                        let own = self.st.style_of(&self.d, el).color;
+                        Some((s.bg_color, Some(s.color).filter(|c| *c != own)))
+                    });
+                    if let Some((behind, ink)) = *look {
+                        out.entry(b).or_default().push(Mark { from, to, behind, ink });
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn paint_finds(&mut self, c: &mut Canvas) {
@@ -1589,6 +1653,54 @@ mod tests {
             assert_eq!(r(s).as_deref(), Some(want), "{s}");
         }
         assert_eq!((r("x"), r("5x"), r("")), (None, None, None));
+    }
+    /// Whether scripts may read what a server has sent for a `<link>`, or `None` if it does not count at all.
+    #[test]
+    fn who_reads_sheets() {
+        crate::page::worlds::tests::page("<body><link>", |js, _| {
+            let mut d = js.host.doc.borrow_mut();
+            let n = (1..).find(|n| d.d.tag(*n) == "link").unwrap();
+            let mut go = |from: &str, how: Option<&str>, allow: &str, now: &str| {
+                let url = Url::parse(from).unwrap();
+                // The page changes the attribute while the answer is on its way.
+                d.d.set_attr(n, "crossorigin", now);
+                d.sources.insert(n, Source { url: from.into(), ..Default::default() });
+                let headers = allow.split(';').filter_map(|h| h.split_once(": ")).map(|(k, v)| (k.into(), v.into())).collect();
+                d.sheet_done(n, how, Ok(Response { url, status: 200, status_text: String::new(), headers, body: Arc::new(b"a{color:red}".to_vec()), redirected: false }));
+                d.sources[&n].rules.is_some().then(|| !d.sheet_shut(n) && d.sheet_list(n).len() == 1)
+            };
+            let (own, other) = ("https://shop.example/a.css", "https://cdn.example/a.css");
+            let all = "access-control-allow-origin: *";
+            let us = "access-control-allow-origin: https://shop.example;access-control-allow-credentials: true";
+            assert_eq!([go(own, None, "", ""), go(own, Some(""), "", "")], [Some(true); 2]);
+            assert_eq!([go(other, None, "", ""), go(other, None, all, "anonymous"), go(other, None, us, "use-credentials")], [Some(false); 3]);
+            assert_eq!([go(other, Some(""), "", ""), go(other, Some("use-credentials"), all, "anonymous")], [None; 2]);
+            assert_eq!([go(other, Some("anonymous"), all, ""), go(other, Some("use-credentials"), us, "")], [Some(true); 2]);
+        });
+    }
+    #[test]
+    fn marked_texts() {
+        use crate::page::worlds::tests::{eval, page};
+        let html = r#"<style>::highlight(a) { background: #ff0; color: #000 } p.x::highlight(b) { color: red }</style><p id=p style="color: #00f">one <b>two</b> three</p><p class=x>four</p>"#;
+        page(html, |js, _| {
+            let go = |t: &str| {
+                let said = eval(js, "", t);
+                assert!(!said.contains("Error"), "{said}");
+                js.cx.with(|cx| crate::page::js::checkpoint(&cx, &js.host));
+                let mut d = js.host.doc.borrow_mut();
+                d.flush();
+                let mut l: Vec<_> = d.shown_marks().into_iter().flat_map(|(b, l)| l.into_iter().map(move |m| (b, m))).map(|(b, m)| (d.l.text_of_ranges(&[(b, m.from, m.to)]), m.behind, m.ink)).collect();
+                l.sort_by(|a, b| a.0.cmp(&b.0));
+                l
+            };
+            let (yellow, black, red) = (Rgba::u8(255, 255, 0, 1.), Some(Rgba::u8(0, 0, 0, 1.)), Some(Rgba::u8(255, 0, 0, 1.)));
+            let range = "const p = document.getElementById('p'), r = new Range(); r.setStart(p.firstChild, 2); r.setEnd(p.lastChild, 3); const h = new Highlight(r); CSS.highlights.set('a', h);";
+            assert_eq!(go(range), [(" th".to_string(), yellow, black), ("e ".into(), yellow, black), ("two".into(), yellow, black)]);
+            // The rule for `b` is about other paragraphs.
+            assert_eq!(go("CSS.highlights.set('b', h); CSS.highlights.delete('a')"), []);
+            assert_eq!(go("r.selectNodeContents(document.querySelector('.x'))"), [("four".to_string(), Rgba::CLEAR, red)]);
+            assert_eq!(go("h.clear()"), []);
+        });
     }
     #[test]
     fn rule_splitting() {

@@ -123,6 +123,9 @@ impl Layout {
         }
         let moved_boxes = done.moved;
         lx.bounds(&self.pos);
+        if self.fit && lx.root != 0 {
+            self.needs = lx.needs(&self.pos);
+        }
         self.wide.clear();
         for &b in self.pos.iter().filter(|&&b| lx.is_abs(b) && !lx.b[b as usize].style.top) {
             let (mut p, end) = (lx.b[b as usize].parent, lx.b[b as usize].cp);

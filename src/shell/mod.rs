@@ -5,7 +5,10 @@
 pub mod adblock;
 mod ask;
 pub mod downloads;
-mod filters;
+pub mod exts;
+mod pop;
+mod unpacked;
+pub mod filters;
 mod give;
 pub mod helper;
 #[cfg(target_os = "linux")]
@@ -14,7 +17,7 @@ pub mod links;
 pub mod pass;
 #[cfg(target_os = "linux")]
 mod portal;
-mod regex;
+pub mod regex;
 mod screen;
 pub mod secinfo;
 pub mod settings;
@@ -142,6 +145,8 @@ pub enum Ev {
     Load,
     /// From the dialog for files with this number.
     Give(u32, give::Note),
+    /// From the folder of an extension.
+    Exts(exts::Note),
     /// Whether `xdg-open` could open a confirmed link for another program, and its scheme for a failure hint.
     ExtOpened(bool, String),
 }
@@ -178,6 +183,12 @@ struct Tab {
     /// Changes whenever the page thread is replaced, so that late output is ignored.
     inst: u32,
     url: String,
+    /// The address of the page that is there. `url` is already that of the next one while it is on its way.
+    here: String,
+    /// What the process has said last about its address, and whether that is where it wants to go.
+    said: (String, bool),
+    /// Of which document there is a whole picture, as `docs` counts them.
+    drawn: Option<u32>,
     title: String,
     icon: String,
     /// Hash of the icon that the interface knows.
@@ -210,6 +221,8 @@ struct Tab {
     by: Option<(u32, bool)>,
     /// What plays, as bits from `rest.rs`.
     media: u8,
+    /// How many documents it has had.
+    docs: u32,
     told: ask::Told,
 }
 
@@ -247,8 +260,14 @@ enum Way {
 enum Side {
     Ui,
     Page,
+    /// The page of an extension above that one.
+    Pop,
 }
 
+/// Whether two addresses are of the same origin.
+fn same(a: &str, b: &str) -> bool {
+    crate::ext::hub::origin(a) == crate::ext::hub::origin(b)
+}
 /// How many places there are.
 fn places(l: &[Rest]) -> usize {
     l.iter().map(|r| r.hist.len()).sum()
@@ -433,7 +452,7 @@ pub struct Browser {
     grab: Option<Side>,
     over: Side,
     pointer: (f32, f32),
-    cursors: [Cursor; 2],
+    cursors: [Cursor; 3],
     edge: Option<Edge>,
     /// Parts of the window to put together again.
     dirty: Vec<IRect>,
@@ -482,6 +501,7 @@ pub struct Browser {
     veil: Option<Instant>,
     asks: ask::Asks,
     loads: downloads::Loads,
+    exts: exts::Exts,
 }
 
 pub struct Options {
@@ -494,6 +514,7 @@ pub struct Options {
     pub headless: bool,
     /// Every tab gets a process.
     pub apart: bool,
+    pub guests: Vec<exts::Guest>,
 }
 
 /// Memory of Graviton and its tabs.
@@ -555,7 +576,7 @@ impl Browser {
             grab: None,
             over: Side::Ui,
             pointer: (-1., -1.),
-            cursors: [Cursor::Default; 2],
+            cursors: [Cursor::Default; 3],
             edge: None,
             dirty: vec![],
             tabs_dirty: true,
@@ -588,6 +609,7 @@ impl Browser {
             veil: None,
             asks: Default::default(),
             loads: Default::default(),
+            exts: Default::default(),
             films: crate::util::logs("film").then(Vec::new),
         };
         if !b.apart {
@@ -598,9 +620,11 @@ impl Browser {
         b.apply_settings();
         b.pass_start();
         b.load_lists(false, None);
+        // The pages that were open have to have their scripts in them.
+        b.exts_start(o.guests);
         b.restore();
         o.urls.iter().for_each(|u| b.from_outside(u));
-        b.focus_side(if b.tab().is_some_and(|t| t.url == NEW_TAB) { Side::Ui } else { Side::Page });
+        b.focus_side(if b.tab().is_some_and(|t| b.is_new(&t.url)) { Side::Ui } else { Side::Page });
         b
     }
 
@@ -617,7 +641,7 @@ impl Browser {
             if self.scr.ui.0 > 0 && adblock::BLOCKED.load(Ordering::Relaxed) != self.blocked {
                 wait = wait.min(COUNT.saturating_sub(self.counted.elapsed()).max(Duration::from_millis(20)));
             }
-            for t in [self.blank, end, self.veil, self.report, self.ask_due(), self.loads.due(), self.full.since.map(|t| self.full.heard.map_or(t + PATIENCE, |h| h + PATIENCE / 4))].into_iter().flatten() {
+            for t in [self.blank, end, self.veil, self.report, self.ask_due(), self.loads.due(), self.exts_due(), self.full.since.map(|t| self.full.heard.map_or(t + PATIENCE, |h| h + PATIENCE / 4))].into_iter().flatten() {
                 wait = wait.min(t.saturating_duration_since(Instant::now()));
             }
             match self.rx.recv_timeout(wait) {
@@ -658,6 +682,7 @@ impl Browser {
             text.into_iter().for_each(|t| self.reported(t));
         }
         self.loads_turn();
+        self.exts_turn();
         self.ask_turn();
         if self.ticked.elapsed() >= Duration::from_secs(5) {
             self.tick();
@@ -717,7 +742,7 @@ impl Browser {
         let secure = Url::parse(&t.url).is_some_and(|u| u.scheme == "https" && !net().is_cert_bypassed(&u.host, u.port.unwrap_or(443)));
         let v = obj! {
             "activeId": self.active.to_string(), "id": t.id.to_string(), "url": t.url.as_str(), "title": t.title.as_str(), "loading": t.loading,
-            "canBack": t.back, "canFwd": t.forward, "favicon": t.icon.as_str(), "secure": secure, "isNtp": t.url.starts_with(NEW_TAB),
+            "canBack": t.back, "canFwd": t.forward, "favicon": t.icon.as_str(), "secure": secure, "isNtp": t.url.starts_with(NEW_TAB) || self.is_new(&t.url),
         };
         let title = if t.title.is_empty() { "Graviton".to_string() } else { format!("{} — Graviton", t.title) };
         self.win.title(&title);
@@ -793,9 +818,15 @@ impl Browser {
             }
 
             "nav:goto" => {
-                let u = address(p.s("url"), &self.set);
-                helper::allow(&u);
-                self.goto(&u);
+                // Some words hand what follows to an extension.
+                let to = if self.exts.hub.is_empty() { None } else { self.exts(|h, b| h.entered(p.s("url"), false, b)) };
+                if let Some(id) = to {
+                    self.exts_used(id);
+                } else {
+                    let u = address(p.s("url"), &self.set);
+                    helper::allow(&u);
+                    self.goto(&u);
+                }
                 self.focus_side(Side::Page);
             }
             "nav:action" => self.action(p.s("action")),
@@ -893,6 +924,10 @@ impl Browser {
             "app:openDownloads" => drop(helper::ask(&["show", "downloads"])),
             "app:lock" => out = crate::lock::state().into(),
             "data:clear" => self.clear(p.b("cache"), p.b("cookies"), p.b("history")),
+            _ if chan.starts_with("ext:") => match self.exts_do(&chan[4..], &p) {
+                Ok(v) => out = v,
+                Err(e) => return self.ui.send(Cmd::Reply { id, ok: false, json: e }),
+            },
             _ => return self.ui.send(Cmd::Reply { id, ok: false, json: format!("Unknown channel {chan}") }),
         }
         self.ui.send(Cmd::Reply { id, ok: true, json: out.to_string() });
@@ -915,7 +950,7 @@ impl Browser {
             "theme": s.v.s("theme"), "accent": s.v.s("accent"), "reduceMotion": s.v.b("reduceMotion"), "engineUrl": s.engine(),
             "quickLinks": s.list("quickLinks").to_vec(), "showClock": s.v.b("ntpShowClock"),
         };
-        outside::settings(crate::apart::Settings { blocks, hides, spared, avoid_av1: s.v.b("avoidAv1") });
+        outside::settings(crate::apart::Settings { blocks, hides, spared, avoid_av1: s.v.b("avoidAv1"), exts: !crate::ext::store::live().is_empty() });
         // The text ends up inside a script element.
         let data = data.to_string().replace('<', "\\u003c");
         let old = std::mem::replace(&mut *crate::page::NEW_TAB.lock().unwrap(), data.clone());
@@ -937,7 +972,7 @@ impl Browser {
             net().cache.clear();
         }
         if cookies {
-            net().jar.lock().unwrap().list.clear();
+            net().jar.lock().unwrap().remove("explicit", |_| true);
             net().logins.clear();
             outside::cookies_changed();
             outside::cleared();
@@ -951,6 +986,7 @@ impl Browser {
         }
         if history {
             self.hist.clear();
+            self.exts.closed.clear();
         }
     }
 
@@ -1205,7 +1241,9 @@ impl Browser {
             .tabs
             .iter()
             .map(|t| {
-                let mut v = obj! {"id": t.id.to_string(), "url": t.url.as_str(), "title": t.title.as_str(), "favicon": t.icon.as_str(), "category": t.category.as_str(), "parked": t.parked || t.live.is_none() && !lazy};
+                // They are of the page that is there, and `url` may be that of the next one.
+                let (title, icon) = if t.here.is_empty() || same(&t.here, &t.url) { (t.title.as_str(), t.icon.as_str()) } else { ("", "") };
+                let mut v = obj! {"id": t.id.to_string(), "url": t.url.as_str(), "title": title, "favicon": icon, "category": t.category.as_str(), "parked": t.parked || t.live.is_none() && !lazy};
                 // A page could say that it is some other file, or a folder, only to be let at that after the next
                 // start: also one that is a thread now, for a start when pages are locked in.
                 if t.url.starts_with("file:") && !(helper::allowed(&t.url) && plain_file(&t.url)) {
@@ -1288,6 +1326,9 @@ impl Browser {
             id,
             inst: 0,
             url: url.into(),
+            here: url.into(),
+            said: Default::default(),
+            drawn: None,
             title: String::new(),
             icon: String::new(),
             shown: None,
@@ -1305,6 +1346,7 @@ impl Browser {
             post: None,
             by: None,
             media: 0,
+            docs: 0,
             told: Default::default(),
             live: None,
             coming: None,
@@ -1317,7 +1359,14 @@ impl Browser {
         id
     }
 
+    /// Whether this is what a new tab shows.
+    fn is_new(&self, url: &str) -> bool {
+        url == NEW_TAB || self.exts.new_tab.as_deref() == Some(url)
+    }
     fn create(&mut self, url: &str, category: Option<&str>, after: Option<u32>, activate: bool) -> u32 {
+        // An extension can have a page of its own for that.
+        let own = self.exts.new_tab.clone().filter(|_| url == NEW_TAB);
+        let url = own.as_deref().unwrap_or(url);
         let cat = self.set.category_for(category, self.tab().map(|t| t.category.as_str())).to_string();
         let id = self.add(url, &cat, after);
         self.show_new(id, activate);
@@ -1332,7 +1381,7 @@ impl Browser {
     fn show_new(&mut self, id: u32, activate: bool) {
         if activate {
             self.activate(id);
-            if self.get(id).is_some_and(|t| t.url == NEW_TAB) && self.scr.ui.0 > 0 {
+            if self.get(id).is_some_and(|t| self.is_new(&t.url)) && self.scr.ui.0 > 0 {
                 self.focus_side(Side::Ui);
                 // The address of the tab before must be gone when somebody starts to type.
                 self.nav();
@@ -1398,6 +1447,12 @@ impl Browser {
 
     /// Where the page goes, in device pixels.
     fn hole(&self) -> (i32, i32, i32, i32) {
+        let (x, y, w, h) = self.room();
+        let side = if self.full.bare { 0 } else { self.pop_takes(w) };
+        (if self.set.v.s("sidebarSide") == "right" { x + side } else { x }, y, w - side, h)
+    }
+    /// The same with what a page of an extension at the side takes of it.
+    fn room(&self) -> (i32, i32, i32, i32) {
         if self.full.bare {
             return (0, 0, self.size.0, self.size.1);
         }
@@ -1428,25 +1483,45 @@ impl Browser {
     /// Starts what runs a page for a tab, with a new number. `home`: it shows the new-tab page.
     fn start(&mut self, id: u32, visible: bool, home: bool, sessions: Option<HashMap<String, Map>>) -> Option<(u32, Page)> {
         let (_, _, w, h) = self.hole();
+        let k = self.scale * self.get(id)?.zoom;
+        let r = self.start_sized((w as f32 / k, h as f32 / k, k), visible, home, sessions);
+        r.iter().for_each(|p| crate::ext::traffic::seat(p.0, id));
+        r
+    }
+    fn start_sized(&mut self, size: (f32, f32, f32), visible: bool, home: bool, sessions: Option<HashMap<String, Map>>) -> Option<(u32, Page)> {
         let inst = self.next;
         self.next += 1;
         let (screen, headless, look, tx) = ((self.screen.0 as f32 / self.scale, self.screen.1 as f32 / self.scale), self.headless, self.look(), self.tx.clone());
-        let k = self.scale * self.get(id)?.zoom;
-        let size = (w as f32 / k, h as f32 / k, k);
         let out: Sink = Arc::new(move |x| drop(tx.send(Ev::Page(inst, x))));
         if !self.apart {
-            let cfg = Config { w: size.0, h: size.1, scale: k, look, visible, screen, privileged: false, headless, within: None, around: (0, 0), sessions: Default::default() };
-            return Some((inst, Page::Thread(spawn(cfg, out))));
+            let cfg = Config { w: size.0, h: size.1, scale: size.2, look, visible, screen, privileged: false, headless, within: None, around: (0, 0), sessions: Default::default() };
+            // Its thread takes that over.
+            crate::ext::traffic::be(inst);
+            let h = spawn(cfg, out);
+            crate::ext::traffic::be(0);
+            return Some((inst, Page::Thread(h)));
         }
         let home = home.then(|| crate::page::NEW_TAB.lock().unwrap().clone());
-        let p = outside::spawn(crate::apart::Start { size, look, visible, screen, headless, around: (0, 0), home }, sessions, out);
+        let p = outside::spawn(crate::apart::Start { size, look, visible, screen, headless, around: (0, 0), home }, sessions, inst, out);
         p.inspect_err(|e| eprintln!("graviton: cannot start a process for a tab: {e}")).ok().map(|p| (inst, Page::Process(p)))
+    }
+
+    /// The user wants what is in the clipboard.
+    fn paste(&mut self) {
+        // Whatever comes now is meant, also if an extension has asked for it before.
+        self.exts.late = None;
+        self.win.paste();
     }
 
     /// Starts the page of a tab.
     fn wake(&mut self, id: u32, visible: bool) {
         let Some(t) = self.get_mut(id).filter(|t| t.live.is_none()) else { return };
         (t.coming, t.loading, t.parked, t.crashed) = (None, true, false, false);
+        // The new process has nothing of what was here before, also if it never says so.
+        if !same(&t.here, &t.url) {
+            (t.title, t.icon) = Default::default();
+        }
+        (t.here, t.said, t.drawn) = Default::default();
         let (r, home) = (t.rest.take().filter(|r| r.url() == t.url), t.url.starts_with(NEW_TAB));
         let post = t.post.take();
         if let Some(r) = &r {
@@ -1656,7 +1731,7 @@ impl Browser {
             self.place();
         }
         // Whoever goes to a page wants to use it.
-        let to = if old != id && self.get(id).unwrap().url != NEW_TAB { Side::Page } else { self.focus };
+        let to = if old != id && !self.is_new(&self.get(id).unwrap().url) { Side::Page } else { self.focus };
         self.focus_side(to);
         let t = self.get_mut(id).unwrap();
         (t.seen, t.asleep) = (Instant::now(), None);
@@ -1675,6 +1750,8 @@ impl Browser {
         // From a window that a page has opened people get back to that page.
         let opener = self.links.opener(id).filter(|o| self.get(*o).is_some());
         let t = self.tabs.remove(i);
+        self.exts_closed(&t);
+        crate::ext::traffic::unseat(id);
         let l = self.links.gone(id);
         self.acts(l);
         if self.active == id {
@@ -1715,7 +1792,7 @@ impl Browser {
                 Act::Open { by, nav, from, link } => {
                     let Some(cat) = self.get(by).map(|t| t.category.clone()) else { continue };
                     // Closed at once, if there cannot be one.
-                    let new = self.may_open(&nav.url).then(|| self.add(&nav.url, &cat, Some(by)));
+                    let new = self.may_open(&nav.url, from.as_ref()).then(|| self.add(&nav.url, &cat, Some(by)));
                     let id = new.unwrap_or(u32::MAX >> 2);
                     link.into_iter().for_each(|n| self.links.join(by, id, n));
                     let Some(t) = self.get_mut(id) else {
@@ -1737,10 +1814,11 @@ impl Browser {
             }
         }
     }
-    /// Pages may open web pages, nothing else, and not without end: the count of clicks that they
-    /// keep themselves may be a lie.
-    fn may_open(&mut self, url: &str) -> bool {
-        let ok = (Url::parse(url).is_some_and(|u| u.is_http()) || url == "about:blank") && self.opened < 8;
+    /// Pages may open web pages, those of extensions also others of the same one, and not without end: the count of
+    /// clicks that they keep themselves may be a lie.
+    fn may_open(&mut self, url: &str, from: Option<&Url>) -> bool {
+        let own = |u: &Url| u.is_ext() && from.is_some_and(|f| f.origin() == u.origin());
+        let ok = (Url::parse(url).is_some_and(|u| u.is_http() || own(&u)) || url == "about:blank") && self.opened < 8;
         self.opened += ok as u32;
         ok
     }
@@ -1752,7 +1830,8 @@ impl Browser {
     }
     /// The page of another tab sends this one somewhere.
     fn send_to(&mut self, id: u32, nav: Nav, from: Option<Url>) {
-        let Some(u) = Url::parse(&nav.url).filter(|u| u.is_http() || nav.url == "about:blank") else { return };
+        let own = |u: &Url| u.is_ext() && from.as_ref().is_some_and(|f| f.origin() == u.origin());
+        let Some(u) = Url::parse(&nav.url).filter(|u| u.is_http() || own(u) || nav.url == "about:blank") else { return };
         let Some(t) = self.get_mut(id) else { return };
         let (url, from) = (nav.url.clone(), from.or_else(|| Url::parse("about:blank")));
         let (way, c) = (if nav.replace { Way::Replace } else { Way::Push }, |nav| Cmd::Open(Box::new(Open { nav, from: from.clone().unwrap(), text: None })));
@@ -1830,7 +1909,9 @@ impl Browser {
     // ---------------------------------------------------------------- navigation
 
     fn goto(&mut self, url: &str) {
-        let id = self.active;
+        self.goto_in(self.active, url);
+    }
+    fn goto_in(&mut self, id: u32, url: &str) {
         let Some(t) = self.get_mut(id) else { return };
         let to = Url::parse(url).map(|u| outside::site(&u));
         // Somebody who goes somewhere else has done with what the page before was there for.
@@ -1858,25 +1939,27 @@ impl Browser {
             Some(h) if !t.crashed => h.send(Cmd::Navigate(url.into())),
             _ => {
                 t.live = None;
-                self.wake(id, true);
+                self.wake(id, self.visible && id == self.active);
             }
         }
         self.changed();
     }
 
+    fn reload(&mut self, id: u32, hard: bool) {
+        let Some(t) = self.get(id) else { return };
+        if t.crashed {
+            let u = t.url.clone();
+            return self.goto_in(id, &u);
+        }
+        self.unask(id);
+        self.get(id).and_then(|t| t.live.as_ref()).into_iter().for_each(|h| h.send(Cmd::Reload(hard)));
+    }
     fn action(&mut self, a: &str) {
         let id = self.active;
         match a {
             "back" => self.step(-1),
             "forward" | "fwd" => self.step(1),
-            "reload" | "reloadHard" => {
-                if self.tab().is_some_and(|t| t.crashed) {
-                    let u = self.tab().unwrap().url.clone();
-                    return self.goto(&u);
-                }
-                self.unask(id);
-                self.send(Cmd::Reload(a == "reloadHard"))
-            }
+            "reload" | "reloadHard" => self.reload(id, a == "reloadHard"),
             "stop" => {
                 self.unask(id);
                 self.stay(id);
@@ -1896,7 +1979,7 @@ impl Browser {
                     "cut" => self.send(Cmd::Cut),
                     "selectAll" => self.send(Cmd::SelectAll),
                     // The text arrives later, for whichever side has the focus.
-                    "paste" => self.win.paste(),
+                    "paste" => self.paste(),
                     _ => self.send(Cmd::Copy),
                 }
             }
@@ -1934,6 +2017,7 @@ impl Browser {
             let k = self.scale * t.zoom;
             t.tell(Cmd::Resize { w: w as f32 / k, h: h as f32 / k, scale: k });
         }
+        self.pop_place();
     }
 
     // ---------------------------------------------------------------- events
@@ -1943,6 +2027,7 @@ impl Browser {
         match e {
             Ev::Page(UI, o) => self.ui_out(o),
             Ev::Page(i, o) => {
+                let Some(o) = self.exts_out(i, o) else { return };
                 if let Some(id) = self.tabs.iter().find(|t| t.inst == i && t.live.is_some()).map(|t| (t.live.iter().for_each(Page::heard), t.id).1) {
                     self.page_out(id, o);
                 } else if let Some(id) = self.tabs.iter().find(|t| t.coming.as_ref().filter(|c| c.inst == i).map(|c| c.page.heard()).is_some()).map(|t| t.id) {
@@ -1975,6 +2060,7 @@ impl Browser {
             Ev::Login(l) => self.some_server_asks(l),
             Ev::Load => self.loads.news(),
             Ev::Give(no, n) => self.give_note(no, n),
+            Ev::Exts(n) => self.exts_note(n),
             Ev::ExtOpened(false, scheme) if scheme.starts_with("roblox") => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links. For Roblox on Linux, install Sober or Vinegar and associate x-scheme-handler/{scheme}")),
             Ev::ExtOpened(false, scheme) => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links on this computer")),
             Ev::ExtOpened(true, _) => {}
@@ -2019,9 +2105,9 @@ impl Browser {
     fn page_out(&mut self, id: u32, o: Out) {
         // Links for programs on this computer are asked about, never loaded as a page or a tab.
         match &o {
-            Out::OpenExternal(url) => return self.ask_external(id, url),
-            Out::OpenTab { url, .. } if crate::page::tab::external_url_ok(url) => return self.ask_external(id, url),
-            Out::OpenWin { nav, .. } if crate::page::tab::external_url_ok(&nav.url) => return self.ask_external(id, &nav.url),
+            Out::OpenExternal(url) => return self.ask_external(id, url, None),
+            Out::OpenTab { url, .. } if crate::page::tab::external_url_ok(url) => return self.ask_external(id, url, None),
+            Out::OpenWin { nav, .. } if crate::page::tab::external_url_ok(&nav.url) => return self.ask_external(id, &nav.url, None),
             _ => {}
         }
         let active = id == self.active;
@@ -2032,6 +2118,30 @@ impl Browser {
         let cat = self.get(id).unwrap().category.clone();
         let (menu, quiet) = (self.set.v.b("contextMenu"), self.headless);
         let t = self.get_mut(id).unwrap();
+        // A process says where it goes after `Loading(true)`, and where it is after `Committed`.
+        match &o {
+            Out::Loading(true) => t.said.1 = true,
+            Out::Loading(false) => if std::mem::take(&mut t.said.1) && same(&t.said.0, &t.here) {
+                // It stays, and has said so before.
+                t.here.clone_from(&t.said.0);
+            }
+            Out::Committed => {
+                // The one before may have sent its picture when this one was already on its way.
+                if !t.here.is_empty() && !same(&t.here, &t.url) {
+                    t.icon.clear();
+                }
+                t.here.clear();
+                t.said.1 = false;
+            }
+            Out::Url(u) => {
+                t.said.0.clone_from(u);
+                if !t.said.1 {
+                    t.here.clone_from(u);
+                }
+            }
+            Out::Frame(f) if f.full => t.drawn = Some(t.docs),
+            _ => {}
+        }
         match o {
             Out::Frame(f) => {
                 if active {
@@ -2087,10 +2197,12 @@ impl Browser {
             Out::Committed => {
                 t.by.iter_mut().for_each(|b| b.1 &= t.url == "about:blank");
                 t.title.clear();
+                t.docs = t.docs.wrapping_add(1);
                 let inst = t.inst;
                 if self.full.tab == Some(id) {
                     self.full.tab = None;
                 }
+                self.exts_moved(inst);
                 self.new_page(id);
                 self.unsaved = true;
                 self.give_left(inst);
@@ -2184,7 +2296,7 @@ impl Browser {
                 }
             }
             Out::OpenTab { url, background, from } => {
-                if self.may_open(&url) {
+                if self.may_open(&url, from.as_ref()) {
                     let new = self.add(&url, &cat, Some(id));
                     let t = self.get_mut(new).unwrap();
                     (t.from, t.by) = (from, Some((id, true)));
@@ -2209,7 +2321,8 @@ impl Browser {
             }
             Out::Load(l) => self.saving(id, l),
             // What the user has copied is not lost to a page that nobody has just clicked or typed in.
-            Out::Copy(s) => if self.used(id) {
+            // Some extensions may do that at any time.
+            Out::Copy(s) => if self.used(id) || self.copies(id) {
                 self.win.copy(&s);
             }
             // A page words this. So it is short and says whose it is, and only the page in front is heard.
@@ -2230,8 +2343,11 @@ impl Browser {
             Out::Menu { x, y, link, img, text, editable } if active && menu => {
                 let (hx, hy, _, _) = self.hole();
                 let k = self.scale * self.get(id).unwrap().zoom;
-                let at = |v: f32, o: i32| ((v * k + o as f32) / self.scale) as f64;
-                self.emit("ui:ctxmenu", obj! {"x": at(x, hx), "y": at(y, hy), "linkURL": link, "imageURL": img, "editable": editable, "hasSelection": !text.is_empty(), "logins": editable && self.pass_on(), "tabId": id.to_string()});
+                let u = self.scale;
+                let at = |v: f32, o: i32| ((v * k + o as f32) / u) as f64;
+                let page = self.get(id).unwrap().url.clone();
+                let exts = self.exts_menu(id, crate::ext::face::Spot { page, link: link.clone(), img: img.clone(), text: text.clone(), editable });
+                self.emit("ui:ctxmenu", obj! {"exts": exts, "x": at(x, hx), "y": at(y, hy), "linkURL": link, "imageURL": img, "editable": editable, "hasSelection": !text.is_empty(), "logins": editable && self.pass_on(), "tabId": id.to_string()});
                 if std::mem::replace(&mut self.focus, Side::Ui) == Side::Page {
                     self.lent = Some(id);
                 }
@@ -2253,7 +2369,7 @@ impl Browser {
             Out::Choose { ticket, many, folder, accept } => self.choose(id, ticket, many, folder, &accept),
             // Pages may only close what a page has opened, or what holds nothing else.
             Out::Closed if t.by.is_some() || !t.back && !t.forward => self.close_for(id),
-            Out::Console(l, t) if quiet && l == "eval" => println!("{t}"),
+            Out::Console(l, t) if quiet && (l == "eval" || crate::util::logs("console")) => println!("{t}"),
             Out::Crashed(_) if t.coming.is_some() => {
                 (t.live, t.media) = (None, 0);
                 hand_on(&t.sessions, &t.coming.as_ref().unwrap().page);
@@ -2286,30 +2402,40 @@ impl Browser {
     fn focus_side(&mut self, s: Side) {
         if std::mem::replace(&mut self.focus, s) != s {
             self.lent = None;
-            if s == Side::Page {
+            if s != Side::Ui {
                 self.emit("ui:left", Json::Null);
+            }
+            if s != Side::Pop && self.exts.pop.as_ref().is_some_and(|p| !p.panel) {
+                self.pop_close();
             }
         }
         self.ui.send(Cmd::Focus(self.focused && s == Side::Ui));
         self.send(Cmd::Focus(self.focused && s == Side::Page));
+        self.pop_page().into_iter().for_each(|p| p.send(Cmd::Focus(self.focused && s == Side::Pop)));
     }
 
     /// The interface does not need the keyboard any more. On the new-tab page people type an address.
     fn give_back(&mut self) {
-        if !self.asking(self.active) && !self.asking(0) && (self.lent == Some(self.active) || self.tab().is_some_and(|t| t.url != NEW_TAB)) {
+        // The page of an extension has just been opened with a click.
+        if self.focus != Side::Pop && !self.asking(self.active) && !self.asking(0) && (self.lent == Some(self.active) || self.tab().is_some_and(|t| !self.is_new(&t.url))) {
             self.focus_side(Side::Page);
         }
     }
 
     /// Which page is at a point of the window.
     fn side_at(&self, x: f32, y: f32) -> Side {
+        let k = self.scale;
+        let over = self.geo.2 > 0. || self.geo.1.iter().any(|(r, _)| r.contains(x / k, y / k));
+        if self.pop_rect().is_some_and(|r| x >= r.x0 as f32 && y >= r.y0 as f32 && x < r.x1 as f32 && y < r.y1 as f32) {
+            // The interface can lie above one at the side.
+            return if over && self.exts.pop.as_ref().is_some_and(|p| p.panel) { Side::Ui } else { Side::Pop };
+        }
         let (hx, hy, hw, hh) = self.hole();
         let (dx, dy) = (x - hx as f32, y - hy as f32);
         if dx < 0. || dy < 0. || dx >= hw as f32 || dy >= hh as f32 {
             return Side::Ui;
         }
-        let k = self.scale;
-        if self.geo.2 > 0. || self.geo.1.iter().any(|(r, _)| r.contains(x / k, y / k)) { Side::Ui } else { Side::Page }
+        if over { Side::Ui } else { Side::Page }
     }
     fn edge_at(&self, x: f32, y: f32) -> Option<Edge> {
         if self.maximized || self.full.is || self.full.bare {
@@ -2349,11 +2475,16 @@ impl Browser {
                 let k = self.scale * self.tab().map_or(1., |t| t.zoom);
                 ((x - hx as f32) / k, (y - hy as f32) / k)
             }
+            Side::Pop => {
+                let r = self.pop_rect().unwrap_or_default();
+                ((x - r.x0 as f32) / self.scale, (y - r.y0 as f32) / self.scale)
+            }
         }
     }
     fn to(&self, s: Side, c: Cmd) {
         match s {
             Side::Ui => self.ui.send(c),
+            Side::Pop => self.pop_page().into_iter().for_each(|p| p.send(c.clone())),
             Side::Page => {
                 if matches!(&c, Cmd::Key(Key { down: true, .. }) | Cmd::Mouse(Mouse { kind: MouseKind::Down | MouseKind::Up, .. })) {
                     self.give.used.set(self.tab().map(|t| (t.inst, Instant::now())));
@@ -2364,12 +2495,29 @@ impl Browser {
     }
 
     fn window(&mut self, e: WinEv) {
+        if let WinEv::Paste(text) | WinEv::Clip { text, .. } = &e {
+            if !self.exts.clips.is_empty() {
+                return self.clip(Some(text));
+            }
+            // An extension has asked for it and does not wait any more. It is not for the page.
+            if self.exts.late.take().is_some_and(|t| t.elapsed() < exts::LATE) {
+                return;
+            }
+        }
         if matches!(e, WinEv::Key(_) | WinEv::Mouse { kind: MouseKind::Down, .. }) {
             self.opened = 0;
+            self.exts.input = Some(Instant::now());
+            self.exts.typed = matches!(e, WinEv::Key(_));
             let side = if let WinEv::Mouse { x, y, .. } = &e { self.side_at(*x, *y) } else { self.focus };
             if side == Side::Page {
                 self.touched(self.active);
             }
+            let of = match side {
+                Side::Ui => None,
+                Side::Page => self.tab().and_then(|t| Url::parse(&t.here)).filter(|u| u.is_ext()).map(|u| u.host),
+                Side::Pop => self.exts.pop.as_ref().map(|p| p.id.clone()),
+            };
+            of.into_iter().for_each(|id| self.exts_used(id));
         }
         if matches!(e, WinEv::Mouse { .. } | WinEv::Wheel { .. } | WinEv::Key(_) | WinEv::Paste(_) | WinEv::Clip { .. } | WinEv::Focus(true) | WinEv::Size(..)) && self.touch() {
             // The page is not there yet, so it cannot be meant.
@@ -2440,6 +2588,9 @@ impl Browser {
                     self.win.mouse_lock(false);
                 }
                 self.focused = on;
+                if !on && self.exts.pop.as_ref().is_some_and(|p| !p.panel) {
+                    self.pop_close();
+                }
                 self.focus_side(self.focus);
             }
             WinEv::Paste(t) => self.to(self.focus, Cmd::Paste(t)),
@@ -2462,13 +2613,16 @@ impl Browser {
                     self.to(Side::Page, Cmd::Key(k));
                     return;
                 }
-                if k.down && self.shortcut(&k) {
+                if k.down && k.key == "Escape" && self.focus == Side::Pop {
+                    return self.pop_close();
+                }
+                if k.down && (self.shortcut(&k) || self.exts_key(&k)) {
                     return;
                 }
                 let paste = k.down && k.mods.ctrl && k.key.eq_ignore_ascii_case("v") || k.down && k.mods.shift && k.key == "Insert";
                 self.to(self.focus, Cmd::Key(k));
                 if paste {
-                    self.win.paste();
+                    self.paste();
                 }
             }
         }
@@ -2486,7 +2640,7 @@ impl Browser {
         }
         if kind == MouseKind::Leave {
             self.edge = None;
-            for s in [Side::Ui, Side::Page] {
+            for s in [Side::Ui, Side::Page, Side::Pop] {
                 self.to(s, Cmd::Mouse(Mouse { kind, x: -1., y: -1., button: 0, mods }));
             }
             return;
@@ -2521,6 +2675,7 @@ impl Browser {
         match kind {
             MouseKind::Down => {
                 self.grab = Some(side);
+                self.exts.shut = self.exts.pop.as_ref().filter(|_| side == Side::Ui).map(|p| p.id.clone());
                 if self.focus != side {
                     self.focus_side(side);
                 }
@@ -2532,7 +2687,7 @@ impl Browser {
         self.to(side, Cmd::Mouse(Mouse { kind, x, y, button, mods }));
     }
 
-    /// Keys the browser handles itself. Pages never see them.
+    /// Keys the browser handles itself. Pages never see them, and extensions cannot have them: see `TAKEN` in `ext/more.rs`.
     fn shortcut(&mut self, k: &Key) -> bool {
         let m = k.mods;
         if m.meta {
@@ -2620,8 +2775,8 @@ impl Browser {
     }
     /// Tells the screen about the size of the window and the place of the page.
     fn sync(&mut self) {
-        let (x, y, w, h) = self.hole();
-        if self.scr.at(&mut *self.win, self.size, IRect { x0: x, y0: y, x1: x + w, y1: y + h }) {
+        let [hole, open] = [self.hole(), self.room()].map(|(x, y, w, h)| IRect { x0: x, y0: y, x1: x + w, y1: y + h });
+        if self.scr.at(&mut *self.win, self.size, hole, open) {
             self.damage_all();
         }
     }
@@ -2654,6 +2809,7 @@ impl Browser {
         let _ = std::fs::remove_file(self.dir.join("socket"));
         self.save_session();
         self.loads_end();
+        self.exts_end();
         let on = |k: &str| self.set.group("clearOnExit", k);
         let (a, b, c) = (on("cache"), on("cookies"), on("history"));
         self.tabs.iter_mut().for_each(|t| (t.live, t.coming) = (None, None));
@@ -2713,13 +2869,15 @@ pub struct Start {
     pub urls: Vec<String>,
     /// Folders with files that pages may be opened from.
     pub allow: Vec<PathBuf>,
+    /// Folders with extensions that are only there this time.
+    pub exts: Vec<PathBuf>,
     pub locked: bool,
 }
 
 /// Starts the helper and locks everything else in. `open` comes in between: it gets what is out of reach
 /// afterwards. Nothing before the end of this may start a thread.
 fn close_in<T>(s: &Start, listen: bool, write: Vec<PathBuf>, open: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let t = helper::Setup { dir: s.dir.clone(), urls: s.urls.clone(), folders: s.allow.clone(), listen };
+    let t = helper::Setup { dir: s.dir.clone(), urls: s.urls.clone(), folders: s.allow.clone(), exts: s.exts.clone(), listen };
     helper::start(t, s.locked).map_err(|e| format!("cannot start the helper: {e}"))?;
     #[cfg(unix)]
     crate::util::many_files();
@@ -2757,12 +2915,13 @@ pub fn run(s: Start) -> Result<(), String> {
             _ => break,
         }
     }
+    let guests = exts::guests(&s.exts);
     let display = close_in(&s, true, vec![], x11::connect)?;
     let (tx, rx) = channel();
     let t = tx.clone();
     helper::watch(move |l| drop(t.send(Ev::Open(l))));
     let (win, size, scale, screen) = x11::open(display, tx.clone())?;
-    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart: s.locked });
+    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart: s.locked, guests });
     b.run(None);
     b.shut_down();
     if !s.locked {
@@ -2790,11 +2949,12 @@ pub fn run(s: Start) -> Result<(), String> {
     if update::finish() {
         return Ok(());
     }
+    let guests = exts::guests(&s.exts);
     close_in(&s, false, vec![], || Ok(()))?;
     let apart = s.locked && outside::works();
     let (tx, rx) = channel();
     let (win, size, scale, screen) = win32::open(&s.dir, tx.clone())?;
-    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart });
+    let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart, guests });
     b.run(None);
     b.shut_down();
     // The next start would only wait for this one as long as it has the profile.

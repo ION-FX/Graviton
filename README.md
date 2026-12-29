@@ -115,6 +115,11 @@ that you have built yourself finds them if `graviton-media.so` or `graviton-medi
 - Files for websites: buttons and fields for uploads, files dropped on a page, and pictures pasted
   into one. The desktop's own dialog shows up where there is one (`xdg-desktop-portal`, or that of Windows), else one of
   ours. Files are sent straight from the disk, however large they are
+- Extensions in the format that Chrome uses (Manifest V3), loaded from a folder or a `.zip`: scripts and styles in
+  websites, a script in the background, a button with a popup, options, storage, messages, tabs, menus, rules that block
+  requests, scripts of the user, cookies, history, bookmarks, downloads, keyboard shortcuts, a page at the side and more.
+  Each may do what you have agreed to and no more. The settings make an example to begin with, load it again when you
+  change something, and show its log. [What is supported and what is not](docs/extensions.md)
 - Windows that a page opens (`window.open`, "sign in with …"): messages between them, `opener`, and
   a blocker for those that no click asked for. Page questions (`alert`, `confirm`, `prompt`,
   `beforeunload`) and server password prompts (`Basic`)
@@ -215,7 +220,9 @@ are already there. A tab with nothing to do uses next to no CPU.
 - Right-to-left and complex scripts (Arabic, Indic), AVIF
 - `Intl` is mostly English
 - Logins of servers other than `Basic` (`Digest`, `Negotiate`)
-- GPU rendering, extensions, developer tools
+- GPU rendering, developer tools
+- Some of what extensions can use in Chrome, above all other programs, proxies and developer tools, and installing them from
+  a store: see [the list](docs/extensions.md#what-is-not)
 - macOS
 
 ## Security
@@ -264,6 +271,11 @@ New versions of Graviton are signed with a key that is not on GitHub, and only a
 a higher version is taken. The browser itself has no part in it: a process of its own fetches, checks and installs
 them, from an address that is written into the program.
 
+An extension runs with what you have agreed to when it was added. Its own pages have processes of their own, locked like those
+of tabs, and the browser looks at every call that comes from there. Its scripts in a website run in the process of that website,
+in a world that the scripts of the website cannot reach. A page that finds a bug in the engine can get in there, though, and
+then do what these scripts could: talk to the extension, and read what it keeps in `chrome.storage.local`.
+
 What this does not cover: frames from other sites run in the process of the page around them (their
 cookies are separate from those of the site itself, though), and `--unlocked` puts everything into one
 process again. Nobody else has checked any of this yet, so better not use Graviton for banking.
@@ -290,10 +302,12 @@ with changes), `ttf-parser` (font outlines),
 | `src/crypto` | what `crypto.subtle` needs beyond `ring`: AES modes, RSA, curves |
 | `src/idb`    | IndexedDB: files, trees, transactions                    |
 | `src/page`   | a tab: scripts, DOM bindings, input, event loop          |
+| `src/ext`    | extensions: manifests, patterns, rights, and the hub that answers their calls |
 | `src/shell`  | the window, tabs, settings, ad blocker; `helper.rs` is the process outside of the lock |
 | `src/lock.rs` | the lock on Linux: Landlock and the filter for system calls |
 | `src/apart`  | tabs in processes of their own, and the line between them and the browser; `cage.rs` is the lock on Windows |
 | `ui`         | the interface, plain HTML, CSS and JavaScript            |
+| `examples/extension` | the extension that the settings make as an example |
 | `third_party` | the JavaScript engine with our changes, see its README  |
 | `tests/pages`, `tests/train` | pages that check the engine, and one that makes it work |
 
@@ -311,6 +325,9 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory tests/pages &
 
 `tests/pages/login.html` has login fields of many kinds, and `tests/bin/pass-cli` stands in for Proton's
 program if `tests/bin` comes first in `PATH`.
+
+`tests/pages/ext.html` and the extension in `tests/extensions/checks` check what extensions can do, see
+[docs/extensions.md](docs/extensions.md#for-the-engine).
 
 `tests/pages/shield.html` checks what the ad blocker does inside pages. It needs a web server at
 127.0.0.1 and `shield.txt` from there as the only filter list in the settings.

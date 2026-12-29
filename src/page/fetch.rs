@@ -4,6 +4,7 @@ use super::host::Host;
 use super::js::{call, Buf};
 use super::Msg;
 use crate::given::{Body, Gone, PIECE};
+use crate::ext::pattern::Pattern;
 use crate::net::url::Url;
 use crate::net::ws::{Ev, Ws};
 use crate::net::pieces::{Piece, Pieces};
@@ -48,8 +49,13 @@ pub struct Info {
     /// 0 as long as only the page's own origin is asked. From the first other one on the rules for those
     /// apply until the end (1), also if it leads back. With 2, sent on by another one, no server hears any more who asks.
     far: Arc<AtomicU8>,
+    /// For an extension: the websites that the user lets it read as if they were its own.
+    free: Arc<Vec<Pattern>>,
 }
 impl Info {
+    fn own(&self, u: &Url) -> bool {
+        same(&self.page, u) || self.free.iter().any(|p| p.reaches(u))
+    }
     fn far(&self) -> u8 {
         self.far.load(Ordering::Relaxed)
     }
@@ -152,7 +158,8 @@ fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
     if matches!(u.scheme.as_str(), "file" | "graviton") && page.scheme != u.scheme {
         return Err("not allowed to load local resource".into());
     }
-    let own = same(&page, &u);
+    let free = h.ext.borrow().free.clone();
+    let own = same(&page, &u) || free.iter().any(|p| p.reaches(&u));
     if !own && c.mode == "same-origin" {
         return Err("cross-origin request in same-origin mode".into());
     }
@@ -175,7 +182,7 @@ fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
     if matches!(c.cache.as_str(), "no-store" | "reload" | "no-cache") {
         r.kept = Kept::Never;
     }
-    Ok((r, Info { page, include, mode: c.mode.clone(), redirect: c.redirect.clone(), far: Arc::new(AtomicU8::new(!own as u8)) }))
+    Ok((r, Info { page, include, mode: c.mode.clone(), redirect: c.redirect.clone(), far: Arc::new(AtomicU8::new(!own as u8)), free }))
 }
 
 /// What another origin has to be asked before it may get the request.
@@ -245,14 +252,14 @@ fn turn(mut q: Request, r: &Response, info: &Info, hops: u8) -> Result<Request, 
     if cors && far > 0 && !info.allowed(r) {
         return Err(format!("{} blocked by CORS policy (redirect)", q.url));
     }
-    let mut next = r.header("location").and_then(|l| q.url.join(l)).filter(|u| u.is_http()).ok_or("redirect to a wrong address")?;
+    let mut next = r.header("location").and_then(|l| q.url.join(l)).filter(|u| u.is_http() || u.is_ext()).ok_or("redirect to a wrong address")?;
     if hops >= 20 {
         return Err("too many redirects".into());
     }
     if mixed(&info.page, &next) {
         return Err("mixed content blocked".into());
     }
-    let own = same(&info.page, &next);
+    let own = info.own(&next);
     if !own && info.mode == "same-origin" {
         return Err("cross-origin redirect in same-origin mode".into());
     }
@@ -340,6 +347,7 @@ fn flow(tx: Sender<Msg>, gen: u32, id: u32, from: Url, info: Info) -> Arc<Pieces
     })
 }
 pub fn part(cx: &Ctx, h: &Host, id: u32, p: Part) {
+    let cx = &h.worlds.whose(cx, id);
     match p {
         Part::Head(d) => {
             if let Ok(v) = d.into_values(cx) {
@@ -370,7 +378,7 @@ fn check(r: Response, i: &Info) -> Done {
         }
         return if i.redirect == "manual" { opaque(r.url.to_string()) } else { Done::fail("unexpected redirect") };
     }
-    let own = i.far() == 0 && same(&i.page, &r.url);
+    let own = i.far() == 0 && i.own(&r.url);
     if !own && i.mode == "no-cors" {
         return opaque(String::new());
     }
@@ -394,7 +402,7 @@ pub fn sync(h: &Host, c: Call) -> Done {
     };
     let r = if req.url.scheme == "blob" {
         h.doc.borrow().blob(&req.url).ok_or("blob not found".to_string())
-    } else if req.url.is_http() || req.url.scheme == "data" {
+    } else if req.url.is_http() || req.url.is_ext() || req.url.scheme == "data" {
         let (tx, rx) = std::sync::mpsc::channel();
         send(req, info.clone(), 0, Box::new(move |r| drop(tx.send(r))));
         rx.recv().unwrap_or_else(|e| Err(e.to_string()))
@@ -415,7 +423,7 @@ pub fn open_socket(h: &Host, id: u32, url: &str, protocols: Vec<String>) {
     };
     let say = move |ev| drop(tx.send(Msg::Socket { gen, id, ev }));
     let mut l = h.sockets.borrow_mut();
-    let w = Url::parse(url).filter(|_| l.len() < MAX_SOCKETS).map(|u| Ws::open(net(), u, Some(page), protocols, None, say.clone()));
+    let w = Url::parse(url).filter(|_| l.len() < MAX_SOCKETS).map(|u| Ws::open(net(), u, Some(page), protocols, (None, crate::ext::traffic::me()), say.clone()));
     match w {
         Some(Ok(w)) => drop(l.insert(id, w)),
         _ => say(Ev::Closed { code: 1006, reason: String::new(), clean: false }),
@@ -424,6 +432,7 @@ pub fn open_socket(h: &Host, id: u32, url: &str, protocols: Vec<String>) {
 
 /// Passes on what a WebSocket has to say.
 pub fn socket(cx: &Ctx, h: &Host, id: u32, ev: Ev) {
+    let cx = &h.worlds.whose(cx, id);
     match ev {
         Ev::Open(p) => call::<_, ()>(cx, h, "socket", (id, "open", p)),
         Ev::Text(t) => {
@@ -452,7 +461,7 @@ mod tests {
         Response { url: Url::parse(url).unwrap(), status, status_text: String::new(), headers: h.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), body: Arc::new(b"x".to_vec()), redirected: false }
     }
     fn info(include: bool, mode: &str) -> Info {
-        Info { page: Url::parse("https://a.test/p").unwrap(), include, mode: mode.into(), redirect: "follow".into(), far: Arc::new(AtomicU8::new(1)) }
+        Info { page: Url::parse("https://a.test/p").unwrap(), include, mode: mode.into(), redirect: "follow".into(), far: Arc::new(AtomicU8::new(1)), free: Default::default() }
     }
     fn near(mode: &str) -> Info {
         Info { far: Default::default(), ..info(false, mode) }

@@ -6,14 +6,18 @@
   const invoke = (ch, p) => window.graviton.invoke(ch, p);
   // Keys pressed so soon were meant for something else.
   const SOON = 250;
+  // What an extension may do is worth more than a key that somebody was about to press anyway: an extension can
+  // choose the moment. Nothing but a click on the button says yes, or going there with Tab.
+  const grave = () => ['extension', 'grant'].includes(now?.kind);
   // A click may be the second of two that were meant for the page, and these do something outside of it.
-  const SURE = { external: 500, save: 500, login: 500 };
+  const SURE = { external: 500, save: 500, login: 500, extension: 500, grant: 500 };
   // The element that saw the space bar go down, since the question is there.
   let now = null, since = 0, down = null;
   /** Whether the question has been there long enough to be meant. */
   const meant = () => performance.now() - since >= (SURE[now?.kind] || SOON);
 
   const some = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+  const list = (l) => (l || []).map(t => `• ${t}`).join('\n');
   /** Title, text, small print, buttons. */
   function words(a) {
     const site = a.who || 'this page';
@@ -22,6 +26,11 @@
       case 'save': return ['Save more files?', `${a.who || 'This page'} wants to save one file after the other.`, '', 'Don’t save', 'Save'];
       // Who asked is not known for certain: it may be a frame of another site.
       case 'external': return ['Open this link in another app?', a.text, `${a.who || 'This page'}, or something embedded in it, wants to open another program on this computer. Only open it if you expected this link.`, 'Cancel', 'Open'];
+      case 'extension': return [a.known ? `Turn on “${site}” again?` : `Add “${site}”?`,
+        a.wants?.length ? `It can:\n${list(a.wants)}` : 'It does not need any special rights.',
+        a.missing?.length ? `Graviton does not have everything that it uses, so parts of it may not work:\n${list(a.missing)}` : '',
+        a.known ? 'Leave it off' : 'Don’t add', a.known ? 'Turn on' : 'Add'];
+      case 'grant': return [`“${site}” wants to do more`, `From now on it could also:\n${list(a.wants)}`, '', 'Don’t allow', 'Allow'];
       case 'quit': return ['Quit Graviton?', [
         a.loads && `${some(a.loads, 'download')} ${a.loads === 1 ? 'is' : 'are'} ${a.runs ? 'still running' : 'not finished'}.`,
         a.pages && `Changes on ${some(a.pages, 'page')} may not be saved.`,
@@ -62,9 +71,11 @@
       if (had || document.activeElement === document.body) window.NT?.giveBack();
       return;
     }
+    settle();
     const [title, text, small, no, yes] = words(a);
     const card = make('form', 'ask-card ' + a.kind);
     card.dataset.over = '';
+    if (grave()) card.tabIndex = -1;
     card.append(make('h2', '', title));
     if (text) card.append(make('div', 'ask-text', text));
     if (a.kind === 'prompt') card.append(field('ask-value', '', 'text', a.value));
@@ -88,6 +99,7 @@
     Object.assign(b, { type: 'submit', id: 'ask-yes' });
     row.append(b);
     card.append(row);
+    // The question can come up right where somebody is clicking.
     card.addEventListener('submit', (e) => { e.preventDefault(); if (meant()) answer(true); });
     box.replaceChildren(card);
     const t = card.querySelector('.ask-text');
@@ -95,10 +107,16 @@
     focus(true);
   }
 
+  /** What somebody does in the settings can lead to a question. That is asked right there, as they cover the page. */
+  function settle() {
+    const there = window.NTSETTINGS?.isOpen() && grave() ? $('#settings-drawer') : $('#content');
+    if ($('#ask').parentNode !== there) there.append($('#ask'));
+  }
+
   function focus(anew) {
     const box = $('#ask');
     if (!now || !anew && box.contains(document.activeElement)) return;
-    const el = box.querySelector('#ask-value, #ask-user') || box.querySelector('#ask-yes');
+    const el = box.querySelector('#ask-value, #ask-user') || box.querySelector(grave() ? '.ask-card' : '#ask-yes');
     el.focus();
     if (el.select) el.select();
   }
@@ -114,7 +132,7 @@
 
   $('#ask').addEventListener('keydown', (e) => {
     const go = e.key === 'Enter' || e.key === ' ' || e.key === 'Escape';
-    if (go && !(e.key === ' ' && e.target.matches('input[type=text], input[type=password]')) && (e.repeat || performance.now() - since < SOON)) {
+    if (go && !(e.key === ' ' && e.target.matches('input[type=text], input[type=password]')) && (e.repeat || performance.now() - since < (grave() ? 4 * SOON : SOON))) {
       e.preventDefault();
       e.stopPropagation();
     } else if (e.key === 'Escape') {
@@ -123,9 +141,9 @@
       // There is nothing to refuse about a message.
       answer(now?.kind === 'alert');
     } else if (e.key === 'Tab') {
-      const l = [...$('#ask').querySelectorAll('input, button, [tabindex]')], i = l.indexOf(document.activeElement);
+      const l = [...$('#ask').querySelectorAll('input, button, [tabindex="0"]')], i = l.indexOf(document.activeElement);
       e.preventDefault();
-      l[(i + (e.shiftKey ? l.length - 1 : 1)) % l.length].focus();
+      l[(Math.max(i, e.shiftKey ? 0 : -1) + (e.shiftKey ? l.length - 1 : 1)) % l.length].focus();
     } else if (e.key === ' ') {
       down = e.target;
     }
@@ -138,5 +156,5 @@
   });
 
   window.graviton.on('ui:ask', show);
-  window.NTASK = { isOpen: () => !!now, focus };
+  window.NTASK = { isOpen: () => !!now, focus, settle };
 })();

@@ -101,6 +101,8 @@ struct Start {
     headless: bool,
     visible: bool,
     inside: Inside,
+    /// Where the page says something.
+    up: super::Sink,
 }
 
 /// `new Worker()`. An error here means that the page is not allowed to use the address.
@@ -125,7 +127,7 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
     }
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let s = Start { url, module, body, blobs: d.blobs.clone(), headless: h.headless, visible: d.visible, inside };
+    let s = Start { url, module, body, blobs: d.blobs.clone(), headless: h.headless, visible: d.visible, inside, up: h.out.clone() };
     let (t, halt) = (tx.clone(), stop.clone());
     let made = std::thread::Builder::new().name("worker".into()).stack_size(8 << 20).spawn(move || {
         run(s, t, rx, halt);
@@ -160,7 +162,7 @@ fn load(u: &Url, site: &Url, stop: &Arc<AtomicBool>) -> Result<Response, String>
 }
 
 fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
-    let Start { url, module, body, blobs, headless, visible, inside } = s;
+    let Start { url, module, body, blobs, headless, visible, inside, up } = s;
     let r = match body.map_or_else(|| load(&url, &inside.site, &stop), Ok) {
         Ok(r) => r,
         Err(e) => {
@@ -172,10 +174,10 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
     let mut d = Doc::new(Url { around: inside.site.around.clone(), ..r.url.clone() }, env_for(0., 0., 1., false), tx, 1);
     (d.blobs, d.visible) = (blobs, visible);
     let (to, gen, id) = (inside.tx.clone(), inside.gen, inside.id);
-    let out = Arc::new(move |o| {
-        if let Out::Console(level, text) = o {
-            let _ = to.send(Msg::Worker { gen, id, ev: Ev::Log(level, text) });
-        }
+    let out = Arc::new(move |o| match o {
+        Out::Console(level, text) => drop(to.send(Msg::Worker { gen, id, ev: Ev::Log(level, text) })),
+        Out::Ext(_) => up(o),
+        _ => {}
     });
     let mut h = Host::new(d, None, out, Default::default(), false, headless, (0., 0.), stop.clone());
     h.s.get_mut().ready = 3;
@@ -191,6 +193,7 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
     };
     js.cx.with(|cx| {
         let name = r.url.to_string();
+        super::ext::own_worker(&cx, &h);
         if module {
             h.src_done(name.clone(), Loaded::new(Ok(r), &name, true, &h.origin()).map(Box::new));
             call::<_, ()>(&cx, &h, "workerModule", (name,));
@@ -198,10 +201,13 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
             let text = r.into_text();
             js::eval(&cx, &h, &text, &name);
             h.worker.as_ref().unwrap().ready.set(true);
+            js::checkpoint(&cx, &h);
+            super::ext::started(&cx, &h);
         }
         js::checkpoint(&cx, &h);
     });
     turn(&js, &h, &rx);
+    super::ext::close(&h);
     say(Ev::Closed);
 }
 
@@ -275,6 +281,7 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
             match w {
                 Some((Want::Js(id), _)) => {
                     let d = fetch::finish(h, id, res);
+                    let cx = &h.worlds.whose(cx, id);
                     h.arm();
                     if let Ok(v) = d.into_values(cx) {
                         call::<_, ()>(cx, h, "fetched", (id, Rest(v)));
@@ -297,21 +304,17 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
             fetch::socket(cx, h, id, ev);
         }
         Msg::Port { id, .. } => super::ports::came(cx, h, id),
+        Msg::Ext { end, text, .. } => super::ext::came(cx, h, end, text),
         Msg::Crypto { id, res, .. } => {
             h.arm();
             let r = js::Nul(res.map(|r| r.into_iter().map(js::Buf).collect::<Vec<_>>()));
-            call::<_, ()>(cx, h, "crypted", (id, r));
+            call::<_, ()>(&h.worlds.whose(cx, id), h, "crypted", (id, r));
         }
         Msg::Stored { session, key, old, new, url, .. } => {
             h.arm();
             call::<_, ()>(cx, h, "stored", (session, js::Nul(key), js::Nul(old), js::Nul(new), url));
         }
-        Msg::Cast { name, data, .. } => {
-            h.arm();
-            if let Ok(v) = unpack(cx, &data) {
-                call::<_, ()>(cx, h, "cast", (name, v));
-            }
-        }
+        Msg::Cast { name, data, by, .. } => super::ports::said(cx, h, &name, &data, by),
         Msg::Idb { data, .. } => super::idb::came(cx, h, data),
         Msg::Worker { id, ev, .. } => {
             h.arm();
@@ -326,6 +329,7 @@ fn news(cx: &Ctx, h: &Host, id: u32, ev: Ev) {
     if let Ev::Log(level, text) = ev {
         return h.log(&level, format!("[worker] {text}"));
     }
+    let cx = &h.worlds.whose(cx, id);
     match ev {
         Ev::Missing(e) => call::<_, ()>(cx, h, "worker", (id, "missing", e)),
         Ev::Post(_) if !h.workers.borrow().contains_key(&id) => None,
@@ -341,6 +345,9 @@ fn news(cx: &Ctx, h: &Host, id: u32, ev: Ev) {
 /// `importScripts()` for one address. Errors of the script itself are thrown.
 pub fn import(cx: &Ctx, h: &Host, url: &str) -> rquickjs::Result<Option<String>> {
     let Some(u) = Url::parse(url) else { return Ok(Some(format!("The URL '{url:.200}' is invalid."))) };
+    if !h.trusts(url) {
+        return Ok(Some(format!("Extensions only run their own files, not '{url:.200}'.")));
+    }
     let known = h.doc.borrow().blob(&u);
     let site = h.site();
     // Of the script of another origin the worker only learns whether it ran: how the server answered,
@@ -349,7 +356,7 @@ pub fn import(cx: &Ctx, h: &Host, url: &str) -> rquickjs::Result<Option<String>>
     let mut far = away(&u);
     let r = match (known, u.scheme.as_str()) {
         (Some(r), _) => Ok(r),
-        (_, "http" | "https" | "data") => {
+        (_, "http" | "https" | "data" | crate::ext::store::SCHEME) => {
             let mut q = Request::get(u, Kind::Script, Some(site.clone()));
             q.cancel = Some(h.stop.clone());
             // Not over an open line for a secure page, also not in the end.

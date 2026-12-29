@@ -6,14 +6,16 @@ enum Node {
     Start,
     End,
     Edge(bool),
-    Group(Vec<Vec<Node>>),
+    /// With its number, if it is to be known what it has matched.
+    Group(Vec<Vec<Node>>, Option<usize>),
     /// Repeats `.0` at least `.1` and at most `.2` times; `.3`: as few as possible.
     Many(Box<Node>, u32, u32, bool),
     /// Looks ahead without moving; `.1`: whether it has to match.
     Look(Vec<Vec<Node>>, bool),
 }
 
-pub struct Regex(Vec<Vec<Node>>);
+/// With the number of its groups.
+pub struct Regex(Vec<Vec<Node>>, usize);
 
 fn has(m: &[u64; 4], b: u8) -> bool {
     m[b as usize >> 6] >> (b & 63) & 1 != 0
@@ -30,6 +32,14 @@ struct Reader<'a> {
     i: usize,
     /// Capital letters in the pattern match small ones; the text has no others.
     fold: bool,
+    groups: usize,
+}
+/// What an attempt has left, and what the groups have matched so far.
+struct Try {
+    fuel: u32,
+    /// How many more calls of `run` fit into each other. Some threads that ask have a small stack.
+    deep: u32,
+    groups: Vec<Option<(usize, usize)>>,
 }
 
 impl Reader<'_> {
@@ -74,8 +84,16 @@ impl Reader<'_> {
             b'\\' => self.escape()?,
             b'(' => {
                 let look = if self.eat(b"?=") { Some(true) } else if self.eat(b"?!") { Some(false) } else { None };
-                if look.is_none() && !self.eat(b"?:") && self.peek() == Some(b'?') {
-                    return None;
+                let mut no = None;
+                if look.is_none() && !self.eat(b"?:") {
+                    // A name is of no use here, but the group counts.
+                    if self.eat(b"?P<") || !self.p[self.i..].starts_with(b"?<=") && !self.p[self.i..].starts_with(b"?<!") && self.eat(b"?<") {
+                        self.i += self.p[self.i..].iter().position(|c| *c == b'>')? + 1;
+                    } else if self.peek() == Some(b'?') {
+                        return None;
+                    }
+                    no = Some(self.groups);
+                    self.groups += 1;
                 }
                 let a = self.alts(depth + 1)?;
                 if !self.eat(b")") {
@@ -83,7 +101,7 @@ impl Reader<'_> {
                 }
                 match look {
                     Some(want) => return Some(Node::Look(a, want)),
-                    None => Node::Group(a),
+                    None => Node::Group(a, no),
                 }
             }
             b'*' | b'+' | b'?' => return None,
@@ -186,7 +204,10 @@ impl Reader<'_> {
     }
 }
 
-type Then<'a> = &'a mut dyn FnMut(usize, &mut u32) -> bool;
+/// See `Try::deep`. All of them need less than 160 KB.
+const DEEP: u32 = 200;
+
+type Then<'a> = &'a mut dyn FnMut(usize, &mut Try) -> bool;
 
 fn step(n: &Node, s: &[u8], i: usize) -> bool {
     match n {
@@ -196,13 +217,24 @@ fn step(n: &Node, s: &[u8], i: usize) -> bool {
     }
 }
 
-/// Matches `n` at `i`, then asks `then` about the place where it ended. `fuel` limits the steps.
-fn run(n: &[Node], s: &[u8], mut i: usize, fuel: &mut u32, then: Then) -> bool {
+/// Matches `n` at `i`, then asks `then` about the place where it ended.
+fn run(n: &[Node], s: &[u8], i: usize, t: &mut Try, then: Then) -> bool {
+    if t.deep == 0 {
+        // Nothing that is found after this would be right.
+        t.fuel = 0;
+        return false;
+    }
+    t.deep -= 1;
+    let r = walk(n, s, i, t, then);
+    t.deep += 1;
+    r
+}
+fn walk(n: &[Node], s: &[u8], mut i: usize, t: &mut Try, then: Then) -> bool {
     for (at, x) in n.iter().enumerate() {
-        if *fuel == 0 {
+        if t.fuel == 0 {
             return false;
         }
-        *fuel -= 1;
+        t.fuel -= 1;
         let rest = &n[at + 1..];
         let edge = |i: usize| (i > 0 && word(s[i - 1])) != s.get(i).is_some_and(|b| word(*b));
         match x {
@@ -210,39 +242,47 @@ fn run(n: &[Node], s: &[u8], mut i: usize, fuel: &mut u32, then: Then) -> bool {
             Node::Start if i == 0 => {}
             Node::End if i == s.len() => {}
             Node::Edge(want) if edge(i) == *want => {}
-            Node::Look(a, want) if a.iter().any(|a| run(a, s, i, fuel, &mut |_, _| true)) == *want => {}
-            Node::Group(a) => return a.iter().any(|a| run(a, s, i, fuel, &mut |j, f| run(rest, s, j, f, then))),
+            Node::Look(a, want) if a.iter().any(|a| run(a, s, i, t, &mut |_, _| true)) == *want && t.fuel > 0 => {}
+            Node::Group(a, no) => return a.iter().any(|a| run(a, s, i, t, &mut |j, t| {
+                let Some(no) = *no else { return run(rest, s, j, t, then) };
+                let was = std::mem::replace(&mut t.groups[no], Some((i, j)));
+                let r = run(rest, s, j, t, then);
+                if !r {
+                    t.groups[no] = was;
+                }
+                r
+            })),
             Node::Many(x, lo, hi, lazy) if matches!(**x, Node::Byte(_) | Node::Set(_)) => {
                 let most = (0..*hi as usize).take_while(|k| step(x, s, i + k)).count();
                 let lo = *lo as usize;
-                let mut go = |k: usize| run(rest, s, i + k, fuel, then);
+                let mut go = |k: usize| run(rest, s, i + k, t, then);
                 return lo <= most && if *lazy { (lo..=most).any(&mut go) } else { (lo..=most).rev().any(&mut go) };
             }
-            Node::Many(x, lo, hi, lazy) => return many(x, (*lo, *hi, *lazy), s, i, fuel, &mut |j, f| run(rest, s, j, f, then)),
+            Node::Many(x, lo, hi, lazy) => return many(x, (*lo, *hi, *lazy), s, i, t, &mut |j, t| run(rest, s, j, t, then)),
             _ => return false,
         }
     }
-    then(i, fuel)
+    then(i, t)
 }
 
-fn many(x: &Node, (lo, hi, lazy): (u32, u32, bool), s: &[u8], i: usize, fuel: &mut u32, then: Then) -> bool {
-    if lo == 0 && lazy && then(i, fuel) {
+fn many(x: &Node, (lo, hi, lazy): (u32, u32, bool), s: &[u8], i: usize, t: &mut Try, then: Then) -> bool {
+    if lo == 0 && lazy && then(i, t) {
         return true;
     }
     let less = (lo.saturating_sub(1), if hi == u32::MAX { hi } else { hi.saturating_sub(1) }, lazy);
     // An empty round would go on for ever.
-    if hi > 0 && run(std::slice::from_ref(x), s, i, fuel, &mut |j, f| (j > i || lo > 0) && many(x, less, s, j, f, then)) {
+    if hi > 0 && run(std::slice::from_ref(x), s, i, t, &mut |j, t| (j > i || lo > 0) && many(x, less, s, j, t, then)) {
         return true;
     }
-    lo == 0 && !lazy && then(i, fuel)
+    lo == 0 && !lazy && then(i, t)
 }
 
 impl Regex {
     /// `None` if it uses something this matcher does not know.
     pub fn new(p: &str, fold: bool) -> Option<Regex> {
-        let mut r = Reader { p: p.as_bytes(), i: 0, fold };
+        let mut r = Reader { p: p.as_bytes(), i: 0, fold, groups: 1 };
         let a = r.alts(0)?;
-        (r.i == p.len()).then_some(Regex(a))
+        (r.i == p.len()).then_some(Regex(a, r.groups))
     }
     /// Pieces of text that are in everything this matches, in their order.
     pub fn literals(&self) -> Vec<String> {
@@ -250,7 +290,7 @@ impl Regex {
             for x in n {
                 match x {
                     Node::Byte(b) => v.last_mut().unwrap().push(*b as char),
-                    Node::Group(a) if a.len() == 1 => collect(&a[0], v),
+                    Node::Group(a, _) if a.len() == 1 => collect(&a[0], v),
                     Node::Start | Node::Edge(_) | Node::Look(..) => {}
                     _ => v.push(String::new()),
                 }
@@ -264,23 +304,42 @@ impl Regex {
         v
     }
     pub fn is_match(&self, s: &str) -> bool {
+        self.find(s).is_some()
+    }
+    /// Where the first match is, and then where each group is in there.
+    pub fn find(&self, s: &str) -> Option<Vec<Option<(usize, usize)>>> {
         let s = s.as_bytes();
         let starts = if self.0.iter().all(|a| matches!(a.first(), Some(Node::Start))) { 0 } else { s.len() };
         // With a limit on each attempt and on all of them, no pattern can hold up the network.
         let mut total = 60_000u32;
+        let mut t = Try { fuel: 0, deep: DEEP, groups: vec![None; self.1] };
         (0..=starts).any(|i| {
-            let mut fuel = total.min(2_000);
-            let had = fuel;
-            let r = self.0.iter().any(|a| run(a, s, i, &mut fuel, &mut |_, _| true));
-            total -= had - fuel;
+            t.fuel = total.min(2_000);
+            let had = t.fuel;
+            let r = self.0.iter().any(|a| run(a, s, i, &mut t, &mut |j, t| {
+                t.groups[0] = Some((i, j));
+                true
+            }));
+            total -= had - t.fuel;
             r
-        })
+        }).then_some(t.groups)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::Regex;
+    /// However long an address is, its end is not that of the thread.
+    #[test]
+    fn deep_ones_end() {
+        std::thread::Builder::new().stack_size(192 << 10).spawn(|| {
+            let long = "a".repeat(3000);
+            for p in [r"(?:[a-z]|\d)*x", r"((([a-z]|\d)))*x", r"(?:(?=a)(?:[a-z]|\d)+?)*x", r"(?:[a-z]|\d)*?x"] {
+                assert!(!Regex::new(p, true).unwrap().is_match(&long), "{p}");
+            }
+            assert!(Regex::new(r"^(?:[a-z]|\d)*x", true).unwrap().is_match(&("a1".repeat(30) + "x")));
+        }).unwrap().join().unwrap();
+    }
     #[test]
     fn regular_expressions() {
         let m = |p: &str, s: &str| Regex::new(p, true).unwrap().is_match(s);
@@ -294,6 +353,9 @@ mod tests {
         assert!(m(r"^[\w-]+\.x\d$", "a-b_c.x1") && !m(r"^\D+$", "ab1"));
         assert!(Regex::new(r"(a)\1", true).is_none() && Regex::new("(?<=a)b", true).is_none() && Regex::new("(a", true).is_none());
         assert_eq!(Regex::new(r"^https?:\/\/a(?:\.good\.)(x|y)\/lib\d+", true).unwrap().literals(), ["http", "://a.good.", "/lib"]);
+        let g = |p: &str, s: &str| Regex::new(p, true).unwrap().find(s).unwrap().into_iter().map(|g| g.map_or("-", |(a, b)| &s[a..b]).to_string()).collect::<Vec<_>>();
+        assert_eq!(g(r"^https?://(?:www\.)?([^/]+)/(a|b)?(?<rest>.*)$", "http://www.x.org/q?1"), ["http://www.x.org/q?1", "x.org", "-", "q?1"]);
+        assert_eq!(g("(a)|b(c+)", "xbccd"), ["bcc", "-", "cc"]);
         // Would take ages without a limit.
         assert!(!m("(a+)+b", &"a".repeat(200)));
     }

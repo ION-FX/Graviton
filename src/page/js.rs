@@ -6,9 +6,10 @@ use super::nodes::{self, Web};
 use super::{caret, wasm};
 use super::canvas2d::{self, Ctx2d, Line, Params, Source};
 use super::doc::{split_rules, Doc};
+use super::ext::{CHROME, CHROME_JS};
 use super::host::{Host, Nav};
 use super::compile::{self, Scripts};
-use super::{fetch, files, input, ports, storage, windows, worker, Msg, Out};
+use super::{fetch, files, input, ports, storage, windows, worker, worlds, Msg, Out};
 use crate::css::cascade::media_matches;
 use crate::css::computed;
 use crate::css::parse::{parse_decl, parse_decls, parse_sheet_at, plain_name, supports, to_css, tokenize, Decl, Rule, Tok};
@@ -53,12 +54,13 @@ pub fn prepare() {
     compile::prepare(&INTL, || INTL_JS.into(), "graviton:intl");
     compile::prepare(&DOM, dom_text, "graviton:dom");
     compile::prepare(&SCRIPTLETS, || SCRIPTLETS_JS.into(), "graviton:scriptlets");
+    compile::prepare(&CHROME, || CHROME_JS.into(), "graviton:chrome");
 }
 /// The same for the processes of tabs, with the names that `compile` has for them.
 #[cfg(windows)]
 pub fn code() -> Vec<(&'static str, &'static [u8])> {
     prepare();
-    let l = [("graviton:intl", &INTL), ("graviton:dom", &DOM), ("graviton:scriptlets", &SCRIPTLETS)];
+    let l = [("graviton:intl", &INTL), ("graviton:dom", &DOM), ("graviton:scriptlets", &SCRIPTLETS), ("graviton:chrome", &CHROME)];
     l.into_iter().filter_map(|(n, c)| Some((n, &**c.get()?.as_ref()?))).collect()
 }
 const INTL_JS: &str = include_str!("js/intl.js");
@@ -132,7 +134,7 @@ pub fn error_text(cx: &Ctx, e: Error) -> String {
 
 /// Calls one of the entry points that `dom.js` returned.
 pub fn call<'js, A: IntoArgs<'js>, R: FromJs<'js>>(cx: &Ctx<'js>, h: &Host, name: &str, a: A) -> Option<R> {
-    let e = h.entry.borrow().clone()?.restore(cx).ok()?;
+    let e = h.worlds.entry(h, cx, name)?;
     let f: Function = e.get(name).ok()?;
     match f.call::<A, R>(a).catch(cx) {
         Ok(r) => Some(r),
@@ -146,7 +148,10 @@ pub fn call<'js, A: IntoArgs<'js>, R: FromJs<'js>>(cx: &Ctx<'js>, h: &Host, name
 /// Dispatches a trusted event (-1 is the window). Returns false if it was cancelled.
 pub fn fire<'js>(cx: &Ctx<'js>, h: &Host, id: i64, class: &str, ty: &str, bubbles: bool, cancelable: bool, props: Option<Object<'js>>) -> bool {
     h.name_ids(cx);
-    let r = call::<_, bool>(cx, h, "event", (id, class, ty, bubbles, cancelable, props)).unwrap_or(true);
+    // What a script does, like `click()`, is not the user's doing.
+    let real = props.clone();
+    let real = || (!h.nested.get()).then(|| worlds::Real::event(id, class, ty, real.as_ref())).flatten();
+    let r = h.worlds.while_real(real, || call::<_, bool>(cx, h, "event", (id, class, ty, bubbles, cancelable, props)).unwrap_or(true));
     if !h.nested.get() {
         checkpoint(cx, h);
     }
@@ -157,11 +162,18 @@ pub fn fire<'js>(cx: &Ctx<'js>, h: &Host, id: i64, class: &str, ty: &str, bubble
 pub fn checkpoint(cx: &Ctx, h: &Host) {
     loop {
         for _ in 0..100_000 {
-            match cx.drain_jobs() {
-                Ok(()) => break,
-                Err(e) => {
-                    if let Ok(v) = e.into_value(cx) {
-                        call::<_, ()>(cx, h, "report", (v,));
+            if h.worlds.any() {
+                match worlds::drain(cx) {
+                    None => break,
+                    Some((cx, v)) => drop(call::<_, ()>(&cx, h, "report", (v,))),
+                }
+            } else {
+                match cx.drain_jobs() {
+                    Ok(()) => break,
+                    Err(e) => {
+                        if let Ok(v) = e.into_value(cx) {
+                            call::<_, ()>(cx, h, "report", (v,));
+                        }
                     }
                 }
             }
@@ -173,7 +185,8 @@ pub fn checkpoint(cx: &Ctx, h: &Host) {
         if l.is_empty() {
             return super::idb::rest(cx, h);
         }
-        for (p, r) in l {
+        for (w, p, r) in l {
+            let cx = &h.worlds.at(cx, w);
             if let (Ok(p), Ok(r)) = (p.restore(cx), r.restore(cx)) {
                 call::<_, ()>(cx, h, "reject", (p, r));
             }
@@ -183,27 +196,41 @@ pub fn checkpoint(cx: &Ctx, h: &Host) {
 
 /// Runs a classic script; errors go to `window.onerror` and the console.
 pub fn eval(cx: &Ctx, h: &Host, text: &str, name: &str) {
+    tried(cx, h, name, || Scripts::run(&h.scripts, cx, name).unwrap_or_else(|| classic(cx, text, name).map(|_| ())));
+}
+/// The same for a script that is not kept. Returns what comes out in the end, unless there was an error.
+pub fn eval_value<'js>(cx: &Ctx<'js>, h: &Host, text: &str, name: &str) -> Option<Value<'js>> {
+    tried(cx, h, name, || classic(cx, text, name))
+}
+fn classic<'js>(cx: &Ctx<'js>, text: &str, name: &str) -> rquickjs::Result<Value<'js>> {
     let mut o = rquickjs::context::EvalOptions::default();
     o.strict = false;
     o.filename = Some(name.into());
+    cx.eval_with_options(text, o)
+}
+fn tried<T>(cx: &Ctx, h: &Host, name: &str, run: impl FnOnce() -> rquickjs::Result<T>) -> Option<T> {
     let far = foreign(h, name);
     if far {
         call::<_, ()>(cx, h, "farTrace", (true,));
     }
-    let r = Scripts::run(&h.scripts, cx, name).unwrap_or_else(|| cx.eval_with_options::<Value, _>(text, o).map(|_| ()));
     // The error is taken out before anything else is called.
-    let r = r.map_err(|e| CaughtError::from_error(cx, e));
+    let r = run().map_err(|e| CaughtError::from_error(cx, e));
     if far {
         call::<_, ()>(cx, h, "farTrace", (false,));
     }
-    if let Err(e) = r {
-        let v = match e {
-            CaughtError::Exception(x) => x.into_object().into_value(),
-            CaughtError::Value(v) => v,
-            CaughtError::Error(e) => return h.log("error", e.to_string()),
-        };
-        call::<_, ()>(cx, h, if far { "reportFar" } else { "report" }, (v, name));
-    }
+    r.map_err(|e| tell(cx, h, e, name, far)).ok()
+}
+#[cfg(test)]
+pub(super) fn failed(cx: &Ctx, h: &Host, e: Error, name: &str) {
+    tell(cx, h, CaughtError::from_error(cx, e), name, false);
+}
+fn tell<'js>(cx: &Ctx<'js>, h: &Host, e: CaughtError<'js>, name: &str, far: bool) {
+    let v = match e {
+        CaughtError::Exception(x) => x.into_object().into_value(),
+        CaughtError::Value(v) => v,
+        CaughtError::Error(e) => return h.log("error", e.to_string()),
+    };
+    call::<_, ()>(cx, h, if far { "reportFar" } else { "report" }, (v, name));
 }
 /// Whether a script is of another origin than the page that runs it. What goes wrong in it is then not told to the
 /// page, which could read from that what the file says: it has been given it to run, not to read.
@@ -263,6 +290,7 @@ impl Drop for Js {
     fn drop(&mut self) {
         // Values kept outside the engine must go before the runtime does.
         bind::leave(self.cx.as_raw());
+        self.host.worlds.clear();
         self.host.workers.borrow_mut().clear();
         self.host.entry.borrow_mut().take();
         self.host.rejections.borrow_mut().clear();
@@ -288,30 +316,34 @@ impl Js {
             let Some(h) = h.upgrade() else { return };
             let mut l = h.rejections.borrow_mut();
             if handled {
-                l.retain(|(q, _)| q.clone().restore(&cx).map_or(true, |q| q != p));
+                l.retain(|(_, q, _)| q.clone().restore(&cx).map_or(true, |q| q != p));
             } else {
-                l.push((Persistent::save(&cx, p), Persistent::save(&cx, r)));
+                l.push((worlds::number(&cx), Persistent::save(&cx, p), Persistent::save(&cx, r)));
             }
         })));
         let cx = Context::full(&rt).map_err(err)?;
         let js = Js { cx, rt, host };
-        js.cx.with(|cx| -> Result<(), String> {
-            compile::set_packer(&cx);
-            let h = &js.host;
-            let fail = |e: Error| error_text(&cx, e);
-            bind::enter(&cx, h);
-            let n = install(&cx, h).map_err(fail)?;
-            let g = cx.globals();
-            let intl = compile::builtin(&cx, &INTL, || INTL_JS.into(), "graviton:intl").map_err(fail)?;
-            intl.call::<_, ()>((n.clone(), g.clone())).map_err(fail)?;
-            let dom = compile::builtin(&cx, &DOM, dom_text, "graviton:dom").map_err(fail)?;
-            let e: Object = dom.call((n, g)).map_err(fail)?;
-            compile::set_import(&cx, e.get("import").map_err(fail)?);
-            *h.entry.borrow_mut() = Some(Persistent::save(&cx, e));
-            Ok(())
-        })?;
+        js.host.entry.replace(Some(js.cx.with(|cx| {
+            js.host.worlds.set_main(&cx);
+            fill(&cx, &js.host, 0)
+        })?));
         Ok(js)
     }
+}
+/// Puts everything that scripts find into a new context, and returns the entry points.
+pub fn fill(cx: &Ctx, h: &Rc<Host>, world: u32) -> Result<Persistent<Object<'static>>, String> {
+    let fail = |e: Error| error_text(cx, e);
+    compile::set_packer(cx);
+    bind::enter(cx, h, world);
+    let n = install(cx, h).map_err(fail)?;
+    n.set("world", world).map_err(fail)?;
+    let g = cx.globals();
+    let intl = compile::builtin(cx, &INTL, || INTL_JS.into(), "graviton:intl").map_err(fail)?;
+    intl.call::<_, ()>((n.clone(), g.clone())).map_err(fail)?;
+    let dom = compile::builtin(cx, &DOM, dom_text, "graviton:dom").map_err(fail)?;
+    let e: Object = dom.call((n, g)).map_err(fail)?;
+    compile::set_import(cx, e.get("import").map_err(fail)?);
+    Ok(Persistent::save(cx, e))
 }
 
 impl Js {
@@ -341,7 +373,7 @@ fn url_parts(u: &Url) -> Vec<String> {
         u.path.clone(),
         u.query.as_ref().filter(|q| !q.is_empty()).map_or(String::new(), |q| format!("?{q}")),
         u.fragment.as_ref().filter(|q| !q.is_empty()).map_or(String::new(), |q| format!("#{q}")),
-        if u.opaque || crate::net::url::is_special(&u.scheme) || u.scheme == "graviton" { u.origin() } else { "null".into() },
+        if u.opaque || crate::net::url::is_special(&u.scheme) || u.scheme == "graviton" || u.is_ext() { u.origin() } else { "null".into() },
     ]
 }
 fn url_set(u: &mut Url, i: u32, v: &str) -> bool {
@@ -422,6 +454,7 @@ fn covers(short: &str, long: &str) -> bool {
         return true;
     }
     match short {
+        "font" if long == "line-height" => true,
         "margin" | "padding" | "border" | "background" | "font" | "outline" | "transition" | "animation" | "text-decoration" | "list-style" => long.starts_with(short) && long.as_bytes().get(short.len()) == Some(&b'-') && !long.ends_with("-radius") && !matches!(long, "border-collapse" | "border-spacing" | "outline-offset"),
         "border-top" | "border-right" | "border-bottom" | "border-left" => long.starts_with(short) && !long.ends_with("radius"),
         "border-width" | "border-style" | "border-color" => long.starts_with("border-") && long.ends_with(&short[6..]),
@@ -435,22 +468,83 @@ fn covers(short: &str, long: &str) -> bool {
         _ => false,
     }
 }
+/// The words of a shorthand that are for `long`, if they stand there as they are: `2em` for the left side of
+/// `margin: 1px 2em`.
+fn words_for(x: &Decl, long: &str) -> Option<Vec<Tok>> {
+    let l: Vec<&Tok> = x.value.iter().filter(|t| **t != Tok::Ws).collect();
+    if let [t @ Tok::Ident(w)] = l[..] {
+        if matches!(&*w.to_ascii_lowercase(), "inherit" | "initial" | "unset" | "revert" | "revert-layer") {
+            return Some(vec![t.clone()]);
+        }
+    }
+    let short = x.prop.as_str();
+    let at = |names: &[&str]| names.iter().position(|n| long.split('-').any(|w| w == *n));
+    let i = match short {
+        "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" => at(&["top", "right", "bottom", "left"])?,
+        "border-radius" => ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"].iter().position(|n| *n == long)?,
+        "gap" => at(&["row", "column"])?,
+        "overflow" => at(&["x", "y"])?,
+        _ => return None,
+    };
+    if l.is_empty() || l.len() > if matches!(short, "gap" | "overflow") { 2 } else { 4 } || l.iter().any(|t| matches!(t, Tok::Comma | Tok::Delim(_))) {
+        return None;
+    }
+    // Those that are missing are as on the other side.
+    let i = if i < l.len() { i } else if i == 3 && l.len() > 1 { 1 } else { 0 };
+    Some(vec![l[i].clone()])
+}
+/// Whether all lengths are the same everywhere, so that nothing is lost when they are worked out.
+fn exact(l: &[Tok]) -> bool {
+    l.iter().all(|t| match t {
+        Tok::Dim(_, u) => matches!(&*u.to_ascii_lowercase(), "px" | "s" | "ms" | "deg" | "turn" | "rad" | "grad"),
+        Tok::Func(n, a) => !matches!(&*n.to_ascii_lowercase(), "calc" | "min" | "max" | "clamp" | "env" | "light-dark") && exact(a),
+        Tok::Paren(a) => exact(a),
+        _ => true,
+    })
+}
+/// What a style says about a property.
+fn says<'a>(l: &'a [Decl], p: &str) -> Option<&'a Decl> {
+    let mut on = l.iter().rev().filter(|x| covers(x.prop.as_str(), p));
+    let last = on.next()?;
+    if last.important { Some(last) } else { on.find(|x| x.important).or(Some(last)) }
+}
+/// The names of what a style says. For a shorthand these are its parts, as in other browsers, unless something of it
+/// would be lost.
+fn style_names(d: &Dom, n: NodeId) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = vec![];
+    for x in inline_decls(d, n) {
+        let s = x.prop.as_str();
+        let parts: Vec<&'static str> = computed::NAMES.iter().copied().filter(|k| *k != s && covers(s, k)).collect();
+        // The height of lines may be a number, which is as many times the size of the text.
+        let lines = s == "font" && x.value.contains(&Tok::Delim('/'));
+        let whole = x.var || lines || parts.is_empty() || !exact(&x.value) && parts.iter().any(|k| words_for(&x, k).is_none());
+        let new = if whole { vec![s] } else { parts };
+        out.retain(|o| !new.contains(o));
+        out.extend(new);
+    }
+    out
+}
 fn style_get(d: &Dom, n: NodeId, p: &str) -> String {
+    // No page has this color, so whatever gets it has none of its own.
+    const OWN: Rgba = Rgba { r: 0.004, g: 0.996, b: 0.012, a: 0.0123 };
     let p = plain_name(p);
-    let mut l = inline_decls(d, n);
-    let Some(x) = l.iter_mut().rev().find(|x| covers(x.prop.as_str(), p)) else { return String::new() };
-    if x.prop.as_str() == p {
-        usual(x);
+    let l = inline_decls(d, n);
+    let Some(x) = says(&l, p) else { return String::new() };
+    let same = x.prop.as_str() == p;
+    if let Some(v) = if same { Some(x.value.to_vec()) } else { words_for(x, p).filter(|_| !x.var) } {
+        let mut x = Decl { prop: Atom::new(p), value: v.into(), ..x.clone() };
+        usual(&mut x);
         return to_css(&x.value).trim().to_string();
     }
     if x.var {
         return String::new();
     }
-    let base = Style::default();
-    let mut s = Style::default();
+    let base = Style { color: OWN, ..Default::default() };
+    let mut s = base.clone();
     let cx = cx_for(&s, 16., 1280., 800., false);
     s.set(x.prop, &x.value, &base, &cx);
-    computed::value(&s, p, None)
+    let v = computed::value(&s, p, None);
+    if v == OWN.to_css() { "currentcolor".into() } else { v }
 }
 fn style_set(h: &Host, n: NodeId, p: &str, v: &str, important: bool) -> bool {
     let mut d = h.doc.borrow_mut();
@@ -997,12 +1091,28 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         link |c: Ctx<'js>, l: Rest<Value<'js>>| home(&c).map(|x| drop(x.web.set(Web::new(&c, &l.0))));
         // What `MutationObserver`s want to know about a node, and where they asked about a change.
         // 128 asks for the pointer: false if a sandbox does not leave it to this frame, as `dom.js` cannot know.
-        observed |n: u32, what: u32| {
+        observed |c: Ctx<'js>, n: u32, what: u32| {
             let may = what as u8 != 128 || h.allowed(|a| a.lock);
-            if may { h.observe(n, what as u8) }
+            if may { h.observe(n, what as u8, worlds::number(&c)) }
             may
         };
-        askers |n: u32, what: u32| Nul(h.askers(n, what));
+        askers |c: Ctx<'js>, n: u32, what: u32| Nul(match worlds::number(&c) {
+            0 => h.askers(n, what),
+            w => h.worlds.list().iter().find(|x| x.no == w).and_then(|x| h.askers_in(&x.observed.borrow(), n, what)),
+        });
+        // What the worlds in a document have to say to each other.
+        far |c: Ctx<'js>, w: u32, name: T, l: Vec<Value<'js>>| h.worlds.far(&h, &c, w, name.0, l);
+        hearers |c: Ctx<'js>, t: T| Nul(h.worlds.hearers(&c, t.0));
+        asks |c: Ctx<'js>, bits: u32| h.worlds.observes(&h, &c, bits);
+        askWorlds |what: u32| h.worlds.askers(what);
+        closed |n: u32| h.worlds.closed(n);
+        hides |n: u32, from: u32| h.worlds.hides(&h.doc.borrow().d, n, from);
+        // A symbol that no script gets to see, whatever it does with the objects that have it.
+        secret |c: Ctx<'js>, name: T| {
+            let name = std::ffi::CString::new(&*name.0)?;
+            // SAFETY: `c` holds the lock of the runtime, and the new symbol belongs to the `Value`.
+            Ok::<_, rquickjs::Error>(unsafe { Value::from_raw(c.clone(), qjs::JS_NewPrivateSymbol(c.as_raw().as_ptr(), name.as_ptr())) })
+        };
         others |c: Ctx<'js>| home(&c).and_then(|x| Ok(x.web()?.others.set(true)));
         // Words of an attribute. For what is no word: 1 if it is empty, else 2.
         badWord |w: T| if w.0.is_empty() { 1 } else if w.0.contains(['\t', '\n', '\u{c}', '\r', ' ']) { 2 } else { 0 };
@@ -1190,7 +1300,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             Nul(d.d.named(Name::Tag(t)).filter(|_| !deep).map(|l| { let mut l = l.to_vec(); l.sort_by(|&a, &b| d.d.order(a, b)); l }))
         };
         shadow |n: u32| h.doc.borrow().d.el(n).map_or(0, |e| e.shadow);
-        attachShadow |n: u32| {
+        attachShadow |n: u32, closed: bool| {
             let mut d = h.doc.borrow_mut();
             let s = d.d.alloc(Data::Shadow { host: n });
             if let Some(e) = d.d.el_mut(n) { e.shadow = s }
@@ -1198,6 +1308,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             d.d.lay(n, BUILD);
             d.sheets_dirty = true;
             h.s.borrow_mut().epoch += 1;
+            h.worlds.close(s, closed);
             s
         };
         slotOf |n: u32| nodes::slot_of(&h.doc.borrow().d, n);
@@ -1210,18 +1321,19 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         setAsync |n: u32, on: bool| h.set_async(n, on);
         curScript | | h.s.borrow().cur_script;
         epoch | | h.s.borrow().epoch;
-        write |cx_: Ctx<'js>, s: S| h.write(&cx_, &s.0);
+        write |cx_: Ctx<'js>, s: S| h.write(&h.worlds.at(&cx_, 0), &s.0);
         openDoc | | h.open();
         closeDoc | | h.close_text();
         quirks | | h.doc.borrow().d.quirks;
         ready | | ["loading", "interactive", "interactive", "complete"][h.s.borrow().ready as usize];
-        listens |t: S| {
+        listens |c: Ctx<'js>, t: S| {
+            h.worlds.listens(&c, &t.0);
             if t.0 == "storage" && h.worker.is_none() && h.origin() != "null" {
                 // The browser only tells those who have it.
                 let (o, _) = store(&h, 1);
                 storage::local(&o, |_| ());
-                ports::hear(&h, session_of(&h, &o));
-                ports::hear(&h, ports::store_of(&o));
+                ports::hear(&c, &h, session_of(&h, &o));
+                ports::hear(&c, &h, ports::store_of(&o));
             }
             h.s.borrow_mut().listens.insert(t.0);
         };
@@ -1261,6 +1373,18 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
             let c = |i: f64| v[..utf16_at(&v, i.max(0.) as usize)].chars().count();
             let (a, z) = (c(a), c(z));
             if let Some(e) = d.d.el_mut(n) { e.sel = if back { (z, a.min(z)) } else { (a.min(z), z) } }
+            d.need_paint = true;
+        };
+        // All that script of this world has marked: how many places each name has, and those one after the other.
+        marks |c: Ctx<'js>, names: Vec<String>, first: Vec<f64>, n: Vec<u32>, at: Vec<u32>| {
+            let (world, mut d) = (worlds::number(&c), h.doc.borrow_mut());
+            d.marks.retain(|m| m.world != world);
+            let mut at = at.chunks_exact(4).map(|p| ((p[0], p[1]), (p[2], p[3])));
+            for ((name, priority), n) in names.iter().zip(first).zip(n) {
+                let places = at.by_ref().take(n as usize).collect();
+                d.marks.push(super::doc::Marked { world, name: Atom::new(name), priority, places });
+            }
+            d.marks.sort_by(|a, b| a.priority.total_cmp(&b.priority));
             d.need_paint = true;
         };
         chosen | | { let s = h.doc.borrow().d.sel; if s.0 .0 == 0 { vec![] } else { vec![s.0 .0, s.0 .1, s.1 .0, s.1 .1] } };
@@ -1304,6 +1428,7 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
             input::click(&c, &h, n, None);
             h.nested.set(was);
         };
+        address |c: Ctx<'js>, u: T| input::run_address(&c, &h, &u.0);
         // Only a pressed button can be held on to.
         captured | | h.s.borrow().capture;
         capture |n: u32| { let on = n == 0 || h.ui.borrow().buttons() != 0; if on { h.s.borrow_mut().capture = n } };
@@ -1421,22 +1546,32 @@ fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         color |s: S| Nul(canvas2d::css_color(&s.0).map(|c| c.to_css()));
         styleGet |n: u32, p: T| style_get(&h.doc.borrow().d, n, &p.0);
         styleSet |n: u32, p: T, v: T, i: bool| style_set(&h, n, &p.0, &v.0, i);
-        stylePrio |n: u32, p: T| if inline_decls(&h.doc.borrow().d, n).iter().any(|d| d.important && d.prop.as_str() == plain_name(&p.0)) { "important" } else { "" };
-        styleNames |n: u32| inline_decls(&h.doc.borrow().d, n).iter().map(|d| d.prop.as_str()).collect::<Vec<_>>();
+        stylePrio |n: u32, p: T| if says(&inline_decls(&h.doc.borrow().d, n), plain_name(&p.0)).is_some_and(|x| x.important) { "important" } else { "" };
+        styleNames |n: u32| style_names(&h.doc.borrow().d, n);
         splitRules |s: S| split_rules(&s.0);
         sheetList |n: u32| h.doc.borrow_mut().sheet_list(n);
+        sheetShut |n: u32| h.doc.borrow().sheet_shut(n);
         sheetIns |n: u32, i: u32, r: S| {
             let mut ok = false;
             h.doc.borrow_mut().sheet_edit(n, |l| if i as usize <= l.len() { l.insert(i as usize, r.0); ok = true });
             ok
         };
+        // The rule `old` becomes `new`. It is the one with that number, unless somebody has changed the sheet.
+        sheetSwap |n: u32, i: u32, old: S, new: S| h.doc.borrow_mut().sheet_edit(n, |l| {
+            let at = if l.get(i as usize) == Some(&old.0) { Some(i as usize) } else { l.iter().position(|r| *r == old.0) };
+            if let Some(i) = at {
+                l[i] = new.0;
+            }
+        });
         sheetDel |n: u32, i: u32| h.doc.borrow_mut().sheet_edit(n, |l| if (i as usize) < l.len() { l.remove(i as usize); });
         styleTexts | | h.doc.borrow().style_texts;
         sheetOff |n: u32, v: Rest<bool>| h.doc.borrow_mut().sheet_off(n, v.0.first().copied());
-        adopted |scope: u32, l: Vec<String>| {
+        adopted |c: Ctx<'js>, scope: u32, l: Vec<String>| {
             let mut d = h.doc.borrow_mut();
-            let v = l.iter().map(|t| d.parse_shared(t, None)).collect();
-            d.adopted.insert(scope, v);
+            let (w, v) = (worlds::number(&c), l.iter().map(|t| d.parse_shared(t, None)).collect());
+            let l = d.adopted.entry(scope).or_default();
+            l.retain(|a| a.0 != w);
+            l.push((w, v));
             d.sheets_dirty = true;
         };
         animate |a: Rest<Value<'js>>| (|| -> rquickjs::Result<u32> {
@@ -1481,7 +1616,7 @@ fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
 fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {
     prims! { o, cx, h;
         now | | h.now();
-        timer |ms: f64, rep: bool| h.add_timer(ms, rep);
+        timer |c: Ctx<'js>, ms: f64, rep: bool| h.add_timer(ms, rep, worlds::number(&c));
         clearTimer |id: f64| h.clear_timer(id as u32);
         random |n: u32| Buf(crate::crypto::random(n.min(65536) as usize));
         crypt |id: u32, op: S, name: S, hash: S, n: Vec<f64>, b: Rest<Bytes>| {
@@ -1533,25 +1668,22 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         kidWin |id: u32| super::frame_doc::is_kid(&h, id);
         holdFrame |id: u32, held: bool| super::frames::hold_frame(&h, id, held);
         frameNode |id: u32| super::frames::node_of_win(&h, id);
-        frameBridge |c: Ctx<'js>, id: u32, v: Value<'js>| super::frame_doc::ask(&c, &h, id, v).map(Nul);
+        // Extensions only see the pages in frames with scripts that run in there.
+        frameBridge |c: Ctx<'js>, id: u32, v: Value<'js>| if worlds::number(&c) == 0 { super::frame_doc::ask(&c, &h, id, v).map(Nul) } else { Ok(Nul(None)) };
         frameFn |c: Ctx<'js>, win: u32, id: u32, name: S, len: u32, ctor: bool, inst: S| super::frame_doc::make_win_fn(&c, &h, win, id, &name.0, len, ctor, &inst.0);
         // Channels between documents of the same origin.
-        tune |name: S, on: bool| if h.origin() != "null" {
+        tune |c: Ctx<'js>, name: S, on: bool| if h.origin() != "null" {
             let (o, _) = store(&h, 1);
             storage::local(&o, |_| ());
             let of = ports::channel_of(&o, &name.0);
-            if on { ports::hear(&h, of) } else { ports::deaf(&h, &of) };
+            if on { ports::hear(&c, &h, of) } else { ports::deaf(&c, &h, &of) };
         };
-        cast |name: S, v: Value<'js>| worker::pack(&v).map(|b| if h.origin() != "null" {
-            let ((o, _), data) = (store(&h, 1), std::sync::Arc::new(b));
-            ports::tell(&ports::channel_of(&o, &name.0), Some(&h), |gen| Msg::Cast { gen, name: name.0.clone(), data: data.clone() });
-            crate::apart::inside::me().inspect(|t| t.cast(&o, &name.0, data));
-        });
-        portPair | | super::ports::pair(&h);
-        portTake |id: u32| super::ports::take(&h, id);
-        portClaim |t: f64| super::ports::claim(&h, t);
-        portGive |id: u32| super::ports::give(&h, id);
-        portClose |id: u32| super::ports::close(&h, id);
+        cast |c: Ctx<'js>, name: S, v: Value<'js>| ports::cast(&c, &h, &name.0, &v);
+        portPair |c: Ctx<'js>| super::ports::pair(&c, &h);
+        portTake |c: Ctx<'js>, id: u32| super::ports::take(&c, &h, id);
+        portClaim |c: Ctx<'js>, t: f64| super::ports::claim(&c, &h, t);
+        portGive |c: Ctx<'js>, id: u32| super::ports::give(&c, &h, id);
+        portClose |c: Ctx<'js>, id: u32| super::ports::close(&c, &h, id);
         portPost |id: u32, v: Value<'js>, back: bool| super::ports::post(&h, id, &v, back);
         winAlive |id: u32| super::frames::alive(&h, id);
         winGo |id: u32, u: S| super::frames::go(&h, id, u.0);
@@ -1579,7 +1711,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             Some(w) if id == 0 => w.say(worker::Ev::Post(b)),
             _ => { h.workers.borrow().get(&id).inspect(|w| w.post(b)); }
         });
-        workerReady | | { h.worker.as_ref().inspect(|w| w.ready.set(true)); };
+        workerReady |c: Ctx<'js>| { h.worker.as_ref().inspect(|w| w.ready.set(true)); super::ext::started(&c, &h) };
         workerError |text: S, file: S, line: u32, all: S| { h.worker.as_ref().inspect(|w| w.say(worker::Ev::Error(text.0, file.0, line, all.0))); };
         runScript |c: Ctx<'js>, u: S| worker::import(&c, &h, &u.0).map(Nul);
         fetch |a: Rest<Value<'js>>| (|| -> rquickjs::Result<()> {
@@ -1636,8 +1768,8 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             super::ask::ask(&h, kind, &text.0, &default.0).filter(|a| a.0).map(|a| a.1)
         });
         // What the user has copied is not lost to a page, or an ad in it, that nobody has clicked.
-        copy |s: S| { let ok = { let u = h.ui.borrow(); u.touched || u.last_input.is_some() }; if ok { h.send(Out::Copy(s.0)); } ok };
-        log |l: S, s: S| h.log(&l.0, s.0);
+        copy |s: S| { let ok = { let u = h.ui.borrow(); u.touched || u.last_input.is_some() || h.ext.borrow().copies }; if ok { h.send(Out::Copy(s.0)); } ok };
+        log |c: Ctx<'js>, l: S, s: S| super::ext::log(&c, &h, &l.0, s.0);
         langs | | vec!["en-US", "en"];
         stGet |k: u32, p: T| Nul(stored(&h, k, |m| m.get(p.0).cloned()));
         stSet |k: u32, p: T, v: T| restore(&h, k, Some(&p.0), Some(&v.0));
@@ -1745,6 +1877,15 @@ fn canvas<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         };
         cvGet |n: u32, x: i32, y: i32, w: i32, k: i32| Nul(h.s.borrow().canvases.get(&n).filter(|c| !c.tainted && (w as i64 * k as i64) < 64 << 20).map(|c| Buf(c.get(x, y, w, k))));
         cvPut |n: u32, b: Buf, w: i32, r: Vec<f64>| if let (Some(c), Ok(r)) = (h.s.borrow_mut().canvases.get_mut(&n), <[f64; 6]>::try_from(r)) { c.put(&b.0, w, r.map(|v| v as i32)) };
+        cvLook |b: Buf| Nul(image::dimensions(&b.0).map(|(w, k)| vec![w, k]));
+        cvLoad |n: u32, b: Buf| {
+            // A picture that is broken in a new way must not end the worker.
+            let bm = std::panic::catch_unwind(|| image::decode(&b.0)).ok().flatten();
+            let mut s = h.s.borrow_mut();
+            let Some((c, bm)) = s.canvases.get_mut(&n).zip(bm).filter(|(c, b)| (c.c.bm.w, c.c.bm.h) == (b.w, b.h)) else { return false };
+            c.c.bm = bm;
+            true
+        };
         cvPng |n: u32| Nul(h.s.borrow().canvases.get(&n).filter(|c| !c.tainted).map(|c| Buf(image::encode_png(&c.c.bm))));
         blankPng |w: f64, k: f64| Buf(image::encode_png(&Bitmap::new((w as i32).clamp(1, 4096), (k as i32).clamp(1, 4096))));
     }
