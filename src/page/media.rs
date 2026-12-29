@@ -131,8 +131,9 @@ pub fn micros(t: f64) -> Us {
     if t.is_nan() { 0 } else { (t * 1e6).clamp(-4e15, 4e15).round() as Us }
 }
 
-/// How the player gets the bytes at an address.
-fn fetcher(d: &Doc, url: &Url, cors: bool, stop: &Arc<AtomicBool>, foreign: &Arc<AtomicBool>) -> Result<Fetch, String> {
+/// How the player gets the bytes at an address. `cors`: the element has `crossorigin`, and `include`
+/// if that says `use-credentials`.
+fn fetcher(d: &Doc, url: &Url, cors: bool, include: bool, stop: &Arc<AtomicBool>, foreign: &Arc<AtomicBool>) -> Result<Fetch, String> {
     match url.scheme.as_str() {
         "blob" => {
             let b = d.held(url).ok_or("The address does not exist any more.")?.0;
@@ -167,19 +168,29 @@ fn fetcher(d: &Doc, url: &Url, cors: bool, stop: &Arc<AtomicBool>, foreign: &Arc
         }
         "http" | "https" => {
             let (url, from, stop, foreign) = (url.clone(), d.site(), stop.clone(), foreign.clone());
+            // With `crossorigin` cookies go to the page's own site only, unless it says `use-credentials`:
+            // then `*` is no leave, as for pictures and `fetch`.
+            let cookies = !cors || include || super::fetch::same(&from, &url);
+            // The origin that the first part came from.
+            let first: Arc<std::sync::OnceLock<String>> = Arc::default();
             Ok(Box::new(move |a, b, answer: Answer| {
                 let mut r = Request::get(url.clone(), Kind::Media, Some(from.clone()));
                 r.headers = vec![("Range".into(), format!("bytes={a}-{}", b - 1)), ("Accept-Encoding".into(), "identity".into())];
-                (r.cors, r.cancel) = (cors, Some(stop.clone()));
-                let (from, foreign) = (from.clone(), foreign.clone());
+                (r.cors, r.credentials, r.cancel) = (cors, cookies, Some(stop.clone()));
+                let (from, foreign, first) = (from.clone(), foreign.clone(), first.clone());
                 net::net().fetch(r, move |r| {
                     // The address can lead to another site.
                     if r.as_ref().is_ok_and(|r| !super::fetch::same(&from, &r.url)) {
                         if !cors {
                             foreign.store(true, Ordering::Relaxed);
-                        } else if r.as_ref().is_ok_and(|r| !super::fetch::allowed(r, &from.origin(), false)) {
+                        } else if r.as_ref().is_ok_and(|r| !super::fetch::allowed(r, &from.origin(), include)) {
                             return answer(Err("The other site does not allow it.".into()));
                         }
+                    }
+                    // Without leave all of it has to come from one place, as in other browsers: put together
+                    // from the answers of several, it would tell a page how long those of another site are.
+                    if !cors && r.as_ref().is_ok_and(|r| *first.get_or_init(|| r.url.origin()) != r.url.origin()) {
+                        return answer(Err("The parts come from different sites.".into()));
                     }
                     answer(r.and_then(|r| part(r, a)))
                 });
@@ -217,7 +228,8 @@ pub fn open(h: &Host, n: NodeId, url: &str, cors: bool) -> Result<(), String> {
     } else {
         let u = d.resolve(url).ok_or("The address is not valid.")?;
         foreign.store(u.is_http() && u.origin() != d.site().origin() && !cors, Ordering::Relaxed);
-        Some(fetcher(&d, &u, cors, &stop, &foreign)?)
+        let include = cors && d.d.attr(n, "crossorigin").is_some_and(|c| c.eq_ignore_ascii_case("use-credentials"));
+        Some(fetcher(&d, &u, cors, include, &stop, &foreign)?)
     };
     let (tx, gen, stage) = (d.tx.clone(), d.gen, d.stage.clone());
     let player = Player::new(fetch, Box::new(move |new| stage.show(no, new)), Box::new(move |ev| {
@@ -297,6 +309,12 @@ pub fn event(cx: &Ctx, h: &Host, n: NodeId, no: u32, ev: Ev) {
                 d.d.lay(n, crate::dom::BUILD);
             }
             say("known", 0., "");
+        }
+        // What went wrong with the media of another site that has not allowed reading it would tell
+        // script how that site answered: it only hears that it failed, the rest is for the console.
+        Ev::Failed(e) if with(h, n, |p| p.foreign.load(Ordering::Relaxed)) == Some(true) => {
+            h.log("warn", format!("Media: {e}"));
+            say("failed", 0., "The media of another site failed: network or data error.");
         }
         Ev::Failed(e) => say("failed", 0., &e),
         Ev::Warn(e) => h.log("warn", e),

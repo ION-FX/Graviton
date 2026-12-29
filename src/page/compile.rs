@@ -98,12 +98,30 @@ pub fn prepare(code: &OnceLock<Option<Code>>, text: impl FnOnce() -> String, nam
     code.get_or_init(|| own(text, name, false));
 }
 
+/// Whether an answer may run as a script, going by what the server calls it. What it gives away as
+/// something else must not run, or uploaded files could be used as scripts and the files of other
+/// sites be tried out as one. `strict`: it has to be called a script, or JSON if `json` will do, as
+/// modules and the scripts of workers have to be in every browser. The classic scripts of pages run
+/// under most names, as they always did.
+pub fn is_script(r: &Response, strict: bool, json: bool) -> Result<(), String> {
+    let mime = r.mime();
+    let script = mime.contains("javascript") || mime.contains("ecmascript") || matches!(mime.as_str(), "text/jscript" | "text/livescript");
+    // Never what is called a picture, a sound, a film or a table: the list of the Fetch standard.
+    let never = ["image/", "audio/", "video/"].iter().any(|t| mime.starts_with(t)) || mime == "text/csv";
+    if script || json && mime.ends_with("json") || !(strict || never || super::fetch::nosniff(r)) {
+        return Ok(());
+    }
+    Err(format!("the server says that it is not a script but {mime:?}"))
+}
+
 /// A script file that has arrived, with everything done that can be done before the page needs it.
 pub struct Loaded {
     pub text: Arc<String>,
     pub module: bool,
     /// Served as JSON.
     pub json: bool,
+    /// A module may read it: it is the page's own, or was asked for as a module and allowed.
+    pub open: bool,
     /// Where it came from in the end.
     pub url: String,
     /// What it imports, if it is a module.
@@ -118,20 +136,24 @@ impl Loaded {
         if r.status >= 400 {
             return Err(format!("HTTP {}", r.status));
         }
-        let (mime, script) = (r.mime(), r.mime().contains("javascript") || r.mime().contains("ecmascript"));
-        // What a server gives away as something else must not run, or uploaded files could be used as scripts.
-        if !script && !(module && mime.ends_with("json")) && r.header("x-content-type-options").is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff")) {
-            return Err(format!("the server says that it is not a script but {mime:?}"));
+        // What the page has made itself or has on its own disk comes without a name worth checking.
+        is_script(&r, module && r.url.is_http(), module)?;
+        // Whoever imports a module can read it, so another origin has to allow that (CORS). A classic
+        // script from there runs without being asked, but stays closed to modules.
+        let far = r.url.is_http() && r.url.origin() != from;
+        if module && far && !super::fetch::allowed(&r, from, false) {
+            return Err("the other origin does not allow reading it (CORS)".into());
         }
-        let json = mime.ends_with("json");
+        let json = r.mime().ends_with("json");
         let secret = r.header("cache-control").is_some_and(|c| c.to_ascii_lowercase().contains("no-store"));
-        // The bytecode is kept on disk for the next visit.
-        let site = (r.url.is_http() && !secret).then(|| from.to_string());
+        // The bytecode is kept on disk for the next visit. Not for the process of a tab: it would get
+        // back whatever an earlier one of the site has handed in, and the engine runs bytecode unchecked.
+        let site = (r.url.is_http() && !secret && crate::apart::inside::me().is_none()).then(|| from.to_string());
         let url = r.url.to_string();
         let text = Arc::new(r.into_text());
         let imports = if module && !json { catch_unwind(|| modules::imports(&text)).unwrap_or_default() } else { vec![] };
         let ahead = (text.len() >= MIN && !(json && module)).then(|| Ahead::start(text.clone(), name.into(), module, site));
-        Ok(Loaded { text, module, json, url, imports, ahead })
+        Ok(Loaded { text, module, json, open: module || !far, url, imports, ahead })
     }
 }
 
@@ -530,6 +552,25 @@ wait(Promise.resolve(41)).then(v => later = v);
             assert!(Scripts::module(&l, &cx, "m").is_none());
             assert!(!cx.has_exception());
         });
+    }
+
+    #[test]
+    fn what_may_run() {
+        fn load(url: &str, h: &[(&str, &str)], module: bool) -> Result<Loaded, String> {
+            let r = Response { url: crate::net::url::Url::parse(url).unwrap(), status: 200, status_text: String::new(), headers: h.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), body: Arc::new(b"1".to_vec()), redirected: false };
+            Loaded::new(Ok(r), url, module, "https://a.test")
+        }
+        let (js, text) = (("content-type", "text/javascript"), ("content-type", "text/plain"));
+        // A module of another origin needs its leave. A classic script runs without, but no module reads it.
+        assert!(load("https://b.test/m.js", &[js], true).is_err());
+        assert!(load("https://b.test/m.js", &[js, ("access-control-allow-origin", "*")], true).is_ok_and(|l| l.open));
+        assert!(load("https://b.test/m.js", &[js], false).is_ok_and(|l| !l.open));
+        assert!(load("https://a.test/m.js", &[js], true).is_ok_and(|l| l.open) && load("https://a.test/m.js", &[js], false).is_ok_and(|l| l.open));
+        // A module has to be called a script. A classic one only must not be called a picture or a table.
+        assert!(load("https://a.test/m", &[text], true).is_err() && load("https://a.test/m", &[text], false).is_ok());
+        assert!(load("https://a.test/m", &[("content-type", "text/csv")], false).is_err() && load("https://a.test/m", &[("content-type", "image/png")], false).is_err());
+        assert!(load("https://a.test/m", &[text, ("x-content-type-options", "nosniff")], false).is_err());
+        assert!(load("https://a.test/d.json", &[("content-type", "application/json")], true).is_ok_and(|l| l.json));
     }
 
     #[test]
