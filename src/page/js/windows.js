@@ -28,6 +28,8 @@ const round = (text, bin) => {
   const [top, l] = JSON.parse(text), made = [];
   const val = v => typeof v !== 'object' || v === null ? v : v.length === 0 ? undefined : v.length === 1 ? at(v[0]) : v[0] === 0 ? BigInt(v[1]) : Number(v[1]);
   const at = i => {
+    // Only the number of an object that came along: `in` finds what every list has, too, as `push`.
+    if (typeof i !== 'number' || !(i >= 0 && i < l.length) || i % 1) throw new TypeError('No such object');
     if (i in made) return made[i]; const [k, a, b, c, d] = l[i];
     if (k === 'array') { const from = l[b[0]]; if (from[0] !== 'bytes' || !Object.hasOwn(arrays, a)) throw new TypeError('No such array'); return made[i] = new arrays[a](at(b[0]), c, d); }
     return made[i] = k === 'list' ? new Array(a) : k === 'bytes' ? bin.slice(a, a + b) : k === 'map' ? new Map() : k === 'set' ? new Set() : k === 'date' ? new Date(val(a)) : k === 'box' ? Object(val(a)) : {};
@@ -83,7 +85,8 @@ function farWindow(id) {
       if (typeof k === 'symbol' && /^-?\?/.test(N.winAt(id))) return undefined; const a = href();
       return k === 'name' ? gone() ? '' : N.winName(id) : k === 'origin' ? a === 'about:blank' ? N.origin() : new URL(a).origin : k === Symbol.toStringTag ? 'Window' : inside()[k];
     },
-    set(t, k, v) { if (k === 'location') go(v, false); else inside()[k] = v; return true; },
+    // `opener = null` is for the page in there, and not for what stands for it here: the browser lets it go.
+    set(t, k, v) { if (k === 'location') go(v, false); else { const p = inside(); if (k === 'opener' && v === null) N.winFree(id); p[k] = v; } return true; },
     has: (t, k) => farOwn.has(k) || k in inside(),
   });
   return w;

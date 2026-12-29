@@ -40,16 +40,18 @@ pub struct Allow {
     pub top: bool,
     pub top_click: bool,
     pub modals: bool,
+    /// May keep the pointer to itself.
+    pub lock: bool,
 }
 impl Allow {
     fn read(t: &str) -> Allow {
         let has = |w: &str| t.split_ascii_whitespace().any(|x| x.eq_ignore_ascii_case(w));
-        Allow { scripts: has("allow-scripts"), origin: has("allow-same-origin"), popups: has("allow-popups"), forms: has("allow-forms"), top: has("allow-top-navigation"), top_click: has("allow-top-navigation-by-user-activation"), modals: has("allow-modals") }
+        Allow { scripts: has("allow-scripts"), origin: has("allow-same-origin"), popups: has("allow-popups"), forms: has("allow-forms"), top: has("allow-top-navigation"), top_click: has("allow-top-navigation-by-user-activation"), modals: has("allow-modals"), lock: has("allow-pointer-lock") }
     }
     /// What two of them leave together: what is not allowed around a frame is not allowed in it.
     fn and(self, b: Option<Allow>) -> Allow {
         let (a, b) = (self, b.unwrap_or(self));
-        Allow { scripts: a.scripts && b.scripts, origin: a.origin && b.origin, popups: a.popups && b.popups, forms: a.forms && b.forms, top: a.top && b.top, top_click: a.top_click && b.top_click, modals: a.modals && b.modals }
+        Allow { scripts: a.scripts && b.scripts, origin: a.origin && b.origin, popups: a.popups && b.popups, forms: a.forms && b.forms, top: a.top && b.top, top_click: a.top_click && b.top_click, modals: a.modals && b.modals, lock: a.lock && b.lock }
     }
     /// The same for a page whose server puts it into a sandbox, as those do that keep files of strangers.
     pub fn of(r: &Response, outer: Option<Allow>) -> Option<Allow> {
@@ -117,6 +119,8 @@ pub struct Kid {
     /// The same of the last question for files.
     choice: u32,
     full: bool,
+    /// What `sandbox` left it when it was made. Its pages are held to that for as long as it lives.
+    allow: Option<Allow>,
 }
 
 impl Drop for Kid {
@@ -211,8 +215,10 @@ pub fn go(h: &Host, id: u32, url: String) {
         return external_protocol(h, &url);
     }
     let nav = Nav { url, ..Default::default() };
-    if let Some(k) = h.frames.borrow().kids.values().find(|k| k.win == id) {
-        return k.handle.send(Cmd::Open(Box::new(Open { nav, from: h.site(), text: None })));
+    // A frame of this page goes there like one that is sent by its element, which looks at `sandbox` again.
+    let kid = node_of_win(h, id);
+    if kid != 0 {
+        return send(h, kid, nav);
     }
     if let Some(i) = h.within.as_ref().and_then(|w| w.above.iter().position(|a| a.0 == id)) {
         let top = h.within.as_ref().is_some_and(|w| i + 1 == w.above.len());
@@ -305,10 +311,7 @@ fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Body)>) -> u32 {
         return 0;
     }
     let attr = |k: &str| d.d.attr(n, k).map(str::to_string);
-    let mut allow = attr("sandbox").map(|t| Allow::read(&t));
-    if let Some(p) = h.allow.get() {
-        allow = Some(p.and(allow));
-    }
+    let allow = sandbox(h, &d, n);
     let name = attr("name").unwrap_or_default();
     let no_scroll = attr("scrolling").is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "no" | "off" | "noscroll"));
     let doc = &mut *d;
@@ -330,8 +333,22 @@ fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Body)>) -> u32 {
     o.nav.post = post;
     handle.send(Cmd::Open(Box::new(o)));
     d.imgs.frames.insert(n, Arc::new(Bitmap::new(0, 0)));
-    fr.kids.insert(n, Kid { handle, win, referenced: false, size: (r.w / z, r.h / z, d.scale), seen: true, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false });
+    fr.kids.insert(n, Kid { handle, win, referenced: false, size: (r.w / z, r.h / z, d.scale), seen: true, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false, allow });
     win
+}
+/// What `sandbox` on the element of a frame leaves it, and what this page is left itself.
+fn sandbox(h: &Host, d: &Doc, n: NodeId) -> Option<Allow> {
+    let own = d.d.attr(n, "sandbox").map(Allow::read);
+    match h.allow.get() {
+        Some(p) => Some(p.and(own)),
+        None => own,
+    }
+}
+/// A frame cannot take another `sandbox` than it was made with. So if the element says something else by now, the
+/// frame must not get the next page: a new one is made for that.
+fn stale(h: &Host, n: NodeId) -> bool {
+    let old = h.frames.borrow().kids.get(&n).map(|k| k.allow);
+    old.is_some_and(|a| a != sandbox(h, &h.doc.borrow(), n))
 }
 fn open(s: Source, from: Url, d: &Doc) -> Open {
     let (url, text) = match s {
@@ -415,8 +432,15 @@ pub fn look(h: &Host) {
         if has && new {
             drop_kid(h, n);
         } else if has {
+            let old = stale(h, n);
             let d = h.doc.borrow();
             match source(&d, n) {
+                // The page is for a frame with the `sandbox` that the element has now.
+                Some(s) if old => {
+                    drop(d);
+                    drop_kid(h, n);
+                    make(h, n, s, None);
+                }
                 Some(s) => h.frames.borrow().kids[&n].handle.send(Cmd::Open(Box::new(open(s, d.site(), &d)))),
                 None => {
                     drop(d);
@@ -647,10 +671,14 @@ pub fn send(h: &Host, n: NodeId, nav: Nav) {
     if crate::page::tab::external_url_ok(&nav.url) {
         return external_protocol(h, &nav.url);
     }
+    let u = Url::parse(&nav.url).filter(|u| has_page(&h.doc.borrow(), u));
+    // A page is for a frame with the `sandbox` that the element has now, see `stale`.
+    if u.is_some() && stale(h, n) {
+        drop_kid(h, n);
+    }
     if let Some(k) = h.frames.borrow().kids.get(&n) {
         return k.handle.send(Cmd::Open(Box::new(Open { nav, from: h.site(), text: None })));
     }
-    let u = Url::parse(&nav.url).filter(|u| has_page(&h.doc.borrow(), u));
     if let Some(u) = u {
         make(h, n, Source::At(u), nav.post);
     }
