@@ -29,6 +29,10 @@ x11rb::atom_manager! {
     }
 }
 
+/// So long may another program take to answer, each time it is asked for what is on the clipboard. What comes
+/// later is dropped: the user may be in another page by then.
+const LATE: Duration = Duration::from_secs(5);
+
 /// What the window and its event thread both use.
 struct Shared {
     conn: RustConnection,
@@ -641,9 +645,8 @@ impl Reader {
                 self.send(WinEv::Hidden(v.contains(&a._NET_WM_STATE_HIDDEN)));
             }
             Event::PropertyNotify(e) if e.atom == a.GRAVITON_CLIP && e.state == Property::NEW_VALUE && self.incoming.is_some() => {
-                if self.s.piece.lock().unwrap().is_none() {
-                    // Given up; this belongs to another one.
-                    self.incoming = None;
+                if !self.awaited() {
+                    // Given up, or too late; this belongs to another one.
                     return;
                 }
                 // A large selection arrives in pieces; an empty one ends it.
@@ -656,9 +659,16 @@ impl Reader {
                     self.incoming.as_mut().unwrap().extend(d);
                 }
             }
-            Event::SelectionNotify(e) if e.property == 0 => self.pasted(vec![]),
+            Event::SelectionNotify(e) if e.property == 0 => {
+                if self.awaited() {
+                    self.pasted(vec![]);
+                }
+            }
             Event::SelectionNotify(e) if e.property == a.GRAVITON_CLIP => {
                 let (ty, d) = self.take();
+                if !self.awaited() {
+                    return;
+                }
                 if ty == a.INCR {
                     self.incoming = Some(vec![]);
                     *self.s.piece.lock().unwrap() = Some(Instant::now());
@@ -671,6 +681,16 @@ impl Reader {
         }
     }
 
+    /// Whether somebody still waits for what is on the clipboard. An answer that comes late is for nobody: it
+    /// would go to the page that the user is in by now, which is not the one that was pasted into.
+    fn awaited(&mut self) -> bool {
+        let ok = self.s.piece.lock().unwrap().is_some_and(|t| t.elapsed() < LATE);
+        if !ok {
+            *self.s.piece.lock().unwrap() = None;
+            (self.incoming, self.clip) = (None, Clip::default());
+        }
+        ok
+    }
     fn take(&self) -> (u32, Vec<u8>) {
         let r = self.s.conn.get_property(true, self.s.win, self.s.a.GRAVITON_CLIP, AtomEnum::ANY, 0, 1 << 24).ok().and_then(|c| c.reply().ok());
         let _ = self.s.conn.flush();
@@ -692,6 +712,8 @@ impl Reader {
         }
         c.now = c.todo.pop().unwrap_or(0);
         if c.now != 0 {
+            // The other program gets as long again for the next form.
+            *self.s.piece.lock().unwrap() = Some(Instant::now());
             let _ = self.s.conn.convert_selection(self.s.win, a.CLIPBOARD, c.now, a.GRAVITON_CLIP, self.s.time.load(Ordering::Relaxed));
             let _ = self.s.conn.flush();
             return;
