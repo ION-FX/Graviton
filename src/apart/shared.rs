@@ -85,7 +85,10 @@ impl Map {
     /// The memory behind a descriptor that came from another process.
     pub fn open(fd: OwnedFd, write: bool) -> Result<Map> {
         // SAFETY: asks for a number.
-        if unsafe { fcntl(fd.as_raw_fd(), GET_SEALS) } & 3 != 3 {
+        let seals = unsafe { fcntl(fd.as_raw_fd(), GET_SEALS) };
+        // Below zero it is nothing that can be sealed at all, a file on the disk for instance, and all bits
+        // of that would look like seals.
+        if seals < 0 || seals & 3 != 3 {
             return Err(Error::other("its size may change"));
         }
         let f = File::from(fd);
@@ -109,6 +112,19 @@ impl Drop for Map {
     fn drop(&mut self) {
         // SAFETY: whoever uses it holds it.
         unsafe { munmap(self.at.cast(), self.len) };
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_memory_that_keeps_its_size() {
+        let (_m, fd) = Map::new(4096).unwrap();
+        assert!(Map::open(fd, false).is_ok());
+        // A file on the disk can get shorter under whoever has it in memory: a tab has such files, its
+        // databases for instance.
+        let f = File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(Map::open(f.into(), false).is_err());
     }
 }
 

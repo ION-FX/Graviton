@@ -12,7 +12,6 @@ use crate::gfx::Bitmap;
 use crate::idb;
 use crate::given::{self, Gone};
 use crate::media::sound;
-use crate::net::cache::Code;
 use crate::net::login::Asker;
 use crate::net::pieces::{Piece as Bit, Pieces, Sink as _, Took};
 use crate::net::url::Url;
@@ -34,7 +33,7 @@ use std::os::fd::OwnedFd;
 use std::os::windows::io::OwnedHandle as OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Stands for the site of a process that has none yet. No address has it.
 const NONE: &str = "?";
@@ -49,6 +48,18 @@ const MOST_SOCKETS: usize = 256;
 const BASES: usize = 200;
 /// What a window may be called, and what a message may name as its receiver.
 const LONG_NAME: usize = 1000;
+/// A longer address is not shown, kept or given to another tab: the window keeps them all, in its history too.
+/// Servers take far less. Only what follows a `#` can be longer, and such a page is shown without its address.
+const LONG_URL: usize = 64 << 10;
+/// So many servers a tab can have connected ahead of time in ten seconds. Pages name a handful.
+const MOST_WARM: u32 = 100;
+/// So many seconds of sound can wait for all the voices of a tab together, and so many pairs come at once.
+const SOUND: usize = 60;
+const PAIRS: usize = 1 << 20;
+/// For so long after the user has done something in a tab, its page can put a text on the clipboard.
+const RECENT: Duration = Duration::from_secs(60);
+/// How every PNG file begins, in base64. What begins like that is read as nothing else.
+const PNG: &str = "iVBORw0KGgo";
 
 /// A tab in a process of its own. Dropping this ends it.
 pub struct Peer(Arc<Kid>);
@@ -64,6 +75,11 @@ struct Kid {
     own: Mutex<Option<cage::Child>>,
     /// The site whose pages it shows, once there has been one.
     bound: OnceLock<Arc<str>>,
+    /// Those pages come over plain `http`, where anybody on the way can write them. Then it is no process for
+    /// what the same site has over `https`, nor the other way round.
+    http: AtomicBool,
+    /// The sites that the browser has sent it to while it had no page, see `aimed`.
+    aims: Mutex<Vec<String>>,
     /// The browser does not want it any more.
     over: AtomicBool,
     jobs: Mutex<HashMap<u32, Job>>,
@@ -78,6 +94,10 @@ struct Kid {
     bases: Mutex<HashMap<u32, idb::Client>>,
     queued: Arc<AtomicU64>,
     voices: Mutex<HashMap<u32, sound::Here>>,
+    /// How many servers it has had connected ahead of time, and since when.
+    warmed: Mutex<(u32, Option<Instant>)>,
+    /// When the user last did something in it.
+    acted: Mutex<Option<Instant>>,
     /// The largest size that its pictures can have by now.
     most: Mutex<(i32, i32)>,
     /// What it will hear about other windows as soon as it is known whether those are of its site.
@@ -239,7 +259,7 @@ pub fn spawn(start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer
 #[cfg(any(target_os = "linux", windows))]
 fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, out: Sink) -> Result<Peer> {
     let line = Line::new(end, false);
-    let k = Arc::new(Kid { line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default() });
+    let k = Arc::new(Kid { line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), http: AtomicBool::new(false), aims: Default::default(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), warmed: Default::default(), acted: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default() });
 
     k.grow(start.size);
     if start.home.is_some() {
@@ -281,6 +301,17 @@ impl Peer {
     pub fn send(&self, c: Cmd) {
         let Some(mut c) = self.0.fit(c) else { return };
         let secret = matches!(c, Cmd::Fill(_));
+        // What the user does there, see `Out::Copy` in `said`.
+        if matches!(&c, Cmd::Key(_) | Cmd::Paste(_) | Cmd::PasteFiles { .. } | Cmd::Copy | Cmd::Cut | Cmd::Drag(_) | Cmd::Answer { ok: true, .. }) || matches!(&c, Cmd::Mouse(m) if m.kind == crate::page::input::MouseKind::Down) {
+            *self.0.acted.lock().unwrap() = Some(Instant::now());
+        }
+        // The places that come back are those of one site, the one where it is. A tab has told of them, and a
+        // page that is all in its address would be shown later without the browser hearing of it.
+        if let Cmd::Restore(r) = &mut c {
+            let at = |u: &str| Url::parse(u.strip_prefix("blob:").unwrap_or(u)).map(|u| site(&u));
+            let home = at(r.url());
+            sift(r, |u| home.is_some() && at(u) == home);
+        }
         let to = match &c {
             Cmd::Navigate(u) => u.as_str(),
             Cmd::Restore(r) => r.url(),
@@ -291,14 +322,22 @@ impl Peer {
             }
             _ => "",
         };
+        let at = Url::parse(to);
         // Such a page is in its address. The process does not have to ask for anything to show it, and must
-        // not be free to belong to any site afterwards.
-        if Url::parse(to).is_some_and(|u| u.scheme == "data") {
-            let _ = self.0.bound.set("data:".into());
+        // not be free to belong to any site afterwards. Nor must one that comes back to a place for which
+        // there is nothing to ask; for a file it asks, see `Up::File`.
+        if let Some(u) = at.as_ref().filter(|u| u.scheme == "data" || matches!(&c, Cmd::Restore(_)) && !u.is_http() && u.scheme != "file") {
+            let _ = self.0.bound.set(site(u).as_str().into());
         }
-        // Neither must one that has got a text which another page has written.
-        if matches!(&c, Cmd::Open(o) if o.text.is_some()) {
-            let _ = self.0.bound.set("about:".into());
+        // Until it has a page, it is for the places that the browser sends it to, see `aimed`. A page of the
+        // web does not send it to a file.
+        if let Some(u) = at.filter(|u| !(u.scheme == "file" && matches!(&c, Cmd::Open(o) if o.from.scheme != "file"))) {
+            self.0.aim(site(&u));
+        }
+        // Neither must one that has got a text which another page has written. One that has the page of a site
+        // by now does not get it: there it would be a page of that site.
+        if matches!(&c, Cmd::Open(o) if o.text.is_some()) && &**self.0.bound.get_or_init(|| "about:".into()) != "about:" {
+            return;
         }
         let mut l = vec![];
         super::files_of(&mut c, |b| l.push(b.clone()));
@@ -344,11 +383,48 @@ impl Drop for Peer {
 
 // ---------------------------------------------------------------- what may be asked for
 
-/// The address as it is after reading it again: nothing can be hidden in its parts.
+/// The address as it is after reading it again: nothing can be hidden in its parts. Where something goes
+/// is in its text alone, so nothing is around it: the server would be one, and its name that of another.
 fn clean(u: &Url) -> Option<Url> {
-    let c = Url::parse(&u.to_string())?;
-    let ok = [&u.around.top, &u.around.page, &u.around.origin].into_iter().flatten().all(|t| plain(t));
-    ok.then(|| Url { around: u.around.clone(), ..c })
+    Url::parse(&u.to_string())
+}
+/// The same for who asks, which may say in what page its document is. Of its origin it may only say that
+/// it has none: that is all the engine ever says, and any other would be the name of somebody else.
+fn asker(u: &Url) -> Option<Url> {
+    let (c, a) = (clean(u)?, &u.around);
+    let ok = [&a.top, &a.page].into_iter().flatten().all(|t| plain(t)) && a.origin.as_deref().is_none_or(|o| o == "null");
+    ok.then(|| Url { around: a.clone(), ..c })
+}
+/// The same for who sends the user to a page. That is in no other page, so nothing is said of one: the
+/// cookies that go there would be those of a part, and the tab would have chosen which.
+fn guide(u: &Url) -> Option<Url> {
+    let mut u = asker(u)?;
+    (u.around.top, u.around.page) = (None, None);
+    Some(u)
+}
+/// Where no page sends another tab or window: behind a certificate warning, which is for the tab that shows
+/// it to go on from, and to an address that is too long to be kept.
+fn barred(u: &str) -> bool {
+    u.len() > LONG_URL || Url::parse(u).is_some_and(|u| u.scheme == "graviton-cert")
+}
+/// A line of what `Net::trouble` tells, without the word that leads on from a certificate warning. That one is
+/// for the tab that shows the warning; this is read by every process of the site that sent the user there.
+fn tokenless(t: String) -> String {
+    let rest = t.strip_prefix("cert-error\t").and_then(|r| r.split_once('\t')).map(|(_, r)| format!("certificate  {}", r.replace('\t', "  ")));
+    rest.unwrap_or(t)
+}
+/// Takes the places out of a history that are not to be there. Where it is stays the same place, or the one
+/// before it.
+fn sift(r: &mut Rest, keep: impl Fn(&str) -> bool) {
+    let at = r.at;
+    let mut i = 0;
+    r.hist.retain(|e| {
+        let ok = keep(e.url.as_str());
+        r.at -= (!ok && i <= at && r.at > 0) as usize;
+        i += 1;
+        ok
+    });
+    r.at = r.at.min(r.hist.len().saturating_sub(1));
 }
 /// The name of a site or an origin.
 fn plain(t: &str) -> bool {
@@ -413,10 +489,18 @@ impl Kid {
     fn site(&self) -> Arc<str> {
         self.bound.get().cloned().unwrap_or_else(|| NONE.into())
     }
+    /// `http` or `https`, as its pages come.
+    fn scheme(&self) -> &'static str {
+        if self.http.load(Ordering::Relaxed) { "http" } else { "https" }
+    }
+    /// Whether an address of the web is of the kind that its pages are: the two do not mix.
+    fn kind(&self, u: &Url) -> bool {
+        !u.is_http() || u.scheme == self.scheme()
+    }
     /// The process gets a page from there. Only the first one says where it belongs.
     fn bind(&self, u: &Url) -> bool {
         let (site, mut first) = (site(u), false);
-        let ok = **self.bound.get_or_init(|| (first = true, site.as_str().into()).1) == *site;
+        let ok = **self.bound.get_or_init(|| (first = true, self.http.store(u.scheme == "http", Ordering::Relaxed), site.as_str().into()).2) == *site && self.kind(u);
         if first {
             // Those come from the page before, which may be busy.
             let l = self.sessions.lock().unwrap();
@@ -432,9 +516,30 @@ impl Kid {
         }
         ok
     }
-    /// Whether an address is one of its site.
+    /// Whether an address is one of its site, and of the kind that its pages are.
     fn own(&self, u: &str) -> bool {
-        Url::parse(u).is_some_and(|u| *site(&u) == *self.site())
+        Url::parse(u).is_some_and(|u| *site(&u) == *self.site() && self.kind(&u))
+    }
+    /// Whether it gets the cookies of an address, or sets them: not those of `https` if its own pages come
+    /// without that, be it for a frame of another site.
+    fn eats(&self, u: &Url) -> bool {
+        !(u.scheme == "https" && self.http.load(Ordering::Relaxed))
+    }
+    /// The browser sends it to a page of this site. Only one that has no page yet needs to know, and such a
+    /// one has been sent to few.
+    fn aim(&self, site: String) {
+        let mut l = self.aims.lock().unwrap();
+        if self.bound.get().is_none() && !l.contains(&site) {
+            if l.len() >= 32 {
+                l.remove(0);
+            }
+            l.push(site);
+        }
+    }
+    /// Whether the browser has sent it to the site of this address. A process without a page has nothing in it
+    /// that could send it anywhere else: what does so is not a page that anybody has asked for.
+    fn aimed(&self, u: &Url) -> bool {
+        self.aims.lock().unwrap().contains(&site(u))
     }
     /// Whether it may see what is stored under this name, see `store` in `js.rs`.
     fn stores(&self, origin: &str) -> bool {
@@ -487,21 +592,33 @@ impl Kid {
         c
     }
     /// Who sends the user somewhere. It speaks only for itself, or does not say who it is.
-    fn speaker(&self, u: Url) -> Url {
+    fn speaker(&self, mut u: Url) -> Url {
         let me = self.site();
-        if *site(&u) == *me || u.scheme == "about" { u } else { Url::parse(&format!("https://{me}/")).unwrap_or(u) }
+        // Who it is stands in the text of its address. Of what is around that, it only keeps that it has no
+        // origin, as in `asker`: the next process would send any other to the server as the sender's own.
+        let null = u.around.origin.take().filter(|o| &**o == "null");
+        u.around = Default::default();
+        u.around.origin = null;
+        // Only the process of a site has a name of its own to give instead.
+        let web = self.bound.get().is_some_and(|b| !b.ends_with(':'));
+        if *site(&u) == *me && self.kind(&u) || u.scheme == "about" { u } else { Url::parse(&format!("{}://{me}/", self.scheme())).filter(|_| web).or_else(|| Url::parse("about:blank")).unwrap_or(u) }
     }
     /// The same for a page in another tab. Only on its own site it can be as if the user had typed the address.
     fn sender(&self, from: Option<Url>, to: &str) -> Option<Url> {
         let me = from.map(|u| self.speaker(u));
-        if me.is_none() && !self.own(to) { Url::parse("about:blank") } else { me }
+        // That is the site as a whole: the user may well type `https` where the page came without it.
+        let near = Url::parse(to).is_some_and(|u| *site(&u) == *self.site());
+        if me.is_none() && !near { Url::parse("about:blank") } else { me }
     }
     /// Another process gets the page of this request.
     fn away(&self, r: Request, n: usize) {
         let post = (r.method == "POST").then(|| (r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map_or(String::new(), |h| h.1.clone()), r.body));
-        let from = r.initiator.map(|i| self.speaker(i));
         let nav = Nav { url: r.url.to_string(), replace: r.replace, post, target: String::new() };
-        self.tell(Out::Beyond(Box::new(Beyond { nav, from })), n);
+        let from = self.sender(r.initiator, &nav.url);
+        // See `LONG_URL`.
+        if nav.url.len() <= LONG_URL {
+            self.tell(Out::Beyond(Box::new(Beyond { nav, from })), n);
+        }
     }
 
     fn fetch(self: &Arc<Self>, id: u32, mut req: Request, flows: bool, lasts: bool, n: usize) {
@@ -509,7 +626,7 @@ impl Kid {
         let (Some(url), true) = (clean(&req.url), token(&req.method)) else { return no("bad address") };
         req.url = url;
         if let Some(i) = &req.initiator {
-            let Some(i) = clean(i) else { return no("bad address") };
+            let Some(i) = (if req.kind == Kind::Document { guide(i) } else { asker(i) }) else { return no("bad address") };
             req.initiator = Some(i);
         }
         req.headers.retain(|(k, _)| token(k) && !OURS.contains(&&*k.to_ascii_lowercase()) && !k.to_ascii_lowercase().starts_with("sec-"));
@@ -522,11 +639,22 @@ impl Kid {
         if page && !req.url.is_http() && req.url.scheme != "graviton-cert" {
             return no(&format!("unsupported scheme {}", req.url.scheme));
         }
-        if page && req.url.scheme != "graviton-cert" && self.bound.get().is_some_and(|b| **b != *site(&req.url)) {
+        // Nor is it one for what its own site has over `https` if its pages come without that. One that has no
+        // page yet is for the places that the browser has sent it to: it does not choose a site by itself.
+        let lost = match self.bound.get() {
+            Some(b) => **b != *site(&req.url) || !self.kind(&req.url),
+            None => !self.aimed(&req.url),
+        };
+        if page && req.url.scheme != "graviton-cert" && lost {
             self.away(req, n);
             return no(ELSEWHERE);
         }
         req.bound = Some(self.site());
+        // One whose pages come without `https` does not bring along what a site has with it, as it does not get those
+        // cookies when it asks for them.
+        if !self.eats(&req.url) {
+            req.credentials = false;
+        }
         if page && self.bound.get().is_some() {
             let me = self.clone();
             req.away = Some(Away(Arc::new(move |r| me.away(r, 0))));
@@ -543,7 +671,8 @@ impl Kid {
         let saved: Arc<Mutex<Option<Saver>>> = Arc::default();
         if flows {
             let (me, saved, any) = (self.clone(), saved.clone(), page || req.kind == Kind::Frame);
-            let from = Source { url: req.url.to_string(), page: req.initiator.clone(), again: req.method == "GET" };
+            // A file that is asked for again is asked for like a page, be it one for a frame: see `guide`.
+            let from = Source { url: req.url.to_string(), page: req.initiator.as_ref().and_then(guide), again: req.method == "GET" };
             req.pieces = Some(Pieces::new(move |b| match b {
                 // A download does not need the tab, which may go somewhere else or be closed meanwhile.
                 Bit::Head(r) if any && r.for_saving() && !me.over.load(Ordering::Relaxed) => {
@@ -560,6 +689,8 @@ impl Kid {
             }));
         }
         let (me, replace) = (self.clone(), req.replace);
+        // Who sends the user there. One that has no page yet has nobody in it who could lie about that.
+        let (who, free) = (req.initiator.clone(), self.bound.get().is_none());
         net().fetch(req, move |res| {
             let _turn = turn;
             if let Some(s) = saved.lock().unwrap().take() {
@@ -567,10 +698,13 @@ impl Kid {
             }
             me.jobs.lock().unwrap().remove(&id);
             let res = match res {
-                // It has got a page of another site in the meantime.
+                // It has got a page of another site in the meantime, or the server has sent it on to `https`.
                 Ok(r) if page && !me.bind(&r.url) => {
                     let nav = Nav { url: r.url.to_string(), replace, ..Default::default() };
-                    me.tell(Out::Beyond(Box::new(Beyond { nav, from: None })), 0);
+                    let from = if free { who } else { me.sender(who, &nav.url) };
+                    if nav.url.len() <= LONG_URL {
+                        me.tell(Out::Beyond(Box::new(Beyond { nav, from })), 0);
+                    }
                     Err(ELSEWHERE.into())
                 }
                 r => r,
@@ -620,16 +754,22 @@ impl Kid {
                 }
             }
             Up::Warm { url, page } => {
-                if let (Some(u), Some(p)) = (clean(&url), clean(&page)) {
+                // More of these than pages ever send would be connections to anywhere, which nothing else counts.
+                let mut w = self.warmed.lock().unwrap();
+                if w.1.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    *w = (0, Some(Instant::now()));
+                }
+                w.0 += 1;
+                if let (true, Some(u), Some(p)) = (w.0 <= MOST_WARM, clean(&url), asker(&page)) {
                     net().warm(u, &p);
                 }
             }
             Up::Cookies { ask, url, reach, part } => {
-                let t = clean(&url).filter(|_| plain(&part)).map(|u| net().cookies(&u, reach, &kept_apart(part, &u.site(), Some(&self.site()), None)));
+                let t = clean(&url).filter(|u| plain(&part) && self.eats(u)).map(|u| net().cookies(&u, reach, &kept_apart(part, &u.site(), Some(&self.site()), None)));
                 self.reply(ask, t.unwrap_or_default().into_bytes(), None);
             }
             Up::Cookie { url, text, reach, part } => {
-                if let Some(u) = clean(&url).filter(|_| plain(&part)) {
+                if let Some(u) = clean(&url).filter(|u| plain(&part) && self.eats(u)) {
                     net().set_cookie(&u, &text, reach, &kept_apart(part, &u.site(), Some(&self.site()), None));
                 }
             }
@@ -671,17 +811,18 @@ impl Kid {
             }
             Up::BasesDo(id) => drop(self.bases.lock().unwrap().get(&id).map(|c| c.send(tail))),
             Up::BasesEnd(id) => drop(self.bases.lock().unwrap().remove(&id)),
-            Up::Code { ask, key } => {
-                let c = net().cache.code(&format!("{}^{key}", self.site()));
-                self.reply(ask, c.map_or(vec![], |c| c.to_vec()), None);
-            }
-            Up::Keep(key) => net().cache.keep_code(&format!("{}^{key}", self.site()), &Arc::new(Code::New(tail))),
+            // Tabs compile their scripts themselves. What one of them kept here was under a name of its choice,
+            // next to what servers have answered, and would be run by the next one.
+            Up::Code { ask, .. } => self.reply(ask, vec![], None),
+            Up::Keep(_) => {}
             Up::Trouble { ask, origin } => {
-                let l = if self.own(&origin) { net().trouble(&origin) } else { vec![] };
+                let l: Vec<String> = if self.own(&origin) { net().trouble(&origin).into_iter().map(tokenless).collect() } else { vec![] };
                 self.reply(ask, l.join("\n").into_bytes(), None);
             }
             Up::File { ask, path } => {
-                let r = if Url::parse("file:///").is_some_and(|u| self.bind(&u)) { helper::open_for_tab(&path) } else { Err(std::io::Error::other("Web pages cannot open files.")) };
+                // One that has no page yet shows the user's files if the browser has sent it to one, see `aimed`.
+                let own = Url::parse("file:///").is_some_and(|u| (self.bound.get().is_some() || self.aimed(&u)) && self.bind(&u));
+                let r = if own { helper::open_for_tab(&path) } else { Err(std::io::Error::other("Web pages cannot open files.")) };
                 match r {
                     Ok(f) => self.reply(ask, vec![], Some(f.into())),
                     Err(e) => self.reply(ask, e.to_string().into_bytes(), None),
@@ -713,20 +854,24 @@ impl Kid {
             }
             Up::Sound { id, what: Sound::Drop } => drop(self.voices.lock().unwrap().remove(&id)),
             Up::Sound { id, what } => {
-                if let Some(v) = self.voices.lock().unwrap().get(&id) {
-                    self.sound(v, what, &tail);
+                let l = self.voices.lock().unwrap();
+                // What waits counts for all of them together: each one alone could have as much as the whole tab.
+                let waits = if matches!(what, Sound::Add) { l.values().map(|v| v.waits()).sum::<usize>() } else { 0 };
+                if let Some(v) = l.get(&id) {
+                    self.sound(v, what, &tail, waits);
                 }
             }
             Up::Blocked => drop(adblock::BLOCKED.fetch_add(1, Ordering::Relaxed)),
         }
     }
 
-    fn sound(&self, v: &sound::Here, what: Sound, tail: &[u8]) {
+    /// `waits`: how many seconds of sound all its voices have ready.
+    fn sound(&self, v: &sound::Here, what: Sound, tail: &[u8], waits: usize) {
         match what {
-            // A minute of it is more than any page has ready.
-            Sound::Add if v.waits() < 60 => {
+            // A minute of it is more than any page has ready, and it comes in pieces of less than a second.
+            Sound::Add if waits < SOUND => {
                 let n = |b: &[u8]| b.try_into().map(f32::from_le_bytes).ok().filter(|v| v.is_finite()).unwrap_or(0.);
-                v.add(tail.chunks_exact(8).map(|p| [n(&p[..4]), n(&p[4..])]));
+                v.add(tail.chunks_exact(8).take(PAIRS).map(|p| [n(&p[..4]), n(&p[4..])]));
             }
             Sound::Add => {}
             Sound::Seam => v.seam(),
@@ -756,7 +901,7 @@ impl Kid {
                 k.say(&Down::Socket { id, ev });
             }
         };
-        let ok = page.map(clean).unwrap_or(None).zip(clean(url)).filter(|_| protocols.iter().all(|p| token(p)) && free && self.sockets.lock().unwrap().len() < 256);
+        let ok = page.map(asker).unwrap_or(None).zip(clean(url)).filter(|_| protocols.iter().all(|p| token(p)) && free && self.sockets.lock().unwrap().len() < 256);
         let r = ok.ok_or(std::io::ErrorKind::InvalidInput.into()).and_then(|(page, u)| Ws::open(net(), u, Some(page), protocols, Some(self.site()), say.clone()));
         match r {
             Ok(w) => drop(self.sockets.lock().unwrap().insert(id, Arc::new(w))),
@@ -809,48 +954,69 @@ impl Kid {
         let o = match o {
             Out::Url(u) if !self.known(&u) => return,
             Out::Field { ref url, .. } | Out::Pick { ref url, .. } if !self.own(url) => return,
-            Out::Favicon(s) if !s.is_empty() && !(s.len() < 1 << 20 && s.strip_prefix("data:image/png;base64,").is_some_and(|b| b.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)))) => return,
+            // The window reads a picture as what its bytes look like, whatever it is called.
+            Out::Favicon(s) if !s.is_empty() && !(s.len() < 1 << 20 && s.strip_prefix("data:image/png;base64,").is_some_and(|b| b.starts_with(PNG) && b.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)))) => return,
             Out::Slept(Some(mut r)) => {
                 self.tidy(&mut r);
                 Out::Slept((!r.hist.is_empty()).then_some(r))
             }
             Out::Download { url, name, .. } => Out::Download { url, name, body: None },
+            Out::OpenTab { ref url, .. } if barred(url) => return,
+            Out::OpenWin { ref nav, .. } | Out::WinDo { what: Do::Go { ref nav, .. }, .. } if barred(&nav.url) => return,
             Out::OpenTab { url, background, from } => Out::OpenTab { from: self.sender(from, &url), url, background },
             Out::OpenExternal(ref u) if !crate::page::tab::external_url_ok(u) => return,
-            // Nor can it speak for another site.
+            // Nor can it speak for another site. Its name is as it is in an address, with nothing after it
+            // that reads like another one.
             Out::Ask { ticket, kind, from, framed, text, default } => {
-                let own = from.is_empty() || plain(&from) && self.own(&format!("http://{from}/"));
+                let at = format!("{}://{from}/", self.scheme());
+                let own = from.is_empty() || plain(&from) && self.own(&at) && Url::parse(&at).is_some_and(|u| u.host_port() == from);
                 Out::Ask { ticket, kind, from: if own { from } else { String::new() }, framed: framed || !own, text: short(&text, 10_001), default: short(&default, 100_001) }
             }
             Out::OpenWin { ref name, .. } if name.len() > LONG_NAME => return,
-            Out::OpenWin { no, win, name, nav, from, policy } => Out::OpenWin { no, win, name, from: self.sender(from, &nav.url), nav, policy },
+            // What it says of the page that opens the window is of a page of its own site, and not as if that
+            // had none yet: the new one would keep in touch with it where it has asked to be on its own.
+            Out::OpenWin { no, win, name, nav, from, mut policy } => {
+                if !self.own(&policy.origin) {
+                    policy.origin.clear();
+                }
+                policy.first = false;
+                Out::OpenWin { no, win, name, from: self.sender(from, &nav.url), nav, policy }
+            }
             Out::WinDo { no, what: Do::Go { nav, from } } => Out::WinDo { no, what: Do::Go { from: self.sender(from, &nav.url), nav } },
             // Nobody else speaks for a page. Frames of other sites cannot, see `windows::say`.
             Out::WinSay { ref origin, ref to, .. } if origin != "null" && !self.own(origin) || origin.len().max(to.len()) > LONG_NAME => return,
-            Out::Here { url, coop, new } if !self.own(&url) && !url.starts_with("about:") => Out::Here { url: "about:error".into(), coop, new },
+            Out::Here { url, coop, new } if url.len() > LONG_URL || !self.own(&url) && !url.starts_with("about:") => Out::Here { url: "about:error".into(), coop, new },
             Out::Title(mut t) => {
                 t.truncate(t.char_indices().nth(1000).map_or(t.len(), |c| c.0));
                 Out::Title(t)
+            }
+            // The clipboard belongs to the user, who has just done something there or does not expect it to change.
+            Out::Copy(_) if !self.acted.lock().unwrap().is_some_and(|t| t.elapsed() < RECENT) => return,
+            // These are shown as the browser's own words: a line of the page's, and of advice none but its own.
+            Out::Notify(t) => Out::Notify(short(&t, 300)),
+            Out::Advise(_) => {
+                // Found once: it looks through folders of the system.
+                static ADVICE: OnceLock<String> = OnceLock::new();
+                Out::Advise(ADVICE.get_or_init(crate::media::av::missing).clone())
             }
             o => o,
         };
         self.tell(o, n);
     }
-    /// Whether it can be at this address: one of its site, one that it asks for, or none at all.
+    /// Whether it can be at this address: one of its site, or none at all. As long as it has no page, it is
+    /// where the browser has sent it. A page that is in its address is its site as well, see `Peer::send`: no
+    /// other process has one. See `LONG_URL`.
     fn known(&self, u: &str) -> bool {
-        self.bound.get().is_none() || self.own(u.strip_prefix("blob:").unwrap_or(u)) || u.is_empty() || u.starts_with("about:") || u.starts_with("data:")
+        let at = u.strip_prefix("blob:").unwrap_or(u);
+        let mine = match self.bound.get() {
+            Some(_) => self.own(at),
+            None => Url::parse(at).is_some_and(|u| self.aimed(&u)),
+        };
+        u.len() <= LONG_URL && (mine || u.is_empty() || u.starts_with("about:"))
     }
     /// What it wants to find here when it comes back.
     fn tidy(&self, r: &mut Rest) {
-        let at = r.at;
-        let mut i = 0;
-        r.hist.retain(|e| {
-            let ok = self.known(&e.url);
-            r.at -= (!ok && i <= at && r.at > 0) as usize;
-            i += 1;
-            ok
-        });
-        r.at = r.at.min(r.hist.len().saturating_sub(1));
+        sift(r, |u| self.known(u));
         r.sessions.retain(|o, _| self.stores(o));
     }
 
@@ -951,6 +1117,9 @@ mod tests {
         b.say(Up::Store { origin: "https://bank.example^evil.example".into(), key: Some("k".into()), value: Some("v".into()) });
         assert_eq!(b.stored("https://bank.example^evil.example").len(), 1);
         assert!(b.text(Up::File { ask: 1, path: "/etc/passwd".into() }).contains("cannot open files"));
+        // Nothing that it has compiled is kept here for the next one to run.
+        b.say(Up::Keep("k".into()));
+        assert_eq!(b.text(Up::Code { ask: 1, key: "k".into() }), "");
         // Fonts have numbers, and there are only those from the list.
         for no in [1 << 20, u32::MAX] {
             assert_eq!(b.text(Up::Font { ask: 1, no }), "");
@@ -962,6 +1131,9 @@ mod tests {
         b.say(Up::Out(Out::Url("https://bank.example/".into())));
         b.say(Up::Out(Out::Field { ticket: 1, url: "https://bank.example/".into(), code: false, asked: true }));
         b.say(Up::Out(Out::Favicon("https://bank.example/icon.png".into())));
+        // Nor an address that is too long to keep, or a picture that is not what it is called: this one says `<svg/>`.
+        b.say(Up::Out(Out::Url(format!("https://evil.example/#{}", "x".repeat(LONG_URL)))));
+        b.say(Up::Out(Out::Favicon("data:image/png;base64,PHN2Zy8+".into())));
         let rest = Rest::new("https://bank.example/", "", (0., 0.), "");
         b.say(Up::Out(Out::Slept(Some(Box::new(rest)))));
         assert!(matches!(b.3.recv().unwrap(), Out::Slept(None)));
@@ -1067,7 +1239,7 @@ mod tests {
             assert_eq!(asks(ok, false), (ok.into(), false));
         }
         assert_eq!(asks("", true), (String::new(), true));
-        for bad in ["bank.example", "evil.example@bank.example", "bank.example/evil.example", "bank.example#.evil.example", "Graviton", "bank.example\n.evil.example", " evil.example"] {
+        for bad in ["bank.example", "evil.example@bank.example", "bank.example/evil.example", "evil.example/bank.example", "evil.example/https://bank.example", "bank.example#.evil.example", "Graviton", "bank.example\n.evil.example", " evil.example"] {
             assert_eq!(asks(bad, false), (String::new(), true), "{bad}");
         }
     }
@@ -1205,6 +1377,42 @@ mod tests {
     }
 
     #[test]
+    fn places_that_come_back_are_of_one_site() {
+        let rest = |l: &[&str], at| Rest { hist: l.iter().flat_map(|u| Rest::new(u, "", (0., 0.), "").hist).collect(), at, ..Default::default() };
+        let places = |r: &Rest| r.hist.iter().map(|e| e.url.clone()).collect::<Vec<_>>().join(" ");
+        const BAD: &str = "data:text/html,<script>bad()</script>";
+        // A tab that a page has taken over tells where it has been. A page that is all in its address is not
+        // among that, nor the page of another site.
+        let b = Bad::new(Some("https://evil.example/"));
+        b.say(Up::Out(Out::Slept(Some(Box::new(rest(&[BAD, "https://bank.example/", "about:blank", "https://evil.example/a"], 2))))));
+        let Out::Slept(Some(r)) = b.3.recv().unwrap() else { panic!() };
+        assert_eq!((places(&r).as_str(), r.at), ("about:blank https://evil.example/a", 0));
+        // Whatever comes back, a new process gets the places of the site where it is and no others. One that
+        // has nothing to ask for there is for nothing else afterwards.
+        let mut b = Bad::new(None);
+        b.2.send(Cmd::Restore(Box::new(rest(&[BAD, "about:blank", "https://bank.example/"], 1))));
+        let r = b.hear(|d, _| if let Down::Cmd(Cmd::Restore(r)) = d { Some(r) } else { None });
+        assert_eq!((places(&r).as_str(), r.at, b.2.site()), ("about:blank", 0, Some("about:")));
+        let mut b = Bad::new(None);
+        b.2.send(Cmd::Restore(Box::new(rest(&["about:blank", BAD, "https://bank.example/a", "https://evil.example/", "https://www.bank.example/b"], 4))));
+        let r = b.hear(|d, _| if let Down::Cmd(Cmd::Restore(r)) = d { Some(r) } else { None });
+        assert_eq!((places(&r).as_str(), r.at, b.2.site()), ("https://bank.example/a https://www.bank.example/b", 1, None));
+
+        // One that has no page yet is where the browser has sent it, and asks for a page from there. It does
+        // not choose another site, or the user's files: such a page is for a new process.
+        let mut b = Bad::new(None);
+        b.2.send(Cmd::Navigate("https://evil.example/".into()));
+        b.say(Up::Out(Out::Url("https://bank.example/".into())));
+        b.say(Up::Out(Out::Url("https://evil.example/".into())));
+        assert!(matches!(b.3.recv().unwrap(), Out::Url(u) if u == "https://evil.example/"));
+        assert!(b.text(Up::File { ask: 1, path: "/etc/passwd".into() }).contains("cannot open files"));
+        b.say(Up::Fetch { id: 7, req: Box::new(Request::get(Url::parse("https://bank.example/").unwrap(), Kind::Document, None)), flows: true, lasts: false });
+        assert!(b.hear(|d, _| if let Down::Answer { id: 7, res } = d { Some(res) } else { None }).is_err_and(|e| e == ELSEWHERE));
+        let Out::Beyond(away) = b.3.recv().unwrap() else { panic!() };
+        assert_eq!((away.nav.url.as_str(), away.from.map(|u| u.scheme), b.2.site()), ("https://bank.example/", Some("about".into()), None));
+    }
+
+    #[test]
     fn requests_say_who_they_are_from() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut r = Request::get(Url::parse(&format!("http://{}/", l.local_addr().unwrap())).unwrap(), Kind::Fetch, Some(Url::parse("http://evil.example/").unwrap()));
@@ -1259,6 +1467,18 @@ mod tests {
                 assert!(from.is_some_and(|u| u.site() != "bank.example"));
             }
         }
+        // Nor is the page that opens a window one of another site, with which that site's own page would keep in touch.
+        for (claim, kept) in [("https://bank.example", ""), ("https://www.evil.example", "https://www.evil.example")] {
+            b.say(Up::Out(Out::OpenWin { no: 1, win: 0, name: String::new(), nav: nav(), from: None, policy: Policy { coop: Coop::Same, origin: claim.into(), first: true } }));
+            assert!(matches!(b.3.recv().unwrap(), Out::OpenWin { policy, .. } if policy == Policy { coop: Coop::Same, origin: kept.into(), first: false }));
+        }
+        // The way on from a certificate warning is for the tab that shows it: nobody sends another one there.
+        let cert = || Box::new(Nav { url: " Graviton-Cert:0123456789abcdef".into(), ..Default::default() });
+        b.say(Up::Out(Out::OpenTab { url: " Graviton-Cert:0123456789abcdef".into(), background: false, from: None }));
+        b.say(Up::Out(Out::OpenWin { no: 1, win: 0, name: String::new(), nav: cert(), from: None, policy: Policy::default() }));
+        b.say(Up::Out(Out::WinDo { no: 1, what: Do::Go { nav: cert(), from: None } }));
+        b.say(Up::Out(Out::Title("end".into())));
+        assert!(matches!(b.3.recv().unwrap(), Out::Title(t) if t == "end"));
 
         // What it hears: where pages of its own site are, and messages for those.
         let kin = |no, u: &str| Cmd::Kin { win: 0, no, name: String::new(), role: Role::Opener, at: At::Here(u.into()), was: Some(Policy { origin: "https://bank.example".into(), ..Default::default() }) };
@@ -1291,8 +1511,19 @@ mod tests {
         // A page that somebody else has written makes it a process for nothing else.
         let b = Bad::new(None);
         let u = Url::parse("https://evil.example/").unwrap();
-        b.2.send(Cmd::Open(Box::new(crate::page::frames::Open { nav: Nav { url: "about:blank".into(), ..Default::default() }, from: u.clone(), text: Some((String::new(), u)) })));
+        let text = || Cmd::Open(Box::new(crate::page::frames::Open { nav: Nav { url: "about:blank".into(), ..Default::default() }, from: u.clone(), text: Some((String::new(), u.clone())) }));
+        b.2.send(text());
         assert_eq!(b.2.site(), Some("about:"));
+        // One that has the page of a site by now does not get such a text: there it would be a page of that site.
+        let mut b = Bad::new(Some("https://bank.example/"));
+        b.2.send(text());
+        b.2.send(Cmd::Stop);
+        assert!(b.hear(|d, _| match d {
+            Down::Cmd(Cmd::Open(_)) => Some(false),
+            Down::Cmd(Cmd::Stop) => Some(true),
+            _ => None,
+        }));
+        assert_eq!(b.2.site(), Some("bank.example"));
     }
 
     #[test]
@@ -1333,5 +1564,77 @@ mod tests {
             b.say(Up::Drop(id));
         }
         b.hear(|d, _| matches!(d, Down::Socket { ev: Ev::Closed { reason, .. }, .. } if !reason.is_empty()).then_some(()));
+    }
+
+    #[test]
+    fn http_and_https_do_not_mix() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        net().set_cookie(&u("https://mixed.example/"), "safe=1; Secure", Reach::Same, "");
+        storage::store_local("https://mixed.example", Some("k"), Some("secret"));
+        storage::store_local("http://mixed.example", Some("k"), Some("open"));
+        // Anybody on the way can have written a page that came without `https`. It gets nothing of what the
+        // same site has with it.
+        let mut b = Bad::new(Some("http://mixed.example/"));
+        b.say(Up::Cookie { url: u("https://mixed.example/"), text: "safe=2; Secure".into(), reach: Reach::Same, part: String::new() });
+        assert_eq!(b.cookies("https://mixed.example/", ""), "");
+        assert_eq!(net().cookies(&u("https://mixed.example/"), Reach::Same, ""), "safe=1");
+        assert!(b.stored("https://mixed.example").is_empty() && b.stored("http://mixed.example").len() == 1);
+        assert!(!b.2.0.bind(&u("https://mixed.example/")) && b.2.0.bind(&u("http://www.mixed.example/a")));
+        b.say(Up::Out(Out::Url("https://mixed.example/".into())));
+        b.say(Up::Out(Out::Url("http://mixed.example/a".into())));
+        assert!(matches!(b.3.recv().unwrap(), Out::Url(t) if t == "http://mixed.example/a"));
+        // Such a page is for another process, which hears that this one sent it.
+        b.say(Up::Fetch { id: 7, req: Box::new(Request::get(u("https://mixed.example/"), Kind::Document, Some(u("https://mixed.example/x")))), flows: true, lasts: false });
+        assert!(b.hear(|d, _| if let Down::Answer { id: 7, res } = d { Some(res) } else { None }).is_err_and(|e| e == ELSEWHERE));
+        let Out::Beyond(away) = b.3.recv().unwrap() else { panic!() };
+        assert_eq!((away.nav.url.as_str(), away.from.map(|u| u.to_string()).as_deref()), ("https://mixed.example/", Some("http://mixed.example/")));
+        // Nor the other way round.
+        let mut b = Bad::new(Some("https://mixed.example/"));
+        assert_eq!(b.cookies("https://mixed.example/", ""), "safe=1");
+        assert!(b.stored("http://mixed.example").is_empty() && b.stored("https://mixed.example").len() == 1);
+        assert!(!b.2.0.bind(&u("http://mixed.example/")));
+    }
+
+    #[test]
+    fn an_address_says_only_where_it_goes() {
+        let mut u = Url::parse("https://evil.example/").unwrap();
+        (u.around.top, u.around.origin) = (Some("bank.example".into()), Some("https://bank.example".into()));
+        // Its server is the one that its text names, and no other.
+        assert!(clean(&u).is_some_and(|c| c.origin() == "https://evil.example" && c.around.top.is_none()));
+        // Who asks may be in the page of another site, but is nobody else: at most nobody at all.
+        assert!(asker(&u).is_none());
+        u.around.origin = Some("null".into());
+        assert!(asker(&u).is_some_and(|a| a.origin() == "null" && a.around.top.as_deref() == Some("bank.example")));
+        // Who sends the user to a page does not say that either: a page is in no other, and its cookies are no part's.
+        assert!(guide(&u).is_some_and(|a| a.origin() == "null" && a.around.top.is_none() && a.around.page.is_none()));
+        u.around.origin = Some("https://bank.example".into());
+        let mut b = Bad::new(Some("https://evil.example/"));
+        b.say(Up::Fetch { id: 7, req: Box::new(Request::get(Url::parse("https://evil.example/x").unwrap(), Kind::Fetch, Some(u.clone()))), flows: false, lasts: false });
+        assert!(b.hear(|d, _| if let Down::Answer { id: 7, res } = d { Some(res) } else { None }).is_err_and(|e| e == "bad address"));
+        // Nor is it for a page that it sends another tab to: who sends is in the text of its address.
+        b.say(Up::Out(Out::OpenTab { url: "https://bank.example/pay".into(), background: false, from: Some(u) }));
+        assert!(matches!(b.3.recv().unwrap(), Out::OpenTab { from: Some(u), .. } if u.origin() == "https://evil.example" && u.around.top.is_none()));
+        // What leads on from a certificate warning is not in what a process reads of requests that failed.
+        assert_eq!(tokenless("cert-error\t0123\thttps://a.example/\tit has expired  GET https://a.example/  (5 ms)".into()), "certificate  https://a.example/  it has expired  GET https://a.example/  (5 ms)");
+        assert_eq!(tokenless("404  GET https://a.example/  (5 ms)".into()), "404  GET https://a.example/  (5 ms)");
+    }
+
+    #[test]
+    fn the_window_says_little_for_a_page() {
+        let b = Bad::new(Some("https://evil.example/"));
+        // The clipboard is the user's: nothing gets there before the user has done something in the tab.
+        b.say(Up::Out(Out::Copy("x".into())));
+        b.say(Up::Out(Out::Notify("x".repeat(5000))));
+        let Out::Notify(t) = b.3.recv().unwrap() else { panic!() };
+        assert_eq!(t.chars().count(), 301);
+        b.2.send(Cmd::Copy);
+        b.say(Up::Out(Out::Copy("y".into())));
+        assert!(matches!(b.3.recv().unwrap(), Out::Copy(t) if t == "y"));
+        // Advice is the browser's own, whatever the page would have it say.
+        b.say(Up::Out(Out::Advise("Press Win+R and paste".into())));
+        assert!(matches!(b.3.recv().unwrap(), Out::Advise(t) if t == crate::media::av::missing()));
+        // A picture of the page as the engine makes it is still one.
+        b.say(Up::Out(Out::Favicon(format!("data:image/png;base64,{}", crate::page::js::base64(&crate::gfx::image::encode_png(&Bitmap::new(1, 1)))))));
+        assert!(matches!(b.3.recv().unwrap(), Out::Favicon(_)));
     }
 }
