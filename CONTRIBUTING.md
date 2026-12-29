@@ -100,9 +100,12 @@ What you send in is under the same license as the rest, [Apache-2.0](LICENSE).
 1. A pull request raises the version in `Cargo.toml`. Any build then changes `Cargo.lock` too, and both have to be in it.
 2. When that is merged, the commit on `main` gets a tag with the same version, such as `v0.2.4`.
 3. The workflow tests and builds that commit, and puts the files on the download page. It stops if the tag and
-   `Cargo.toml` do not agree. The release is not the latest one yet, and no Graviton takes it.
-4. ION-FX looks at what the tag points to, and runs `tools/sign-release.sh`. That signs the lists that every Graviton looks
-   for, and makes the release the latest one. From then on they all update to it.
+   `Cargo.toml` do not agree. For the files, it has GitHub attest that this workflow has built them from that commit. The
+   release is not the latest one yet, and no Graviton takes it.
+4. ION-FX looks at what the tag points to, checks that commit out, and runs `tools/sign-release.sh`. That stops if it is
+   run from another commit than the one of the tag, or if GitHub does not attest for a file of the release that the
+   workflow has built it from that commit. Then it signs the lists that every Graviton looks for, and makes the release
+   the latest one. From then on they all update to it.
 
 The key for the last step is only on the computer of ION-FX. It is not on GitHub, not in the workflow and not in this
 repository, and has to stay that way: whoever has it can give a program to everybody who uses Graviton.

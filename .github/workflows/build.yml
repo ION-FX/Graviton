@@ -297,6 +297,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      # Only for the attestations below: to prove to their signer which run this is, and to store them.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -306,6 +309,12 @@ jobs:
           pattern: files-*
           path: files
           merge-multiple: true
+      # Whoever gets into the account can put other files into a release, but cannot make GitHub say that this workflow
+      # has built them from the commit of the tag. tools/sign-release.sh asks for that before it signs a list for a file.
+      - name: Attest that the files were built here
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: files/graviton-*
       - name: Put the files on the download page
         env:
           GH_TOKEN: ${{ github.token }}
