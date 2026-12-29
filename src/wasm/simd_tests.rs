@@ -431,3 +431,86 @@ fn br_table_const_operands() {
         }
     }
 }
+
+/// A branch out of a block puts its values where the code behind the block reads them, whatever
+/// is under them on the stack: a `v128` is two slots wide, and so is one that the block gives.
+#[test]
+fn branch_values_next_to_v128() {
+    let konst = |lo: u8, hi: u8| {
+        let mut c: Vec<u8> = vec![0xfd, 0x0c];
+        c.extend([lo; 8]);
+        c.extend([hi; 8]);
+        c
+    };
+    let mut bodies: Vec<Vec<u8>> = vec![];
+    // (block (result i32 i32) (v128.const A) (i32.const 7) (i32.const 9) LEAVE), which is `br 0`,
+    // `(br_if 0 (i32.const 1)) unreachable` or `(br_table 0 (i32.const 0))`.
+    for leave in [vec![0x0cu8, 0], vec![0x41, 1, 0x0d, 0, 0x00], vec![0x41, 0, 0x0e, 0, 0]] {
+        let mut b: Vec<u8> = vec![0, 0x02, 0];
+        b.extend(konst(0x11, 0x22));
+        b.extend([0x41u8, 7, 0x41, 9]);
+        b.extend(leave);
+        b.extend([0x0bu8, 0x0b]);
+        bodies.push(b);
+    }
+    // (block (result v128 i32) (i32.const 5) (v128.const B) (i32.const 3) (br 0))
+    let mut b: Vec<u8> = vec![0, 0x02, 1, 0x41, 5];
+    b.extend(konst(0x33, 0x44));
+    b.extend([0x41u8, 3, 0x0c, 0, 0x0b, 0x0b]);
+    bodies.push(b);
+    // (block (result v128) (i32.const 5) (v128.const B) (br 0))
+    let mut b: Vec<u8> = vec![0, 0x02, 0x7b, 0x41, 5];
+    b.extend(konst(0x33, 0x44));
+    b.extend([0x0cu8, 0, 0x0b, 0x0b]);
+    bodies.push(b);
+    let mut code: Vec<u8> = vec![bodies.len() as u8];
+    for b in &bodies {
+        code.push(b.len() as u8);
+        code.extend(b);
+    }
+    // The types [] -> [i32 i32], [] -> [v128 i32] and [] -> [v128], and five functions.
+    let mut bytes = b"\0asm\x01\0\0\0\x01\x0f\x03\x60\0\x02\x7f\x7f\x60\0\x02\x7b\x7f\x60\0\x01\x7b\x03\x06\x05\0\0\0\x01\x02\x0a".to_vec();
+    bytes.extend([(code.len() & 127) as u8 | 128, (code.len() >> 7) as u8]);
+    bytes.extend(code);
+    for interp in [false, true] {
+        let s = Store::default();
+        let m = Rc::new(Module::new(bytes.clone()).expect("module compiles"));
+        let id = s.link(&m, vec![]).unwrap();
+        let inst = s.insts.borrow()[id as usize].clone();
+        inst.force_interp.set(interp);
+        let run = |f: usize| {
+            let mut v: Vec<u64> = vec![];
+            s.call(&mut TestEnv, inst.funcs[f], &mut v).unwrap();
+            v
+        };
+        for f in 0..3 {
+            assert_eq!(run(f), vec![7u64, 9], "two i32 over a v128, function {f}, interp={interp}");
+        }
+        let (lo, hi) = (0x3333_3333_3333_3333u64, 0x4444_4444_4444_4444u64);
+        assert_eq!(run(3), vec![lo, hi, 3], "v128 and i32 over an i32, interp={interp}");
+        assert_eq!(run(4), vec![lo, hi], "v128 over an i32, interp={interp}");
+    }
+}
+
+/// A `v128` operation on memory takes its address as the others do: 32 bits, whatever else is in
+/// the slot.
+#[test]
+fn simd_address_has_32_bits() {
+    // (memory 1) (func (param i32) (result v128) (v128.load (local.get 0)))
+    // (func (param i32) (result v128) (v128.load8_splat (local.get 0)))
+    let bytes = b"\0asm\x01\0\0\0\x01\x06\x01\x60\x01\x7f\x01\x7b\x03\x03\x02\0\0\x05\x03\x01\0\x01\x0a\x13\x02\x08\0\x20\0\xfd\0\0\0\x0b\x08\0\x20\0\xfd\x07\0\0\x0b".to_vec();
+    for interp in [false, true] {
+        let s = Store::default();
+        let m = Rc::new(Module::new(bytes.clone()).expect("module compiles"));
+        let id = s.link(&m, vec![]).unwrap();
+        let inst = s.insts.borrow()[id as usize].clone();
+        inst.force_interp.set(interp);
+        // Far behind the end with 32 bits; with all 64 the sum would wrap around to 8 bytes before the memory.
+        let mut v: Vec<u64> = vec![0xffff_ffff_ffff_fff8];
+        assert_eq!(s.call(&mut TestEnv, inst.funcs[0], &mut v), Err(super::run::BOUNDS), "interp={interp}");
+        // The first byte, as for `i32.load8_u`.
+        let mut v: Vec<u64> = vec![1 << 32];
+        s.call(&mut TestEnv, inst.funcs[1], &mut v).unwrap();
+        assert_eq!(v, vec![0u64, 0], "interp={interp}");
+    }
+}

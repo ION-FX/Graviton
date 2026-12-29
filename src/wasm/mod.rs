@@ -219,13 +219,18 @@ impl Store {
 
     /// Puts a module together with its imports. `Err(Ok(…))` is a mismatch, `Err(Err(…))` a trap.
     pub fn link(&self, m: &Rc<Module>, imports: Vec<Extern>) -> Result<u32, Result<String, Trap>> {
+        // One for each import. With fewer, what comes after them would get their numbers: calls
+        // of an import would reach a function of another type.
+        if imports.len() != m.imports.len() {
+            return Err(Ok(format!("the module has {} imports, but {} were given", m.imports.len(), imports.len())));
+        }
         let bad = |i: usize, why: &str| Err(Ok(format!("Import #{i} \"{}\" \"{}\": {why}", m.imports[i].module, m.imports[i].name)));
         let fits = |have: (u32, Option<u32>), want: &Limits| have.0 >= want.min && want.max.is_none_or(|w| have.1.is_some_and(|h| h <= w));
         let (mut funcs, mut mems, mut tables, mut globals) = (vec![], vec![], vec![], vec![]);
         for (i, (x, want)) in imports.into_iter().zip(&m.imports).enumerate() {
             match (x, &want.kind) {
                 (Extern::Func(f), Kind::Func(t)) => {
-                    if self.type_of(f) != m.types[*t as usize] {
+                    if self.func(f).is_none() || self.type_of(f) != m.types[*t as usize] {
                         return bad(i, "imported function does not match the expected type");
                     }
                     funcs.push(f);
@@ -328,7 +333,8 @@ impl Instance {
         let b = if self.dropped.borrow()[d] { &[][..] } else { &self.module.bytes[self.module.datas[d].bytes.clone()] };
         let from = b.get(from as usize..from as usize + n as usize).ok_or(run::BOUNDS)?;
         let m = &self.mems[0];
-        if to as usize + from.len() > m.len() {
+        // In 64 bits, so that the sum cannot wrap around where addresses have 32.
+        if to as u64 + from.len() as u64 > m.len() as u64 {
             return Err(run::BOUNDS);
         }
         // SAFETY: just checked; the bytes of a module are not in a memory.
@@ -373,5 +379,45 @@ mod tests {
                 assert!(matches!(s.call(&mut Alone, 0, &mut vec![5]), Err(Trap::Range(_))));
             }
         }).unwrap().join().unwrap();
+    }
+
+    /// An instance needs something for each import of its module, and of the type that the module
+    /// says: with fewer, what comes after the imports would get their numbers.
+    #[test]
+    fn link_wants_every_import() {
+        // (import "" "" (func (result i64))) (func (result i32) (i32.const 1))
+        let b = b"\0asm\x01\0\0\0\x01\x09\x02\x60\0\x01\x7e\x60\0\x01\x7f\x02\x05\x01\0\0\0\0\x03\x02\x01\x01\x0a\x06\x01\x04\0\x41\x01\x0b".to_vec();
+        let m = Rc::new(Module::new(b).ok().unwrap());
+        let s = Store::default();
+        assert!(matches!(s.link(&m, vec![]), Err(Ok(_))));
+        // A function of another type, and the number of none.
+        let other = s.host(&m.types[1]);
+        assert!(matches!(s.link(&m, vec![Extern::Func(other)]), Err(Ok(_))));
+        assert!(matches!(s.link(&m, vec![Extern::Func(1000)]), Err(Ok(_))));
+        let right = s.host(&m.types[0]);
+        assert!(matches!(s.link(&m, vec![Extern::Func(right), Extern::Func(right)]), Err(Ok(_))));
+        let id = s.link(&m, vec![Extern::Func(right)]).ok().unwrap();
+        assert_eq!(s.insts.borrow()[id as usize].funcs[0], right);
+    }
+
+    /// An operation has 16 bits for the number of its table. A number that does not fit must not
+    /// become that of another table, which may hold references of the other type.
+    #[test]
+    fn table_number_does_not_wrap() {
+        // (table 0 externref), 65536 times (table 0 funcref), and
+        // (func (result funcref) (table.get TABLE (i32.const 0)))
+        let module = |table: &[u8]| {
+            let mut b = b"\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x70\x03\x02\x01\0\x04\x86\x80\x0c\x81\x80\x04\x6f\0\0".to_vec();
+            for _ in 0..65536 {
+                b.extend([0x70u8, 0, 0]);
+            }
+            b.extend([0x0a, 7 + table.len() as u8, 1, 5 + table.len() as u8, 0, 0x41, 0, 0x25]);
+            b.extend(table);
+            b.push(0x0b);
+            Module::new(b)
+        };
+        assert!(module(&[1u8][..]).is_ok());
+        // Number 65536, which is table 0 in 16 bits.
+        assert!(module(&[0x80u8, 0x80, 4][..]).is_err());
     }
 }
