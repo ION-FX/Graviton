@@ -838,7 +838,8 @@ body.compact #omnibox-wrap { height: 30px; }
   display: flex; flex-direction: column;
   padding: 18px 20px 16px;
   border-radius: 18px;
-  background: var(--glass-strong);
+  /* Not of glass: it can also be over the settings, and their text would be seen through it. */
+  background: color-mix(in srgb, var(--bg-1) 97%, white);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow);
   animation: paletteIn 150ms ease-out;
