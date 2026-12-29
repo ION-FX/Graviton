@@ -168,6 +168,12 @@ pub fn open(path: &str) -> Result<File> {
 /// The same for the process of a tab. The helper decides what may be opened.
 #[cfg(not(windows))]
 pub fn open_for_tab(path: &str) -> Result<File> {
+    // Not this process first: the lock lets the browser itself read more than a page may have, such as its profile
+    // and what the system keeps in /etc.
+    #[cfg(target_os = "linux")]
+    if LINE.get().is_some() {
+        return ask_file(&["read", path]).map(|f| f.0);
+    }
     open(path)
 }
 #[cfg(windows)]
@@ -366,6 +372,18 @@ pub fn start(s: Setup, apart: bool) -> Result<()> {
     if !p.exists() && std::fs::create_dir(&p).is_ok() {
         let _ = std::fs::rename(s.dir.join("pass/pass-cli"), p.join("pass-cli"));
 
+    }
+    // So was what Proton's program keeps about who is signed in. A page that got at the profile could put another
+    // account there, so only a real folder is taken along, once, before any page runs.
+    let to = pass::session(&s.dir);
+    if std::fs::symlink_metadata(&to).is_err() {
+        let from = s.dir.join("pass/session");
+        if !(std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_dir()) && std::fs::rename(&from, &to).is_ok()) {
+            let _ = std::fs::create_dir(&to);
+        }
+        // Next to the profile, nothing else keeps other users of the computer out.
+        #[cfg(unix)]
+        let _ = std::fs::set_permissions(&to, std::os::unix::fs::PermissionsExt::from_mode(0o700));
     }
     start_inner(s, apart)
 }
@@ -620,8 +638,12 @@ impl Helper {
             if l[0].is == 0 {
                 continue;
             }
-            match receive(&h.line, &mut b) {
-                Ok((n, Some(fd))) if n > 0 => h.hear(String::from_utf8_lossy(&b[..n]).into_owned(), fd),
+            let got = receive(&h.line, &mut b);
+            let t = got.as_ref().map_or(String::new(), |g| String::from_utf8_lossy(&b[..g.0]).into_owned());
+            // A copy of this process becomes a tab. It is not to find there what was asked for before.
+            b.fill(0);
+            match got {
+                Ok((n, Some(fd))) if n > 0 => h.hear(t, fd),
                 Ok((n, _)) if n > 0 => {}
                 Err(e) if e.kind() == ErrorKind::InvalidData => {}
                 // The browser has gone.
@@ -666,6 +688,14 @@ impl Helper {
         match words[..] {
             ["tab"] => {
                 if let Some(true) = self.copy(true) {
+                    // Neither which files may be read, nor the names of downloads. The command line and what
+                    // memory was given back are still there.
+                    let gone = |p: PathBuf| pass::wipe(&mut p.into_os_string().into_encoded_bytes());
+                    std::mem::take(&mut *self.files.lock().unwrap()).into_iter().for_each(gone);
+                    for (name, (p, _)) in std::mem::take(&mut *self.parts.lock().unwrap()) {
+                        pass::wipe(&mut name.into_bytes());
+                        gone(p);
+                    }
                     become_tab(fd);
                 }
             }

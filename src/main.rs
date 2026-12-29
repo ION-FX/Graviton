@@ -62,11 +62,13 @@ fn main() {
     #[cfg(any(target_os = "linux", windows))]
     apart::start();
     let mut a: Vec<String> = std::env::args().skip(1).collect();
-    // Links that other programs hand over are from anybody. One with a quotation mark in it could add options of its own.
+    // Links that other programs hand over are from anybody. One with a quotation mark in it could add options of its own,
+    // and one with a line break would be several for a Graviton that already runs, which gets them line by line. A
+    // desktop that starts Graviton from its menu has no link to put there.
     let handed = a.first().is_some_and(|x| x == "--url");
     let link = handed.then(|| std::mem::take(&mut a).split_off(1));
-    if link.as_ref().is_some_and(|l| l.len() != 1) {
-        eprintln!("--url takes one address and nothing else");
+    if link.as_ref().is_some_and(|l| l.len() > 1 || l.iter().any(|x| x.chars().any(char::is_control))) {
+        eprintln!("--url takes one address without line breaks, and nothing else");
         std::process::exit(2);
     }
     let has = |k: &str| a.iter().any(|x| x == k);
