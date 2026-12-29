@@ -214,8 +214,9 @@ class WebGLRenderingContext {
     if (typeof data === 'number') {
       const sz = Number(data);
       if (!(sz >= 0 && isFinite(sz))) { glPutErr(this, GL_ERR.INV_VALUE); return; }
-      N.wBufferAlloc(this._id, target, Math.floor(sz), usage);
-      if (b) { b._sz = Math.floor(sz); b._u8 = null; }
+      // Without room for it the buffer stays as it was.
+      const code = N.wBufferAlloc(this._id, target, Math.floor(sz), usage); this._sent(code);
+      if (b && !code) { b._sz = Math.floor(sz); b._u8 = null; }
     } else if (data == null) {
       N.wBufferAlloc(this._id, target, 0, usage);
       if (b) { b._sz = 0; b._u8 = null; }
@@ -447,12 +448,12 @@ class WebGLRenderingContext {
   drawArrays(mode, first, count) {
     const c = this._drawCheck(false, mode, glInt(count), 0, glInt(first));
     if (c <= 0) return;
-    N.wCall(this._id, 'drawArrays', [mode, glInt(first), c]); this._dirty();
+    this._sent(N.wCall(this._id, 'drawArrays', [mode, glInt(first), c])[0]); this._dirty();
   }
   drawElements(mode, count, type, offset) {
     const c = this._drawCheck(true, mode, glInt(count), type >>> 0, glInt(offset));
     if (c <= 0) return;
-    N.wCall(this._id, 'drawElements', [mode, c, type >>> 0, glInt(offset)]); this._dirty();
+    this._sent(N.wCall(this._id, 'drawElements', [mode, c, type >>> 0, glInt(offset)])[0]); this._dirty();
   }
 
   // ---- textures
@@ -485,7 +486,7 @@ class WebGLRenderingContext {
   }
   getTexParameter(target, pname) {
     if (!this._texTarget(target)) { glPutErr(this, GL_ERR.INV_ENUM); return null; }
-    if (!glEnumIn(pname, [GLC.TEXTURE_MAG_FILTER, GLC.TEXTURE_MIN_FILTER, GLC.TEXTURE_WRAP_S, GLC.TEXTURE_WRAP_T, 0x84FE]) && !(this._is2)) { glPutErr(this, GL_ERR.INV_ENUM); return null; }
+    if (!glEnumIn(pname, [GLC.TEXTURE_MAG_FILTER, GLC.TEXTURE_MIN_FILTER, GLC.TEXTURE_WRAP_S, GLC.TEXTURE_WRAP_T, 0x84FE, ...this._is2 ? [0x8072, 0x884C, 0x884D, 0x813A, 0x813B, 0x813C, 0x813D, 0x912F, 0x82DF] : []])) { glPutErr(this, GL_ERR.INV_ENUM); return null; }
     return N.wCall(this._id, 'getTexParameter', [target, pname])[0] | 0;
   }
   texParameterf(target, pname, param) { this._texParam(target, pname, +param, true); }
@@ -849,12 +850,12 @@ class WebGLRenderingContext {
           drawArraysInstancedANGLE(mode, first, count, primcount) {
             if (primcount < 0) { glPutErr(gl, GL_ERR.INV_VALUE); return; }
             if (gl._drawCheck(false, mode, glInt(count), 0, glInt(first)) < 0 || primcount === 0) return;
-            N.wCall(gl._id, 'drawArraysInstanced', [mode, glInt(first), glInt(count), glInt(primcount)]); gl._dirty();
+            gl._sent(N.wCall(gl._id, 'drawArraysInstanced', [mode, glInt(first), glInt(count), glInt(primcount)])[0]); gl._dirty();
           },
           drawElementsInstancedANGLE(mode, count, type, offset, primcount) {
             if (primcount < 0) { glPutErr(gl, GL_ERR.INV_VALUE); return; }
             if (gl._drawCheck(true, mode, glInt(count), type >>> 0, glInt(offset)) < 0 || primcount === 0) return;
-            N.wCall(gl._id, 'drawElementsInstanced', [mode, glInt(count), type >>> 0, glInt(offset), glInt(primcount)]); gl._dirty();
+            gl._sent(N.wCall(gl._id, 'drawElementsInstanced', [mode, glInt(count), type >>> 0, glInt(offset), glInt(primcount)])[0]); gl._dirty();
           },
           vertexAttribDivisorANGLE(index, divisor) {
             if ((index >>> 0) >= gl._maxAttribs) { glPutErr(gl, GL_ERR.INV_VALUE); return; }
@@ -1043,6 +1044,12 @@ for (const [k, v] of Object.entries(GL2C)) {
 }
 Object.defineProperty(WebGL2RenderingContext.prototype, Symbol.toStringTag, { value: 'WebGL2RenderingContext', configurable: true });
 
+// Not a method: a page could call that with a name of its own for what `wCall` is to do.
+const glClearBuf = (gl, op, buffer, i, v, from) => {
+  const l = glNums(v), n = buffer === GL2C.COLOR ? 4 : 1; from = glInt(from);
+  if (!l || l.length - from < n) { glPutErr(gl, GL_ERR.INV_VALUE); return; }
+  N.wCall(gl._id, op, [buffer >>> 0, glInt(i), ...l.slice(from, from + n)]); gl._dirty();
+};
 const gl2Methods = {
   createVertexArray() { const h = N.wGen(this._id, 4); if (!h) return null; return glWrapOfType(WebGLVertexArrayObject, this, h, o => { hide(o, '_ebo', null); }); },
   deleteVertexArray(v) { if (v == null) return; glBrand(v, WebGLVertexArrayObject); if (!glObjOk(v, WebGLVertexArrayObject, this)) return; v._del = true; if (this._vao === v) this._vao = null; N.wCall(this._id, 'deleteVertexArrayOES', [v._h]); },
@@ -1054,10 +1061,10 @@ const gl2Methods = {
     this._bnd[GLC.ELEMENT_ARRAY_BUFFER] = (v ? v._ebo : this._ebo0) || null;
     N.wCall(this._id, 'bindVertexArrayOES', [v ? v._h : 0]);
   },
-  drawArraysInstanced(mode, first, count, primcount) { if (count < 0 || primcount < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; } N.wCall(this._id, 'drawArraysInstanced', [mode, glInt(first), glInt(count), glInt(primcount)]); this._dirty(); },
-  drawElementsInstanced(mode, count, type, offset, primcount) { if (count < 0 || primcount < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; } N.wCall(this._id, 'drawElementsInstanced', [mode, glInt(count), type >>> 0, glInt(offset), glInt(primcount)]); this._dirty(); },
+  drawArraysInstanced(mode, first, count, primcount) { if (count < 0 || primcount < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; } this._sent(N.wCall(this._id, 'drawArraysInstanced', [mode, glInt(first), glInt(count), glInt(primcount)])[0]); this._dirty(); },
+  drawElementsInstanced(mode, count, type, offset, primcount) { if (count < 0 || primcount < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; } this._sent(N.wCall(this._id, 'drawElementsInstanced', [mode, glInt(count), type >>> 0, glInt(offset), glInt(primcount)])[0]); this._dirty(); },
   vertexAttribDivisor(index, divisor) { N.wCall(this._id, 'vertexAttribDivisor', [index >>> 0, glInt(divisor) >>> 0]); },
-  vertexAttribIPointer(index, size, type, stride, offset) { N.wCall(this._id, 'vertexAttribIPointer', [index >>> 0, glInt(size), type >>> 0, glInt(stride), glInt(offset)]); },
+  vertexAttribIPointer(index, size, type, stride, offset) { if (!this._bnd[GLC.ARRAY_BUFFER] && glInt(offset) !== 0) { glPutErr(this, GL_ERR.INV_OP); return; } N.wCall(this._id, 'vertexAttribIPointer', [index >>> 0, glInt(size), type >>> 0, glInt(stride), glInt(offset)]); },
   texImage3D(target, level, internalformat, ...rest) {
     if (target !== 0x806F && target !== 0x8C1A) { glPutErr(this, GL_ERR.INV_ENUM); return; }
     if (rest.length < 4) throw new TypeError("Failed to execute 'texImage3D': too few arguments");
@@ -1086,9 +1093,10 @@ const gl2Methods = {
   renderbufferStorageMultisample(target, samples, internalformat, width, height) { N.wCall(this._id, 'renderbufferStorageMultisample', [target, glInt(samples), internalformat >>> 0, glInt(width), glInt(height)]); },
   blitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter) { N.wCall(this._id, 'blitFramebuffer', [sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask >>> 0, filter >>> 0]); },
   framebufferTextureLayer(target, attachment, tex, level, layer) { N.wCall(this._id, 'framebufferTextureLayer', [target, attachment, tex ? tex._h : 0, glInt(level), glInt(layer)]); },
-  bindBufferBase(target, index, b) { if (!this._mine(b, WebGLBuffer)) return; this._bnd[target] = b || null; this._ranges.set((target === GL2C.UNIFORM_BUFFER ? 'u' : 't') + index, b ? [b, 0, 0] : null); N.wCall(this._id, 'bindBufferBase', [target >>> 0, index >>> 0, b ? b._h : 0]); },
-  bindBufferRange(target, index, b, offset, size) { if (!this._mine(b, WebGLBuffer)) return; this._bnd[target] = b || null; this._ranges.set((target === GL2C.UNIFORM_BUFFER ? 'u' : 't') + index, b ? [b, glInt(offset), glInt(size)] : null); N.wCall(this._id, 'bindBufferRange', [target >>> 0, index >>> 0, b ? b._h : 0, glInt(offset), glInt(size)]); },
-  drawRangeElements(mode, start, end, count, type, offset) { N.wCall(this._id, 'drawRangeElements', [mode, start >>> 0, end >>> 0, glInt(count), type >>> 0, glInt(offset)]); this._dirty(); },
+  // Only for what has numbered places. Else what is counted as bound here is not what the driver has.
+  bindBufferBase(target, index, b) { if (target !== 0x8A11 && target !== 0x8C8E) { glPutErr(this, GL_ERR.INV_ENUM); return; } if (!this._mine(b, WebGLBuffer)) return; this._bnd[target] = b || null; this._ranges.set((target === GL2C.UNIFORM_BUFFER ? 'u' : 't') + index, b ? [b, 0, 0] : null); N.wCall(this._id, 'bindBufferBase', [target >>> 0, index >>> 0, b ? b._h : 0]); },
+  bindBufferRange(target, index, b, offset, size) { if (target !== 0x8A11 && target !== 0x8C8E) { glPutErr(this, GL_ERR.INV_ENUM); return; } if (!this._mine(b, WebGLBuffer)) return; this._bnd[target] = b || null; this._ranges.set((target === GL2C.UNIFORM_BUFFER ? 'u' : 't') + index, b ? [b, glInt(offset), glInt(size)] : null); N.wCall(this._id, 'bindBufferRange', [target >>> 0, index >>> 0, b ? b._h : 0, glInt(offset), glInt(size)]); },
+  drawRangeElements(mode, start, end, count, type, offset) { this._sent(N.wCall(this._id, 'drawRangeElements', [mode, start >>> 0, end >>> 0, glInt(count), type >>> 0, glInt(offset)])[0]); this._dirty(); },
   getBufferSubData(target, srcByteOffset, dstBuffer, dstByteOffset = 0) {
     if (!ArrayBuffer.isView(dstBuffer)) throw new TypeError('dstBuffer is not an ArrayBufferView');
     const u8 = glU8(dstBuffer), off = glInt(dstByteOffset);
@@ -1118,15 +1126,10 @@ const gl2Methods = {
   getUniformIndices(p, names) { glBrand(p, WebGLProgram); return N.wNamed(this._id, 'indices', p._h, Array.from(names, String), 0); },
   getActiveUniforms(p, indices, pname) { glBrand(p, WebGLProgram); const v = N.wCall(this._id, 'getActiveUniforms', [p._h, pname >>> 0, ...Array.from(indices, i => i >>> 0)]); return pname === GL2C.UNIFORM_IS_ROW_MAJOR ? v.map(Boolean) : v; },
   getFragDataLocation(p, name) { glBrand(p, WebGLProgram); return N.wNamed(this._id, 'output', p._h, [String(name)], 0)[0] ?? -1; },
-  clearBufferfv(buffer, i, v, from = 0) { this._clearBuf('clearBufferfv', buffer, i, v, from); },
-  clearBufferiv(buffer, i, v, from = 0) { this._clearBuf('clearBufferiv', buffer, i, v, from); },
-  clearBufferuiv(buffer, i, v, from = 0) { this._clearBuf('clearBufferuiv', buffer, i, v, from); },
+  clearBufferfv(buffer, i, v, from = 0) { glClearBuf(this, 'clearBufferfv', buffer, i, v, from); },
+  clearBufferiv(buffer, i, v, from = 0) { glClearBuf(this, 'clearBufferiv', buffer, i, v, from); },
+  clearBufferuiv(buffer, i, v, from = 0) { glClearBuf(this, 'clearBufferuiv', buffer, i, v, from); },
   clearBufferfi(buffer, i, depth, stencil) { N.wCall(this._id, 'clearBufferfi', [buffer >>> 0, glInt(i), +depth, glInt(stencil)]); this._dirty(); },
-  _clearBuf(op, buffer, i, v, from) {
-    const l = glNums(v), n = buffer === GL2C.COLOR ? 4 : 1; from = glInt(from);
-    if (!l || l.length - from < n) { glPutErr(this, GL_ERR.INV_VALUE); return; }
-    N.wCall(this._id, op, [buffer >>> 0, glInt(i), ...l.slice(from, from + n)]); this._dirty();
-  },
   copyBufferSubData(read, write, from, to, size) { if (from < 0 || to < 0 || size < 0) { glPutErr(this, GL_ERR.INV_VALUE); return; } N.wCall(this._id, 'copyBufferSubData', [read >>> 0, write >>> 0, glInt(from), glInt(to), glInt(size)]); },
   invalidateFramebuffer(target, l) { N.wCall(this._id, 'invalidateFramebuffer', [target >>> 0, ...Array.from(l, x => x >>> 0)]); },
   invalidateSubFramebuffer(target, l, x, y, w, h) { N.wCall(this._id, 'invalidateSubFramebuffer', [target >>> 0, glInt(x), glInt(y), glInt(w), glInt(h), ...Array.from(l, x => x >>> 0)]); },
