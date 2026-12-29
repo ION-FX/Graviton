@@ -1,5 +1,5 @@
 //! Cookie jar shared by every tab.
-use super::url::{site_of, Url};
+use super::url::{is_suffix, site_of, Url};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
@@ -143,7 +143,8 @@ impl Jar {
             domain: url.host.clone(),
             host_only: true,
             path: match url.path.rfind('/') {
-                Some(i) if i > 0 => url.path[..i].into(),
+                // Not one as long as an address can be made: each cookie would keep its own.
+                Some(i) if i > 0 && i <= 1024 => url.path[..i].into(),
                 _ => "/".into(),
             },
             expires: None,
@@ -156,10 +157,20 @@ impl Jar {
         if c.name.is_empty() && c.value.is_empty() || c.name.len() + c.value.len() > LARGEST {
             return;
         }
+        // The start of a name says what a cookie promises, however it is written. Without a name the value is
+        // all that the server gets, and it reads a name out of it.
+        let starts = |s: &str, p: &str| s.get(..p.len()).is_some_and(|h| h.eq_ignore_ascii_case(p));
+        if c.name.is_empty() && (c.value.contains('=') || starts(&c.value, "__Secure-") || starts(&c.value, "__Host-")) {
+            return;
+        }
         let mut max_age = None;
         for p in parts {
             let (k, v) = p.split_once('=').unwrap_or((p, ""));
             let v = v.trim();
+            // Longer ones are none (RFC 6265bis), or a cookie could be as large as a response's headers.
+            if v.len() > 1024 {
+                continue;
+            }
             match k.trim().to_ascii_lowercase().as_str() {
                 "domain" if !v.is_empty() => {
                     let d = v.trim_start_matches('.').to_ascii_lowercase();
@@ -167,8 +178,11 @@ impl Jar {
                     if d != url.host && (!url.host.ends_with(&format!(".{d}")) || !d.contains('.') || site_of(&url.host).len() > d.len()) {
                         return;
                     }
-                    c.domain = d;
-                    c.host_only = false;
+                    // A host under whose name others have theirs keeps its cookies to itself.
+                    if !is_suffix(&d) {
+                        c.domain = d;
+                        c.host_only = false;
+                    }
                 }
                 "path" if v.starts_with('/') => c.path = v.into(),
                 "expires" => c.expires = parse_date(v),
@@ -194,13 +208,14 @@ impl Jar {
         }
         // Whoever can change what comes unencrypted must not get at the logins of the encrypted site.
         let within = |a: &str, b: &str| a == b || a.strip_suffix(b).is_some_and(|a| a.ends_with('.'));
-        if !safe && self.list.iter().any(|o| o.secure && o.name == c.name && o.part == c.part && (within(&o.domain, &c.domain) || within(&c.domain, &o.domain)) && on_path(&c.path, &o.path)) {
+        let seen = if c.name.is_empty() { &c.value } else { &c.name };
+        if !safe && self.list.iter().any(|o| o.secure && o.name == *seen && o.part == c.part && (within(&o.domain, &c.domain) || within(&c.domain, &o.domain)) && on_path(&c.path, &o.path)) {
             return;
         }
         if from == Reach::Any && c.same_site != Reach::Any {
             return;
         }
-        if c.name.starts_with("__Secure-") && !c.secure || c.name.starts_with("__Host-") && (!c.secure || !c.host_only || c.path != "/") {
+        if starts(&c.name, "__Secure-") && !c.secure || starts(&c.name, "__Host-") && (!c.secure || !c.host_only || c.path != "/") {
             return;
         }
         crate::apart::outside::cookies_changed();
@@ -213,10 +228,12 @@ impl Jar {
         }
         if c.expires.map_or(true, |e| e > now()) {
             let site = site_of(&c.domain);
-            let mut same = self.list.iter().enumerate().filter(|(_, o)| o.part == c.part && site_of(&o.domain) == site);
+            let same = self.list.iter().enumerate().filter(|(_, o)| o.part == c.part && site_of(&o.domain) == site);
             if same.clone().count() >= MOST {
-                // Scripts that make many should not sign anybody out.
-                let i = same.clone().find(|o| !o.1.http_only).or(same.next()).map_or(0, |o| o.0);
+                // Scripts that make many should not sign anybody out. And one that came encrypted goes last, and
+                // never for one that did not: whoever sits on the line would make room for a cookie of that name.
+                let first = |secure: bool| same.clone().filter(|o| o.1.secure == secure).min_by_key(|o| o.1.http_only).map(|o| o.0);
+                let Some(i) = first(false).or_else(|| first(true).filter(|_| safe)) else { return };
                 let old = self.list.remove(i);
                 self.note(&old, true, "evicted");
             }
@@ -350,5 +367,33 @@ mod tests {
         let l = Url::parse("http://localhost:8000/").unwrap();
         j.set(&l, "dev=1; Secure", false, Reach::Same, "");
         assert_eq!(j.get(&l, false, Reach::Same, ""), "dev=1");
+        // Without a name the value is all that the server sees, and a name counts however it is written.
+        let mut j = Jar::default();
+        j.set(&s, "id=1; Secure; Path=/", false, Reach::Same, "");
+        for c in ["=__Host-sid=evil", "=__secure-sid", "=a=b", "__HOST-x=1; Path=/x; Secure", "__secure-y=1"] {
+            j.set(&s, c, false, Reach::Same, "");
+        }
+        j.set(&p, "id; Path=/x", false, Reach::Same, "");
+        assert_eq!(j.get(&s, false, Reach::Same, ""), "id=1");
+        // What is too long for an attribute is none.
+        j.set(&s, &format!("long=1; Path=/{}", "x".repeat(2000)), false, Reach::Same, "");
+        assert!(j.list.iter().any(|c| c.name == "long" && c.path == "/"));
+        // A name under which others have theirs keeps its cookies to itself.
+        let (all, one) = (Url::parse("http://github.io/").unwrap(), Url::parse("http://evil.github.io/").unwrap());
+        j.set(&all, "wide=1; Domain=github.io", false, Reach::Same, "");
+        assert_eq!((j.get(&all, false, Reach::Same, ""), j.get(&one, false, Reach::Same, "")), ("wide=1".into(), String::new()));
+        // Nor does a crowd of others push out what was sent encrypted, whoever sets the next one, and where
+        // all were sent so there is no room for one that is not.
+        let mut j = Jar::default();
+        j.set(&s, "id=1; Secure", false, Reach::Same, "");
+        (0..400).for_each(|i| j.set(&p, &format!("p{i}=1; HttpOnly"), false, Reach::Same, ""));
+        j.set(&s, "t=1; Secure", false, Reach::Same, "");
+        j.set(&p, "id=2", false, Reach::Same, "");
+        assert_eq!(j.list.len(), 180);
+        assert_eq!(j.list.iter().filter(|c| c.name == "id").map(|c| c.value.to_string()).collect::<Vec<_>>(), ["1"]);
+        let mut j = Jar::default();
+        (0..180).for_each(|i| j.set(&s, &format!("s{i}=1; Secure"), true, Reach::Same, ""));
+        j.set(&p, "p=1", false, Reach::Same, "");
+        assert!(j.list.len() == 180 && j.list.iter().all(|c| c.secure));
     }
 }

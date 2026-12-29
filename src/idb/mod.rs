@@ -16,7 +16,7 @@ use crate::apart::wire::Wire;
 use base::{Base, Tx};
 use file::{Disk, Fail, Piece, Sum};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -41,12 +41,22 @@ const IDLE: Duration = Duration::from_secs(3);
 const UNSEEN: u64 = 16 << 20;
 /// Work that a tab has given us and that is not done yet. Pages wait long before.
 const QUEUED: u64 = 512 << 20;
+/// What a page keeps here counts for its tab like work that waits, as long as it is kept: so much for a transaction that
+/// is open, and for a connection or the question for one. Otherwise there could be any number of them, as the bytes
+/// that ask for them are worked off at once. No page may keep more than `KEPT`: a quarter of a million transactions that
+/// are open at the same time, or two million connections, which is far more than pages have.
+const LIVE: u64 = 512;
+const ASKED: u64 = 64;
+const KEPT: u64 = QUEUED / 4;
 /// Files are read in parts of this size.
 const PART: u32 = 1 << 20;
 /// Nodes in memory, for all databases of an origin.
 const CACHE: usize = 4 << 20;
 
 static FILES: AtomicUsize = AtomicUsize::new(0);
+/// Not zero while `clear` takes the folders away. Engines wait then: what a page has asked for would make a file again
+/// in a folder that is to go, and the folder would stay.
+static CLEARING: AtomicUsize = AtomicUsize::new(0);
 
 /// What a site and everything that it embeds have stored.
 pub struct Group {
@@ -179,9 +189,25 @@ fn tell_all(m: impl Fn(Sender<()>) -> In, wait: Duration) -> MutexGuard<'static,
 }
 /// Deletes everything. Pages that are open lose their connections.
 pub fn clear() {
+    CLEARING.fetch_add(1, Relaxed);
     // Nobody can begin with anything as long as we have this.
     let a = tell_all(In::Wipe, Duration::from_secs(2));
-    a.dir.iter().for_each(|d| drop(std::fs::remove_dir_all(d)));
+    if let Some(d) = &a.dir {
+        // Taking a folder away stops at the first thing that does not go, and an engine that was busy until now may
+        // still have a file open, or make one. So more than once, and not without a word if it is all in vain.
+        let mut r = std::fs::remove_dir_all(d);
+        for _ in 0..10 {
+            if r.is_ok() || !d.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            r = std::fs::remove_dir_all(d);
+        }
+        if let (Err(e), true) = (r, d.exists()) {
+            eprintln!("graviton: the databases are not all deleted: {e}");
+        }
+    }
+    CLEARING.fetch_sub(1, Relaxed);
 }
 /// Makes sure that everything is on the disk. Afterwards nothing works any more.
 pub fn quit() {
@@ -196,6 +222,8 @@ struct Page {
     /// What it has in there of `queued`, and what it has not been told yet of what is done.
     owes: u64,
     done: u64,
+    /// What it has in there for what it keeps open (`KEPT`).
+    kept: u64,
     out: Vec<u8>,
     unseen: u64,
     conns: HashMap<u32, u32>,
@@ -215,6 +243,20 @@ impl Page {
     fn worked(&mut self, n: u64) {
         self.owes -= n;
         self.done += n;
+        self.queued.fetch_sub(n, Relaxed);
+    }
+    /// Counts something that it keeps open. False if that is too much.
+    fn keep(&mut self, n: u64) -> bool {
+        if self.kept + n > KEPT {
+            return false;
+        }
+        self.kept += n;
+        self.queued.fetch_add(n, Relaxed);
+        true
+    }
+    fn free(&mut self, n: u64) {
+        let n = n.min(self.kept);
+        self.kept -= n;
         self.queued.fetch_sub(n, Relaxed);
     }
     fn flush(&mut self) {
@@ -262,6 +304,8 @@ struct Live {
     ops: VecDeque<(Op, u64)>,
     out: VecDeque<Out>,
     tx: Tx,
+    /// What its page has in `kept` for it.
+    kept: u64,
 }
 /// A database.
 #[derive(Default)]
@@ -288,6 +332,8 @@ struct Engine {
     pages: HashMap<u32, Page>,
     bases: BTreeMap<u32, Entry>,
     names: HashMap<Vec<u8>, u32>,
+    /// The highest number of a file that could not be opened when we began. It still has its number.
+    taken: u32,
     last: u64,
     cache: Rc<Cell<usize>>,
     measured: Instant,
@@ -307,10 +353,15 @@ fn parts(e: &'static str) -> (&'static str, String) {
 
 impl Engine {
     fn new(name: (String, String), dir: Option<PathBuf>, group: Arc<Group>, rx: Receiver<In>) -> Engine {
-        let mut e = Engine { name, dir, group, rx, pages: HashMap::new(), bases: BTreeMap::new(), names: HashMap::new(), last: 0, cache: Rc::new(Cell::new(CACHE)), measured: Instant::now() };
+        let mut e = Engine { name, dir, group, rx, pages: HashMap::new(), bases: BTreeMap::new(), names: HashMap::new(), taken: 0, last: 0, cache: Rc::new(Cell::new(CACHE)), measured: Instant::now() };
         for p in e.dir.iter().flat_map(|d| list(d)) {
             let Some(id) = p.file_stem().and_then(|s| s.to_str()?.parse::<u32>().ok()) else { continue };
-            match std::fs::File::open(&p).ok().and_then(|f| Base::look(Disk::new(f))) {
+            // One that cannot be opened just now may be all right the next time. It stays, and nothing new gets its number.
+            let Ok(f) = std::fs::File::open(&p) else {
+                e.taken = e.taken.max(id);
+                continue;
+            };
+            match Base::look(Disk::new(f)) {
                 Some((name, version)) if !e.names.contains_key(&name) => {
                     e.names.insert(name.clone(), id);
                     e.bases.insert(id, Entry { name, path: Some(p), version, ..Entry::default() });
@@ -342,13 +393,20 @@ impl Engine {
             while let Some(i) = m {
                 match i {
                     In::Join(id, queued, hear) => {
-                        self.pages.insert(id, Page { hear, queued, owes: 0, done: 0, out: vec![], unseen: 0, conns: HashMap::new(), txs: HashMap::new(), last: 0 });
+                        self.pages.insert(id, Page { hear, queued, owes: 0, done: 0, kept: 0, out: vec![], unseen: 0, conns: HashMap::new(), txs: HashMap::new(), last: 0 });
                     }
                     In::Do(id, b) => self.take(id, &b),
                     In::Leave(id) => self.leave(id),
                     In::Wipe(done) => {
                         self.wipe();
                         let _ = done.send(());
+                        // Whoever clears goes on when no engine has this any more.
+                        drop(done);
+                        // Nothing is done before the folders are gone (`CLEARING`). Not for ever, should that never end.
+                        let until = Instant::now() + Duration::from_secs(30);
+                        while CLEARING.load(Relaxed) > 0 && Instant::now() < until {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
                     }
                     In::Quit(done) => {
                         for e in self.bases.values_mut() {
@@ -407,6 +465,13 @@ impl Engine {
             p.say(&e);
         }
     }
+    /// The answer to a question of which no connection has come.
+    fn answer(&mut self, page: u32, e: Event) {
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.free(ASKED);
+            p.say(&e);
+        }
+    }
 
     // ---------------------------------------------------------------- what pages want
 
@@ -452,7 +517,11 @@ impl Engine {
                 self.say(id, Event::Usage { n, used, most: if most == 0 { 0 } else { 1 << most.ilog2() } });
             }
             Op::Close(n) => {
-                if let Some(e) = p.conns.remove(&n).and_then(|e| self.bases.get_mut(&e)) {
+                let at = p.conns.remove(&n);
+                if at.is_some() {
+                    p.free(ASKED);
+                }
+                if let Some(e) = at.and_then(|e| self.bases.get_mut(&e)) {
                     e.conns.iter_mut().filter(|c| (c.page, c.n) == (id, n)).for_each(|c| c.closing = true);
                     e.tidy();
                 }
@@ -465,12 +534,27 @@ impl Engine {
             Op::Begin { n, conn, write, strict, stores } => {
                 let Some(at) = p.conns.get(&conn).copied() else { return true };
                 let Some(e) = self.bases.get_mut(&at) else { return true };
-                if p.txs.contains_key(&n) {
+                // An upgrade has the database for itself: a second transaction would change the same trees, and free the
+                // same pieces of the file. It is the first one there, as it only begins when there are no others.
+                if p.txs.contains_key(&n) || e.txs.first_key_value().is_some_and(|(_, t)| t.up.is_some()) {
                     return false;
+                }
+                // A page names stores that are there, each of them once. These lists are looked through again and again
+                // to see whose turn it is (`ready`), so none may be longer than that.
+                let Some(b) = &e.base else { return true };
+                let mut l = stores.clone();
+                l.sort_unstable();
+                if l.windows(2).any(|w| w[0] == w[1]) || b.defs.stores.iter().filter(|s| l.binary_search(&s.id).is_ok()).count() < l.len() {
+                    return false;
+                }
+                let kept = LIVE + 4 * stores.len() as u64;
+                if !p.keep(kept) {
+                    p.say(&Event::Aborted { tx: n, name: "QuotaExceededError".into(), text: "Too many transactions are open.".into() });
+                    return true;
                 }
                 self.last += 1;
                 p.txs.insert(n, (at, self.last));
-                e.txs.insert(self.last, Live { page: id, n, conn, write, strict, up: None, stores, started: false, failed: false, ops: VecDeque::new(), out: VecDeque::new(), tx: Tx::default() });
+                e.txs.insert(self.last, Live { page: id, n, conn, write, strict, up: None, stores, started: false, failed: false, ops: VecDeque::new(), out: VecDeque::new(), tx: Tx::default(), kept });
                 if self.measured.elapsed() > Duration::from_secs(2) {
                     self.group.measure();
                     self.measured = Instant::now();
@@ -501,15 +585,21 @@ impl Engine {
         if !key::name(&name) || version == Some(Some(0)) {
             return false;
         }
+        // It waits here until it is answered, and a connection that comes of it stays.
+        if !self.pages.get_mut(&page).is_some_and(|p| p.keep(ASKED)) {
+            let (name, text) = why(&Fail::Full);
+            self.say(page, Event::Failed { n, name: name.into(), text });
+            return true;
+        }
         let at = match self.names.get(&name) {
             Some(at) => *at,
             None => {
                 if self.bases.len() >= DATABASES || name.len() > 64 << 10 {
                     let (name, text) = why(&Fail::Full);
-                    self.say(page, Event::Failed { n, name: name.into(), text });
+                    self.answer(page, Event::Failed { n, name: name.into(), text });
                     return true;
                 }
-                let at = self.bases.last_key_value().map_or(1, |(k, _)| k + 1);
+                let at = u32::max(self.bases.last_key_value().map_or(1, |(k, _)| k + 1), self.taken.saturating_add(1));
                 self.names.insert(name.clone(), at);
                 self.bases.insert(at, Entry { name, path: self.dir.as_ref().map(|d| d.join(format!("{at}.db"))), ..Entry::default() });
                 at
@@ -520,8 +610,12 @@ impl Engine {
     }
     fn leave(&mut self, id: u32) {
         let Some(p) = self.pages.remove(&id) else { return };
-        p.queued.fetch_sub(p.owes, Relaxed);
-        let l: Vec<(u32, u64)> = p.txs.into_values().collect();
+        p.queued.fetch_sub(p.owes + p.kept, Relaxed);
+        // All that are its own, wherever they are: none may stay behind and keep its stores, or the whole database.
+        let mut l = vec![];
+        for (at, e) in &self.bases {
+            l.extend(e.txs.iter().filter(|(_, t)| t.page == id).map(|(seq, _)| (*at, *seq)));
+        }
         l.into_iter().for_each(|(e, seq)| self.end(e, seq));
         for e in self.bases.values_mut() {
             e.asks.retain(|a| a.page != id);
@@ -554,6 +648,7 @@ impl Engine {
         for c in conns {
             if let Some(p) = self.pages.get_mut(&c.page) {
                 if p.conns.remove(&c.n).is_some() {
+                    p.free(ASKED);
                     p.say(&Event::Closed(c.n));
                 }
             }
@@ -581,20 +676,27 @@ impl Engine {
                 return;
             };
             let (page, n, old) = (a.page, a.n, e.version);
+            // The page gives the numbers. With one that it still uses, a connection or a transaction would take the place
+            // of another, which then nobody could end.
+            if self.pages.get(&page).is_some_and(|p| p.conns.contains_key(&n) || p.txs.contains_key(&n)) {
+                e.asks.pop_front();
+                self.answer(page, Event::Failed { n, name: "InvalidStateError".into(), text: "The number of this request is in use.".into() });
+                continue;
+            }
             let mut new = None;
             if let Some(want) = a.version {
                 let r = if e.base.is_some() || old == 0 { Ok(()) } else { e.load(&self.group, &self.cache) };
                 if let Err(f) = r {
                     e.asks.pop_front();
                     let (name, text) = why(&f);
-                    self.say(page, Event::Failed { n, name: name.into(), text });
+                    self.answer(page, Event::Failed { n, name: name.into(), text });
                     continue;
                 }
                 let old = e.version;
                 let v = want.unwrap_or(old.max(1));
                 if v < old {
                     e.asks.pop_front();
-                    self.say(page, Event::Failed { n, name: "VersionError".into(), text: format!("The requested version ({v}) is less than the existing version ({old}).") });
+                    self.answer(page, Event::Failed { n, name: "VersionError".into(), text: format!("The requested version ({v}) is less than the existing version ({old}).") });
                     continue;
                 }
                 if v == old {
@@ -619,29 +721,34 @@ impl Engine {
                     }
                 }
             }
-            if !e.conns.is_empty() {
+            // Transactions have connections. Should one ever be without, it has to end first all the same.
+            if !e.conns.is_empty() || !e.txs.is_empty() {
                 if e.conns.iter().all(|c| c.told || c.closing) && !std::mem::replace(&mut a.blocked, true) {
                     self.say(page, Event::Blocked { n, old, new });
                 }
                 return;
             }
+            // No new file while the folders are taken away. It goes on when we have heard of that ourselves (`In::Wipe`).
+            if new.is_some() && e.base.is_none() && CLEARING.load(Relaxed) > 0 {
+                return;
+            }
             e.asks.pop_front();
             let Some(v) = new else {
                 e.delete(&self.group);
-                self.say(page, Event::Deleted { n, old });
+                self.answer(page, Event::Deleted { n, old });
                 continue;
             };
             if e.base.is_none() {
                 if let Err(f) = e.create(&self.group, &self.cache) {
                     let (name, text) = why(&f);
-                    self.say(page, Event::Failed { n, name: name.into(), text });
+                    self.answer(page, Event::Failed { n, name: name.into(), text });
                     continue;
                 }
             }
             let b = e.base.as_ref().unwrap();
             self.last += 1;
             e.conns.push(Conn { page, n, closing: false, told: false });
-            e.txs.insert(self.last, Live { page, n, conn: n, write: true, strict: false, up: Some(old), stores: vec![], started: true, failed: false, ops: VecDeque::new(), out: VecDeque::new(), tx: b.upgrade(v) });
+            e.txs.insert(self.last, Live { page, n, conn: n, write: true, strict: false, up: Some(old), stores: vec![], started: true, failed: false, ops: VecDeque::new(), out: VecDeque::new(), tx: b.upgrade(v), kept: 0 });
             let defs = (*b.defs).clone();
             if let Some(p) = self.pages.get_mut(&page) {
                 p.conns.insert(n, at);
@@ -672,10 +779,11 @@ impl Engine {
     /// The first transaction that may run and has something to do.
     fn ready(&mut self, at: u32) -> Option<u64> {
         let e = self.bases.get_mut(&at)?;
-        let (mut read, mut written) = (vec![], vec![]);
+        // Sets, as a database can have thousands of stores, and every transaction can name them all.
+        let (mut read, mut written) = (HashSet::<u32>::new(), HashSet::<u32>::new());
         // Those after so many others have time.
         for (seq, t) in e.txs.iter_mut().take(100) {
-            t.started |= t.stores.iter().all(|s| !written.contains(s) && !(t.write && read.contains(s)));
+            t.started = t.started || t.stores.iter().all(|s| !written.contains(s) && !(t.write && read.contains(s)));
             if t.started && !(t.ops.is_empty() && t.out.is_empty()) && self.pages.get(&t.page).is_some_and(|p| p.unseen < UNSEEN) {
                 return Some(*seq);
             }
@@ -726,9 +834,10 @@ impl Engine {
                     match b.commit(&mut t.tx).and_then(|_| if strict { b.file.sync(&[]) } else { Ok(()) }) {
                         Ok(()) => {
                             e.version = b.version();
-                            let (page, n) = (t.page, t.n);
+                            let (page, n, kept) = (t.page, t.n, t.kept);
                             p.say(&Event::Done(n));
                             p.txs.remove(&n);
+                            p.free(kept);
                             e.txs.remove(&seq);
                             e.tidy();
                             debug_assert!(self.pages.contains_key(&page));
@@ -787,8 +896,9 @@ impl Engine {
         if let Some(p) = self.pages.get_mut(&t.page) {
             p.txs.remove(&t.n);
             p.worked(t.ops.iter().map(|o| o.1).sum());
-            if up {
-                p.conns.remove(&t.n);
+            p.free(t.kept);
+            if up && p.conns.remove(&t.n).is_some() {
+                p.free(ASKED);
             }
         }
     }
@@ -1060,7 +1170,50 @@ mod tests {
         assert!(matches!(e, Some(Event::Aborted { tx: 2, name, .. }) if name == "QuotaExceededError"));
         b.say(&[begin(3, false), count(3)]);
         assert!(matches!(b.hear(), Event::Count { n: 0, .. }));
+        // Only what it keeps open still counts: a connection, and a transaction with one store.
+        assert_eq!(b.2.load(Relaxed), ASKED + LIVE + 4);
+        b.say(&[Op::Commit { tx: 3, sure: true }, Op::Close(1)]);
+        assert!(matches!(b.hear(), Event::Done(3)));
+        b.usage();
         assert_eq!(b.2.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn what_stays_open_counts() {
+        let a = Tab::new("open", "o");
+        a.open(1, None);
+        // As many transactions as a page may have open, and one more.
+        let most = ((KEPT - ASKED) / (LIVE + 4)) as u32;
+        a.say(&(0..most + 1).map(|i| begin(i + 2, false)).collect::<Vec<_>>());
+        assert!(matches!(a.hear(), Event::Aborted { tx, name, .. } if tx == most + 2 && name == "QuotaExceededError"));
+        assert!(a.2.load(Relaxed) <= KEPT);
+        // The others are as they were.
+        a.say(&[count(2), Op::Commit { tx: 2, sure: true }]);
+        assert!(matches!(a.hear(), Event::Count { n: 0, .. }));
+        assert!(matches!(a.hear(), Event::Done(2)));
+    }
+
+    #[test]
+    fn an_upgrade_is_alone() {
+        let a = Tab::new("alone", "o");
+        // A number that is in use opens nothing, and the first stays what it was.
+        a.say(&[Op::Open { n: 1, name: text("db"), version: None }, Op::Open { n: 1, name: text("other"), version: None }]);
+        assert!(matches!(a.hear(), Event::Upgrade { n: 1, old: 0, .. }));
+        assert!(matches!(a.hear(), Event::Failed { n: 1, .. }));
+        // A second transaction in a database that is upgraded: no page asks for that.
+        a.say(&[begin(2, true)]);
+        assert!(matches!(a.hear(), Event::Closed(1)));
+        assert_eq!(a.2.load(Relaxed), 0);
+        // Nothing of it is left, so somebody else can have the database.
+        let b = Tab::new("alone", "o");
+        b.open(1, None);
+        // Stores that are not there, or the same one twice: no page asks for that either.
+        for stores in [vec![1, 2], vec![1, 1]] {
+            let c = Tab::new("alone", "o");
+            c.open(1, None);
+            c.say(&[Op::Begin { n: 2, conn: 1, write: false, strict: false, stores }]);
+            assert!(matches!(c.hear(), Event::Closed(1)));
+        }
     }
 
     #[test]

@@ -224,7 +224,8 @@ impl Unpacker {
             Unpacker::Plain => Ok(b.to_vec()),
             Unpacker::Gzip(have) => {
                 have.extend_from_slice(b);
-                let Some(at) = super::gzip_start(have)? else { return Ok(vec![]) };
+                // A name or a comment in it ends where the file says, which may be never. Real ones are short.
+                let Some(at) = super::gzip_start(have)? else { return if have.len() > 128 << 10 { Err("bad gzip header".into()) } else { Ok(vec![]) } };
                 let rest = have.split_off(at);
                 *self = Unpacker::Inflate(InflateState::new_boxed(DataFormat::Raw));
                 self.add(&rest)
@@ -306,6 +307,10 @@ mod tests {
         }
         assert!(Unpacker::new("deflate").is_none());
         assert!(Unpacker::new("gzip").unwrap().add(&[0; 30]).is_err());
+        // A name without an end is not kept for ever.
+        let mut u = Unpacker::new("gzip").unwrap();
+        assert_eq!(u.add(&[0x1f, 0x8b, 8, 8]).unwrap(), b"");
+        assert!((0..200).any(|_| u.add(&[b'a'; 1 << 10]).is_err()));
         let mut u = Unpacker::new("br").unwrap();
         assert!((0..200u32).any(|i| u.add(&[(i * 37) as u8; 64]).is_err()));
     }

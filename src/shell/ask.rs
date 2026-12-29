@@ -73,6 +73,8 @@ pub struct Told {
     hushed: bool,
     /// The page has been asked whether it objects.
     leaving: Option<(Instant, Then)>,
+    /// When the user last did something in the page.
+    used: Option<Instant>,
     /// How many files the page has saved since the user has done something in it, and what the user thinks of that.
     pub(super) saves: u32,
     pub(super) saver: Option<bool>,
@@ -133,12 +135,17 @@ impl Browser {
     /// Offers to open a link for another program. Only within a bounded time after the user did something,
     /// only one at a time per tab, and never on its own. Escape, closing or cancelling runs nothing.
     pub(super) fn ask_external(&mut self, id: u32, url: &str, who: Option<String>) {
-        if !crate::page::tab::external_url_ok(url) || self.touched.elapsed() >= crate::page::tab::EXTERNAL_WINDOW {
+        if !crate::page::tab::external_url_ok(url) {
             return;
         }
-        if self.get(id).is_none_or(|t| t.coming.is_some() || t.told.leaving.is_some()) {
+        let Some(t) = self.get(id) else { return };
+        // What the user does elsewhere in the window says nothing about a tab that is not in front.
+        let window = crate::page::tab::EXTERNAL_WINDOW;
+        let used = t.told.used.is_some_and(|u| u.elapsed() < window) || id == self.active && self.touched.elapsed() < window;
+        if !used || t.told.hushed || t.coming.is_some() || t.told.leaving.is_some() {
             return;
         }
+        let more = t.told.last.is_some_and(|l| l.elapsed() < SOON);
         if self.asks.list.iter().any(|a| a.tab == id && matches!(a.about, About::External(_))) {
             return;
         }
@@ -146,7 +153,7 @@ impl Browser {
         let who = who.unwrap_or_else(|| self.host_of(id));
         let text = format!("Protocol: {}\n\n{}", u.scheme, crate::page::ask::short(url, 600));
         let a = self.ask(id, About::External(url.to_string()));
-        (a.who, a.framed, a.text, a.default, a.more) = (who, false, text, String::new(), false);
+        (a.who, a.framed, a.text, a.default, a.more) = (who, false, text, String::new(), more);
     }
 
     /// Runs `xdg-open` outside the window's lock through the helper, off the window's thread.
@@ -168,7 +175,9 @@ impl Browser {
 
     /// The user has done something in a page.
     pub(super) fn touched(&mut self, id: u32) {
+        self.loads.stray = 0;
         let Some(t) = self.get_mut(id) else { return };
+        t.told.used = Some(Instant::now());
         t.told.saves = 0;
         t.told.saver.take_if(|yes| !*yes);
     }
@@ -220,6 +229,12 @@ impl Browser {
     /// Asks the page of a tab whether it objects to being left, if it might. `then` is done when it does
     /// not, or when the user insists. Returns whether that has to wait.
     pub(super) fn guard(&mut self, id: u32, then: Then) -> bool {
+        // A page can ask to go back or forth by itself. That never takes the place of what the user wants done with the tab.
+        let users = |t: &Then| !matches!(t, Then::Travel(_));
+        let waits = self.get(id).is_some_and(|t| t.told.leaving.as_ref().is_some_and(|l| users(&l.1))) || self.asks.list.iter().any(|a| a.tab == id && matches!(&a.about, About::Leave(t) if users(t)));
+        if !users(&then) && waits {
+            return true;
+        }
         self.unask(id);
         let Some(t) = self.get_mut(id).filter(|t| t.media & rest::GUARDS != 0 && t.coming.is_none() && !t.crashed) else { return false };
         let Some(p) = &t.live else { return false };
@@ -234,7 +249,10 @@ impl Browser {
             (Then::Quit, _) => self.asks.quitting.iter_mut().for_each(|q| q.1 += yes as usize),
             (then, false) => self.go_on(id, then),
             (then, true) => {
-                self.activate(id);
+                // Going back or forth may be the page's own idea, which is no reason to bring its tab to the front.
+                if !matches!(then, Then::Travel(_)) {
+                    self.activate(id);
+                }
                 self.ask(id, About::Leave(then));
             }
         }
@@ -333,8 +351,18 @@ impl Browser {
             }
             About::Extension(x, _) => self.exts.said(Said::Agreed(x, Some(ok))),
             About::Grant(t, _) => self.exts.said(Said::Granted(t, ok)),
-            About::External(url) if ok => self.open_external_url(url),
-            About::External(_) => {}
+            About::External(url) => {
+                // As with what pages ask: who asks again soon can be told to stop.
+                if let Some(t) = self.get_mut(a.tab) {
+                    (t.told.last, t.told.hushed) = (Some(Instant::now()), hush);
+                }
+                if hush {
+                    self.unask(a.tab);
+                }
+                if ok {
+                    self.open_external_url(url);
+                }
+            }
             About::Login(l) => {
                 let who = ok.then(|| (p.s("user").to_string(), p.s("pass").to_string()));
                 // Others that wait for the same need not be asked.

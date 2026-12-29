@@ -370,6 +370,11 @@ impl Doc {
             }
             "file" | "graviton" => done(if self.url.scheme == req.url.scheme { super::local(&req.url) } else { Err("not allowed to load local resource".into()) }),
             _ => {
+                // What runs in a secure page or styles it does not come over an open line, see `fetch::mixed_load`.
+                let (page, kind) = (req.initiator.clone().unwrap_or_else(|| self.site()), req.kind);
+                if super::fetch::mixed_load(&page, &req.url, kind) {
+                    return done(Err("mixed content blocked".into()));
+                }
                 if let Some(stop) = self.early.as_ref().and_then(|e| e.claim(&req, &self.tx, gen, id)) {
                     if let Some(w) = self.wants.get_mut(&id) {
                         w.1 = stop;
@@ -377,7 +382,19 @@ impl Doc {
                     return;
                 }
                 req.cancel = Some(stop);
-                net::net().fetch(req, done);
+                net::net().fetch(req, move |res| done(super::fetch::unmixed(res, &page, kind)));
+            }
+        }
+    }
+    /// The answer to a request by the same rules, for somebody who waits for it.
+    pub fn request_now(&self, req: Request) -> Result<Response, String> {
+        match req.url.scheme.as_str() {
+            "blob" => self.blob(&req.url).ok_or("blob not found".into()),
+            "file" | "graviton" if self.url.scheme != req.url.scheme => Err("not allowed to load local resource".into()),
+            "file" | "graviton" => super::local(&req.url),
+            _ => {
+                let page = req.initiator.clone().unwrap_or_else(|| self.site());
+                super::fetch::wait(req, &page)
             }
         }
     }
@@ -640,7 +657,8 @@ impl Doc {
         let (from, how) = u.split_once(images::CORS).unwrap_or((u, ""));
         let own = |u: &Url| super::fetch::same(&page, u);
         let own = Url::parse(from).is_some_and(|u| own(&u)) && r.as_ref().is_some_and(|r| own(&r.url));
-        let r = r.filter(|r| own || how.is_empty() || super::fetch::allowed(r, &page.origin(), how == "c"));
+        // As in `get_image`: whatever is not 'a' went out with cookies, and then `*` is no leave.
+        let r = r.filter(|r| own || how.is_empty() || super::fetch::allowed(r, &page.origin(), how != "a"));
         if let Some(i) = self.imgs.map.get_mut(u) {
             i.open = own || !how.is_empty();
         }
@@ -730,13 +748,20 @@ impl Doc {
         self.request(Request { late, ..r }, Want::Sheet(n, how));
     }
 
+    /// Whether an answer may be read as a style sheet, going by what the server calls it: the rules that
+    /// happen to be found in something else would tell the page what is in it. Old pages get their own
+    /// sheets under any name, as in other browsers, but nothing of another site.
+    fn is_sheet(&self, r: &Response) -> bool {
+        let (mime, own) = (r.mime(), !r.url.is_http() || super::fetch::same(&self.site(), &r.url));
+        r.status < 400 && (mime == "text/css" || !super::fetch::nosniff(r) && (mime.is_empty() || self.d.quirks && own))
+    }
     pub fn sheet_done(&mut self, n: NodeId, how: Option<&str>, r: Result<Response, String>) {
         let page = self.site();
         let own = |u: &Url| super::fetch::same(&page, u);
         let near = self.sources.get(&n).and_then(|s| Url::parse(&s.url)).is_some_and(|u| own(&u)) && matches!(&r, Ok(r) if own(&r.url));
         // With `crossorigin` it only counts if its site agrees, and then scripts may read it as well.
         let agreed = |r: &Response| how.is_some_and(|h| super::fetch::allowed(r, &page.origin(), h.eq_ignore_ascii_case("use-credentials")));
-        let ok = matches!(&r, Ok(r) if r.status < 400 && (r.mime() == "text/css" || r.mime().is_empty() || self.d.quirks) && (near || how.is_none() || agreed(r)));
+        let ok = matches!(&r, Ok(r) if self.is_sheet(r) && (near || how.is_none() || agreed(r)));
         let open = near || how.is_some();
         if let (true, Ok(r)) = (ok, r) {
             let text = r.text();
@@ -751,7 +776,7 @@ impl Doc {
     }
     pub fn import_done(&mut self, u: String, layer: Option<u32>, r: Result<Response, String>) {
         let rules = match r {
-            Ok(r) if r.status < 400 => linked_sheet(&r.text(), &r.url, &mut self.st.layers, layer),
+            Ok(r) if self.is_sheet(&r) => linked_sheet(&r.text(), &r.url, &mut self.st.layers, layer),
             _ => Rc::default(),
         };
         self.find_imports(&rules);

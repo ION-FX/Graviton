@@ -115,6 +115,12 @@ pub struct Ui {
     last_raw: (f32, f32),
     /// Swallow the Escape key release after Escape ended the pointer lock.
     esc_up: bool,
+    /// The address of a link that the user has clicked on, or opened with the Enter key: the tab takes it from here.
+    pub clicked: Option<String>,
+    /// The Enter key is about to open the link that has the focus, which is as good as a click of the user's.
+    keyed: bool,
+    /// The number of the question for files that the page waits for an answer to, or 0.
+    pub choice: u32,
 }
 
 /// Status strings used to ask the window to grab or release the pointer (never a link address).
@@ -521,6 +527,9 @@ pub fn radios(d: &Dom, n: NodeId) -> Vec<NodeId> {
 
 /// Fires `click` and performs the element's default action.
 pub fn click(cx: &Ctx, h: &Host, n: NodeId, at: Option<(Mods, u32, u8)>) {
+    // Whether the user does it, with the mouse or a key, and not a script.
+    let keyed = std::mem::take(&mut h.ui.borrow_mut().keyed);
+    let real = at.is_some() || keyed;
     let (mods, detail, button) = at.unwrap_or_default();
     let mut mixed = false;
     let undo = {
@@ -588,7 +597,7 @@ pub fn click(cx: &Ctx, h: &Host, n: NodeId, at: Option<(Mods, u32, u8)>) {
                     let named = !target.is_empty() && !target.starts_with('_');
                     Way { link: !quiet && !d.rel(a, "noopener") && (named || d.rel(a, "opener")), quiet, asked: at.is_some() }
                 };
-                return follow(cx, h, &href, &target, dl, mods, button, way);
+                return follow(cx, h, &href, &target, dl, mods, button, way, real);
             }
             "input" | "button" if is_disabled(&h.doc.borrow().d, a) => return,
             "input" | "button" if button == 0 => {
@@ -659,13 +668,27 @@ pub fn run_address(cx: &Ctx, h: &Host, href: &str) {
     // It is a script of the page, also if one of an extension has clicked on the link.
     eval(&h.worlds.at(cx, 0), h, &code, "javascript:");
 }
-fn follow(cx: &Ctx, h: &Host, href: &str, target: &str, dl: Option<String>, mods: Mods, button: u8, way: Way) {
+/// `real`: the user has clicked on the link, or opened it with a key.
+fn follow(cx: &Ctx, h: &Host, href: &str, target: &str, dl: Option<String>, mods: Mods, button: u8, way: Way, real: bool) {
     let Some(u) = h.doc.borrow().resolve(href) else { return };
     if u.scheme == "javascript" {
         return run_address(cx, h, href);
     }
     let url = u.to_string();
     if let Some(name) = dl {
+        // The link of a certificate warning is for the tab to follow, and nothing to fetch.
+        if u.scheme == "graviton-cert" {
+            return;
+        }
+        // A script may click on such a link too, but nobody gets a file from a page that they have not used. What is
+        // in a sandbox has no word that lets it save files, so there somebody has to have done something just now.
+        let used = {
+            let i = h.ui.borrow();
+            if h.allow.get().is_some() { i.last_input.is_some_and(|t| t.elapsed() < super::tab::EXTERNAL_WINDOW) } else { i.touched || i.last_input.is_some() }
+        };
+        if !real && !used {
+            return h.log("warn", format!("A page tried to save a file that nobody asked for: {url:.200}"));
+        }
         return h.save(url, name);
     }
     let named = frames::by_name(h, target).is_some();
@@ -684,6 +707,10 @@ fn follow(cx: &Ctx, h: &Host, href: &str, target: &str, dl: Option<String>, mods
         let target = if mods.shift { "" } else { target };
         windows::open(h, Nav { url, target: target.into(), ..Default::default() }, Way { link: way.link && !mods.shift, ..way });
         return;
+    }
+    if real {
+        // Some links are for the user alone to follow, see `Tab::requests`.
+        h.ui.borrow_mut().clicked = Some(url.clone());
     }
     h.go_to(cx, Nav { url, target: target.into(), ..Default::default() });
 }
@@ -1659,8 +1686,9 @@ fn login_scope(d: &Doc, n: NodeId) -> (NodeId, Vec<NodeId>) {
 /// that.
 pub fn ask_logins(h: &Host, asked: bool) {
     static TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    // Logins belong to the site of the frame itself; a sandbox without an origin has none.
-    if h.privileged || h.within.is_some() && h.origin() == "null" {
+    // Logins belong to the site of the page or frame itself; a sandbox without an origin has none, and neither has
+    // a page that its own server has put into one.
+    if h.privileged || h.origin() == "null" {
         return;
     }
     let url = h.doc.borrow().url.to_string();
@@ -2192,7 +2220,11 @@ pub fn key(cx: &Ctx, h: &Host, k: Key) {
         return;
     }
     match (tag, k.key.as_str()) {
-        ("a" | "button" | "summary", "Enter") if focused => return click(cx, h, t, None),
+        ("a" | "button" | "summary", "Enter") if focused => {
+            // The user opens the link, which `click` could not tell from a script that does.
+            h.ui.borrow_mut().keyed = tag == "a";
+            return click(cx, h, t, None);
+        }
         ("input", "Enter") if focused => {
             return match ty(&h.doc.borrow().d, t).as_str() {
                 "checkbox" | "radio" | "range" => implicit_submit(cx, h, t),

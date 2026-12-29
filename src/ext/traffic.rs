@@ -219,13 +219,15 @@ impl Track {
         let types = rules::type_of(req.kind, &req.url);
         let from = req.initiator.as_ref();
         let eyes: Vec<_> = all.eyes.iter().filter(|e| e.sees(&req.url, types, from, self.tab)).cloned().collect();
-        {
+        let first = {
             let mut w = self.now.lock().unwrap();
+            let first = w.hop.is_none();
             *w = Way { hop: Some(hop), url: Some(req.url.clone()), method: req.method.clone(), types, from: req.initiator.clone(), eyes, ..Default::default() };
             self.say(&w, "onBeforeRequest", |e| e.wants("requestBody").then(|| body(req)).flatten().map(|b| vec![("requestBody", b)]).unwrap_or_default());
-        }
+            first
+        };
         let Some(ask) = (!all.guards.is_empty()).then(|| Ask::new(&req.url, types, &req.method, from, self.tab)).flatten() else { return Fate::Pass };
-        if types == rules::PAGE && hop == 0 && all.guards.iter().any(|g| g.counts) {
+        if types == rules::PAGE && first && all.guards.iter().any(|g| g.counts) {
             tell(News::Page(self.tab));
         }
         let (mut to, mut heads) = (None, vec![]);
@@ -808,6 +810,14 @@ mod tests {
         s.0.traffic(&mut s.1);
         assert_eq!((s.0.counted(0, 5), s.0.counted(0, 6)), (Some(3), None));
         _ = get(&format!("{at}/new"), 77, Kind::Document);
+        s.0.traffic(&mut s.1);
+        assert_eq!(s.0.counted(0, 5), None);
+        // It starts anew also on a page that is asked for over `https` at once, see `Net::safely`.
+        _ = get(&format!("{at}/count"), 77, Kind::Image);
+        s.0.traffic(&mut s.1);
+        assert_eq!(s.0.counted(0, 5), Some(1));
+        let page = Request { who: 77, ..Request::get(Url::parse(&format!("{at}/new")).unwrap(), Kind::Document, None) };
+        assert!(Track::new(&page).unwrap().begin(&page, 1) == Fate::Pass);
         s.0.traffic(&mut s.1);
         assert_eq!(s.0.counted(0, 5), None);
         // Everything ends with it.

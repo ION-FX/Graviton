@@ -3,6 +3,8 @@ const wasmErrors = {}; for (const n of ['CompileError', 'LinkError', 'RuntimeErr
 const wasmError = (n, m) => new (wasmErrors[n] || G[n] || Error)(m);
 const wasmBytes = (b, who) => { if (!(b instanceof ArrayBuffer || ArrayBuffer.isView(b))) throw new TypeError(`WebAssembly.${who}: Argument 0 must be a buffer source`); return copyBuf(b); };
 const wasmNum = new WeakMap(), numOf = (o, C) => { const n = o instanceof C ? wasmNum.get(o) : undefined; if (n === undefined) throw new TypeError(`Receiver is not a WebAssembly.${C.name}`); return n; };
+// What a module imports and exports. Not a property of the module, which the page could change: the list of imports for an instance is made from this.
+const wasmParts = new WeakMap();
 const typeCode = { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c, anyfunc: 0x70, funcref: 0x70, externref: 0x6f };
 const u32Of = (v, what) => { const n = Number(v); if (!(n > -1 && n < 4294967296)) throw new TypeError(`${what} must be convertible to a valid number`); return Math.trunc(n); };
 // One object for each thing, however often it is asked for.
@@ -11,9 +13,9 @@ const wasmFn = id => { let f = wasmFns.get(id); if (!f) { const [i, n] = N.wasmA
 const wasmThings = new Map(), thing = (C, id) => { const k = C.name + id; let o = wasmThings.get(k); if (!o) { o = Object.create(C.prototype); wasmNum.set(o, id); wasmThings.set(k, o); } return o; };
 const named_ = (o, C, id) => { if (id < 0) throw new RangeError(`WebAssembly.${C.name}(): could not allocate`); wasmNum.set(o, id); wasmThings.set(C.name + id, o); };
 class WasmModule {
-  constructor(b) { const n = N.wasmModule(wasmBytes(b, 'Module()')); if (typeof n === 'string') throw wasmError('CompileError', 'WebAssembly.Module(): ' + n); wasmNum.set(this, n); hide(this, '_p', JSON.parse(N.wasmParts(n))); }
-  static imports(m) { numOf(m, WasmModule); return m._p.imports.map(({ module, name, kind }) => ({ module, name, kind })); }
-  static exports(m) { numOf(m, WasmModule); return m._p.exports.map(e => ({ ...e })); }
+  constructor(b) { const n = N.wasmModule(wasmBytes(b, 'Module()')); if (typeof n === 'string') throw wasmError('CompileError', 'WebAssembly.Module(): ' + n); wasmNum.set(this, n); wasmParts.set(this, JSON.parse(N.wasmParts(n))); }
+  static imports(m) { numOf(m, WasmModule); return wasmParts.get(m).imports.map(({ module, name, kind }) => ({ module, name, kind })); }
+  static exports(m) { numOf(m, WasmModule); return wasmParts.get(m).exports.map(e => ({ ...e })); }
   static customSections(m, n) { return N.wasmCustoms(numOf(m, WasmModule), String(n)); }
 }
 class WasmMemory {
@@ -36,7 +38,7 @@ class WasmGlobal {
 }
 class WasmInstance {
   constructor(m, im) {
-    const id = numOf(m, WasmModule), p = m._p; if (im !== undefined && (im === null || typeof im !== 'object' && typeof im !== 'function')) throw new TypeError('WebAssembly.Instance(): Argument 1 must be an object');
+    const id = numOf(m, WasmModule), p = wasmParts.get(m); if (im !== undefined && (im === null || typeof im !== 'object' && typeof im !== 'function')) throw new TypeError('WebAssembly.Instance(): Argument 1 must be an object');
     if (p.imports.length && im === undefined) throw new TypeError('WebAssembly.Instance(): Imports argument must be present and must be an object');
     const l = p.imports.map((x, i) => {
       const at = `WebAssembly.Instance(): Import #${i} "${x.module}"`, o = im[x.module]; if (o === null || typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`${at}: module is not an object or function`);

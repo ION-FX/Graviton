@@ -111,7 +111,8 @@ impl Browser {
     /// it, and is not choosing files already. Everything else is dropped: nobody waits for an answer.
     #[cfg(target_os = "linux")]
     pub(super) fn choose(&mut self, id: u32, ticket: u32, many: bool, folder: bool, accept: &str) {
-        let Some(t) = self.tab().filter(|t| t.id == id && self.visible) else { return };
+        // Not while the page is being left: the address is that of the next one already, and this one would get the files.
+        let Some(t) = self.tab().filter(|t| t.id == id && t.coming.is_none() && self.visible) else { return };
         let (inst, site) = (t.inst, site(&t.url));
         if self.give.open.is_some() || !self.give.used.get().is_some_and(|u| u.0 == inst && u.1.elapsed() < AFTER) {
             return;
@@ -143,7 +144,8 @@ impl Browser {
     /// Has the helper open what was dropped or pasted.
     #[cfg(target_os = "linux")]
     fn bring(&mut self, uris: Vec<String>, way: Way) {
-        let Some((inst, site)) = self.tab().filter(|t| t.live.is_some()).map(|t| (t.inst, site(&t.url))) else { return self.win.dropped(false) };
+        // Neither while the page is being left, see `choose`.
+        let Some((inst, site)) = self.tab().filter(|t| t.live.is_some() && t.coming.is_none()).map(|t| (t.inst, site(&t.url))) else { return self.win.dropped(false) };
         let Ok(s) = helper::ask(&["give"]) else { return self.win.dropped(false) };
         self.give.next += 1;
         let (no, line) = (self.give.next, Line::new(s.into(), true));
@@ -359,9 +361,14 @@ impl Rooms {
     /// Opens a file if it may, where it really is after all links.
     #[cfg(target_os = "linux")]
     fn open(&self, p: &Path) -> std::io::Result<File> {
-        let f = open(p)?;
-        let at = std::fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd()))?;
-        if self.may(&at) { Ok(f) } else { Err(ErrorKind::PermissionDenied.into()) }
+        // Only a handle to the place at first (`O_PATH`): opening a device or a pipe for reading does things already.
+        const PATH: i32 = 0o10000000;
+        let at = File::options().read(true).custom_flags(PATH).open(p)?;
+        let link = format!("/proc/self/fd/{}", at.as_raw_fd());
+        if !at.metadata()?.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        if self.may(&std::fs::read_link(&link)?) { open(Path::new(&link)) } else { Err(ErrorKind::PermissionDenied.into()) }
     }
     #[cfg(not(target_os = "linux"))]
     fn open(&self, p: &Path) -> std::io::Result<File> {
@@ -749,7 +756,8 @@ impl Browser {
     /// Lets a page choose files with the dialog of Windows, or if there is none, with that of the interface. A thread of
     /// this process waits for the user.
     pub(super) fn choose(&mut self, id: u32, ticket: u32, many: bool, folder: bool, accept: &str) {
-        let Some(t) = self.tab().filter(|t| t.id == id && self.visible) else { return };
+        // Not while the page is being left: the address is that of the next one already, and this one would get the files.
+        let Some(t) = self.tab().filter(|t| t.id == id && t.coming.is_none() && self.visible) else { return };
         let (inst, site) = (t.inst, site(&t.url));
         if self.give.open.is_some() || !self.give.used.get().is_some_and(|u| u.0 == inst && u.1.elapsed() < AFTER) {
             return;
@@ -837,7 +845,8 @@ impl Browser {
 
     /// Opens what was dropped on a page or pasted, in this process.
     fn bring(&mut self, uris: Vec<String>, way: Way) {
-        let Some((inst, site)) = self.tab().filter(|t| t.live.is_some()).map(|t| (t.inst, site(&t.url))) else { return self.win.dropped(false) };
+        // Neither while the page is being left, see `choose`.
+        let Some((inst, site)) = self.tab().filter(|t| t.live.is_some() && t.coming.is_none()).map(|t| (t.inst, site(&t.url))) else { return self.win.dropped(false) };
         self.give.next += 1;
         let (no, tx) = (self.give.next, self.tx.clone());
         self.give.bring = Some((no, inst, site, way));

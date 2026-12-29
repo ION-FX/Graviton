@@ -355,6 +355,10 @@ impl Engine {
             always.lines().filter(|l| !show.contains(&hash(l.as_bytes()))).for_each(|l| rule(&mut s.css, l));
             let me = self.clone();
             s.names = Some(Box::new(move |name, out| {
+                // Lists only have such names. Any other can at most have the hash of one, and would go into the sheet as it is.
+                if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+                    return;
+                }
                 for c in [".", "#"] {
                     let n = [c, name].concat();
                     let h = hash(n.as_bytes());
@@ -533,6 +537,19 @@ mod tests {
         assert_eq!(sheet("c.com").0[0], "div:has(a)");
         assert_eq!(sheet("q.com").0, [".w"]);
         assert!(e.shield(&Url::parse("https://a.com/").unwrap(), false).css.is_empty());
+    }
+    #[test]
+    fn rules_stay_rules() {
+        // What a list gets into the style sheet of a page: selectors and declarations, nothing that fetches or goes on after its rule.
+        let bad = ["b:style(background: URL(//t.com/a))", "b:style(background: image-set('//t.com/a' 1x))", "b:style(color: rgb()", "b:style(content: ')", "b{}@font-face{}i:style(color: red)", "@import '//t.com/a';", "-->@import '//t.com/a';", "+js(skip-player-ads, body, body, a)"];
+        let list = bad.map(|b| format!("a.com##{b}\n")).concat() + "a.com##i:style(color: red)\na.com##p:style(content: \"(\" !important)\na.com##a[style*=\"url(\"]\na.com##+js(set, a, 1)\n##.ad";
+        let s = Arc::new(Engine::of(&list)).shield(&Url::parse("https://a.com/").unwrap(), true);
+        assert_eq!(s.css, "i{color: red}\np{content: \"(\" !important}\na[style*=\"url(\"]{display:none!important}\n");
+        assert_eq!(s.run, "set, a, 1\n");
+        // A name of a page is only ever written as a name.
+        let (mut css, f) = (String::new(), s.names.unwrap());
+        ["ad", "ad}*{color:red", "", "a d"].iter().for_each(|n| f(n, &mut css));
+        assert_eq!(css, ".ad{display:none!important}\n");
     }
     #[test]
     fn spared_sites() {

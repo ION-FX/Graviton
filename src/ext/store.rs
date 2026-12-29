@@ -67,6 +67,10 @@ pub fn set_live(l: Vec<Arc<Live>>) {
 pub fn by_id(id: &str) -> Option<Arc<Live>> {
     LIVE.read().unwrap().iter().find(|l| l.id == id).cloned()
 }
+/// Whether a site is an extension that may put something into the clipboard at any time.
+pub fn copies(site: &str) -> bool {
+    Url::parse(site).filter(Url::is_ext).and_then(|u| by_id(&u.host)).is_some_and(|l| l.may("clipboardWrite"))
+}
 
 impl Live {
     pub fn new(id: &str, m: Manifest, texts: Texts, from: PathBuf, hosts: Vec<Pattern>, rights: Vec<String>, extra: Vec<Script>) -> Live {

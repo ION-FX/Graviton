@@ -92,6 +92,10 @@ impl Images {
     }
 
     pub fn resolve(&self, u: &str) -> Rc<str> {
+        // The mark of `key` is not for pages to write: with it they would choose how the answer is checked.
+        if u.contains(CORS) {
+            return self.resolve(&u.replace(CORS, "%01"));
+        }
         if u.starts_with("data:") || u.starts_with("https:") || u.starts_with("http:") || u.starts_with("blob:") {
             return u.into();
         }
@@ -359,11 +363,10 @@ impl Pics for Images {
     }
     fn sheet(&mut self, url: &str) -> Option<Box<SvgImage>> {
         let u = self.resolve(url);
-        if !Url::parse(&u).is_some_and(|u| u.origin() == self.base.origin()) {
-            return None;
-        }
+        let web = Url::parse(&u).filter(|u| u.origin() == self.base.origin())?.is_http();
         self.ask(&u);
-        let s = &mut self.map.get_mut(&u)?.state;
+        // `<base>` can call any site the page's own. On the web only what was found to be that is read into the page.
+        let s = &mut self.map.get_mut(&u).filter(|i| i.open || !web)?.state;
         if !matches!(s, State::Svg(_)) {
             return None;
         }
@@ -484,6 +487,8 @@ mod tests {
         // With `crossorigin` the answer can be another one, so what came without it does not do.
         let all = [key(0, "http://b.test/p"), key(1, "http://b.test/p"), key(2, "http://b.test/p"), key(0, "data:,")];
         assert_eq!(all, ["http://b.test/p\u{1}a", "http://b.test/p", "http://b.test/p\u{1}c", "data:,"]);
+        // A page cannot write the mark itself.
+        assert_eq!([key(1, "http://b.test/p\u{1}c"), key(0, "http://b.test/p\u{1}c")], ["http://b.test/p%01c", "http://b.test/p%01c\u{1}a"]);
         let on = |dpr| pick(&d, l[1], &Env { vw: 300., vh: 150., dpr, dark: false, reduced_motion: true }).unwrap().0;
         assert_eq!([on(1.), on(2.)], ["a", "b"]);
     }

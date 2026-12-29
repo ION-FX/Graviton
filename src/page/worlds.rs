@@ -654,8 +654,11 @@ pub mod tests {
             let cast = |n: &str| format!("var heard = [], b = new BroadcastChannel('news'); b.onmessage = e => heard.push(e.data + (e.data instanceof Object)); b.name + '{n}'");
             delivers(js, || {
                 for w in ["a", "", "b"] {
-                    let id: u32 = eval(js, w, port).parse().unwrap();
-                    js.cx.with(|cx| ports::post(id ^ 1, &cx.eval(format!("['for {w}', [], []]")).unwrap(), false).unwrap());
+                    let ticket: f64 = eval(js, w, port).parse().unwrap();
+                    js.cx.with(|cx| {
+                        let id = ports::claim(&cx, &js.host, ticket);
+                        ports::post(&js.host, id ^ 1, &cx.eval(format!("['for {w}', [], []]")).unwrap(), false).unwrap();
+                    });
                     assert_eq!(eval(js, w, &cast(w)), format!("news{w}"));
                 }
                 all(js, &[("a", "b.postMessage('of a'); 1", "1"), ("", "b.postMessage('of the page'); 1", "1"), ("b", "b.close(); 1", "1"), ("a", "b.postMessage('later'); 1", "1")]);
@@ -664,6 +667,23 @@ pub mod tests {
                 assert_eq!(eval(js, w, "got.join()"), format!("for {w}"));
             }
             all(js, &[("a", "heard.join()", "of the pagefalse"), ("", "heard.join()", "of afalse,laterfalse"), ("b", "heard.join()", "")]);
+        });
+    }
+    /// The numbers of the ends of a channel are easy to guess, so they are of no use to another world.
+    #[test]
+    fn ends_of_channels_belong_to_a_world() {
+        page("<body>", |js, _| {
+            eval(js, "a", "1");
+            js.cx.with(|cx| {
+                let (h, a) = (&js.host, js.host.worlds.at(&cx, js.host.worlds.list()[0].no));
+                assert_eq!([number(&cx), number(&a)].map(|n| n == 0), [true, false]);
+                let id = ports::pair(&cx, h);
+                ports::close(&a, h, id);
+                assert_eq!(ports::give(&a, h, id), 0.);
+                let ticket = ports::give(&cx, h, id);
+                assert_eq!([ports::claim(&a, h, ticket + 1.), ports::claim(&a, h, ticket), ports::claim(&cx, h, ticket)], [0, id, 0]);
+                assert!(ports::give(&cx, h, id) == 0. && ports::give(&a, h, id) != 0.);
+            });
         });
     }
     #[test]

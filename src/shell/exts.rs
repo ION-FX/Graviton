@@ -7,6 +7,7 @@ use crate::ext::folder::{self, Files};
 use crate::ext::face::Spot;
 use crate::ext::hub::{self, Env, Hub, TabDo, Who};
 use crate::ext::more::Closed;
+use crate::ext::store;
 use crate::net::cookies::{Jar, News};
 use crate::page::ext::Shot;
 use std::io::{BufRead, BufReader};
@@ -262,6 +263,13 @@ impl Browser {
             _ => {}
         }
         None
+    }
+    /// Whether the page in a tab is one of an extension that may put something into the clipboard at any time.
+    pub(super) fn copies(&self, id: u32) -> bool {
+        self.get(id).is_some_and(|t| match &t.live {
+            Some(Page::Process(p)) => p.site().is_some_and(store::copies),
+            _ => store::copies(&t.here),
+        })
     }
     /// A tab has got another page.
     pub(super) fn exts_moved(&mut self, inst: u32) {

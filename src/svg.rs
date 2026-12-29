@@ -26,6 +26,8 @@ struct Ctx<'a, 'p> {
     depth: u32,
     /// How many more elements may be drawn: a few that use each other can stand for billions.
     left: u32,
+    /// The same for measuring the boxes around groups, which walks through them once more for each box.
+    boxes: u32,
     /// Device pixels per pixel around the drawing.
     zoom: f32,
     /// Everything is dark on nothing, so a darkened page has to lighten it.
@@ -59,6 +61,9 @@ fn fit_box(v: &[f32; 4], par: &str, r: &Rect) -> Mat {
 
 /// Elements that one drawing may consist of, with everything that is used more than once.
 const BUDGET: u32 = 200_000;
+/// Elements that may be looked at to find the boxes around groups. A drawing that is drawn in full has
+/// room for a few boxes within each other, each of which goes through all that is in it.
+const BOXES: u32 = BUDGET * 4;
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw(d: &Dom, st: &mut Stylist, fonts: &mut Fonts, c: &mut Canvas, pics: &mut dyn Pics, n: NodeId, r: &Rect, _s: &Rc<Style>) {
@@ -71,7 +76,7 @@ pub fn draw(d: &Dom, st: &mut Stylist, fonts: &mut Fonts, c: &mut Canvas, pics: 
     c.save();
     c.m = c.m.mul(&m);
     let (vw, vh) = vb.map_or((r.w, r.h), |v| (v[2], v[3]));
-    let mut cx = Ctx { d, st, fonts, c, pics, vw, vh, under: None, depth: 0, left: BUDGET, zoom, lighten: false };
+    let mut cx = Ctx { d, st, fonts, c, pics, vw, vh, under: None, depth: 0, left: BUDGET, boxes: BOXES, zoom, lighten: false };
     cx.lighten = cx.c.dark && cx.all_dark(n);
     cx.kids(n);
     c.restore();
@@ -94,7 +99,7 @@ pub fn mask_by(d: &Dom, mask: NodeId) -> By {
 /// Draws the contents of a `<mask>` for something with the bounds `r`.
 pub fn draw_mask(d: &Dom, st: &mut Stylist, fonts: &mut Fonts, c: &mut Canvas, pics: &mut dyn Pics, mask: NodeId, r: &Rect) {
     let zoom = c.m.mean_scale();
-    Ctx { d, st, fonts, c, pics, vw: r.w, vh: r.h, under: None, depth: 0, left: BUDGET, zoom, lighten: false }.mask(mask, r);
+    Ctx { d, st, fonts, c, pics, vw: r.w, vh: r.h, under: None, depth: 0, left: BUDGET, boxes: BOXES, zoom, lighten: false }.mask(mask, r);
 }
 
 /// Where a `<foreignObject>` is: its area in its own coordinates and the way from there to `area`,
@@ -266,6 +271,8 @@ struct Pen<'a> {
     /// A space that is only written if something follows.
     space: bool,
     fresh: bool,
+    /// How many pieces the one that is written is inside of.
+    deep: u32,
 }
 type Styler<'a> = &'a mut dyn FnMut(NodeId, &Rc<Style>) -> Rc<Style>;
 impl Pen<'_> {
@@ -333,10 +340,13 @@ impl Pen<'_> {
                 if !piece.is_empty() {
                     self.write(n, s, &piece);
                 }
-            } else if matches!(d.tag(k), "tspan" | "a") {
+            } else if matches!(d.tag(k), "tspan" | "a") && self.deep < 24 {
+                // Pieces within pieces go no deeper than the drawing itself does, as the stack has an end.
                 let q = style(k, s);
                 if q.display != Display::None {
+                    self.deep += 1;
                     self.walk(k, &q, keep, style);
+                    self.deep -= 1;
                 }
             }
         }
@@ -363,7 +373,7 @@ impl Pen<'_> {
     }
 }
 fn runs(d: &Dom, fonts: &mut Fonts, n: NodeId, s: &Rc<Style>, style: Styler, vw: f32, vh: f32) -> Vec<Run> {
-    let mut p = Pen { d, fonts, vw, vh, x: 0., y: 0., out: vec![], from: 0, space: false, fresh: true };
+    let mut p = Pen { d, fonts, vw, vh, x: 0., y: 0., out: vec![], from: 0, space: false, fresh: true, deep: 0 };
     p.walk(n, s, false, style);
     p.anchor();
     p.out
@@ -397,13 +407,14 @@ impl Ruler<'_> {
         }
         let mut m = fit(self.d, root, area);
         let (mut vw, mut vh) = view_box(self.d, root).map_or((area.w, area.h), |v| (v[2], v[3]));
+        let mut left = BOXES;
         for k in way.into_iter().rev() {
-            m = m.mul(&self.step(k, vw, vh));
+            m = m.mul(&self.step(k, vw, vh, 0, &mut left));
             if self.d.tag(k) == "svg" && k != n {
                 (vw, vh) = self.port(k, vw, vh).1;
             }
         }
-        (self.around(n, vw, vh, 0).unwrap_or_default(), m)
+        (self.around(n, vw, vh, 0, &mut left).unwrap_or_default(), m)
     }
     /// The area and the user units of a nested `<svg>`.
     fn port(&self, n: NodeId, vw: f32, vh: f32) -> (Rect, (f32, f32)) {
@@ -411,10 +422,12 @@ impl Ruler<'_> {
         let r = Rect::new(f("x", vw).unwrap_or(0.), f("y", vh).unwrap_or(0.), f("width", vw).unwrap_or(vw), f("height", vh).unwrap_or(vh));
         (r, view_box(self.d, n).map_or((r.w, r.h), |v| (v[2], v[3])))
     }
-    /// From the coordinates of an element to those of its parent.
-    fn step(&mut self, n: NodeId, vw: f32, vh: f32) -> Mat {
+    /// From the coordinates of an element to those of its parent, for an element that is `depth` deep.
+    fn step(&mut self, n: NodeId, vw: f32, vh: f32, depth: u32, left: &mut u32) -> Mat {
         let s = self.st.style_of(self.d, n);
-        let b = if s.fill_box && s.has_transform() { self.around(n, vw, vh, 20).unwrap_or_default() } else { Rect::default() };
+        // Its own box is only looked at a few levels deep, as each box within one is measured twice. Inside
+        // of that the depth goes on from where it is, so that what uses itself comes to an end.
+        let b = if s.fill_box && s.has_transform() { self.around(n, vw, vh, depth.max(20), left).unwrap_or_default() } else { Rect::default() };
         let m = transform(self.d, n, &s, &b, vw, vh);
         match self.d.tag(n) {
             "svg" => m.mul(&fit(self.d, n, &self.port(n, vw, vh).0)),
@@ -422,15 +435,20 @@ impl Ruler<'_> {
             _ => m,
         }
     }
-    fn around(&mut self, n: NodeId, vw: f32, vh: f32, depth: u32) -> Option<Rect> {
-        if depth > 24 || self.d.el(n).is_none() {
+    /// The box around an element. `left` is how many more elements may be looked at: a few that use
+    /// each other can stand for billions here too.
+    fn around(&mut self, n: NodeId, vw: f32, vh: f32, depth: u32, left: &mut u32) -> Option<Rect> {
+        if depth > 24 || *left == 0 || self.d.el(n).is_none() {
             return None;
         }
+        *left -= 1;
         let s = self.st.style_of(self.d, n);
         if s.display == Display::None {
             return None;
         }
         if let Some(p) = shape(self.d, n, &s, vw, vh) {
+            // Long outlines take longer, as when they are drawn.
+            *left = left.saturating_sub(p.len() as u32 / 16);
             return (!p.is_empty()).then(|| p.bounds());
         }
         match self.d.tag(n) {
@@ -449,11 +467,15 @@ impl Ruler<'_> {
                 }).reduce(join)
             }
             "image" | "foreignObject" => Some(self.port(n, vw, vh).0),
-            "use" => self.around(href(self.d, n), vw, vh, depth + 1),
+            "use" => {
+                let t = href(self.d, n);
+                // What uses something that it is in is not drawn either.
+                if self.d.contains(t, n) { None } else { self.around(t, vw, vh, depth + 1, left) }
+            }
             t @ ("g" | "a" | "switch" | "svg") => {
                 let (vw, vh) = if t == "svg" { self.port(n, vw, vh).1 } else { (vw, vh) };
                 let kids: Vec<_> = self.d.children(n).collect();
-                kids.into_iter().filter_map(|k| Some(self.step(k, vw, vh).map_rect(&self.around(k, vw, vh, depth + 1)?))).reduce(join)
+                kids.into_iter().filter_map(|k| Some(self.step(k, vw, vh, depth + 1, left).map_rect(&self.around(k, vw, vh, depth + 1, left)?))).reduce(join)
             }
             _ => None,
         }
@@ -600,7 +622,7 @@ impl Ctx<'_, '_> {
 
     fn around(&mut self, n: NodeId) -> Rect {
         let (vw, vh) = (self.vw, self.vh);
-        Ruler { d: self.d, st: self.st, fonts: self.fonts }.around(n, vw, vh, 0).unwrap_or_default()
+        Ruler { d: self.d, st: self.st, fonts: self.fonts }.around(n, vw, vh, 0, &mut self.boxes).unwrap_or_default()
     }
 
     /// Clips to a `<clipPath>`, which can be clipped itself.
@@ -680,9 +702,9 @@ impl Ctx<'_, '_> {
         if let Some((file, id)) = far {
             if let Some(mut f) = self.pics.sheet(file) {
                 let t = f.d.by_id(id);
-                let mut there = Ctx { d: &f.d, st: &mut f.st, fonts: self.fonts, c: self.c, pics: self.pics, under: self.under.clone(), vw: self.vw, vh: self.vh, depth: self.depth, left: self.left, zoom: self.zoom, lighten: self.lighten };
+                let mut there = Ctx { d: &f.d, st: &mut f.st, fonts: self.fonts, c: self.c, pics: self.pics, under: self.under.clone(), vw: self.vw, vh: self.vh, depth: self.depth, left: self.left, boxes: self.boxes, zoom: self.zoom, lighten: self.lighten };
                 there.used(t, size);
-                self.left = there.left;
+                (self.left, self.boxes) = (there.left, there.boxes);
                 self.pics.done(file, f);
             }
         } else {
@@ -779,6 +801,8 @@ impl Ctx<'_, '_> {
         let m = self.c.m.mul(&way).mul(&Mat::translate(r.x, r.y));
         let px = |side: f32, a: f32, b: f32| (side * a.hypot(b)).round().clamp(1., 2048.);
         let (w, h) = (px(r.w, m.0[0], m.0[1]), px(r.h, m.0[2], m.0[3]));
+        // Each shape draws its tile anew, so a tile counts by its size: 64 by 64 pixels are one element.
+        self.left = self.left.checked_sub((w * h) as u32 / 4096)?;
         let mut tile = Canvas::new(w as i32, h as i32);
         tile.m = Mat::scale(w / r.w, h / r.h);
         let old = (self.vw, self.vh, self.under.take());
@@ -1218,17 +1242,45 @@ pub struct SvgImage {
     par: String,
 }
 
-/// SVG images may only use embedded pictures. Each is decoded once for a drawing.
-#[derive(Default)]
-struct Own(HashMap<u64, Option<Arc<Bitmap>>>);
+/// SVG images may only use embedded pictures. Each is decoded once for a drawing. After them come how
+/// many more pixels may be decoded, and how many may be read to make pictures smaller.
+struct Own(HashMap<u64, Option<Arc<Bitmap>>>, u64, u64);
+/// The pixels that the pictures of one drawing may have together, which is as many as one picture may
+/// have: a small file can hold any number of large ones that pack well, and all of them are kept.
+const PIXELS: u64 = 64_000_000;
+impl Default for Own {
+    fn default() -> Own {
+        // Making a picture smaller reads all of it, each time it is drawn.
+        Own(HashMap::default(), PIXELS, PIXELS * 16)
+    }
+}
 impl Pics for Own {
     fn node(&mut self, _: NodeId, _: i32, _: i32) -> Option<Arc<Bitmap>> {
         None
     }
     fn url(&mut self, u: &str, w: i32, h: i32) -> Option<Arc<Bitmap>> {
-        let b = self.0.entry(damage::text(u)).or_insert_with(|| image::decode(&data_url(u)?).map(Arc::new)).clone()?;
-        // The painter makes it larger, without the memory for all that is out of sight.
-        Some(if w < b.w || h < b.h { Arc::new(image::resize(&b, w.min(b.w), h.min(b.h))) } else { b })
+        let left = &mut self.1;
+        let b = self.0.entry(damage::text(u)).or_insert_with(|| {
+            let b = data_url(u)?;
+            // What there is no room for any more is left out, like a picture that is broken.
+            let (w, h) = image::dimensions(&b)?;
+            left.checked_sub(w as u64 * h as u64)?;
+            let p = image::decode(&b)?;
+            // An icon can be larger than its header says, so what counts is what came out. If that
+            // is too much, nothing more is decoded at all.
+            let n = p.w as u64 * p.h as u64;
+            let fits = n <= *left;
+            *left = left.saturating_sub(n);
+            fits.then(|| Arc::new(p))
+        }).clone()?;
+        // The painter makes it larger, without the memory for all that is out of sight. And it makes
+        // it smaller itself, if less finely, once too much has been read for that.
+        let all = b.w as u64 * b.h as u64;
+        if (w < b.w || h < b.h) && all <= self.2 {
+            self.2 -= all;
+            return Some(Arc::new(image::resize(&b, w.min(b.w), h.min(b.h))));
+        }
+        Some(b)
     }
     fn url_size(&self, u: &str) -> Option<(f32, f32)> {
         match self.0.get(&damage::text(u)) {
@@ -1384,5 +1436,9 @@ mod tests {
         assert_ne!(px(&SvgImage::parse(big.as_bytes()).unwrap().render(20, 20, &mut Fonts::default()), 9, 9), 0);
         let nest: String = (1..40).map(|i| format!(r##"<mask id="m{i}"><rect width="20" height="20" mask="url(#m{0})"/><rect width="20" height="20" mask="url(#m{0})"/></mask>"##, i - 1)).collect();
         SvgImage::parse(format!(r##"{head}{nest}<rect width="20" height="20" mask="url(#m39)"/></svg>"##).as_bytes()).unwrap().render(20, 20, &mut Fonts::default());
+        // The box around something that uses itself, alone or by way of another, is looked for and not found.
+        let turn = r#"style="transform-box:fill-box;transform:rotate(9deg)""#;
+        let own = format!(r##"{head}<g id="a" mask="url(#m)"><use href="#a" {turn}/><g id="b"><use href="#c" {turn}/></g><g id="c"><use href="#b" {turn}/></g><rect width="9" height="9"/></g><mask id="m"><rect width="20" height="20" fill="#fff"/></mask></svg>"##);
+        assert_ne!(px(&SvgImage::parse(own.as_bytes()).unwrap().render(20, 20, &mut Fonts::default()), 4, 4), 0);
     }
 }

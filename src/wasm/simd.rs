@@ -113,10 +113,12 @@ unsafe fn store_bytes(p: *mut u8, v: V) {
     (p as *mut u64).write_unaligned(v.0.to_le());
     (p.add(8) as *mut u64).write_unaligned(v.1.to_le());
 }
+/// The place in memory of `size` bytes. An address has 32 bits, whatever else is in its slot, and
+/// no sum may wrap around: either would lead to a place before the memory.
 #[inline]
-fn place(mem: *mut u8, len: u64, addr: u64, off: u64, size: u64) -> Result<*mut u8, Trap> {
-    let a = addr + off;
-    if a + size > len { Err(BOUNDS) } else { Ok(unsafe { mem.add(a as usize) }) }
+fn place(mem: *mut u8, len: u64, addr: u32, off: u64, size: u64) -> Result<*mut u8, Trap> {
+    let a = (addr as u64).checked_add(off).ok_or(BOUNDS)?;
+    if a.checked_add(size).is_none_or(|end| end > len) { Err(BOUNDS) } else { Ok(unsafe { mem.add(a as usize) }) }
 }
 
 
@@ -129,7 +131,8 @@ impl Store {
         unsafe {
             match k {
                 K::SelectV => {
-                    let yes = *fp.add(o.x as usize) != 0;
+                    // The condition is an i32, as for `Select`.
+                    let yes = *fp.add(o.x as usize) as u32 != 0;
                     let v = if yes { read_v(fp, o.b) } else { read_v(fp, o.c) };
                     write_v(fp, o.a, v);
                     return Ok(true);
@@ -173,28 +176,28 @@ impl Store {
                 _ => {}
             }
             match k {
-                K::V128Load => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 16)?; write_v(fp, o.a, load_bytes(p)); return Ok(true); }
-                K::V128Load8x8S => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..8 { b[2*i..2*i+2].copy_from_slice(&((p.add(i).read() as i8 as i16)).to_le_bytes()); } load_bytes(b.as_ptr()) }); return Ok(true); }
-                K::V128Load8x8U => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..8 { b[2*i] = p.add(i).read(); } load_bytes(b.as_ptr()) }); return Ok(true); }
-                K::V128Load16x4S => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..4 { let v = u16::from_le((p.add(2*i) as *const u16).read_unaligned()) as i16 as i32; b[4*i..4*i+4].copy_from_slice(&v.to_le_bytes()); } load_bytes(b.as_ptr()) }); return Ok(true); }
-                K::V128Load16x4U => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..4 { let v = u16::from_le((p.add(2*i) as *const u16).read_unaligned()); b[4*i..4*i+4].copy_from_slice(&(v as u32).to_le_bytes()); } load_bytes(b.as_ptr()) }); return Ok(true); }
-                K::V128Load32x2S => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..2 { let v = u32::from_le((p.add(4*i) as *const u32).read_unaligned()) as i32 as i64; b[8*i..8*i+8].copy_from_slice(&v.to_le_bytes()); } load_bytes(b.as_ptr()) }); return Ok(true); }
-                K::V128Load32x2U => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..2 { let v = u32::from_le((p.add(4*i) as *const u32).read_unaligned()); b[8*i..8*i+8].copy_from_slice(&(v as u64).to_le_bytes()); } load_bytes(b.as_ptr()) }); return Ok(true); }
-                K::V128Load8Splat => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 1)?; write_v(fp, o.a, V(p.read() as u64 * 0x0101_0101_0101_0101, p.read() as u64 * 0x0101_0101_0101_0101)); return Ok(true); }
-                K::V128Load16Splat => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 2)?; write_v(fp, o.a, { let v = u16::from_le((p as *const u16).read_unaligned()) as u64 * 0x0001_0001_0001_0001; V(v, v) }); return Ok(true); }
-                K::V128Load32Splat => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 4)?; write_v(fp, o.a, { let v = u32::from_le((p as *const u32).read_unaligned()) as u64; V(v | (v << 32), v | (v << 32)) }); return Ok(true); }
-                K::V128Load64Splat => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let v = u64::from_le((p as *const u64).read_unaligned()); V(v, v) }); return Ok(true); }
-                K::V128Load32Zero => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 4)?; write_v(fp, o.a, { let v = u32::from_le((p as *const u32).read_unaligned()) as u64; V(v, 0) }); return Ok(true); }
-                K::V128Load64Zero => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let v = u64::from_le((p as *const u64).read_unaligned()); V(v, 0) }); return Ok(true); }
-                K::V128Load8Lane => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 1)?; let a = read_v(fp, o.c); let lane = (o.x >> 32) as usize; write_v(fp, o.a, { let mut x = u8s(a); x[lane] = p.read(); v_u8(x) }); return Ok(true); }
-                K::V128Load16Lane => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 2)?; let a = read_v(fp, o.c); let lane = (o.x >> 32) as usize; write_v(fp, o.a, { let mut x = u16s(a); x[lane] = u16::from_le((p as *const u16).read_unaligned()); v_u16(x) }); return Ok(true); }
-                K::V128Load32Lane => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 4)?; let a = read_v(fp, o.c); let lane = (o.x >> 32) as usize; write_v(fp, o.a, { let mut x = u32s(a); x[lane] = u32::from_le((p as *const u32).read_unaligned()); v_u32(x) }); return Ok(true); }
-                K::V128Load64Lane => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 8)?; let a = read_v(fp, o.c); let lane = (o.x >> 32) as usize; write_v(fp, o.a, { let mut x = u64s(a); x[lane] = u64::from_le((p as *const u64).read_unaligned()); v_u64(x) }); return Ok(true); }
-                K::V128Store => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 16)?; store_bytes(p, read_v(fp, o.c)); return Ok(true); }
-                K::V128Store8Lane => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 1)?; let v = read_v(fp, o.c); let lane = (o.x >> 32) as usize; p.write(u8s(v)[lane]); return Ok(true); }
-                K::V128Store16Lane => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 2)?; let v = read_v(fp, o.c); let lane = (o.x >> 32) as usize; (p as *mut u16).write_unaligned(u16s(v)[lane].to_le()); return Ok(true); }
-                K::V128Store32Lane => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 4)?; let v = read_v(fp, o.c); let lane = (o.x >> 32) as usize; (p as *mut u32).write_unaligned(u32s(v)[lane].to_le()); return Ok(true); }
-                K::V128Store64Lane => { let p = place(mem, len, *fp.add(o.b as usize), (o.x as u32) as u64, 8)?; let v = read_v(fp, o.c); let lane = (o.x >> 32) as usize; (p as *mut u64).write_unaligned(u64s(v)[lane].to_le()); return Ok(true); }
+                K::V128Load => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 16)?; write_v(fp, o.a, load_bytes(p)); return Ok(true); }
+                K::V128Load8x8S => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..8 { b[2*i..2*i+2].copy_from_slice(&((p.add(i).read() as i8 as i16)).to_le_bytes()); } load_bytes(b.as_ptr()) }); return Ok(true); }
+                K::V128Load8x8U => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..8 { b[2*i] = p.add(i).read(); } load_bytes(b.as_ptr()) }); return Ok(true); }
+                K::V128Load16x4S => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..4 { let v = u16::from_le((p.add(2*i) as *const u16).read_unaligned()) as i16 as i32; b[4*i..4*i+4].copy_from_slice(&v.to_le_bytes()); } load_bytes(b.as_ptr()) }); return Ok(true); }
+                K::V128Load16x4U => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..4 { let v = u16::from_le((p.add(2*i) as *const u16).read_unaligned()); b[4*i..4*i+4].copy_from_slice(&(v as u32).to_le_bytes()); } load_bytes(b.as_ptr()) }); return Ok(true); }
+                K::V128Load32x2S => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..2 { let v = u32::from_le((p.add(4*i) as *const u32).read_unaligned()) as i32 as i64; b[8*i..8*i+8].copy_from_slice(&v.to_le_bytes()); } load_bytes(b.as_ptr()) }); return Ok(true); }
+                K::V128Load32x2U => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let mut b = [0u8; 16]; for i in 0..2 { let v = u32::from_le((p.add(4*i) as *const u32).read_unaligned()); b[8*i..8*i+8].copy_from_slice(&(v as u64).to_le_bytes()); } load_bytes(b.as_ptr()) }); return Ok(true); }
+                K::V128Load8Splat => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 1)?; write_v(fp, o.a, V(p.read() as u64 * 0x0101_0101_0101_0101, p.read() as u64 * 0x0101_0101_0101_0101)); return Ok(true); }
+                K::V128Load16Splat => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 2)?; write_v(fp, o.a, { let v = u16::from_le((p as *const u16).read_unaligned()) as u64 * 0x0001_0001_0001_0001; V(v, v) }); return Ok(true); }
+                K::V128Load32Splat => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 4)?; write_v(fp, o.a, { let v = u32::from_le((p as *const u32).read_unaligned()) as u64; V(v | (v << 32), v | (v << 32)) }); return Ok(true); }
+                K::V128Load64Splat => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let v = u64::from_le((p as *const u64).read_unaligned()); V(v, v) }); return Ok(true); }
+                K::V128Load32Zero => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 4)?; write_v(fp, o.a, { let v = u32::from_le((p as *const u32).read_unaligned()) as u64; V(v, 0) }); return Ok(true); }
+                K::V128Load64Zero => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 8)?; write_v(fp, o.a, { let v = u64::from_le((p as *const u64).read_unaligned()); V(v, 0) }); return Ok(true); }
+                K::V128Load8Lane => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 1)?; let a = read_v(fp, o.c); let lane = (o.x >> 32) as usize; write_v(fp, o.a, { let mut x = u8s(a); x[lane] = p.read(); v_u8(x) }); return Ok(true); }
+                K::V128Load16Lane => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 2)?; let a = read_v(fp, o.c); let lane = (o.x >> 32) as usize; write_v(fp, o.a, { let mut x = u16s(a); x[lane] = u16::from_le((p as *const u16).read_unaligned()); v_u16(x) }); return Ok(true); }
+                K::V128Load32Lane => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 4)?; let a = read_v(fp, o.c); let lane = (o.x >> 32) as usize; write_v(fp, o.a, { let mut x = u32s(a); x[lane] = u32::from_le((p as *const u32).read_unaligned()); v_u32(x) }); return Ok(true); }
+                K::V128Load64Lane => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 8)?; let a = read_v(fp, o.c); let lane = (o.x >> 32) as usize; write_v(fp, o.a, { let mut x = u64s(a); x[lane] = u64::from_le((p as *const u64).read_unaligned()); v_u64(x) }); return Ok(true); }
+                K::V128Store => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 16)?; store_bytes(p, read_v(fp, o.c)); return Ok(true); }
+                K::V128Store8Lane => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 1)?; let v = read_v(fp, o.c); let lane = (o.x >> 32) as usize; p.write(u8s(v)[lane]); return Ok(true); }
+                K::V128Store16Lane => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 2)?; let v = read_v(fp, o.c); let lane = (o.x >> 32) as usize; (p as *mut u16).write_unaligned(u16s(v)[lane].to_le()); return Ok(true); }
+                K::V128Store32Lane => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 4)?; let v = read_v(fp, o.c); let lane = (o.x >> 32) as usize; (p as *mut u32).write_unaligned(u32s(v)[lane].to_le()); return Ok(true); }
+                K::V128Store64Lane => { let p = place(mem, len, *fp.add(o.b as usize) as u32, (o.x as u32) as u64, 8)?; let v = read_v(fp, o.c); let lane = (o.x >> 32) as usize; (p as *mut u64).write_unaligned(u64s(v)[lane].to_le()); return Ok(true); }
                 _ => {}
             }
             match k {

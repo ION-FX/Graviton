@@ -258,7 +258,9 @@ impl Early {
         self.ask(Request { late, ..make(site) }, |res| Box::new(move |gen, id| Msg::Net { gen, id, res }));
     }
     fn ask(self: &Arc<Self>, mut req: Request, make: impl FnOnce(Result<Response, String>) -> Make + Send + 'static) {
-        if !req.url.is_http() {
+        // What a secure page runs or is styled by is not asked for over an open line, as in `Doc::request_as`.
+        let (page, kind) = (req.initiator.clone(), req.kind);
+        if !req.url.is_http() || page.as_ref().is_some_and(|p| super::fetch::mixed_load(p, &req.url, kind)) {
             return;
         }
         let k = key(&req);
@@ -275,7 +277,10 @@ impl Early {
         net().fetch(req, move |res| {
             // Whoever wants it has the document, which has this.
             let Some(e) = me.upgrade().filter(|_| !stop.load(Ordering::Relaxed)) else { return };
-            let m = make(res);
+            let m = make(match &page {
+                Some(p) => super::fetch::unmixed(res, p, kind),
+                None => res,
+            });
             let mut l = e.slots.lock().unwrap();
             match l.remove(&k) {
                 Some((Slot::Wanted(tx, gen, id), _)) => drop(tx.send(m(gen, id))),

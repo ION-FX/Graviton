@@ -85,12 +85,12 @@ fn serve(cx: &Ctx, h: &Host, bytes: &[u8]) -> Option<Vec<u8>> {
     let req: Value = obj.get("req").ok()?;
     let from_origin: String = obj.get("fromOrigin").ok()?;
     let from_win: u32 = obj.get("fromWin").ok()?;
-    let op = Object::from_js(cx, req.clone()).ok().and_then(|r| r.get::<_, String>("op").ok()).unwrap_or_default();
     // Workers are not windows, and unrelated windows are not part of this frame tree.
     if h.worker.is_some() || !kin_windows(h, from_win) {
         return answer(cx, false, true);
     }
-    if op != "cb" && !same_origin(&h.origin(), &from_origin) {
+    // Also for a call of a function that was handed over: only a window of this origin has been given one.
+    if !same_origin(&h.origin(), &from_origin) {
         return answer(cx, false, true);
     }
     let res = call::<_, Value>(cx, h, "bridge", (req, from_win))?;

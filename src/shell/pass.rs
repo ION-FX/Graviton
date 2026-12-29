@@ -28,6 +28,8 @@ pub const SIGN_IN: &str = "https://account.proton.me/";
 /// The list of entries is fetched again after this time, when a login field asks for it.
 const FRESH: Duration = Duration::from_secs(600);
 const PATIENCE: Duration = Duration::from_secs(60);
+/// An entry can be picked for this long after the user has done something with the page.
+const SOON: Duration = Duration::from_secs(6);
 
 /// Output that may contain passwords. It is large enough from the start to never be moved, and
 /// overwritten in the end.
@@ -37,7 +39,7 @@ impl Drop for Secret {
         wipe(&mut self.0);
     }
 }
-fn wipe(b: &mut [u8]) {
+pub(super) fn wipe(b: &mut [u8]) {
     // SAFETY: plain writes to borrowed bytes, in a way that is not optimized out.
     b.iter_mut().for_each(|b| unsafe { std::ptr::write_volatile(b, 0) });
 }
@@ -126,17 +128,23 @@ impl Cli {
         all.sort_by_key(|l| l.title.to_lowercase());
         Ok(all)
     }
-    /// User name and password of an entry, or its current one-time code.
-    fn get(&self, key: &str, code: bool) -> Result<[String; 3], Trouble> {
+    /// User name and password of an entry, or its current one-time code, for the page that it was picked on.
+    fn get(&self, key: &str, code: bool, page: &Url) -> Result<[String; 3], Trouble> {
         let (share, item) = key.split_once('/').unwrap_or_default();
-        self.json(&[if code { "totp" } else { "view" }, share, item], |j| {
-            if code {
-                let Json::Obj(o) = j else { return None };
-                let c = o.iter().find(|e| e.0.starts_with("totp")).or(o.first())?.1.as_str()?;
-                return Some([String::new(), String::new(), c.into()]);
-            }
-            let l = login_of(j.get("item").unwrap_or(j))?;
-            Some([user_of(l).into(), l.s("password").into(), String::new()])
+        // The list that it was picked from may be old, and what is fetched here is not.
+        let view = self.json(&["view", share, item], |j| {
+            let i = j.get("item").unwrap_or(j);
+            let l = login_of(i)?;
+            Some(still_for(i, page).then(|| [user_of(l).into(), if code { String::new() } else { l.s("password").into() }, String::new()]))
+        })?;
+        let Some(view) = view else { return Err(Trouble::Other("this entry is not saved for this site any more".into())) };
+        if !code {
+            return Ok(view);
+        }
+        self.json(&["totp", share, item], |j| {
+            let Json::Obj(o) = j else { return None };
+            let c = o.iter().find(|e| e.0.starts_with("totp")).or(o.first())?.1.as_str()?;
+            Some([String::new(), String::new(), c.into()])
         })
     }
 }
@@ -146,6 +154,12 @@ fn login_of(item: &Json) -> Option<&Json> {
 }
 fn user_of(l: &Json) -> &str {
     if l.s("username").trim().is_empty() { l.s("email").trim() } else { l.s("username").trim() }
+}
+/// Whether an entry as it is now is still one for this page: not thrown away, and none of its addresses taken from
+/// it since the list was read. An answer that says nothing of addresses leaves that to the list.
+fn still_for(item: &Json, page: &Url) -> bool {
+    let told = login_of(item).is_some_and(|l| l.get("urls").is_some());
+    !item.s("state").eq_ignore_ascii_case("trashed") && (!told || Login::read(item, "").is_some_and(|l| l.fits(page)))
 }
 
 /// An entry of the vault, without its secrets.
@@ -236,6 +250,11 @@ impl Program {
 fn own_cli(dir: &Path) -> PathBuf {
     helper::programs(dir).join(if cfg!(windows) { "pass-cli.exe" } else { "pass-cli" })
 }
+/// Where Proton's program keeps who is signed in. Not in the profile, which the browser can write to: a page that
+/// got that far could put the session of another account there, and what is saved next would go to that one.
+pub(super) fn session(dir: &Path) -> PathBuf {
+    helper::programs(dir).join("session")
+}
 /// Where the program is: one the user has installed, or the one that Graviton has fetched. Never one
 /// from the profile, where the browser could have put it.
 fn find(dir: &Path) -> Option<PathBuf> {
@@ -268,7 +287,7 @@ pub fn serve(dir: &Path, words: &[&str], mut s: HelperStream) {
         return say(fetch(&own_cli(dir)));
     }
     let Some(exe) = find(dir) else { return say(Err(std::io::Error::other("pass-cli is not there any more"))) };
-    let p = Program { exe, session: dir.join("pass/session"), dbus: *store == "dbus" };
+    let p = Program { exe, session: session(dir), dbus: *store == "dbus" };
     let share = |v: &str| format!("--share-id={v}");
     say(match words {
         ["info"] => p.run(&["info"]),
@@ -279,7 +298,10 @@ pub fn serve(dir: &Path, words: &[&str], mut s: HelperStream) {
         ["logout"] => p.run(&["logout"]),
         ["forget"] => p.run(&["logout", "--force"]),
         ["login"] => {
+            // `helper::start` has made it, if it could. Where it is now, only this keeps other users of the computer out.
             let _ = std::fs::create_dir_all(&p.session);
+            #[cfg(unix)]
+            let _ = std::fs::set_permissions(&p.session, std::fs::Permissions::from_mode(0o700));
             match Term::start(p.command(&["login"])) {
                 Ok(t) => return sign_in(t, s),
                 Err(e) => Err(e),
@@ -668,6 +690,10 @@ pub struct Pass {
     at: Option<Instant>,
     loading: bool,
     waiting: Vec<Field>,
+    /// The entries that were shown last, with the page and the ticket of the field: only those can be picked.
+    shown: Option<(u32, u64, Vec<String>)>,
+    /// The pages that an entry is being fetched for.
+    getting: Vec<u32>,
     /// The line to a sign-in that is under way.
     term: Option<HelperStream>,
     link: String,
@@ -868,14 +894,17 @@ impl Browser {
                     }
                 }
             }
-            Note::Got { inst, ticket, what } => match what {
-                Ok([user, pass, code]) => {
-                    if let Some(t) = self.tabs.iter().find(|t| t.inst == inst).and_then(|t| t.live.as_ref()) {
-                        t.send(Cmd::Fill(Arc::new(Filled { ticket, user, pass, code })));
+            Note::Got { inst, ticket, what } => {
+                self.pass.getting.retain(|i| *i != inst);
+                match what {
+                    Ok([user, pass, code]) => {
+                        if let Some(t) = self.tabs.iter().find(|t| t.inst == inst).and_then(|t| t.live.as_ref()) {
+                            t.send(Cmd::Fill(Arc::new(Filled { ticket, user, pass, code })));
+                        }
                     }
+                    Err(e) => self.pass_trouble(e),
                 }
-                Err(e) => self.pass_trouble(e),
-            },
+            }
             _ => return,
         }
         self.pass_tell();
@@ -904,7 +933,7 @@ impl Browser {
             self.pass_load();
         }
     }
-    fn pass_offer(&self, f: &Field) {
+    fn pass_offer(&mut self, f: &Field) {
         let Some(u) = Url::parse(&f.url) else { return };
         let mut rows: Vec<_> = self.pass.logins.iter().filter(|l| l.fits(&u) && (l.code || !f.code)).map(|l| (l.label(), l.key.clone())).collect();
         if rows.is_empty() && f.asked {
@@ -913,18 +942,24 @@ impl Browser {
         self.pass_show(f, rows);
     }
     /// Shows the lines below the field; none take away what is there.
-    fn pass_show(&self, f: &Field, rows: Vec<(String, String)>) {
+    fn pass_show(&mut self, f: &Field, rows: Vec<(String, String)>) {
         if let Some(t) = self.tabs.iter().find(|t| t.inst == f.inst && t.id == self.active).and_then(|t| t.live.as_ref()) {
+            self.pass.shown = Some((f.inst, f.ticket, rows.iter().map(|r| r.1.clone()).filter(|k| !k.is_empty()).collect()));
             t.send(Cmd::Logins { ticket: f.ticket, head: if f.code { "Proton Pass: one-time code" } else { "Proton Pass" }.into(), rows });
         }
     }
     /// An entry was picked.
     pub(super) fn pass_pick(&mut self, f: Field, key: String) {
-        let ok = Url::parse(&f.url).is_some_and(|u| self.pass.logins.iter().any(|l| l.key == key && l.fits(&u)));
-        let Some(c) = self.cli().filter(|_| ok && self.pass.state == State::In) else { return };
+        // That is what the page says. It only counts in the tab that is in front, for an entry that was shown there
+        // last, after a click or a key that the browser itself has just given to that page, and one at a time.
+        let shown = self.pass.shown.as_ref().is_some_and(|s| s.0 == f.inst && s.1 == f.ticket && s.2.contains(&key)) && self.tabs.iter().any(|t| t.inst == f.inst && t.id == self.active);
+        let done = self.give.used.get().is_some_and(|u| u.0 == f.inst && u.1.elapsed() < SOON);
+        let Some(u) = Url::parse(&f.url).filter(|u| shown && done && !self.pass.getting.contains(&f.inst) && self.pass.logins.iter().any(|l| l.key == key && l.fits(u))) else { return };
+        let Some(c) = self.cli().filter(|_| self.pass.state == State::In) else { return };
+        self.pass.getting.push(f.inst);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let what = c.get(&key, f.code);
+            let what = c.get(&key, f.code, &u);
             let _ = tx.send(Ev::Pass(Note::Got { inst: f.inst, ticket: f.ticket, what }));
         });
     }
@@ -949,6 +984,13 @@ mod tests {
         for u in ["http://example.com/", "https://badexample.com/", "https://example.com.evil.net/", "https://example.org/", "https://example.com:8443/", "http://1.192.168.0.1/", "http://192.168.0.1:81/", "about:blank"] {
             assert!(!on(u), "{u}");
         }
+    }
+    #[test]
+    fn fetched_again() {
+        let page = Url::parse("https://example.com/").unwrap();
+        let on = |t: &str| still_for(&json::parse(t).unwrap(), &page);
+        assert!(on(ITEM) && on(&ITEM.replace("\"urls\"", "\"other\"")));
+        assert!(!on(&ITEM.replace("https://www.example.com/login", "https://example.net")) && !on(&ITEM.replace("Active", "Trashed")));
     }
     #[test]
     fn shared_domains() {

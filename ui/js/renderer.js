@@ -552,7 +552,11 @@
     ];
     if (p.linkURL) {
       items.push({ sep: true });
-      if (/^(https?|file|data|blob|about|graviton):/.test(p.linkURL)) items.push({ ic: 'plus', label: 'Open link in new tab', fn: () => invoke('tabs:create', { url: p.linkURL }) },
+      // Where a link leads is what the page says, and a new tab opens it like an address that the user typed. So files
+      // of this computer and the browser's own pages are only offered on pages of the same kind.
+      const scheme = (u) => (u || '').match(/^([a-z-]+):/)?.[1] || '';
+      const to = scheme(p.linkURL);
+      if (/^https?$/.test(to) || /^(file|data|blob|about|graviton)$/.test(to) && to === scheme(S.tabs.find(t => t.id === p.tabId)?.url)) items.push({ ic: 'plus', label: 'Open link in new tab', fn: () => invoke('tabs:create', { url: p.linkURL }) },
         { ic: 'moon', label: 'Open link in Waste', fn: () => invoke('tabs:create', { url: p.linkURL, category: 'waste' }) });
       items.push({ ic: 'folder', label: 'Copy link address', fn: () => invoke('clipboard:write', { text: p.linkURL }) });
     }
@@ -766,7 +770,11 @@
     else if (n.kind === 'failed') toast('alert', n.msg);
     else if (n.kind === 'ext') extNote(n);
     else if (n.kind === 'ext-gone') { notes.get(n.ext + ' ' + n.no)?.remove(); notes.delete(n.ext + ' ' + n.no); }
-    else toast('sparkle', n.msg || '', n.kind === 'advice');
+    else {
+      // Some of these are a tab's words: never long, and what only tabs say does not look like news of the browser.
+      const msg = String(n.msg || '');
+      toast(n.kind === 'advice' ? 'globe' : 'sparkle', msg.length > 300 ? msg.slice(0, 300) + '…' : msg, n.kind === 'advice');
+    }
   });
   sub('ui:pass', (p) => window.NTSETTINGS?.pass(p));
   sub('ui:update', (u) => {

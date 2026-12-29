@@ -22,7 +22,7 @@ use crate::util::timed;
 use crate::net::pieces::Took;
 use crate::net::{net, Kept, Kind, Request, Response, BLOCKED};
 use rquickjs::Ctx;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -135,6 +135,15 @@ pub enum How {
     Replace,
     /// Traversal to a history entry.
     To(usize),
+}
+/// Who wants the tab to go somewhere.
+enum By {
+    /// The user, or the browser for them.
+    User,
+    /// The page itself: whether with a link that the user has clicked on just now.
+    Page(bool),
+    /// A frame in it, whose document has this address if anybody has said so.
+    Frame(Option<Url>),
 }
 pub struct Load {
     id: u32,
@@ -268,10 +277,15 @@ pub struct Tab {
     /// Not so for frames that are out of sight.
     seen: bool,
     calm: Calm,
+    /// The address of the link in the certificate warning that is shown. Only the user's click on it leads there.
+    cert: Option<String>,
+    /// `navigate` has seen that click, for the load that `start` begins next.
+    agreed: bool,
 }
 impl Drop for Tab {
     fn drop(&mut self) {
         frames::end_window(self.win);
+        senders(|s| s.remove(&self.win));
     }
 }
 
@@ -327,6 +341,35 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const LARGE: usize = 600 << 20;
 /// Then the caret stays, as in programs made with GTK: nothing has to wake up for it.
 const BLINKS: u32 = 20;
+/// So long has a certificate warning been there before a click on its link counts. One that comes sooner was meant
+/// for the page before, like the second half of a double click.
+const MEANT: Duration = Duration::from_millis(500);
+/// What a frame says instead of showing a page that came without encryption.
+const MIXED: &str = "The page around this frame is encrypted, and this address is not.";
+
+/// Who has asked for what a frame passes on with `Out::Leave`: by the numbers of the frames' windows, and in the
+/// order of those messages, which do not say it themselves. The page around a frame must not take such a wish for
+/// its own, or its cookies go along with what a stranger has asked for.
+static SENDERS: Mutex<Option<HashMap<u32, VecDeque<Option<Url>>>>> = Mutex::new(None);
+
+fn senders<R>(f: impl FnOnce(&mut HashMap<u32, VecDeque<Option<Url>>>) -> R) -> R {
+    f(SENDERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+}
+
+/// Whether an encrypted page around a frame keeps this address out of it.
+fn mixed_frame(above: &[(u32, Url)], u: &Url) -> bool {
+    above.iter().any(|a| super::fetch::mixed(&a.1, u))
+}
+/// Whether two addresses have the same scheme, host and port.
+fn same_place(a: &str, b: &str) -> bool {
+    matches!((Url::parse(a), Url::parse(b)), (Some(a), Some(b)) if a.scheme == b.scheme && a.host == b.host && a.port == b.port)
+}
+/// Whether the address of a load that failed may stand in the history. From there it is asked for again as if the
+/// user had typed it, so not what the page that wanted it must not open, see `start`.
+fn stands(l: &Load, framed: bool) -> bool {
+    let Some(f) = &l.from else { return true };
+    Url::parse(&l.asked).is_some_and(|u| u.is_http() || matches!(u.scheme.as_str(), "about" | "blob") || if u.scheme == "data" { framed } else { u.scheme == f.scheme })
+}
 
 impl Tab {
     fn new(cfg: Config, out: Sink, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>, away: Arc<AtomicU64>) -> Tab {
@@ -336,7 +379,7 @@ impl Tab {
         super::frame_doc::register(win, above, &bridge_tx, &tx);
         let focused = cfg.within.is_none();
         let calm = Calm { since: Instant::now(), ran: (0, 0), hold: Instant::now(), pause: Instant::now(), spent: Duration::ZERO, packed: 0 };
-        Tab { win, bridge_rx, bridge_tx, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), fit: None, bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![] }
+        Tab { win, bridge_rx, bridge_tx, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), fit: None, bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![], cert: None, agreed: false }
     }
 
     fn run(mut self) {
@@ -675,8 +718,16 @@ impl Tab {
             let mut s = p.host.s.borrow_mut();
             (s.nav.take(), std::mem::take(&mut s.go), std::mem::take(&mut s.reload), s.close, std::mem::take(&mut s.pushes))
         };
+        // Whether the user has clicked on a link to where the page goes now, see `input::follow`.
+        let clicked = p.host.ui.borrow_mut().clicked.take().is_some_and(|u| nav.as_ref().is_some_and(|n| n.url == u));
         let doc = p.doc;
         for super::host::Push { url, replace, state, scroll } in pushes {
+            // The places that script adds are of its own page. What stands in the history is asked for again as if
+            // the user had typed it, so nothing else gets in, and the page is told how long the history really is.
+            if !self.here(&url) {
+                self.nav_state();
+                continue;
+            }
             if replace || self.hist.is_empty() {
                 if let Some(e) = self.hist.get_mut(self.at) {
                     (e.url, e.state) = (url.clone(), state);
@@ -705,9 +756,11 @@ impl Tab {
                     frames::leave_to(&p.host, n, to == "_top");
                 }
             } else if self.page.as_ref().is_some_and(|p| frames::is_name(&p.host, &n.target)) {
-                self.navigate(n, How::Push, true);
-            } else if !to.is_empty() && !to.starts_with('_') && self.page.as_ref().is_some_and(|p| frames::kin(&p.host)) {
-                (self.out)(Out::Leave { nav: Box::new(n), top: false });
+                self.navigate(n, How::Push, By::Page(false));
+            } else if !to.is_empty() && !to.starts_with('_') && self.page.as_ref().is_some_and(|p| frames::kin(&p.host) && p.host.allow.get().is_none()) {
+                // Not out of a sandbox: what is in one does not send the frames beside it anywhere.
+                let by = self.page.as_ref().map(|p| p.host.site());
+                self.pass_on(Box::new(n), false, by);
             } else if !matches!(to.as_str(), "" | "_self" | "_top" | "_parent") {
                 let way = windows::Way { link: !to.starts_with('_'), quiet: false, asked: false };
                 if let Some(p) = &self.page {
@@ -716,13 +769,25 @@ impl Tab {
             } else {
                 // Redirects during load do not leave an entry behind.
                 let how = if n.replace || self.page.as_ref().is_some_and(|p| p.host.hasty()) { How::Replace } else { How::Push };
-                self.navigate(n, how, true);
+                self.navigate(n, how, By::Page(clicked));
             }
         }
         if reload {
             self.reload(false, true);
         }
         go.into_iter().for_each(|n| self.go(n));
+    }
+    /// Whether an address is at the place where the page stands in the history: only such a one is added to it
+    /// without a load, whatever the document says its own address is.
+    fn here(&self, url: &str) -> bool {
+        self.hist.get(self.at).is_some_and(|e| same_place(&e.url, url))
+    }
+    /// Passes on to the page around what a frame wants of it, and notes for whom, see `SENDERS`.
+    fn pass_on(&self, nav: Box<Nav>, top: bool, by: Option<Url>) {
+        if self.cfg.within.is_some() {
+            senders(|s| s.entry(self.win).or_default().push_back(by));
+        }
+        (self.out)(Out::Leave { nav, top });
     }
 
     fn labels(&mut self) {
@@ -1135,22 +1200,25 @@ impl Tab {
                 }
             }
             Msg::Kid { gen, node, win, ev } => {
+                // Who has asked, if a frame wants this page to go somewhere: one for each such message, see `SENDERS`.
+                let by = if matches!(ev, Out::Leave { .. }) { senders(|s| s.get_mut(&win).and_then(|q| q.pop_front())).flatten() } else { None };
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
                 if p.host.frames.borrow().kids.get(&node).is_none_or(|k| k.win != win) {
                     return;
                 }
                 match ev {
-                    Out::Leave { nav, top: true } if self.cfg.within.is_some() => (self.out)(Out::Leave { nav, top: true }),
+                    Out::Leave { nav, top: true } if self.cfg.within.is_some() => self.pass_on(nav, true, by),
                     // For a frame with that name here or further out, or a new tab.
                     Out::Leave { nav, .. } if !nav.target.is_empty() && !nav.target.starts_with('_') => {
                         if frames::go_named(&p.host, &nav) {
                         } else if frames::kin(&p.host) {
-                            (self.out)(Out::Leave { nav, top: false });
+                            self.pass_on(nav, false, by);
                         } else {
                             windows::open(&p.host, *nav, windows::Way { link: true, quiet: false, asked: false });
                         }
                     }
-                    Out::Leave { nav, .. } => self.navigate(Nav { target: String::new(), ..*nav }, How::Push, true),
+                    // The frame asks, and not this page: its cookies for others do not go along.
+                    Out::Leave { nav, .. } => self.navigate(Nav { target: String::new(), ..*nav }, How::Push, By::Frame(by)),
                     ev => p.js.cx.with(|cx| {
                         frames::news(&cx, &p.host, node, win, ev);
                         js::checkpoint(&cx, &p.host);
@@ -1235,7 +1303,7 @@ impl Tab {
             return self.early.push(c);
         }
         match c {
-            Cmd::Navigate(url) => return self.navigate(Nav { url, ..Default::default() }, How::Push, false),
+            Cmd::Navigate(url) => return self.navigate(Nav { url, ..Default::default() }, How::Push, By::User),
             Cmd::Reload(hard) => return self.reload(hard, false),
             Cmd::Open(o) => return self.open(*o),
             Cmd::Seen(on) => {
@@ -1515,14 +1583,15 @@ impl Tab {
         }
     }
 
-    fn navigate(&mut self, n: Nav, how: How, from_page: bool) {
+    fn navigate(&mut self, n: Nav, how: How, by: By) {
         let Some(u) = Url::parse(&n.url) else {
             return (self.out)(Out::Notify(format!("Not a valid address: {}", n.url)));
         };
+        let from_page = !matches!(by, By::User);
         let cur = self.page.as_ref().map(|p| p.host.doc.borrow().site());
         // A new fragment on the same document only scrolls.
         if let (Some(c), None, true) = (&cur, &n.post, u.fragment.is_some()) {
-            if c.without_fragment() == u.without_fragment() && self.load.is_none() {
+            if c.without_fragment() == u.without_fragment() && self.load.is_none() && self.here(&n.url) {
                 return self.jump(u, how);
             }
         }
@@ -1532,19 +1601,31 @@ impl Tab {
         if external_url_ok(&u.to_string()) {
             return self.open_external(&u, from_page);
         }
+        // Who asks. A frame is not this page, and its place among the frames is not the one of what it asks for.
+        let (from, clicked) = match by {
+            By::User => (None, false),
+            By::Page(clicked) => (cur, clicked),
+            By::Frame(f) => {
+                let around = cur.map(|c| c.around).unwrap_or_default();
+                (f.or_else(|| Url::parse("about:blank")).map(|f| Url { around: crate::net::url::Around { origin: f.around.origin.clone(), ..around }, ..f }), false)
+            }
+        };
+        // The way on from a certificate warning is for the user alone: a click on the link of the warning that is
+        // shown here, and not one that was on its way to the page before.
+        let agreed = clicked && n.post.is_none() && self.cfg.within.is_none() && self.cert.as_ref().is_some_and(|c| *c == u.to_string()) && self.page.as_ref().is_some_and(|p| p.since.elapsed() >= MEANT);
         // What cannot be shown must not cost the user the page.
-        if let (Some(p), Some(c), true) = (&self.page, &cur, from_page) {
-            let ok = u.is_http() || u.is_ext() || u.scheme == c.scheme || matches!(u.scheme.as_str(), "about" | "blob") || u.scheme == "data" && self.cfg.within.is_some() || (u.scheme == "graviton-cert" && self.cfg.within.is_none() && n.post.is_none());
+        if let (Some(p), Some(c)) = (&self.page, &from) {
+            let ok = u.is_http() || u.is_ext() || u.scheme == c.scheme || matches!(u.scheme.as_str(), "about" | "blob") || u.scheme == "data" && self.cfg.within.is_some() || agreed;
             if !ok {
                 p.host.log("error", format!("Web pages cannot open this address: {:.200}", n.url));
-                if !matches!(u.scheme.as_str(), "data" | "file" | "graviton") && p.host.ui.borrow().last_input.is_some() {
+                if !matches!(u.scheme.as_str(), "data" | "file" | "graviton" | "graviton-cert") && p.host.ui.borrow().last_input.is_some() {
                     (self.out)(Out::Notify(format!("This link is for another program: {:.200}", n.url)));
                 }
                 return;
             }
         }
-        let referrer = match (&cur, from_page) {
-            (Some(c), true) if c.is_http() && !(c.scheme == "https" && u.scheme == "http") => {
+        let referrer = match &from {
+            Some(c) if c.is_http() && !(c.scheme == "https" && u.scheme == "http") => {
                 if c.origin() == u.origin() { c.without_fragment().to_string() } else { format!("{}/", c.origin()) }
             }
             _ => String::new(),
@@ -1552,7 +1633,8 @@ impl Tab {
         if let Some(p) = &self.page {
             p.js.cx.with(|cx| input::unlock_pointer(&cx, &p.host));
         }
-        self.start(u, how, n.post, referrer, if from_page { cur } else { None }, Kept::Fresh);
+        self.agreed = agreed;
+        self.start(u, how, n.post, referrer, from, Kept::Fresh);
     }
 
     /// Where a frame goes is decided outside.
@@ -1561,7 +1643,7 @@ impl Tab {
         let Some(u) = Url::parse(&nav.url).filter(|u| u.scheme != "javascript") else { return };
         let how = if nav.replace || self.hist.is_empty() { How::Replace } else { How::Push };
         let same = self.page.as_ref().is_some_and(|p| p.host.doc.borrow().url.without_fragment() == u.without_fragment());
-        if same && text.is_none() && u.fragment.is_some() && self.load.is_none() {
+        if same && text.is_none() && u.fragment.is_some() && self.load.is_none() && self.here(&nav.url) {
             return self.jump(u, how);
         }
         let referrer = if !from.is_http() || from.scheme == "https" && u.scheme == "http" { String::new() } else if from.origin() == u.origin() { from.without_fragment().to_string() } else { format!("{}/", from.origin()) };
@@ -1592,6 +1674,8 @@ impl Tab {
     }
 
     pub fn start(&mut self, u: Url, how: How, post: Option<(String, Body)>, referrer: String, from: Option<Url>, kept: Kept) {
+        // Only `navigate` says so, and for this one load: frames, other windows and the history never do.
+        let agreed = std::mem::take(&mut self.agreed);
         if external_url_ok(&u.to_string()) {
             return self.open_external(&u, from.is_some());
         }
@@ -1630,13 +1714,17 @@ impl Tab {
             let save = |m: &str| framed.is_none() && ["image/", "video/", "audio/"].iter().any(|t| m.starts_with(t));
             return send(b.and_then(|(b, mime)| Some((b.whole().ok()?, mime))).map(|(body, mime)| Response { url: u, status: 200, status_text: "OK".into(), headers: [save(&mime).then(|| ("content-disposition".into(), "attachment".into())), Some(("content-type".into(), mime))].into_iter().flatten().collect(), body, redirected: false }).ok_or("The address does not exist any more.".into()));
         }
-        if !u.is_http() && !u.is_ext() && u.scheme != "data" && !(u.scheme == "graviton-cert" && framed.is_none() && post.is_none()) {
+        if !u.is_http() && !u.is_ext() && u.scheme != "data" && !(u.scheme == "graviton-cert" && agreed && framed.is_none() && post.is_none()) {
             // Web pages must not open local files.
             let ok = from.as_ref().is_none_or(|f| f.scheme == u.scheme) || u.scheme == "about";
             return send(if ok { local(&u) } else { Err("Web pages cannot open this address.".into()) });
         }
         if u.scheme == "data" && from.is_some() && framed.is_none() {
             return send(Err("Web pages cannot open data: addresses.".into()));
+        }
+        // An encrypted page shows nothing in its frames that came without encryption.
+        if framed.is_some_and(|w| mixed_frame(&w.above, &u)) {
+            return send(Err(MIXED.into()));
         }
         let mut to = u.clone();
         let mut r = Request::get(u, if framed.is_some() { Kind::Frame } else { Kind::Document }, from);
@@ -1686,7 +1774,20 @@ impl Tab {
 
     /// A script engine for a page of this tab.
     fn engine(&self, d: Doc) -> Result<Js, String> {
-        let mut host = Host::new(d, None, self.out.clone(), self.sessions.clone(), self.cfg.privileged, self.cfg.headless, self.cfg.screen, self.stop.clone());
+        let out: Sink = match &self.cfg.within {
+            None => self.out.clone(),
+            // What a frame asks of the page around it comes from the frame's document, see `SENDERS`.
+            Some(_) => {
+                let (win, site, up) = (self.win, d.site(), self.out.clone());
+                Arc::new(move |ev: Out| {
+                    if matches!(ev, Out::Leave { .. }) {
+                        senders(|s| s.entry(win).or_default().push_back(Some(site.clone())));
+                    }
+                    up(ev)
+                })
+            }
+        };
+        let mut host = Host::new(d, None, out, self.sessions.clone(), self.cfg.privileged, self.cfg.headless, self.cfg.screen, self.stop.clone());
         (host.win, host.within, host.asks.away, host.far) = (self.win, self.cfg.within.clone(), self.away.clone(), self.far.clone());
         host.bridge_rx = self.bridge_rx.clone();
         host.bridge_tx = self.bridge_tx.clone();
@@ -1756,7 +1857,8 @@ impl Tab {
             if let Some((p, e)) = self.page.as_ref().zip(self.hist.get(self.at)) {
                 p.warned.set(false);
                 (self.out)(Out::Url(e.url.clone()));
-            } else {
+            } else if stands(&l, self.cfg.within.is_some()) {
+                // Asked for again, it is as if the user had typed it.
                 self.asked = Some(l.asked);
             }
         }
@@ -1799,7 +1901,7 @@ impl Tab {
     /// `own`: the page has asked for it itself.
     fn reload(&mut self, hard: bool, own: bool) {
         let Some(e) = self.hist.get(self.at) else {
-            return self.asked.take().map_or((), |u| self.navigate(Nav { url: u, ..Default::default() }, How::Push, false));
+            return self.asked.take().map_or((), |u| self.navigate(Nav { url: u, ..Default::default() }, How::Push, By::User));
         };
         let (Some(u), post) = (Url::parse(&e.url), e.post.clone()) else { return };
         self.save_scroll();
@@ -1892,16 +1994,21 @@ impl Tab {
         self.ahead = None;
         let within = self.cfg.within.clone();
         let res = res.and_then(|r| if within.as_ref().is_none_or(|w| frames::may_show(&r, w)) { Ok(r) } else { Err(format!("{} does not want to be shown inside of other pages.", r.url.host)) });
+        // The server may have sent the frame on to an address without encryption.
+        let res = res.and_then(|r| if within.as_ref().is_some_and(|w| mixed_frame(&w.above, &r.url)) { Err(MIXED.into()) } else { Ok(r) });
         // Nothing at all would look as if the browser did not work.
         let res = res.and_then(|r| if r.status >= 400 && r.body.is_empty() && within.is_none() && l.early.as_ref().is_none_or(|e| e.empty()) { Err(format!("The server has answered with error {} and nothing else.", r.status)) } else { Ok(r) });
         let url_of = |s: &Self| s.hist.get(s.at).map(|e| e.url.clone()).unwrap_or_default();
         let mut failed = false;
+        // The link of a certificate warning, if that is what this tab shows next.
+        let mut cert = None;
         let r = match res {
             Ok(r) => r,
             Err(e) => {
                 failed = true;
                 let u = Url::parse("about:blank").unwrap();
-                let body = if within.is_some() && e == BLOCKED { String::new() } else { error_page(&e) };
+                let (body, token) = if within.is_some() && e == BLOCKED { (String::new(), None) } else { error_page(&e) };
+                cert = token.filter(|_| within.is_none()).and_then(|t| Url::parse(&format!("graviton-cert:{t}"))).map(|u| u.to_string());
                 Response { url: u, status: 0, status_text: String::new(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(body.into_bytes()), redirected: false }
             }
         };
@@ -1928,8 +2035,10 @@ impl Tab {
         // What such an address stands for is only known here.
         let blobs = self.page.as_ref().filter(|_| r.url.scheme == "blob" && within.is_none()).map(|p| p.host.doc.borrow().blobs.clone());
         self.leave();
-        // The address bar keeps showing what failed.
-        let shown = if failed { l.asked.clone() } else { r.url.to_string() };
+        // Every other page forgets the warning that was there.
+        self.cert = cert;
+        // The address bar keeps showing what failed, but the history does not keep what the page before must not open.
+        let shown = if !failed { r.url.to_string() } else if stands(&l, within.is_some()) { l.asked.clone() } else { "about:blank".into() };
         self.next += 1;
         let doc = self.next;
         let old = match l.how {
@@ -1938,6 +2047,8 @@ impl Tab {
             _ => None,
         };
         let (mut restore, mut state) = (None, String::new());
+        // Whether the document is of the origin that the place in the history was made for.
+        let mut mine = false;
         match old {
             Some(i) => {
                 self.at = i;
@@ -1948,6 +2059,11 @@ impl Tab {
                 }
                 let e = &mut self.hist[i];
                 if let How::To(_) = l.how {
+                    // What a page has left there is not for another that the server sends the tab on to.
+                    mine = failed || Url::parse(&e.url).is_some_and(|u| u.origin() == r.url.origin());
+                    if !mine {
+                        (e.state, e.scroll) = ("null".into(), (0., 0.));
+                    }
                     restore = Some(e.scroll).filter(|s| *s != (0., 0.));
                     state = e.state.clone();
                 } else {
@@ -2085,7 +2201,8 @@ impl Tab {
         js.scriptlets(&shield.run);
         host.ui.borrow_mut().look_again(self.pointer);
         // What script left for this place in the history, and where a video was.
-        for (what, v) in [("state", state), ("back", std::mem::take(&mut self.film))] {
+        let film = std::mem::take(&mut self.film);
+        for (what, v) in [("state", state), ("back", if mine { film } else { String::new() })] {
             if !v.is_empty() && v != "null" {
                 js.cx.with(|cx| call::<_, ()>(&cx, &host, what, (v,)));
             }
@@ -2204,7 +2321,8 @@ pub fn external_url_ok(s: &str) -> bool {
     Url::parse(s).is_some_and(|u| u.scheme == scheme)
 }
 
-fn error_page(e: &str) -> String {
+/// The page for a load that failed, and the token of the link if that page is a certificate warning.
+fn error_page(e: &str) -> (String, Option<&str>) {
     // Only a well-formed warning from `net` with a random token and an `https:` target gets a proceed link.
     if let Some(rest) = e.strip_prefix("cert-error\t") {
         let parts: Vec<&str> = rest.splitn(3, '\t').collect();
@@ -2221,22 +2339,54 @@ fn error_page(e: &str) -> String {
                 escape(&why, false, &mut why_esc);
                 let mut target_esc = String::new();
                 escape(target, true, &mut target_esc);
-                return format!(
+                let page = format!(
                     "<!doctype html><title>Connection not private</title><meta name=color-scheme content=\"light dark\"><style>body{{margin:0;background:#0d0d14}}main{{position:fixed;left:40px;top:32px;width:640px;padding:24px 28px;font:15px/1.6 sans-serif;background:#151520;color:#d8d8e4;border:1px solid #2c2c3c;border-radius:10px}}h1{{font-size:21px;margin:0 0 10px}}p{{margin:0 0 12px;color:#b8b8cc}}.warn{{color:#e8b86d;font-size:13px}}.btns{{height:232px}}a.btn{{position:fixed;left:68px;width:440px;height:44px;line-height:44px;text-align:center;border-radius:6px;text-decoration:none;font-weight:600}}a.try{{top:206px;background:#2a2a3d;color:#e8e8f2}}a.go{{top:262px;background:#4a3418;color:#ffd28a;border:1px solid #7a5828}}</style><main><h1>Connection to {host} is not private</h1><p>{why_esc}.</p><div class=btns><a class=\"btn try\" href=\"{target_esc}\">Try again</a><a class=\"btn go\" href=\"graviton-cert:{token}\">Continue to {host} anyway (this session)</a></div><p class=warn>Warning: anyone on the network between you and this server could read or change everything you send or receive. Only continue if you trust this server and the network. This permission applies only to this exact certificate on this address and lasts until the browser closes.</p></main>"
                 );
+                return (page, Some(*token));
             }
         }
     }
     let mut t = String::new();
     escape(e, false, &mut t);
-    format!(
+    let page = format!(
         "<!doctype html><title>Page not loaded</title><meta name=color-scheme content=\"light dark\"><style>body{{font:15px/1.6 sans-serif;margin:0;height:100vh;display:grid;place-items:center;background:#0d0d14;color:#d8d8e4}}main{{max-width:30em;padding:2em}}h1{{font-size:22px;margin:0 0 .5em}}p{{margin:0 0 1em;color:#9a9ab0}}code{{font-size:13px}}</style><main><h1>This page could not be loaded</h1><p><code>{t}</code></p><p>Check the address and your connection, then reload.</p></main>"
-    )
+    );
+    (page, None)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EXTERNAL_URL_MAX, external_url_ok};
+    use super::{error_page, mixed_frame, same_place, EXTERNAL_URL_MAX, external_url_ok};
+    use crate::net::url::Url;
+
+    #[test]
+    fn only_a_certificate_warning_has_a_token() {
+        let token = "0123456789abcdef".repeat(4);
+        let (e, link) = (format!("cert-error\t{token}\thttps://a.test/x\tthe certificate has expired"), format!("graviton-cert:{token}"));
+        let (page, t) = error_page(&e);
+        assert!(t == Some(token.as_str()) && page.contains(&format!("href=\"{link}\"")));
+        // The tab compares the address of a click on that link with this.
+        assert_eq!(Url::parse("about:blank").unwrap().join(&link).unwrap().to_string(), link);
+        for e in ["connection refused".to_string(), format!("cert-error\t{token}\thttp://a.test/\tx"), "cert-error\tabc\thttps://a.test/\tx".to_string()] {
+            let (page, t) = error_page(&e);
+            assert!(t.is_none() && !page.contains("href="), "{e}");
+        }
+    }
+    #[test]
+    fn encrypted_pages_keep_plain_frames_out() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let above = [(2u32, u("http://b.test/")), (1u32, u("https://a.test/"))];
+        assert!(mixed_frame(&above, &u("http://c.test/")) && mixed_frame(&above[1..], &u("http://a.test/")));
+        assert!(!mixed_frame(&above, &u("https://c.test/")) && !mixed_frame(&above, &u("http://localhost:8080/")) && !mixed_frame(&above, &u("about:blank")));
+        assert!(!mixed_frame(&above[..1], &u("http://c.test/")));
+    }
+    #[test]
+    fn places_of_a_page_are_at_its_own_address() {
+        assert!(same_place("https://a.test/x?y#z", "https://a.test/other") && same_place("about:blank", "about:blank#x"));
+        for other in ["https://b.test/x", "http://a.test/x", "https://a.test:8443/x", "file:///etc/passwd", "graviton-cert:0", "not an address"] {
+            assert!(!same_place("https://a.test/x", other), "{other}");
+        }
+    }
 
     #[test]
     fn external_links_are_only_for_other_programs() {

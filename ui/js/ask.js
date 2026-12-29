@@ -9,7 +9,12 @@
   // What an extension may do is worth more than a key that somebody was about to press anyway: an extension can
   // choose the moment. Nothing but a click on the button says yes, or going there with Tab.
   const grave = () => ['extension', 'grant'].includes(now?.kind);
-  let now = null, since = 0;
+  // A click may be the second of two that were meant for the page, and these do something outside of it.
+  const SURE = { external: 500, save: 500, login: 500, extension: 500, grant: 500 };
+  // The element that saw the space bar go down, since the question is there.
+  let now = null, since = 0, down = null;
+  /** Whether the question has been there long enough to be meant. */
+  const meant = () => performance.now() - since >= (SURE[now?.kind] || SOON);
 
   const some = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
   const list = (l) => (l || []).map(t => `• ${t}`).join('\n');
@@ -19,7 +24,8 @@
     switch (a.kind) {
       case 'leave': return ['Leave this page?', 'Changes you made may not be saved.', '', 'Stay', 'Leave'];
       case 'save': return ['Save more files?', `${a.who || 'This page'} wants to save one file after the other.`, '', 'Don’t save', 'Save'];
-      case 'external': return ['Open this link in another app?', a.text, `${site} wants to open another program on this computer. Only open it if you expected this link.`, 'Cancel', 'Open'];
+      // Who asked is not known for certain: it may be a frame of another site.
+      case 'external': return ['Open this link in another app?', a.text, `${a.who || 'This page'}, or something embedded in it, wants to open another program on this computer. Only open it if you expected this link.`, 'Cancel', 'Open'];
       case 'extension': return [a.known ? `Turn on “${site}” again?` : `Add “${site}”?`,
         a.wants?.length ? `It can:\n${list(a.wants)}` : 'It does not need any special rights.',
         a.missing?.length ? `Graviton does not have everything that it uses, so parts of it may not work:\n${list(a.missing)}` : '',
@@ -58,6 +64,7 @@
     const box = $('#ask'), had = box.contains(document.activeElement);
     now = a;
     since = performance.now();
+    down = null;
     box.hidden = !a;
     if (!a) {
       box.replaceChildren();
@@ -92,11 +99,8 @@
     Object.assign(b, { type: 'submit', id: 'ask-yes' });
     row.append(b);
     card.append(row);
-    card.addEventListener('submit', (e) => {
-      e.preventDefault();
-      // The question can come up right where somebody is clicking.
-      if (!grave() || performance.now() - since > 2 * SOON) answer(true);
-    });
+    // The question can come up right where somebody is clicking.
+    card.addEventListener('submit', (e) => { e.preventDefault(); if (meant()) answer(true); });
     box.replaceChildren(card);
     const t = card.querySelector('.ask-text');
     if (t && t.scrollHeight > t.clientHeight + 1) t.tabIndex = 0;
@@ -140,7 +144,15 @@
       const l = [...$('#ask').querySelectorAll('input, button, [tabindex="0"]')], i = l.indexOf(document.activeElement);
       e.preventDefault();
       l[(Math.max(i, e.shiftKey ? 0 : -1) + (e.shiftKey ? l.length - 1 : 1)) % l.length].focus();
+    } else if (e.key === ' ') {
+      down = e.target;
     }
+  });
+  // Letting go of the space bar presses a button. Not if it went down in the page, before the question was there.
+  $('#ask').addEventListener('keyup', (e) => {
+    if (e.key !== ' ') return;
+    if (down !== e.target) e.preventDefault();
+    down = null;
   });
 
   window.graviton.on('ui:ask', show);

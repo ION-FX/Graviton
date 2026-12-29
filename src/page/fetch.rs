@@ -122,6 +122,27 @@ fn loopback(u: &Url) -> bool {
 pub fn mixed(page: &Url, u: &Url) -> bool {
     page.scheme == "https" && u.scheme == "http" && !loopback(u)
 }
+/// The same for what a page loads by itself. Only what runs in it or styles it is refused, as in
+/// other browsers: whoever is on the line could put in his own. Pictures and media are still shown.
+pub fn mixed_load(page: &Url, u: &Url, kind: Kind) -> bool {
+    matches!(kind, Kind::Script | Kind::Style | Kind::Font) && mixed(page, u)
+}
+/// Refuses the answer to such a request if it came over an open line in the end, sent on from elsewhere.
+pub fn unmixed(r: Result<Response, String>, page: &Url, kind: Kind) -> Result<Response, String> {
+    r.and_then(|r| if mixed_load(page, &r.url, kind) { Err("mixed content blocked".into()) } else { Ok(r) })
+}
+/// Asks for something that a page at `page` loads and waits for it, by the same rules.
+pub fn wait(req: Request, page: &Url) -> Result<Response, String> {
+    let kind = req.kind;
+    if mixed_load(page, &req.url, kind) {
+        return Err("mixed content blocked".into());
+    }
+    unmixed(net().fetch_blocking(req), page, kind)
+}
+/// Whether the server insists that the answer is nothing but what it calls it.
+pub fn nosniff(r: &Response) -> bool {
+    r.header("x-content-type-options").is_some_and(|v| v.trim().eq_ignore_ascii_case("nosniff"))
+}
 
 /// Builds the request.
 fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
@@ -485,6 +506,16 @@ mod tests {
         for (mode, l, hops) in [("same-origin", "https://b.test/", 0), ("cors", "http://b.test/", 0), ("cors", "javascript:1", 0), ("cors", "/", 20)] {
             assert!(turn(q("https://a.test/", "GET"), &to(302, l, &[]), &near(mode), hops).is_err(), "{mode} {l}");
         }
+    }
+    #[test]
+    fn mixed_loads() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let (page, open) = (u("https://a.test/p"), u("http://b.test/x"));
+        assert!(mixed_load(&page, &open, Kind::Script) && mixed_load(&page, &open, Kind::Style) && mixed_load(&page, &open, Kind::Font));
+        assert!(!mixed_load(&page, &open, Kind::Image) && !mixed_load(&page, &u("http://localhost:8080/x"), Kind::Script) && !mixed_load(&u("http://a.test/"), &open, Kind::Script));
+        // Where it was sent on to counts as well.
+        assert!(unmixed(Ok(res("http://b.test/x", 200, &[])), &page, Kind::Script).is_err());
+        assert!(unmixed(Ok(res("https://b.test/x", 200, &[])), &page, Kind::Script).is_ok() && unmixed(Ok(res("http://b.test/x", 200, &[])), &page, Kind::Image).is_ok());
     }
     #[test]
     fn simple_headers() {

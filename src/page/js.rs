@@ -196,26 +196,48 @@ pub fn checkpoint(cx: &Ctx, h: &Host) {
 
 /// Runs a classic script; errors go to `window.onerror` and the console.
 pub fn eval(cx: &Ctx, h: &Host, text: &str, name: &str) {
-    match Scripts::run(&h.scripts, cx, name) {
-        Some(Err(e)) => failed(cx, h, e, name),
-        Some(Ok(())) => {}
-        None => drop(eval_value(cx, h, text, name)),
-    }
+    tried(cx, h, name, || Scripts::run(&h.scripts, cx, name).unwrap_or_else(|| classic(cx, text, name).map(|_| ())));
 }
 /// The same for a script that is not kept. Returns what comes out in the end, unless there was an error.
 pub fn eval_value<'js>(cx: &Ctx<'js>, h: &Host, text: &str, name: &str) -> Option<Value<'js>> {
+    tried(cx, h, name, || classic(cx, text, name))
+}
+fn classic<'js>(cx: &Ctx<'js>, text: &str, name: &str) -> rquickjs::Result<Value<'js>> {
     let mut o = rquickjs::context::EvalOptions::default();
     o.strict = false;
     o.filename = Some(name.into());
-    cx.eval_with_options::<Value, _>(text, o).map_err(|e| failed(cx, h, e, name)).ok()
+    cx.eval_with_options(text, o)
 }
+fn tried<T>(cx: &Ctx, h: &Host, name: &str, run: impl FnOnce() -> rquickjs::Result<T>) -> Option<T> {
+    let far = foreign(h, name);
+    if far {
+        call::<_, ()>(cx, h, "farTrace", (true,));
+    }
+    // The error is taken out before anything else is called.
+    let r = run().map_err(|e| CaughtError::from_error(cx, e));
+    if far {
+        call::<_, ()>(cx, h, "farTrace", (false,));
+    }
+    r.map_err(|e| tell(cx, h, e, name, far)).ok()
+}
+#[cfg(test)]
 pub(super) fn failed(cx: &Ctx, h: &Host, e: Error, name: &str) {
-    let v = match CaughtError::from_error(cx, e) {
+    tell(cx, h, CaughtError::from_error(cx, e), name, false);
+}
+fn tell<'js>(cx: &Ctx<'js>, h: &Host, e: CaughtError<'js>, name: &str, far: bool) {
+    let v = match e {
         CaughtError::Exception(x) => x.into_object().into_value(),
         CaughtError::Value(v) => v,
         CaughtError::Error(e) => return h.log("error", e.to_string()),
     };
-    call::<_, ()>(cx, h, "report", (v, name));
+    call::<_, ()>(cx, h, if far { "reportFar" } else { "report" }, (v, name));
+}
+/// Whether a script is of another origin than the page that runs it. What goes wrong in it is then not told to the
+/// page, which could read from that what the file says: it has been given it to run, not to read.
+fn foreign(h: &Host, name: &str) -> bool {
+    let d = h.doc.borrow();
+    // The scripts in the page itself run under its address.
+    name != d.url.to_string() && Url::parse(name).is_some_and(|u| u.is_http() && u.origin() != d.site().origin())
 }
 
 /// Evaluates an expression and describes the result (`--eval`).
@@ -234,8 +256,9 @@ pub fn eval_text(cx: &Ctx, text: &str) -> String {
 struct Resolve(Rc<Host>);
 impl Resolver for Resolve {
     fn resolve<'js>(&mut self, _: &Ctx<'js>, base: &str, name: &str, _: Option<ImportAttributes<'js>>) -> rquickjs::Result<String> {
-        // Entry points are imported by their final URL.
-        if base.is_empty() || name.contains("#inline") {
+        // Entry points are imported by their final URL, and by nobody: only the engine asks without a base.
+        // What a script has written is resolved like any address, also if it looks like the name of an inline module.
+        if base.is_empty() {
             return Ok(name.into());
         }
         self.0.module_name(base, name).ok_or_else(|| Error::new_resolving(base, name))
@@ -967,6 +990,44 @@ pub fn store(h: &Host, k: u32) -> (String, bool) {
     (o, lasts)
 }
 
+/// Whether script may give the document this address (`pushState`): only one of the origin that it has. An
+/// address that tells no origin (`file:`, `about:`, `blob:`) may differ in nothing but what follows the path.
+fn own_place(h: &Host, n: &Url) -> bool {
+    let d = h.doc.borrow();
+    let u = &d.url;
+    let same = n.scheme == u.scheme && n.opaque == u.opaque && n.host == u.host && n.port == u.port;
+    if n.is_http() {
+        // A frame without an address of its own has the origin of the page that made it.
+        return same || d.from.as_ref().is_some_and(|f| f.origin() == n.origin());
+    }
+    same && n.path == u.path && (n.query == u.query || n.scheme == "file")
+}
+
+/// Files on their way to another thread go by a ticket that only the message has, as long as they wait there
+/// (`given::put`). Their numbers run from one on for the whole process: by those, a page could ask for a file
+/// that the user has given to another one.
+static TICKETS: std::sync::Mutex<Vec<(Instant, f64, u32)>> = std::sync::Mutex::new(vec![]);
+/// The ticket for a file that this document has, or 0.
+fn file_send(h: &Host, no: u32) -> f64 {
+    if !h.given.borrow().contains_key(&no) {
+        return 0.;
+    }
+    files::send(h, no);
+    let t = ports::ticket();
+    let mut l = TICKETS.lock().unwrap();
+    l.retain(|w| w.0.elapsed() < std::time::Duration::from_secs(600));
+    if l.len() >= crate::given::MOST {
+        l.remove(0);
+    }
+    l.push((Instant::now(), t, no));
+    t
+}
+/// The number of the file that a ticket is for, which this document has from now on, or 0.
+fn file_take(h: &Host, t: f64) -> u32 {
+    let no = TICKETS.lock().unwrap().iter().find(|w| w.1 == t).map(|w| w.2);
+    no.map_or(0, |no| files::take(h, no))
+}
+
 // ---------------------------------------------------------------- primitives
 
 /// Adds functions to `$o`. `$h` is the host in all of them.
@@ -1029,7 +1090,12 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         // The symbol for the numbers of nodes, all wrappers and some functions, for `nodes`.
         link |c: Ctx<'js>, l: Rest<Value<'js>>| home(&c).map(|x| drop(x.web.set(Web::new(&c, &l.0))));
         // What `MutationObserver`s want to know about a node, and where they asked about a change.
-        observed |c: Ctx<'js>, n: u32, what: u32| h.observe(n, what as u8, worlds::number(&c));
+        // 128 asks for the pointer: false if a sandbox does not leave it to this frame, as `dom.js` cannot know.
+        observed |c: Ctx<'js>, n: u32, what: u32| {
+            let may = what as u8 != 128 || h.allowed(|a| a.lock);
+            if may { h.observe(n, what as u8, worlds::number(&c)) }
+            may
+        };
         askers |c: Ctx<'js>, n: u32, what: u32| Nul(match worlds::number(&c) {
             0 => h.askers(n, what),
             w => h.worlds.list().iter().find(|x| x.no == w).and_then(|x| h.askers_in(&x.observed.borrow(), n, what)),
@@ -1613,11 +1679,12 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             if on { ports::hear(&c, &h, of) } else { ports::deaf(&c, &h, &of) };
         };
         cast |c: Ctx<'js>, name: S, v: Value<'js>| ports::cast(&c, &h, &name.0, &v);
-        portPair | | super::ports::pair();
+        portPair |c: Ctx<'js>| super::ports::pair(&c, &h);
         portTake |c: Ctx<'js>, id: u32| super::ports::take(&c, &h, id);
-        portGive |id: u32| super::ports::give(&h, id);
-        portClose |id: u32| super::ports::close(&h, id);
-        portPost |id: u32, v: Value<'js>, back: bool| super::ports::post(id, &v, back);
+        portClaim |c: Ctx<'js>, t: f64| super::ports::claim(&c, &h, t);
+        portGive |c: Ctx<'js>, id: u32| super::ports::give(&c, &h, id);
+        portClose |c: Ctx<'js>, id: u32| super::ports::close(&c, &h, id);
+        portPost |id: u32, v: Value<'js>, back: bool| super::ports::post(&h, id, &v, back);
         winAlive |id: u32| super::frames::alive(&h, id);
         winGo |id: u32, u: S| super::frames::go(&h, id, u.0);
         frameGo |n: u32, u: S| super::frames::send(&h, n, Nav { url: u.0, ..Default::default() });
@@ -1635,8 +1702,8 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         blobRead |c: Ctx<'js>, id: u32, b: Value<'js>| files::body(&h, &c, b).map(|b| files::read(&h, id, b));
         blobNow |c: Ctx<'js>, b: Value<'js>| files::body(&h, &c, b).map(|b| Nul(files::now(&b).map(Buf)));
         fileDrop |no: u32| files::drop(&h, no);
-        fileSend |no: u32| files::send(&h, no);
-        fileTake |no: u32| files::take(&h, no);
+        fileSend |no: u32| file_send(&h, no);
+        fileTake |t: f64| file_take(&h, t);
         choose |many: bool, folder: bool, accept: S| files::choose(&h, many, folder, accept.0);
         worker |id: u32, u: S, name: S, module: bool| Nul(worker::start(&h, id, &u.0, name.0, module).err());
         endWorker |id: u32| { let w = h.workers.borrow_mut().remove(&id); drop(w); };
@@ -1673,8 +1740,10 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             h.nested.set(was);
         };
         reload | | h.s.borrow_mut().reload = true;
-        pushState |u: S, r: bool, j: S| {
-            if let Some(n) = Url::parse(&u.0) { h.add_place(n, r, j.0) }
+        // False if the address is none of this document's origin: the check is here, where no script can change it.
+        pushState |u: S, r: bool, j: S| match Url::parse(&u.0).filter(|n| own_place(&h, n)) {
+            Some(n) => { h.add_place(n, r, j.0); true }
+            None => false,
         };
         histGo |n: i32| h.s.borrow_mut().go.push(n);
         histManual |on: bool| h.s.borrow_mut().manual = on;
@@ -1684,6 +1753,8 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         winName |id: u32| windows::name(&h, id);
         winOpener | | windows::opener(&h);
         winDisown | | windows::disown(&h);
+        // The same from the side that has opened the window. Not for this page's own opener: that has another one.
+        winFree |id: u32| if id != windows::opener(&h) { windows::act(&h, id, windows::Do::Disown) };
         winNav |id: u32, u: S, replace: bool| windows::go(&h, id, Nav { url: u.0, replace, ..Default::default() });
         winClose |id: u32| windows::close(&h, id);
         winFocus |id: u32| windows::act(&h, id, windows::Do::Focus);
@@ -1865,6 +1936,14 @@ fn media<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
 }
 
 
+thread_local! {
+    /// What `decodeAudioData` waits for in the documents of this thread: whose it is, its number there, and the
+    /// number that `webaudio.rs` keeps the result under. That one is for the whole process, where every document
+    /// counts from one: by its own number, one could take what another has asked for.
+    static DECODING: std::cell::RefCell<Vec<(std::rc::Weak<Host>, u32, u32)>> = const { std::cell::RefCell::new(vec![]) };
+}
+static DECODED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
 /// Web Audio API contexts, graph nodes, parameters and decoding (`media/webaudio.rs`).
 fn webaudio<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {
     use crate::media::webaudio as wa;
@@ -1887,8 +1966,23 @@ fn webaudio<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         waParamSet |ctx: u32, node: u32, slot: u32, v: f64| wa::param_set(ctx, node, slot, v);
         waParamSched |ctx: u32, node: u32, slot: u32, kind: u32, v: f64, t: f64, x: f64| wa::param_sched(ctx, node, slot, kind, v, t, x);
         waEnded |ctx: u32| wa::ended(ctx);
-        waDecStart |id: u32, data: Buf, rate: u32| wa::decode_start(id, data.0, rate);
-        waDecPoll |id: u32| Nul(wa::decode_poll(id).map(Buf));
+        waDecStart |id: u32, data: Buf, rate: u32| {
+            let k = DECODED.fetch_add(1, Ordering::Relaxed);
+            DECODING.with(|l| {
+                let mut l = l.borrow_mut();
+                l.retain(|w| w.0.strong_count() > 0 && (w.0.as_ptr() != Rc::as_ptr(h) || w.1 != id));
+                l.push((Rc::downgrade(h), id, k));
+            });
+            wa::decode_start(k, data.0, rate)
+        };
+        waDecPoll |id: u32| {
+            let k = DECODING.with(|l| l.borrow().iter().find(|w| w.0.as_ptr() == Rc::as_ptr(h) && w.1 == id).map(|w| w.2));
+            let r = k.and_then(wa::decode_poll);
+            if r.is_some() {
+                DECODING.with(|l| l.borrow_mut().retain(|w| Some(w.2) != k));
+            }
+            Nul(r.map(Buf))
+        };
     }
     Ok(())
 }

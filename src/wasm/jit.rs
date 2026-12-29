@@ -1126,7 +1126,8 @@ impl<'a> Jit<'a> {
     fn store_v(&mut self, s: u16, x: u8) {
         self.drop_slot(s);
         self.drop_slot(s.wrapping_add(1));
-        if self.checked.is_some_and(|c| c.0 == s || c.0.wrapping_add(1) == s) {
+        // Both words are new: an address that was checked in either of them is not there any more.
+        if self.checked.is_some_and(|c| c.0 == s || c.0 == s.wrapping_add(1)) {
             self.checked = None;
         }
         self.a.rm(0, false, &[0x0f, 0x11], x, FP, Self::slot(s));
@@ -1179,7 +1180,7 @@ impl<'a> Jit<'a> {
                 self.a.mem(0, false, &[0x0f, 0x10], 0, at);
                 self.drop_slot(o.a);
                 self.drop_slot(o.a.wrapping_add(1));
-                if self.checked.is_some_and(|c| c.0 == o.a) {
+                if self.checked.is_some_and(|c| c.0 == o.a || c.0 == o.a.wrapping_add(1)) {
                     self.checked = None;
                 }
                 self.a.rm(0, false, &[0x0f, 0x11], 0, FP, Self::slot(o.a));

@@ -21,7 +21,8 @@ const blobRead = (b, at, n) => new Promise((ok, no) => { blobReads.set(blobReadI
 const blobAll = b => b._b ? Promise.resolve(b._b) : blobRead(b, 0, b._n);
 const blobNow = b => { if (b._b) return b._b; const u = N.blobNow(blobWire(b)); if (!u) throw unreadable(); return new Uint8Array(u); };
 // Takes a blob to another thread, where `blobFrom` makes one of it. A file has to be there before it is let go here.
-const blobTo = b => { if (!b._b) for (const p of b._p) if (p.f) N.fileSend(p.f.no); return blobWire(b); };
+// It goes by a ticket, which the native side gives only for a file that this page has: what is in `_p` is no proof.
+const blobTo = b => b._b ? copyBuf(b._b) : b._p.map(p => p.f ? [N.fileSend(p.f.no), p.at, p.n] : copyBuf(p));
 const blobFrom = (b, w) => blobFill(b, Array.isArray(w) ? w.map(p => Array.isArray(p) ? { f: fileRef(N.fileTake(p[0])), at: p[1], n: p[2] } : new Uint8Array(p)) : [new Uint8Array(w)]);
 
 class Blob {

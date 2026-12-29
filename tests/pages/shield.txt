@@ -17,6 +17,7 @@
 127.0.0.1##+js(nowoif, popname)
 127.0.0.1##+js(ra, data-ad, i)
 127.0.0.1##+js(ra, title, i, stay)
+! Only Graviton's own list may use the next one, as it clicks on what its rule names: here it must do nothing.
 127.0.0.1##+js(skip-player-ads, #player, .ad-showing, .skip\, .skip2)
 127.0.0.1##+js(no-such-scriptlet, a)
 127.0.0.1##.here:has(> b)

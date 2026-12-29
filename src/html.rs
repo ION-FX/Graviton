@@ -72,6 +72,8 @@ pub struct Parser {
     cr: bool,
     /// Whether to stop as soon as there is an `<html>`.
     root: bool,
+    /// There was a `<plaintext>`: all that follows is its text, whenever it comes and whoever writes it.
+    plain: bool,
 }
 
 /// Lines end with `\n` however they were written. `cr` keeps whether there was half a line end at the
@@ -219,6 +221,12 @@ pub struct Scan {
     seen: usize,
     /// Within how many `<template>`s.
     depth: usize,
+    /// What is open from an `<svg>` or `<math>` on. In there a `<script>` or `<style>` holds tags and
+    /// comments like anything else, so nothing is what its name says, and nothing is reported.
+    foreign: Vec<String>,
+    /// Something came that only the parser can follow. Nothing more is reported: better too little
+    /// than a script that the page does not have.
+    lost: bool,
 }
 impl Scan {
     /// How much of the text is not needed any more; the next one starts after that.
@@ -232,6 +240,9 @@ impl Scan {
     pub fn run(&mut self, s: &str, mut f: impl FnMut(usize, &str, &[(String, String)], &str)) {
         let b = s.as_bytes();
         while let Some(o) = s.get(self.pos..).and_then(|r| r.find('<')) {
+            if self.lost {
+                break;
+            }
             let p = self.pos + o;
             if p != self.pos {
                 (self.pos, self.seen) = (p, p);
@@ -255,6 +266,17 @@ impl Scan {
                 self.pos = p + 1;
                 continue;
             }
+            if !self.foreign.is_empty() && c == b'!' && b"<![CDATA[".starts_with(&rest[..rest.len().min(9)]) {
+                // Within `<svg>` and `<math>` this is text up to its end, whatever it looks like.
+                if rest.len() < 9 {
+                    return;
+                }
+                match find(b, from.max(p + 9), b"]]>") {
+                    Some(e) => self.pos = e + 3,
+                    None => return self.seen = from.max(b.len().saturating_sub(2)),
+                }
+                continue;
+            }
             if !c.is_ascii_alphabetic() && !(c == b'/' && rest[2].is_ascii_alphabetic()) {
                 match find(b, from, b">") {
                     Some(e) => self.pos = e + 1,
@@ -262,18 +284,60 @@ impl Scan {
                 }
                 continue;
             }
-            let n = rest[1..].iter().position(|c| c.is_ascii_whitespace() || matches!(c, b'>') || *c == b'/' && c != &rest[1]).map_or(rest.len(), |n| n + 1);
+            if !self.foreign.is_empty() {
+                // Every tag is read as the parser reads it, and only what is open is kept.
+                let (t, end) = tag(s, p);
+                match t {
+                    Tok::Eof => return,
+                    // These end `<svg>` and `<math>`, whatever is open in them.
+                    Tok::Start { name, attrs, .. } if LEAVES.contains(&name.as_str()) || name == "font" && attrs.iter().any(|a| matches!(a.0.as_str(), "color" | "face" | "size")) => self.foreign.clear(),
+                    Tok::End(name) if matches!(name.as_str(), "p" | "br") => self.foreign.clear(),
+                    Tok::Start { name, self_close: false, .. } => {
+                        if matches!(name.as_str(), "foreignobject" | "desc" | "title" | "annotation-xml" | "mi" | "mo" | "mn" | "ms" | "mtext") {
+                            // In these it is HTML again. Text alone, with the end tag right after it, can be followed.
+                            let Some(k) = find(b, from.max(end), b"<") else { return self.seen = b.len() };
+                            if b.len() < k + name.len() + 3 {
+                                return;
+                            }
+                            if b[k + 1] != b'/' || !has_name(&b[k + 2..], name.as_bytes()) {
+                                self.lost = true;
+                                break;
+                            }
+                        }
+                        // The parser does not follow the same rules any deeper, and nobody needs that.
+                        if self.foreign.len() >= DEPTH {
+                            self.lost = true;
+                            break;
+                        }
+                        self.foreign.push(name);
+                    }
+                    Tok::End(name) => match self.foreign.iter().rposition(|n| *n == name) {
+                        Some(i) => self.foreign.truncate(i),
+                        // It may end something around the `<svg>`, which only the parser knows.
+                        None => {
+                            self.lost = true;
+                            break;
+                        }
+                    },
+                    _ => {}
+                }
+                self.pos = end;
+                continue;
+            }
+            // The name ends where it does for the parser.
+            let st = 1 + (c == b'/') as usize;
+            let n = rest[st..].iter().position(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>')).map_or(rest.len(), |n| n + st);
             let name = s[p + 1..p + n].to_ascii_lowercase();
-            let of_use = matches!(name.as_str(), "link" | "base" | "video" | "template" | "/template") || RAW.contains(&name.as_str());
-            let (attrs, end) = if of_use {
+            let of_use = matches!(name.as_str(), "link" | "base" | "video" | "template" | "/template" | "svg" | "math") || RAW.contains(&name.as_str());
+            let (attrs, end, alone) = if of_use {
                 match tag(s, p) {
                     (Tok::Eof, _) => return,
-                    (Tok::Start { attrs, .. }, i) => (attrs, i),
-                    (_, i) => (vec![], i),
+                    (Tok::Start { attrs, self_close, .. }, i) => (attrs, i, self_close),
+                    (_, i) => (vec![], i, false),
                 }
             } else {
                 match skip(b, p + n) {
-                    Some(i) => (vec![], i),
+                    Some(i) => (vec![], i, false),
                     None => return,
                 }
             };
@@ -281,6 +345,17 @@ impl Scan {
                 "template" => self.depth += 1,
                 "/template" => self.depth = self.depth.saturating_sub(1),
                 "link" | "base" | "video" if self.depth == 0 => f(end, &name, &attrs, ""),
+                "svg" | "math" if !alone => self.foreign.push(name.clone()),
+                // Nothing ends `<plaintext>`. And after a `<col>` in a `<template>` the parser leaves tags
+                // out, also those that would have text in them.
+                "plaintext" => {
+                    self.lost = true;
+                    break;
+                }
+                "col" if self.depth > 0 => {
+                    self.lost = true;
+                    break;
+                }
                 n if RAW.contains(&n) => {
                     let Some(e) = raw_end(b, end, self.seen, name.as_bytes()) else {
                         // The end tag may have come in part.
@@ -295,6 +370,10 @@ impl Scan {
                 _ => {}
             }
             self.pos = end;
+        }
+        if self.lost {
+            // None of the text is needed any more.
+            (self.pos, self.seen) = (s.len(), s.len());
         }
     }
 }
@@ -321,17 +400,37 @@ fn comment_end(b: &[u8], from: usize) -> Option<usize> {
         }
     }
 }
-/// After a tag whose name ends at `i`.
+/// After a tag whose name ends at `i`. It ends exactly where `tag` ends it: one `>` more or less in
+/// an attribute, and what follows would be something else here than for the parser.
 fn skip(b: &[u8], mut i: usize) -> Option<usize> {
     loop {
-        i += b.get(i..)?.iter().position(|c| matches!(c, b'>' | b'='))?;
-        if b[i] == b'>' {
+        while b.get(i).is_some_and(|c| c.is_ascii_whitespace() || *c == b'/') {
+            i += 1;
+        }
+        if *b.get(i)? == b'>' {
             return Some(i + 1);
         }
+        // The name of an attribute, whatever it begins with.
         i += 1;
-        i += b.get(i..)?.iter().position(|c| !c.is_ascii_whitespace())?;
-        if let q @ (b'"' | b'\'') = b[i] {
-            i += 2 + b[i + 1..].iter().position(|c| *c == q)?;
+        while b.get(i).is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b'/' | b'>' | b'=')) {
+            i += 1;
+        }
+        while b.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
+            i += 1;
+        }
+        if b.get(i) == Some(&b'=') {
+            i += 1;
+            while b.get(i).is_some_and(|c| c.is_ascii_whitespace()) {
+                i += 1;
+            }
+            match *b.get(i)? {
+                q @ (b'"' | b'\'') => i += 2 + b[i + 1..].iter().position(|c| *c == q)?,
+                _ => {
+                    while b.get(i).is_some_and(|c| !c.is_ascii_whitespace() && *c != b'>') {
+                        i += 1;
+                    }
+                }
+            }
         }
     }
 }
@@ -440,12 +539,13 @@ fn among(dom: &Dom, n: NodeId, l: &[&str]) -> bool {
 impl Parser {
     pub fn new(src: String) -> Parser {
         let mut cr = false;
-        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false }
+        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false, plain: false }
     }
 
-    /// How far it has got in the text that came from the server, or a bit less.
+    /// How far it has got in the text that came from the server, or a bit less. After `<plaintext>`
+    /// that is beyond everything, as nothing that follows is a tag.
     pub fn at(&self) -> usize {
-        self.pos.saturating_sub(self.written)
+        if self.plain { usize::MAX } else { self.pos.saturating_sub(self.written) }
     }
     /// Stops once before anything is in the document.
     pub fn root_first(mut self) -> Parser {
@@ -920,6 +1020,12 @@ impl Parser {
             if self.root && !self.stack.is_empty() {
                 self.root = false;
                 return Step::Root;
+            }
+            if self.plain {
+                // Nothing ends `<plaintext>`: what is there is its text, and so is what arrives or is written later.
+                let t = whole(self.src.split_off(self.pos));
+                self.ins = self.ins.min(self.pos);
+                self.insert_text(dom, &t, false);
             }
             if self.open && !self.whole() {
                 return Step::More;
@@ -1627,11 +1733,8 @@ impl Parser {
                     }
                     "applet" | "marquee" | "object" => self.fmt.push(0),
                     "form" if self.inner.is_empty() => self.form = el,
-                    "plaintext" => {
-                        // Nothing ends it.
-                        let t = whole(self.src.split_off(self.pos));
-                        self.insert_text(dom, &t, false);
-                    }
+                    // Nothing ends it.
+                    "plaintext" => self.plain = true,
                     "pre" | "listing" => self.skip_lf = true,
                     "table" => self.mode = Mode::InTable,
                     "area" | "br" | "embed" | "img" | "wbr" | "input" | "hr" | "param" | "source" | "track" | "keygen" => {
@@ -1928,6 +2031,49 @@ mod tests {
             }
             assert_eq!(l, ["link1", "script4a<b</scriptx>", "base8", "link9", "link10", "link12"], "{step}");
         }
+    }
+    /// What the parser takes for text, a comment or a part of a drawing is no script or link here either.
+    #[test]
+    fn scanning_what_is_no_html() {
+        let html = "<svg><style><!--</style><script id=1>a</script>--></style><![CDATA[ > <script id=2>b</script> ]]><title>t</title><path d='x'/></svg><link id=3><svg/><link id=4><svg><p><link id=5><math><mi>x</mi></math><link id=6><a ='><!--'><link id=7>--><plaintext><link id=8>";
+        for step in [1, 2, 3, 7, 50, 1000] {
+            let (mut s, mut l) = (Scan::default(), vec![]);
+            for end in (step..html.len()).step_by(step).chain([html.len()]) {
+                s.run(&html[..end], |_, name, a, _| l.push(format!("{name}{}", a[0].1)));
+            }
+            assert_eq!(l, ["link3", "link4", "link5", "link6"], "{step}");
+        }
+        let d = parse_document(html.into());
+        let ids: Vec<&str> = (1..d.nodes.len() as u32).filter(|&n| d.is_html(n, "link") || d.tag(n) == "script").filter_map(|n| d.attr(n, "id")).collect();
+        assert_eq!(ids, ["3", "4", "5", "6"]);
+    }
+    #[test]
+    fn plaintext_has_no_end() {
+        let text = "b</plaintext><script>x</script>&amp;<!--";
+        let html = format!("<p>a<plaintext>{text}");
+        let of = |d: &Dom| d.text_content((1..d.nodes.len() as u32).find(|&n| d.is_html(n, "plaintext")).unwrap());
+        assert_eq!(of(&parse_document(html.clone())), text);
+        // It is the same when the text comes in pieces.
+        for step in [1, 3, 8] {
+            let (mut d, mut p, mut from) = (Dom::new(), Parser::new(String::new()).open(), 0);
+            for end in (step..html.len()).step_by(step).chain([html.len()]) {
+                p.push(&html[from..end], end == html.len());
+                from = end;
+                assert!(matches!(p.run(&mut d), Step::More) == (end < html.len()), "{step} {end}");
+            }
+            assert_eq!(of(&d), text, "{step}");
+        }
+        // And when a script writes it and goes on writing.
+        let (mut d, mut p) = (Dom::new(), Parser::new("<script>1</script><b>z".into()));
+        assert!(matches!(p.run(&mut d), Step::Script(_)));
+        let left = p.script_starts();
+        p.write("<plaintext>a");
+        assert!(matches!(p.run_written(&mut d), Step::More));
+        p.write("<i>");
+        assert!(matches!(p.run_written(&mut d), Step::More));
+        p.script_ends(left);
+        assert!(matches!(p.run(&mut d), Step::Done));
+        assert_eq!(of(&d), "a<i><b>z");
     }
     #[test]
     fn in_pieces() {

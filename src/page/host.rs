@@ -64,7 +64,11 @@ pub enum Due {
 enum Src {
     Loading,
     /// `json`: served as JSON, which a module graph sees as a default export and a classic script as it is.
-    Ready { text: Arc<String>, deps: Vec<String>, json: bool, module: bool },
+    /// `open`: a module may read it. A classic script from another origin came without its leave.
+    Ready { text: Arc<String>, deps: Vec<String>, json: bool, module: bool, open: bool },
+    /// A classic script that no module may read, asked for once more for a module that imports it;
+    /// `lost` if that came to nothing. The script itself still runs.
+    Again { text: Arc<String>, lost: bool },
     /// Already compiled as a module.
     Declared { deps: Vec<String> },
     Failed,
@@ -551,10 +555,12 @@ impl Host {
         !super::ext::at_home(self) || Url::parse(url).is_some_and(|u| u.is_ext() && u.host == site.host)
     }
     fn want_src(&self, url: &str, module: bool) {
-        let imported = match self.s.borrow().src.get(url) {
-            None => None,
+        let (imported, shut) = match self.s.borrow().src.get(url) {
+            None => (None, None),
+            // It came without the leave of its origin, and maybe with cookies: a module needs an answer of its own.
+            Some(Src::Ready { text, module: false, open: false, .. }) if module => (None, Some(text.clone())),
             // What a classic script would import is of no interest until it is used as a module.
-            Some(Src::Ready { text, module: false, json: false, .. }) if module => Some(text.clone()),
+            Some(Src::Ready { text, module: false, json: false, .. }) if module => (Some(text.clone()), None),
             Some(_) => return,
         };
         if let Some(t) = imported {
@@ -564,7 +570,7 @@ impl Host {
             }
             return new.iter().for_each(|d| self.want_src(d, true));
         }
-        self.s.borrow_mut().src.insert(url.into(), Src::Loading);
+        self.s.borrow_mut().src.insert(url.into(), shut.map_or(Src::Loading, |text| Src::Again { text, lost: false }));
         let (site, name, from) = (self.site(), url.to_string(), self.origin());
         let Some(u) = Url::parse(url).filter(|_| self.trusts(url)) else {
             self.s.borrow_mut().src.insert(url.into(), Src::Failed);
@@ -587,13 +593,15 @@ impl Host {
                 }
                 let deps = self.needs(&l.imports, &l.url);
                 self.scripts.borrow_mut().add(&url, &mut l);
-                Src::Ready { text: l.text, deps, json: l.json, module: l.module }
+                Src::Ready { text: l.text, deps, json: l.json, module: l.module, open: l.open }
             }
             Err(why) => {
                 // Who wanted it tells whether the address or the server is wrong.
                 let by = self.s.borrow().src.iter().find(|(_, s)| matches!(s, Src::Ready { deps, .. } | Src::Declared { deps } if deps.contains(&url))).map_or(String::new(), |(k, _)| format!(" (needed by {k})"));
                 self.log("error", format!("Failed to load script {url}: {why}{by}"));
-                Src::Failed
+                // Only the module went wrong: the classic script that it also is has arrived.
+                let old = self.s.borrow_mut().src.remove(&url);
+                if let Some(Src::Again { text, .. }) = old { Src::Again { text, lost: true } } else { Src::Failed }
             }
         };
         // Fetch dependencies right away instead of waiting for the graph walk.
@@ -616,17 +624,17 @@ impl Host {
             if !seen.insert(u.clone()) {
                 continue;
             }
-            if matches!(self.s.borrow().src.get(&u), Some(Src::Ready { module: false, json: false, .. })) {
+            if matches!(self.s.borrow().src.get(&u), Some(Src::Ready { module: false, json: false, .. } | Src::Ready { module: false, open: false, .. })) {
                 self.want_src(&u, true);
             }
             let next = match self.s.borrow().src.get(&u) {
                 None => None,
-                Some(Src::Loading) => {
+                Some(Src::Loading | Src::Again { lost: false, .. }) => {
                     ok = false;
                     continue;
                 }
                 Some(Src::Ready { deps, .. } | Src::Declared { deps }) => Some(deps.clone()),
-                Some(Src::Failed) => {
+                Some(Src::Failed | Src::Again { .. }) => {
                     lost = true;
                     Some(vec![])
                 }
@@ -645,19 +653,22 @@ impl Host {
     pub fn take_module(&self, url: &str) -> Option<Arc<String>> {
         let mut s = self.s.borrow_mut();
         let e = s.src.get_mut(url)?;
-        let Src::Ready { text, deps, json, .. } = e else { return None };
+        // Never what came as a classic script without the leave of its origin.
+        let Src::Ready { text, deps, json, open: true, .. } = e else { return None };
         let t = if *json { Arc::new(format!("export default {text}")) } else { text.clone() };
         let deps = std::mem::take(deps);
         *e = Src::Declared { deps };
         Some(t)
     }
-    /// Synchronous fallback for `import()` in code that was not rewritten (such as `eval`).
+    /// Synchronous fallback for `import()` in code that was not rewritten (such as `eval`), and for
+    /// names that nobody asked for in time. It gets no more than `want_src` would: the same request
+    /// and the same checks, and nothing of the browser or the disk for a page of the web.
     pub fn fetch_module(&self, url: &str) -> Option<Arc<String>> {
         if !self.s.borrow().src.contains_key(url) {
             let u = Url::parse(url).filter(|_| self.trusts(url))?;
-            let from = self.site();
-            let r = if u.is_http() || u.is_ext() || u.scheme == "data" { crate::net::net().fetch_blocking(Request::get(u, Kind::Script, Some(from))) } else { super::local(&u) };
-            self.src_done(url.into(), Loaded::new(r, url, true, &self.origin()).map(Box::new));
+            let (site, from) = (self.site(), self.origin());
+            let r = self.doc.borrow().request_now(Request { late: false, ..script_request(u, true, &site) });
+            self.src_done(url.into(), Loaded::new(r, url, true, &from).map(Box::new));
         }
         self.take_module(url)
     }
@@ -789,7 +800,7 @@ impl Host {
             }
             What::Module { url, inline: Some(t) } => {
                 let deps = self.needs(&modules::imports(t), &base);
-                self.s.borrow_mut().src.insert(url.clone(), Src::Ready { text: t.clone(), deps, json: false, module: true });
+                self.s.borrow_mut().src.insert(url.clone(), Src::Ready { text: t.clone(), deps, json: false, module: true, open: true });
                 self.graph_ready(url);
             }
             _ => {}
@@ -878,6 +889,8 @@ impl Host {
                     // The page may have the same file twice.
                     let again = s.jobs.iter().any(|j| matches!(&j.what, What::File(f) if *f == u));
                     match s.src.get(&u) {
+                        // It stays for the module that has asked for it once more.
+                        Some(Src::Again { text, .. }) => Some(text.clone()),
                         Some(Src::Ready { text, .. }) if again => Some(text.clone()),
                         Some(_) if again => None,
                         _ => s.src.remove(&u).and_then(|e| if let Src::Ready { text, .. } = e { Some(text) } else { None }),

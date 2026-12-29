@@ -84,18 +84,30 @@ pub fn now(b: &Body) -> Option<Vec<u8>> {
 pub fn choose(h: &Host, many: bool, folder: bool, accept: String) -> u32 {
     static NO: AtomicU32 = AtomicU32::new(1);
     const RECENT: Duration = Duration::from_secs(5);
-    let last = &mut h.ui.borrow_mut().last_input;
+    let mut u = h.ui.borrow_mut();
+    let last = &mut u.last_input;
     if !last.is_some_and(|t: Instant| t.elapsed() < RECENT) {
         return 0;
     }
     // Once for every click.
     *last = Instant::now().checked_sub(RECENT);
     let ticket = NO.fetch_add(1, Ordering::Relaxed);
+    // The answer is for this document, and for its last question.
+    u.choice = ticket;
     h.send(Out::Choose { ticket, many, folder, accept: accept.chars().take(2000).collect() });
     ticket
 }
 /// The answer; `None` if the user does not want to.
 pub fn chosen(cx: &Ctx, h: &Host, ticket: u32, l: Option<&[Picked]>) {
+    {
+        // Files are for the document that has asked for them. A frame may show another one by now, also of another
+        // site, and that must not get to hold them.
+        let mut u = h.ui.borrow_mut();
+        if ticket == 0 || u.choice != ticket {
+            return;
+        }
+        u.choice = 0;
+    }
     let l = l.map(|l| values(cx, h, l)).transpose();
     if let Ok(l) = l {
         h.worlds.while_real(|| Real::some(None, &["input", "change"]), || call::<_, ()>(cx, h, "chosen", (ticket, Nul(l))));

@@ -78,12 +78,19 @@
   function renderSsl(info) {
     sslInfo = info || null;
     pop.replaceChildren();
-    const state = (info && info.state) || 'internal';
+    // Without an answer nothing is known: only the browser says that a page is one of its own.
+    const state = (info && info.state) || 'unknown';
+    // Also when the popover is opened again: until the site is loaded anew, what is shown came with that certificate.
+    const revoked = (revokedNotice || state === 'revoked-cert') && info && info.host;
     const head = el('div', 'ssl-head');
     let badgeCls = 'is-neutral', ic = 'shield', title = 'Internal or local page', sub = currentUrl();
-    if (revokedNotice && info && info.host) {
+    if (revoked) {
       badgeCls = 'is-warn'; ic = 'alert'; title = 'Certificate bypass removed';
       sub = 'This site will be checked normally on its next connection.';
+    } else if (state === 'checking' || state === 'unknown') {
+      title = state === 'checking' ? 'Checking connection…' : 'Connection details are not available';
+    } else if (state === 'other') {
+      title = 'No connection to a website';
     } else if (state === 'secure') {
       badgeCls = 'is-secure'; ic = 'lock'; title = 'Connection is secure';
       sub = (info && info.origin) || sub;
@@ -101,7 +108,7 @@
     head.appendChild(ht);
     pop.appendChild(head);
 
-    if (revokedNotice && info && info.host) {
+    if (revoked) {
       pop.appendChild(el('div', 'ssl-note', 'You stopped bypassing this site’s certificate warning. Reload to check its certificate again.'));
       const actions = el('div', 'ssl-actions');
       const reloadBtn = el('button', 'ssl-btn primary', 'Reload site');
@@ -147,6 +154,8 @@
       pop.appendChild(el('div', 'ssl-note', state === 'local'
         ? 'This is a file on this computer. Its contents are not sent over an encrypted connection.'
         : 'This is a built-in page of Graviton, not a connection to a remote website.'));
+    } else if (state === 'other') {
+      pop.appendChild(el('div', 'ssl-note', 'This address is not a connection to a website. What it shows may have been put there by another page.'));
     }
 
     const tls = info && info.tls;
@@ -200,7 +209,8 @@
       pop.appendChild(sec);
       if (Number(tls.chainLen) > 1) {
         const foot = el('div', 'ssl-foot');
-        foot.appendChild(el('span', '', `${Number(tls.chainLen)} certificates in chain`));
+        // Not all of them need to be part of what was verified.
+        foot.appendChild(el('span', '', `${Number(tls.chainLen)} certificates sent by the site`));
         const copy = el('button', '', 'Copy fingerprint');
         copy.type = 'button';
         copy.addEventListener('click', (e) => {
@@ -244,8 +254,8 @@
     sslOpen = true;
     revokedNotice = false;
     pop.hidden = false;
-    // Immediate placeholder with the origin while backend reads its TLS cache.
-    renderSsl({ state: currentUrl().startsWith('https:') ? 'secure' : currentUrl().startsWith('http:') ? 'insecure-http' : currentUrl().startsWith('file:') ? 'local' : 'internal', origin: currentUrl(), tls: null });
+    // Immediate placeholder while backend reads its TLS cache. It claims nothing: the address alone does not say whether a connection is secure.
+    renderSsl({ state: 'checking', origin: currentUrl(), tls: null });
     refreshSsl();
   }
 

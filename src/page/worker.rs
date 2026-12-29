@@ -6,7 +6,7 @@ use super::js::{self, call, Js};
 use super::compile::Loaded;
 use super::{fetch, Cmd, Msg, Out};
 use crate::net::url::Url;
-use crate::net::{net, Kind, Request, Response};
+use crate::net::{Kind, Request, Response};
 use rquickjs::function::Rest;
 use rquickjs::{qjs, Ctx, Error, Value};
 use std::cell::Cell;
@@ -145,13 +145,18 @@ fn load(u: &Url, site: &Url, stop: &Arc<AtomicBool>) -> Result<Response, String>
     } else {
         let mut q = Request::get(u.clone(), Kind::Script, Some(site.clone()));
         q.cancel = Some(stop.clone());
-        net().fetch_blocking(q)?
+        // Not over an open line for a secure page.
+        fetch::wait(q, site)?
     };
     if r.status >= 400 {
         return Err(format!("HTTP {}", r.status));
     }
     if r.url.scheme != u.scheme && !r.url.is_http() || r.url.is_http() && r.url.origin() != site.origin() {
         return Err("The server sent it to another site".into());
+    }
+    // As for the scripts of a page: not what the server gives away as something else.
+    if r.url.is_http() {
+        super::compile::is_script(&r, false, false)?;
     }
     Ok(r)
 }
@@ -344,22 +349,37 @@ pub fn import(cx: &Ctx, h: &Host, url: &str) -> rquickjs::Result<Option<String>>
         return Ok(Some(format!("Extensions only run their own files, not '{url:.200}'.")));
     }
     let known = h.doc.borrow().blob(&u);
+    let site = h.site();
+    // Of the script of another origin the worker only learns whether it ran: how the server answered,
+    // where it sent on to and what went wrong in the script would all tell what is in the answer.
+    let away = |u: &Url| u.is_http() && !fetch::same(&site, u);
+    let mut far = away(&u);
     let r = match (known, u.scheme.as_str()) {
         (Some(r), _) => Ok(r),
         (_, "http" | "https" | "data" | crate::ext::store::SCHEME) => {
-            let mut q = Request::get(u, Kind::Script, Some(h.site()));
+            let mut q = Request::get(u, Kind::Script, Some(site.clone()));
             q.cancel = Some(h.stop.clone());
-            net().fetch_blocking(q)
+            // Not over an open line for a secure page, also not in the end.
+            fetch::wait(q, &site)
         }
         _ => Err("The address does not exist".into()),
     };
+    far |= r.as_ref().is_ok_and(|r| away(&r.url));
     match r {
-        Ok(r) if r.status < 400 => {
+        // From another origin only what is called a script, as in other browsers: anything else there is not meant for this.
+        Ok(r) if r.status < 400 && (!r.url.is_http() || super::compile::is_script(&r, far, false).is_ok()) => {
             let mut o = rquickjs::context::EvalOptions::default();
             o.strict = false;
-            o.filename = Some(r.url.to_string());
-            cx.eval_with_options::<Value, _>(r.text(), o).map(|_| None)
+            o.filename = Some(if far { url.to_string() } else { r.url.to_string() });
+            let done = cx.eval_with_options::<Value, _>(r.text(), o).map(|_| None::<String>);
+            if far && done.is_err() {
+                cx.catch();
+                return Ok(Some(format!("The script at '{url:.200}' failed.")));
+            }
+            done
         }
+        Ok(_) | Err(_) if far => Ok(Some(format!("The script at '{url:.200}' failed to load."))),
+        Ok(r) if r.status < 400 => Ok(Some(format!("The script at '{url:.200}' failed to load: the server says that it is not a script but {:?}", r.mime()))),
         Ok(r) => Ok(Some(format!("The script at '{url:.200}' failed to load: HTTP {}", r.status))),
         Err(e) => Ok(Some(format!("The script at '{url:.200}' failed to load: {e}"))),
     }
