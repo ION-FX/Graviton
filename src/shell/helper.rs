@@ -678,7 +678,14 @@ impl Helper {
                 kill(k.pid, 9);
                 k.due = Some(now + Duration::from_secs(1));
             }
-            waitpid(k.pid, std::ptr::null_mut(), 1) == 0
+            let mut how = 0;
+            let there = waitpid(k.pid, &mut how, 1) == 0;
+            // It stands in these bits if one has ended it.
+            let signal = how & 0x7f;
+            if !there && k.tab && k.due.is_none() && signal != 0 {
+                eprintln!("graviton: signal {signal} has ended the process of a tab");
+            }
+            there
         });
         // Old kernels have no descriptors for processes.
         let old = l.iter().any(|k| k.fd.is_none()).then_some(Duration::from_millis(500));

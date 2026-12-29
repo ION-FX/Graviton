@@ -160,6 +160,8 @@ mod imp {
         /// A thread sends them, one after the other.
         busy: bool,
         gone: bool,
+        /// The other end has left too much unread.
+        full: bool,
     }
 
     /// The sending side.
@@ -212,6 +214,7 @@ mod imp {
             q.size += p.weight();
             q.wait.push_back(p);
             if q.size > UNREAD {
+                q.full = true;
                 drop(q);
                 self.close();
                 return false;
@@ -243,6 +246,10 @@ mod imp {
             let mut q = self.q.lock().unwrap();
             q.gone = true;
             q.wait.clear();
+        }
+        /// Whether this end has given up the other one, as that does not read.
+        pub fn full(&self) -> bool {
+            self.q.lock().unwrap().full
         }
         pub fn reader(self: &Arc<Self>) -> Reader {
             Reader { line: self.clone(), b: vec![0; 32 << 10].into(), at: 0, end: 0, fds: VecDeque::new() }
@@ -472,6 +479,9 @@ mod imp {
             self.send(b, tail, fd, secret)
         }
         pub fn close(&self) {}
+        pub fn full(&self) -> bool {
+            false
+        }
         pub fn reader(self: &Arc<Self>) -> Reader {
             Reader
         }

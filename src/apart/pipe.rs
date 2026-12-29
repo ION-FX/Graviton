@@ -28,6 +28,7 @@ extern "system" {
     fn GetOverlappedResult(h: Handle, o: *mut Overlapped, n: *mut u32, wait: i32) -> i32;
     fn CancelIoEx(h: Handle, o: *mut Overlapped) -> i32;
     fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+    fn GetExitCodeProcess(p: Handle, code: *mut u32) -> i32;
     fn WaitForMultipleObjects(n: u32, l: *const Handle, all: i32, ms: u32) -> u32;
     fn DuplicateHandle(from: Handle, h: Handle, to: Handle, new: *mut Handle, access: u32, inherit: i32, how: u32) -> i32;
     fn GetCurrentProcess() -> Handle;
@@ -190,6 +191,8 @@ struct Queue {
     /// A thread sends them, one after the other.
     busy: bool,
     gone: bool,
+    /// The other end has left too much unread.
+    full: bool,
 }
 
 /// The sending side.
@@ -250,6 +253,7 @@ impl Line {
         q.size += p.weight();
         q.wait.push_back(p);
         if q.size > UNREAD {
+            q.full = true;
             drop(q);
             self.close();
             return false;
@@ -299,6 +303,18 @@ impl Line {
         let mut q = self.q.lock().unwrap();
         q.gone = true;
         q.wait.clear();
+    }
+    /// Whether this end has given up the other one, as that does not read.
+    pub fn full(&self) -> bool {
+        self.q.lock().unwrap().full
+    }
+    /// With which code the process at the other end has ended, if it has or does so in the next moment: the pipe
+    /// can end a little before it.
+    pub fn exit_code(&self, most: Duration) -> Option<u32> {
+        let k = self.kid.as_ref()?.as_raw_handle();
+        let mut code = 0;
+        // SAFETY: the process is open as long as this is there, and there is room for the number.
+        unsafe { (WaitForSingleObject(k, most.as_millis() as u32) == 0 && GetExitCodeProcess(k, &mut code) != 0).then_some(code) }
     }
     /// Puts a file into the process at the other end, or leaves it to be taken from this one. Its number there.
     fn give(&self, f: OwnedHandle) -> Option<u32> {
@@ -453,7 +469,7 @@ pub mod tests {
         [Line::message(), b.to_vec()].concat()
     }
     /// Whatever bytes these are.
-    fn raw(l: &Line, b: &[u8]) {
+    pub fn raw(l: &Line, b: &[u8]) {
         // SAFETY: waits until they are gone.
         let mut o = l.begin(&l.wrote, |h, o| unsafe { WriteFile(h, b.as_ptr(), b.len() as u32, null_mut(), o) }).unwrap();
         assert_eq!(o.end(true).unwrap().unwrap(), b.len());
