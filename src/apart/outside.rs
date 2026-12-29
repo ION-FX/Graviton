@@ -1330,7 +1330,8 @@ mod tests {
             open(&b, id, &page(id));
         }
         assert_eq!(next(&b), (ids[0].clone(), page(&ids[0])));
-        // Until the extension runs something in there.
+        // Until the extension runs something in there. Before that, all of the above has to be read on the other side.
+        assert_eq!(puts(&mut b, &ids[0]), 1);
         let shot = crate::page::ext::Shot { no: 1, ext: ids[2].clone(), about: "{}".into(), hosts: vec![], frames: None, all: false, now: false, main: false, user: None, js: vec![], css: vec![], off: false };
         b.2.send(Cmd::Inject(Box::new(shot)));
         open(&b, &ids[1], "https://evil.example/");
