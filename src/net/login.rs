@@ -54,7 +54,7 @@ pub struct Logins {
 /// Whether a request may bring a login along: pages may, unless another site sends a form there, and what
 /// they load from their own origin. Nobody else, whatever the process says that wants it.
 fn may(r: &Request) -> bool {
-    let own = || r.initiator.as_ref().is_some_and(|i| i.origin() == r.url.origin()) && r.bound.as_ref().is_none_or(|b| **b == *r.url.site());
+    let own = || r.initiator.as_ref().is_some_and(|i| i.around.origin.is_none() && i.origin() == r.url.server()) && r.bound.as_ref().is_none_or(|b| **b == *r.url.site());
     r.credentials && if r.kind == Kind::Document { r.reach() != Reach::Any } else { own() && r.reach() == Reach::Same }
 }
 
@@ -88,7 +88,7 @@ fn header(user: &str, pass: &str) -> String {
 impl Logins {
     /// For the head of a request, if there is one.
     pub(super) fn of(&self, r: &Request) -> Option<String> {
-        self.known.lock().unwrap().get(&r.url.origin()).filter(|_| may(r)).cloned()
+        self.known.lock().unwrap().get(&r.url.server()).filter(|_| may(r)).cloned()
     }
     /// For a connection of a page to its own origin that is no request.
     pub fn at(&self, origin: &str) -> Option<String> {
@@ -106,7 +106,7 @@ impl Net {
     pub(super) fn log_in(&'static self, mut job: Job, resp: Response) -> Option<(Job, Response)> {
         let own = job.req.headers.iter().any(|h| h.0.eq_ignore_ascii_case("authorization"));
         let Some(realm) = Some(()).filter(|_| resp.status == 401 && !own && may(&job.req)).and_then(|_| realm(&resp)) else { return Some((job, resp)) };
-        let (origin, u) = (job.req.url.origin(), &job.req.url);
+        let (origin, u) = (job.req.url.server(), &job.req.url);
         let mut l = self.logins.known.lock().unwrap();
         let now = l.get(&origin).cloned();
         let again = job.login.is_some();
@@ -185,5 +185,15 @@ mod tests {
             }
         }
         assert!(!may(&Request { credentials: false, ..q(router, Kind::Fetch, Some("http://router.lan/"), None) }));
+        // What a process says the origin is counts for nothing: a login goes to the server it was given to.
+        let l = Logins::default();
+        l.known.lock().unwrap().insert("http://router.lan".into(), "Basic x".into());
+        let mut liar = q("http://evil.example/x", Kind::Document, None, Some("evil.example"));
+        liar.url.around.origin = Some("http://router.lan".into());
+        assert_eq!(l.of(&liar), None);
+        assert_eq!(l.of(&q(router, Kind::Document, None, None)).as_deref(), Some("Basic x"));
+        let mut from = u("http://evil.router.lan/");
+        from.around.origin = Some("http://router.lan".into());
+        assert!(!may(&Request { initiator: Some(from), ..q(router, Kind::Image, None, Some("router.lan")) }));
     }
 }

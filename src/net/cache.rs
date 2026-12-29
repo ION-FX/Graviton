@@ -17,7 +17,9 @@ const DISK: u64 = 250 << 20;
 /// Larger responses are not kept, and neither is larger bytecode.
 const LARGEST: usize = 8 << 20;
 const LARGEST_CODE: usize = 48 << 20;
-const MAGIC: &str = "graviton cache 2";
+/// Counts up when what was kept before must not be used any more. 3: until then, answers of servers whose
+/// certificate the user had let through were kept as well, with nothing to tell them by.
+const MAGIC: &str = "graviton cache 3";
 /// Compiled scripts can be used for as long as they are there.
 const ALWAYS: u64 = u64::MAX >> 1;
 /// How long it has to be quiet before files are written, and how much may wait for that.
@@ -186,13 +188,20 @@ fn now() -> u64 {
 
 fn key(req: &Request) -> String {
     // A page belongs to its own site, whoever has linked to it.
-    let from = if req.kind == Kind::Document { "page ".into() } else { req.initiator.as_ref().map_or(String::new(), |u| u.origin()) };
+    // An origin that is not the address's own, a locked-away one or whatever a process says it is, is no
+    // key to what the real one has kept, nor to that of another address.
+    let whose = |u: &super::Url| match &u.around.origin {
+        Some(o) => format!("{o}@{}", u.server()),
+        None => u.origin(),
+    };
+    let from = if req.kind == Kind::Document { "page ".into() } else { req.initiator.as_ref().map_or(String::new(), whose) };
     // What a process asks for in the name of others is kept for its site only.
     let from = match &req.bound {
         Some(b) if req.kind != Kind::Document && req.initiator.as_ref().is_none_or(|u| u.site() != **b) => format!("{b}^{from}"),
         _ => from,
     };
-    let mut key = format!("{from}{}{}", if req.cors { "+" } else { " " }, req.url.without_fragment().to_string());
+    // What a server says to who comes with cookies is not for who asks without: that one is let read more.
+    let mut key = format!("{from}{}{}{}", if req.cors { "+" } else { " " }, if req.credentials { "" } else { "-" }, req.url.without_fragment().to_string());
     // Servers may answer the same address with a page, a part of it or its data, depending on
     // what a script says about itself (`Vary`).
     let mut own: Vec<String> = req.headers.iter().map(|(k, v)| format!(" {}:{}", k.to_ascii_lowercase(), v.replace(['\r', '\n'], " "))).collect();
@@ -423,7 +432,11 @@ impl Cache {
         for (kind, cors, own) in [(Kind::Document, false, false), (Kind::Fetch, false, false), (Kind::Fetch, true, false), (Kind::Fetch, false, true), (Kind::Fetch, true, true)] {
             let mut r = Request { cors, bound: req.bound.clone(), ..Request::get(req.url.clone(), kind, req.initiator.clone()) };
             r.headers.extend(req.headers.iter().filter(|h| own && !h.0.eq_ignore_ascii_case("content-type")).cloned());
-            st.remove(&name(&key(&r)));
+            // With cookies and without.
+            for credentials in [true, false] {
+                r.credentials = credentials;
+                st.remove(&name(&key(&r)));
+            }
         }
     }
 
@@ -608,6 +621,21 @@ mod tests {
     }
 
     #[test]
+    fn whose_it_is_kept_for() {
+        let k = |from: &str, origin: Option<&str>| {
+            let mut r = req(from, "https://bank.example/api", Kind::Fetch);
+            r.initiator.as_mut().unwrap().around.origin = origin.map(Into::into);
+            key(&r)
+        };
+        let own = k("https://bank.example/", None);
+        assert_eq!(k("https://bank.example/x", None), own);
+        // Neither what a process says its origin is nor a document that is locked away shares with the real one.
+        assert_ne!(k("https://evil.example/", Some("https://bank.example")), own);
+        assert_ne!(k("https://bank.example/", Some("null")), own);
+        assert_ne!(k("https://bank.example/", Some("null")), k("https://evil.example/", Some("null")));
+    }
+
+    #[test]
     fn variants_of_an_address() {
         let of = |h: &[(&str, &str)]| {
             let mut r = req("https://a.example/", "https://a.example/list", Kind::Fetch);
@@ -619,6 +647,20 @@ mod tests {
         assert_eq!(of(&[("Accept", "a/b"), ("X-Part", "1")]), of(&[("x-part", "1"), ("accept", "a/b")]));
         assert_ne!(of(&[("X-Part", "1")]), of(&[("X-Part", "2")]));
         assert!(!of(&[("A", "1\r\nb: 2")]).contains('\n'));
+    }
+
+    #[test]
+    fn with_cookies_and_without() {
+        let c: &'static Cache = Box::leak(Box::default());
+        let with = req("https://a.example/", "https://b.example/me", Kind::Fetch);
+        let without = Request { credentials: false, ..with.clone() };
+        c.put(&with, &resp(&[("cache-control", "max-age=60")], b"alice"), None);
+        // Who asks without cookies is not told what was said to who came with them.
+        assert!(c.has_fresh(&with) && !c.has_fresh(&without) && c.get(&without).is_none());
+        c.put(&without, &resp(&[("cache-control", "max-age=60")], b"nobody"), None);
+        assert_eq!(*c.get(&with).unwrap().open().unwrap().body, b"alice");
+        c.changed(&with);
+        assert!(c.get(&with).is_none() && c.get(&without).is_none());
     }
 
     #[test]

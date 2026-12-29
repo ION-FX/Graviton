@@ -46,7 +46,17 @@ const MAX_PER_HOST: usize = 6;
 const WORKERS: usize = 24;
 /// How many of them unpack answers and read files at the same time.
 const BUSY: usize = 4;
+/// How many of them may wait for servers at the same time for the pages of one site: a server can keep
+/// one for as long as it likes, and the others need some too. As many as `BUSY` never wait for a server.
+const SHARE: usize = 16;
 const MAX_BODY: usize = 128 << 20;
+/// All the lines before the body of an answer may be this long together, as in other browsers.
+const MAX_HEAD: usize = 256 << 10;
+/// Ports of other services, which a page could talk to in the words of HTTP: the list of the Fetch standard.
+const BAD_PORTS: &[u16] = &[
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514,
+    515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -164,6 +174,14 @@ impl Request {
     /// The site whose cookies of others this deals with: what a frame gets to remember is kept apart
     /// for every site it is part of. Empty for the usual cookies.
     fn part(&self) -> String {
+        // The page in a tab is no part of anything, whatever the one that sent the tab there says it is in.
+        if self.kind == Kind::Document {
+            return String::new();
+        }
+        self.within()
+    }
+    /// The same as the sender tells it, also for a page: for whether it comes from somewhere else.
+    fn within(&self) -> String {
         let Some(i) = &self.initiator else { return self.apart(String::new()) };
         let top = i.around.top.as_ref().map(|t| t.to_string()).or_else(|| (self.kind == Kind::Frame).then(|| i.site()));
         let part = top.filter(|t| *t != self.url.site()).unwrap_or_default();
@@ -184,8 +202,10 @@ impl Request {
     fn reach(&self) -> cookies::Reach {
         match &self.initiator {
             Some(i) if i.around.origin.as_deref() == Some("null") => cookies::Reach::Any,
-            Some(_) if !self.part().is_empty() => cookies::Reach::Any,
-            Some(i) if i.scheme != "graviton" && i.site() != self.url.site() => if self.kind == Kind::Document && matches!(self.method.as_str(), "GET" | "HEAD") { cookies::Reach::Link } else { cookies::Reach::Any },
+            Some(_) if !self.within().is_empty() => cookies::Reach::Any,
+            // A page that came without `https` is a stranger to what its own site has with it: whoever sits on the
+            // network between can put anything into such a page.
+            Some(i) if i.scheme != "graviton" && (i.site() != self.url.site() || (i.scheme == "http" && self.url.scheme == "https")) => if self.kind == Kind::Document && matches!(self.method.as_str(), "GET" | "HEAD") { cookies::Reach::Link } else { cookies::Reach::Any },
             _ => cookies::Reach::Same,
         }
     }
@@ -615,6 +635,10 @@ struct Queue {
     idle: usize,
     /// Workers that do not wait for a server but have something to compute.
     busy: usize,
+    /// Workers that wait for a server over HTTP/1.1 or for a new connection, and how many of them for each
+    /// site that a process belongs to.
+    held: usize,
+    sites: HashMap<Arc<str>, usize>,
 }
 impl Job {
     /// Whether no server is needed any more.
@@ -634,6 +658,12 @@ impl Queue {
                 Way::Two(c) => c.room(h.active),
                 Way::Tape => h.active < 100,
             })
+            && (self.hosts.get(&j.key).is_some_and(|h| matches!(h.way, Way::Two(_) | Way::Tape)) || self.spare(j))
+    }
+    /// Whether there is a worker for a job that keeps it until its server has answered: not the last
+    /// ones, and not more for a site than its share.
+    fn spare(&self, j: &Job) -> bool {
+        self.held < WORKERS - BUSY && j.req.bound.as_ref().is_none_or(|b| self.sites.get(b).is_none_or(|n| *n < SHARE))
     }
     fn end(&mut self, key: &str) {
         if let Some(h) = self.hosts.get_mut(key) {
@@ -681,8 +711,14 @@ pub struct Net {
     cert_tokens: Mutex<HashMap<String, PendingCert>>,
     /// Certificates the user approved for this session, by host and port, with the leaf's SHA-256.
     cert_ok: Mutex<HashMap<(String, u16), (Vec<u8>, Instant)>>,
+    /// Every host and port that has been in `cert_ok` since the start, also once it is taken back: an answer
+    /// may still be on its way then. Nothing that such a server says is kept.
+    cert_was: Mutex<Vec<(String, u16)>>,
     /// Negotiated TLS details and presented certificate summary of completed handshakes, by (host, port).
     tls_info: Mutex<HashMap<(String, u16), Arc<crate::shell::secinfo::TlsRecord>>>,
+    /// Hosts that have asked to be reached over `https` only (RFC 6797): until when, and whether that goes
+    /// for the names below them too. Not written to disk.
+    hsts: Mutex<HashMap<String, (Instant, bool)>>,
     pub filter: RwLock<Option<Filter>>,
     pub strict_third_party: AtomicBool,
     pub bytes_in: AtomicU64,
@@ -716,7 +752,9 @@ impl Net {
             tls: OnceLock::new(),
             cert_tokens: Default::default(),
             cert_ok: Default::default(),
+            cert_was: Default::default(),
             tls_info: Default::default(),
+            hsts: Default::default(),
             filter: RwLock::new(None),
             strict_third_party: AtomicBool::new(true),
             bytes_in: AtomicU64::new(0),
@@ -753,9 +791,21 @@ impl Net {
         };
         // Recordings have bodies as a whole.
         req.pieces.take_if(|_| tape::tape().is_some_and(|t| !t.plays()));
-        let key = req.url.origin();
+        // A server that wants to be reached safely is not asked openly. The safe address is another origin,
+        // so this is as if the server had sent the request on: who follows that by itself is told to.
+        let mut hops = 0;
+        if let Some(to) = self.safely(&req.url) {
+            if !req.follow {
+                let from = req.initiator.iter().flat_map(|i| [("access-control-allow-origin".to_string(), i.origin()), ("access-control-allow-credentials".to_string(), "true".to_string())]);
+                let headers = std::iter::once(("location".to_string(), to.to_string())).chain(from).collect();
+                return done(Ok(Response { url: req.url, status: 307, status_text: "Internal Redirect".into(), headers, body: Default::default(), redirected: false }));
+            }
+            req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
+            (req.url, hops) = (to, 1);
+        }
+        let key = req.url.server();
         let local = self.cache.has_fresh(&req);
-        let job = Job { req, done, key, got: None, local, old: None, hops: 0, tries: 0, login: None };
+        let job = Job { req, done, key, got: None, local, old: None, hops, tries: 0, login: None };
         // A one-time link from a certificate warning, which only a document navigation may follow.
         if job.req.url.scheme == "graviton-cert" {
             return self.open_cert_token(job);
@@ -772,9 +822,9 @@ impl Net {
         match self.redeem_cert(&req.url.path, Instant::now()) {
             Ok(t) => {
                 // Old pooled connections were made before this approval; start with a fresh one.
-                self.idle.lock().unwrap().remove(&t.origin());
+                self.idle.lock().unwrap().remove(&t.server());
                 job.req.url = t;
-                job.key = job.req.url.origin();
+                job.key = job.req.url.server();
                 job.local = self.cache.has_fresh(&job.req);
                 job.hops += 1;
                 self.push(job, true);
@@ -795,8 +845,17 @@ impl Net {
         if port != p.port || !t.host.trim_matches(['[', ']']).eq_ignore_ascii_case(&p.host) {
             return Err(CERT_EXPIRED.into());
         }
+        // First this: no answer comes under the approval before it is known here.
+        self.cert_was.lock().unwrap().push((p.host.clone(), p.port));
         self.cert_ok.lock().unwrap().insert((p.host, p.port), (p.sha256, now));
         Ok(t)
+    }
+
+    /// Whether nothing that this server says may be kept: its certificate holds, or held, only because the
+    /// user said so. What is kept would be used without that question, also after a restart.
+    fn on_trust(&self, u: &Url) -> bool {
+        let was = self.cert_was.lock().unwrap();
+        u.scheme == "https" && !was.is_empty() && was.contains(&(u.host.trim_matches(['[', ']']).to_ascii_lowercase(), u.port.unwrap_or(443)))
     }
 
     pub fn is_cert_bypassed(&self, host: &str, port: u16) -> bool {
@@ -810,7 +869,17 @@ impl Net {
         let removed = self.cert_ok.lock().unwrap().remove(&(h.clone(), port)).is_some();
         let authority = if h.contains(':') { format!("[{h}]:{port}") } else { format!("{h}:{port}") };
         if let Some(u) = Url::parse(&format!("https://{authority}/")) {
-            self.idle.lock().unwrap().remove(&u.origin());
+            let key = u.server();
+            self.idle.lock().unwrap().remove(&key);
+            // One over HTTP/2 is never idle: it would go on taking requests.
+            let two = self.queue.lock().unwrap().hosts.get_mut(&key).and_then(|h| match h.way.clone() {
+                Way::Two(c) => {
+                    h.way = Way::New;
+                    Some(c)
+                }
+                _ => None,
+            });
+            two.iter().for_each(|c| c.hang_up());
         }
         removed
     }
@@ -821,7 +890,7 @@ impl Net {
     }
 
     fn note_tls(&self, host: &str, port: u16, u: &Url, c: &rustls::ClientConnection) {
-        if let Some(rec) = crate::shell::secinfo::TlsRecord::from_conn(&u.origin(), c) {
+        if let Some(rec) = crate::shell::secinfo::TlsRecord::from_conn(&u.server(), c) {
             let mut m = self.tls_info.lock().unwrap();
             if m.len() >= 256 {
                 m.clear();
@@ -839,16 +908,79 @@ impl Net {
         self.tls(old)
     }
 
+    /// Takes note of a server that says it is to be reached over `https` only from now on.
+    fn learn_safe(&self, u: &Url, headers: &[(String, String)]) {
+        let host = u.host.trim_end_matches('.');
+        // Only a name can ask for it, and only over a connection whose certificate holds without the user's help.
+        if u.scheme != "https" || host.is_empty() || host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() || self.is_cert_bypassed(&u.host, u.port.unwrap_or(443)) {
+            return;
+        }
+        // The first one counts.
+        let Some((_, said)) = headers.iter().find(|(k, _)| k == "strict-transport-security") else { return };
+        let (mut age, mut below) = (None, false);
+        for d in said.split(';') {
+            let (k, v) = d.split_once('=').unwrap_or((d, ""));
+            match k.trim().to_ascii_lowercase().as_str() {
+                "max-age" => age = v.trim().trim_matches('"').parse::<u64>().ok(),
+                "includesubdomains" => below = true,
+                _ => {}
+            }
+        }
+        let Some(age) = age else { return };
+        let (mut known, now) = (self.hsts.lock().unwrap(), Instant::now());
+        if age == 0 {
+            known.remove(host);
+            return;
+        }
+        // A page can make up names without end. Those that are known are not given up for them.
+        if known.len() >= 20_000 && !known.contains_key(host) {
+            known.retain(|_, e| e.0 > now);
+            if known.len() >= 20_000 {
+                return;
+            }
+        }
+        known.insert(host.into(), (now + Duration::from_secs(age.min(2 * 365 * 86400)), below));
+    }
+
+    /// Whether a host has asked to be reached over `https` only, itself or through a name above it.
+    fn safe_only(&self, host: &str) -> bool {
+        let (known, now) = (self.hsts.lock().unwrap(), Instant::now());
+        let host = host.trim_end_matches('.');
+        let mut name = host;
+        loop {
+            if known.get(name).is_some_and(|e| e.0 > now && (e.1 || name.len() == host.len())) {
+                return true;
+            }
+            match name.split_once('.') {
+                Some((_, rest)) => name = rest,
+                None => return false,
+            }
+        }
+    }
+
+    /// The same address over `https`, if it is an open one and its server has asked for that.
+    fn safely(&self, u: &Url) -> Option<Url> {
+        if !matches!(u.scheme.as_str(), "http" | "ws") || !self.safe_only(&u.host) {
+            return None;
+        }
+        let mut to = u.clone();
+        to.set_scheme(if u.scheme == "ws" { "wss" } else { "https" });
+        Some(to)
+    }
+
     /// When a handshake failed because of the certificate, look at the leaf once more on its own connection
     /// so the warning names that exact certificate, and hand back an error carrying a one-time token.
-    fn cert_failed(&self, u: &Url, addrs: &[std::net::SocketAddr], host: &str, port: u16, e: io::Error) -> String {
+    /// `page`: it is for the page in a tab, which alone can show the warning. What else asks is a page's
+    /// script or for one, and would read the token in the error.
+    fn cert_failed(&self, u: &Url, addrs: &[std::net::SocketAddr], host: &str, port: u16, e: io::Error, page: bool) -> String {
         let Some(cert) = e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()).and_then(|r| match r {
             rustls::Error::InvalidCertificate(c) => Some(c.clone()),
             _ => None,
         }) else {
             return why_not_safe(host, e);
         };
-        if u.scheme != "https" {
+        // Nor is there a way on where the server has asked for safe connections only (RFC 6797, 8.4).
+        if u.scheme != "https" || !page || self.safe_only(host) {
             return format!("no safe connection to {host}: {}", cert_why(&cert));
         }
         let mut seen = None;
@@ -872,7 +1004,8 @@ impl Net {
                 break;
             }
         }
-        let Some(sha256) = seen else { return format!("no safe connection to {host}: {}", cert_why(&cert)) };
+        // The warning is about the certificate that going on accepts: the server may show another one each time.
+        let Some((sha256, Some(cert))) = seen else { return format!("no safe connection to {host}: {}", cert_why(&cert)) };
         let mut raw = [0u8; 32];
         use ring::rand::SecureRandom;
         if ring::rand::SystemRandom::new().fill(&mut raw).is_err() {
@@ -880,9 +1013,19 @@ impl Net {
         }
         let token = hex_lower(&raw);
         let now = Instant::now();
-        self.cert_tokens.lock().unwrap().retain(|_, p| p.expires > now);
-        let target = Url { fragment: None, ..u.clone() }.to_string();
-        self.cert_tokens.lock().unwrap().insert(token.clone(), PendingCert { host: host.to_string(), port, sha256, target: target.clone(), expires: now + CERT_TOKEN_TTL });
+        let mut target = Url { fragment: None, ..u.clone() }.to_string();
+        // A page can make as many of these as it likes, as long as it likes. Going on then leads to the
+        // server's first page, and the oldest warning has to be loaded once more.
+        if target.len() > CERT_TARGET {
+            target = format!("{}/", u.server());
+        }
+        let mut tokens = self.cert_tokens.lock().unwrap();
+        tokens.retain(|_, p| p.expires > now);
+        if tokens.len() >= CERT_PENDING {
+            let oldest = tokens.iter().min_by_key(|(_, p)| p.expires).map(|(k, _)| k.clone());
+            oldest.iter().for_each(|k| drop(tokens.remove(k)));
+        }
+        tokens.insert(token.clone(), PendingCert { host: host.to_string(), port, sha256, target: target.clone(), expires: now + CERT_TOKEN_TTL });
         format!("{CERT_ERR}{token}\t{target}\t{}", cert_why(&cert))
     }
 
@@ -891,8 +1034,9 @@ impl Net {
         if let Some(t) = inside::me() {
             return t.warm(u, page);
         }
+        let u = self.safely(&u).unwrap_or(u);
         let blocked = |k| !matches!(self.verdict(&u, k, Some(page)), Verdict::Pass);
-        let key = u.origin();
+        let key = u.server();
         if !u.is_http() || [Kind::Script, Kind::Image, Kind::Fetch].into_iter().any(blocked) || self.queue.lock().unwrap().hosts.get(&key).is_some_and(|h| !matches!(h.way, Way::New)) {
             return;
         }
@@ -1003,6 +1147,13 @@ impl Net {
                     }
                     Some(h.way.clone())
                 };
+                // These keep the thread until the server is done, see `spare`.
+                let held = matches!(way, Some(Way::Trying | Way::One));
+                let site = job.req.bound.clone().filter(|_| held);
+                q.held += held as usize;
+                if let Some(s) = &site {
+                    *q.sites.entry(s.clone()).or_default() += 1;
+                }
                 drop(q);
                 let _ = guard(|| {
                     self.work(job, way);
@@ -1010,6 +1161,19 @@ impl Net {
                 });
                 q = self.queue.lock().unwrap();
                 q.busy -= here as usize;
+                q.held -= held as usize;
+                if let Some(s) = site {
+                    if q.sites.get_mut(&s).is_some_and(|n| {
+                        *n -= 1;
+                        *n == 0
+                    }) {
+                        q.sites.remove(&s);
+                    }
+                }
+                if held {
+                    // Somebody may have waited for just this.
+                    self.staff(&mut q);
+                }
             } else {
                 q.idle += 1;
                 // One stays longer, and looks after the connections when it goes.
@@ -1059,7 +1223,7 @@ impl Net {
                 job.local = false;
                 return self.push(job, true);
             }
-            Some(Way::Trying) => match guard(|| self.connect(&job.req.url, false)).and_then(|(s, tls)| self.link(&job.key, s, tls)) {
+            Some(Way::Trying) => match guard(|| self.connect(&job.req.url, false, job.req.kind == Kind::Document)).and_then(|(s, tls)| self.link(&job.key, s, tls)) {
                 Ok((way, c)) => {
                     conn = c;
                     let mut q = self.queue.lock().unwrap();
@@ -1068,14 +1232,22 @@ impl Net {
                     way
                 }
                 Err(e) => {
-                    // The others would only find out the same.
+                    // The others would only find out the same. But the warning with its token is for pages
+                    // alone, whoever was first: a page that waited behind something else asks by itself, and
+                    // whatever else waited behind a page gets the words without the token.
+                    let page = |j: &Job| j.req.kind == Kind::Document;
+                    let alone = !page(&job) && e.starts_with("no safe connection to ");
+                    let plain = without_token(&e, &job.req.url);
                     let mut q = self.queue.lock().unwrap();
-                    let (same, rest) = std::mem::take(&mut q.jobs).into_iter().partition(|j| j.key == job.key && !j.local && j.got.is_none());
+                    let (same, rest) = std::mem::take(&mut q.jobs).into_iter().partition(|j| j.key == job.key && !j.local && j.got.is_none() && !(alone && page(j)));
                     q.jobs = rest;
                     drop(q);
                     self.release(&job.key, Some(Way::New));
                     let same: VecDeque<Job> = same;
-                    return std::iter::once(job).chain(same).for_each(|j| (j.done)(Err(e.clone())));
+                    return std::iter::once(job).chain(same).for_each(|j| {
+                        let e = if page(&j) { e.clone() } else { plain.clone() };
+                        (j.done)(Err(e))
+                    });
                 }
             },
             Some(w) => w,
@@ -1105,7 +1277,8 @@ impl Net {
     /// Hands over a response, or follows it to another address.
     fn answer(&'static self, mut job: Job, resp: Response, packed: Option<Packed>) {
         if let Some(e) = job.old.take().filter(|_| resp.status == 304) {
-            let r = guard(|| self.cache.renew(&job.req, e, &resp).open());
+            // A server that is only taken on trust does not say how long something is good for.
+            let r = guard(|| if self.on_trust(&job.req.url) { e.open() } else { self.cache.renew(&job.req, e, &resp).open() });
             // It may have been kept with another fragment.
             let url = job.req.url.clone();
             return (job.done)(r.map(|r| Response { redirected: job.hops > 0, url, ..r }));
@@ -1115,6 +1288,8 @@ impl Net {
         }
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && job.req.follow {
             if let Some(next) = resp.header("location").filter(|l| !l.is_empty()).and_then(|l| job.req.url.join(l)) {
+                // Not openly to a server that wants to be reached safely.
+                let next = self.safely(&next).unwrap_or(next);
                 let req = &mut job.req;
                 if job.hops >= 20 {
                     return (job.done)(Err("too many redirects".into()));
@@ -1124,7 +1299,7 @@ impl Net {
                     req.body.clear();
                     req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
                 }
-                if next.origin() != req.url.origin() {
+                if next.server() != req.url.server() {
                     req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
                 }
                 let frag = req.url.fragment.take();
@@ -1138,7 +1313,7 @@ impl Net {
                 }
                 job.hops += 1;
                 job.tries = 0;
-                job.key = job.req.url.origin();
+                job.key = job.req.url.server();
                 job.local = self.cache.has_fresh(&job.req);
                 return self.push(job, true);
             }
@@ -1151,7 +1326,7 @@ impl Net {
     /// The end of a job.
     fn done(&'static self, job: Job, mut resp: Response, packed: Option<Packed>) {
         resp.redirected = job.hops > 0;
-        if !job.req.endless() {
+        if !job.req.endless() && !self.on_trust(&job.req.url) {
             self.cache.put(&job.req, &resp, packed);
         }
         (job.done)(Ok(resp))
@@ -1218,6 +1393,12 @@ impl Net {
         if !req.url.is_http() {
             return Some(Err(format!("unsupported scheme {}", req.url.scheme)));
         }
+        // What a page that came safely is made of does not come openly, wherever a server sends the request
+        // on to. Pictures and films are let through as before: they cannot do anything to the page.
+        let open = req.url.scheme == "http" && !matches!(req.url.host.as_str(), "localhost" | "127.0.0.1" | "[::1]");
+        if open && !matches!(req.kind, Kind::Document | Kind::Image | Kind::Media) && req.initiator.as_ref().is_some_and(|i| i.scheme == "https") {
+            return Some(Err("mixed content blocked".into()));
+        }
         match self.verdict(&req.url, req.kind, req.initiator.as_ref()) {
             Verdict::Pass => {}
             Verdict::Block => return Some(Err(BLOCKED.into())),
@@ -1231,8 +1412,12 @@ impl Net {
         job.old.take_if(|e| e.good(req.kept)).and_then(|e| e.open().ok()).map(|r| Ok(Response { url: req.url.clone(), ..r }))
     }
 
-    fn connect(&self, u: &Url, old: bool) -> Result<(Sock, Option<rustls::ClientConnection>), String> {
+    /// `page`: for the page in a tab, which may be offered to go on where the certificate is wrong.
+    fn connect(&self, u: &Url, old: bool, page: bool) -> Result<(Sock, Option<rustls::ClientConnection>), String> {
         let port = u.port.or(url::default_port(&u.scheme)).unwrap_or(80);
+        if BAD_PORTS.contains(&port) {
+            return Err(format!("port {port} is not for the web"));
+        }
         let host = u.host.trim_matches(['[', ']']);
         let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("DNS lookup failed for {host}: {e}"))?.collect();
         let mut last = "no address".to_string();
@@ -1252,7 +1437,7 @@ impl Net {
                     let mut c = rustls::ClientConnection::new(self.tls_for_host(&host_key, port, old), name).map_err(|e| e.to_string())?;
                     while c.is_handshaking() {
                         if let Err(e) = c.complete_io(&mut s) {
-                            return Err(self.cert_failed(u, &addrs, &host_key, port, e));
+                            return Err(self.cert_failed(u, &addrs, &host_key, port, e, page));
                         }
                     }
                     self.note_tls(&host_key, port, u, &c);
@@ -1305,10 +1490,10 @@ impl Net {
         if let Some(i) = &req.initiator {
             // strict-origin-when-cross-origin
             if i.is_http() && !(i.scheme == "https" && u.scheme == "http") {
-                let r = if i.origin() == u.origin() { Url { fragment: None, username: String::new(), password: String::new(), ..i.clone() }.to_string() } else { format!("{}/", i.origin()) };
+                let r = if i.origin() == u.server() { Url { fragment: None, username: String::new(), password: String::new(), ..i.clone() }.to_string() } else { format!("{}/", i.origin()) };
                 put("Referer", &r);
             }
-            if (req.cors && i.origin() != u.origin()) || !matches!(req.method.as_str(), "GET" | "HEAD") {
+            if (req.cors && i.origin() != u.server()) || !matches!(req.method.as_str(), "GET" | "HEAD") {
                 put("Origin", &i.origin());
             }
         }
@@ -1330,8 +1515,9 @@ impl Net {
             "Sec-Fetch-Site",
             match &req.initiator {
                 None => "none",
-                Some(i) if i.origin() == u.origin() => "same-origin",
-                Some(i) if i.site() == u.site() => "same-site",
+                Some(i) if i.origin() == u.server() => "same-origin",
+                // A page that is locked away from its origin is a stranger everywhere.
+                Some(i) if i.around.origin.is_none() && i.site() == u.site() => "same-site",
                 _ => "cross-site",
             },
         );
@@ -1359,7 +1545,10 @@ impl Net {
     /// One request over HTTP/1.1, on `conn` if there is one already.
     fn exchange(&self, job: &Job, mut first: Option<Conn>) -> Result<Raw, String> {
         let req = &job.req;
-        let key = req.url.origin();
+        let key = req.url.server();
+        // Whether the user has let a wrong certificate through for this server.
+        let let_in = || self.is_cert_bypassed(&req.url.host, req.url.port.or(url::default_port(&req.url.scheme)).unwrap_or(80));
+        let under = let_in();
         let fields: String = self.head(job).iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
         let mut msg = format!("{} {} HTTP/1.1\r\nHost: {}\r\n{fields}Connection: keep-alive\r\n\r\n", req.method, req.url.path_query(), req.url.host_port()).into_bytes();
         // Large ones follow piece by piece.
@@ -1376,7 +1565,7 @@ impl Net {
             let mut conn = match pooled.or(first.take()) {
                 Some(c) => c,
                 // Not HTTP/2, even if the server could: it may have asked for this.
-                None => self.connect(&req.url, true).map(|(s, tls)| plain(s, tls))?,
+                None => self.connect(&req.url, true, req.kind == Kind::Document).map(|(s, tls)| plain(s, tls))?,
             };
             let w = conn.get_mut();
             (w.cancel, w.patience, w.heard) = (req.cancel.clone(), req.patience(), false);
@@ -1391,7 +1580,8 @@ impl Net {
                     if keep {
                         let mut idle = self.idle.lock().unwrap();
                         let v = idle.entry(key).or_default();
-                        if v.len() < MAX_PER_HOST {
+                        // Not if that has been taken back meanwhile: `revoke_cert` could not find this one.
+                        if v.len() < MAX_PER_HOST && (!under || let_in()) {
                             v.push((conn, Moment::now()));
                         }
                     }
@@ -1422,6 +1612,7 @@ impl Net {
         if !taken {
             self.take_cookies(req, &headers);
         }
+        self.learn_safe(&req.url, &headers);
         let mut packed = None;
         if let Some(enc) = headers.iter().find(|(k, _)| k == "content-encoding").map(|(_, v)| v.to_ascii_lowercase()) {
             body.shrink_to_fit();
@@ -1508,7 +1699,8 @@ fn read_response(net: &Net, req: &Request, c: &mut Conn) -> Result<(Raw, bool), 
         }
         Ok(body)
     };
-    loop {
+    // A server could go on for ever with answers that come before the answer. More than a few are rare.
+    for _ in 0..100 {
         let mut st = line(c)?;
         // Some have sent an empty line too many after the answer before.
         while st.is_empty() {
@@ -1519,12 +1711,15 @@ fn read_response(net: &Net, req: &Request, c: &mut Conn) -> Result<(Raw, bool), 
         let status: u16 = p.next().and_then(|s| s.parse().ok()).ok_or("malformed response")?;
         let text = p.next().unwrap_or("").to_string();
         let mut headers: Vec<(String, String)> = Vec::new();
+        let mut size = 0;
         loop {
             let l = line(c)?;
             if l.is_empty() {
                 break;
             }
-            if headers.len() > 500 {
+            size += l.len();
+            // Lines that go on from the one before make no new header, but they are not without end either.
+            if headers.len() > 500 || size > MAX_HEAD {
                 return Err("too many headers".into());
             }
             if let Some((_, v)) = headers.last_mut().filter(|_| l.starts_with([' ', '\t'])) {
@@ -1553,6 +1748,7 @@ fn read_response(net: &Net, req: &Request, c: &mut Conn) -> Result<(Raw, bool), 
         let body = body(c, status, &headers, &mut keep).or_else(|e| if goes && !req.cancelled() { keep = false; Ok(vec![]) } else { Err(e) })?;
         return Ok((Raw { status, text, headers, body }, keep));
     }
+    Err("malformed response".into())
 }
 
 /// How to encrypt for servers that these roots vouch for, and the same only for HTTP/1.1.
@@ -1608,6 +1804,10 @@ fn why_not_safe(host: &str, e: io::Error) -> String {
 const CERT_ERR: &str = "cert-error\t";
 const CERT_EXPIRED: &str = "that permission to open this site has expired or was already used — reload it and try again";
 const CERT_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
+/// How many warnings can wait for the user at a time, and how long the address of one may be: servers
+/// do not take longer ones either.
+const CERT_PENDING: usize = 128;
+const CERT_TARGET: usize = 8 << 10;
 
 /// A permission the user has not granted yet: shown once on a warning page, spent by the first click.
 struct PendingCert {
@@ -1616,6 +1816,14 @@ struct PendingCert {
     sha256: Vec<u8>,
     target: String,
     expires: Instant,
+}
+
+/// The same failure in words alone, for who must not get the token.
+fn without_token(e: &str, u: &Url) -> String {
+    match e.strip_prefix(CERT_ERR).and_then(|r| r.splitn(3, '\t').nth(2)) {
+        Some(why) => format!("no safe connection to {}: {why}", u.host.trim_matches(['[', ']'])),
+        None => e.into(),
+    }
 }
 
 fn valid_token(t: &str) -> bool {
@@ -1719,17 +1927,23 @@ impl ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
-/// Records the leaf's fingerprint during one extra handshake that is still expected to fail.
+/// Records the leaf's fingerprint during one extra handshake that is still expected to fail, and what is
+/// wrong with that very certificate.
 #[derive(Debug)]
 struct CapturingVerifier {
     inner: Arc<rustls::client::WebPkiServerVerifier>,
-    seen: Arc<Mutex<Option<Vec<u8>>>>,
+    seen: Arc<Mutex<Option<(Vec<u8>, Option<rustls::CertificateError>)>>>,
 }
 
 impl ServerCertVerifier for CapturingVerifier {
     fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, intermediates: &[CertificateDer<'_>], server_name: &ServerName<'_>, ocsp_response: &[u8], now: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
-        *self.seen.lock().unwrap() = Some(sha256_of(end_entity.as_ref()));
-        self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        let r = self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
+        let why = match &r {
+            Err(rustls::Error::InvalidCertificate(c)) => Some(c.clone()),
+            _ => None,
+        };
+        *self.seen.lock().unwrap() = Some((sha256_of(end_entity.as_ref()), why));
+        r
     }
 
     fn verify_tls12_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &rustls::DigitallySignedStruct) -> Result<HandshakeSignatureValid, rustls::Error> {
@@ -1785,6 +1999,10 @@ fn set(s: &Sock, l: &[(i32, i32, i32)]) {
 }
 
 fn unpack(enc: &str, b: &[u8]) -> Result<Vec<u8>, String> {
+    // Nobody packs more than twice, and every step can be a copy of all of it.
+    if enc.split(',').count() > 5 {
+        return Err("packed too many times".into());
+    }
     let mut l = enc.split(',').rev();
     let first = decompress(l.next().unwrap_or("").trim(), b)?;
     l.try_fold(first, |b, e| decompress(e.trim(), &b))
@@ -1960,6 +2178,16 @@ mod tests {
         rx
     }
     /// Files go out in pieces, once more if the server sends the request on, and not at all if they have changed.
+    #[test]
+    fn a_page_without_https_is_a_stranger_to_its_site_with_it() {
+        let ask = |from: &str, to: &str, kind| Request::get(Url::parse(to).unwrap(), kind, Url::parse(from)).reach();
+        assert!(ask("http://bank.example/", "https://bank.example/pay", Kind::Fetch) == cookies::Reach::Any);
+        assert!(ask("http://bank.example/", "https://bank.example/pay", Kind::Document) == cookies::Reach::Link);
+        assert!(ask("https://bank.example/", "https://bank.example/pay", Kind::Fetch) == cookies::Reach::Same);
+        assert!(ask("http://bank.example/", "http://bank.example/pay", Kind::Fetch) == cookies::Reach::Same);
+        assert!(ask("https://bank.example/", "http://bank.example/pay", Kind::Fetch) == cookies::Reach::Same);
+    }
+
     #[test]
     fn files_on_the_way() {
         use crate::given::{tests::file, Given, Part};
@@ -2272,6 +2500,84 @@ mod tests {
         assert!(!name_matches(&ServerName::try_from("127.0.0.1").unwrap(), "localhost"));
         assert_eq!(v.supported_verify_schemes(), v.inner.supported_verify_schemes());
         assert!(!v.supported_verify_schemes().is_empty());
+    }
+
+    #[test]
+    fn tokens_are_for_pages_only() {
+        let u = Url::parse("https://[::1]:8443/a").unwrap();
+        let e = format!("{CERT_ERR}{}\thttps://[::1]:8443/a\tits certificate has expired", "a".repeat(64));
+        assert_eq!(without_token(&e, &u), "no safe connection to ::1: its certificate has expired");
+        assert_eq!(without_token("timed out", &u), "timed out");
+    }
+
+    #[test]
+    fn safely_from_then_on() {
+        let net = client();
+        let u = |s: &str| Url::parse(s).unwrap();
+        let say = |at: &str, v: &str| net.learn_safe(&u(at), &[("strict-transport-security".to_string(), v.to_string())]);
+        let to = |at: &str| net.safely(&u(at)).map(|u| u.to_string());
+        // Not over an open connection, not for an address in numbers, not without an age, and not where
+        // the user has let a wrong certificate through.
+        net.cert_ok.lock().unwrap().insert(("c.example".into(), 443), (vec![], Instant::now()));
+        for (at, v) in [("http://a.example/", "max-age=600"), ("https://127.0.0.1/", "max-age=600"), ("https://a.example/", "includeSubDomains"), ("https://c.example/", "max-age=600")] {
+            say(at, v);
+        }
+        assert!(to("http://a.example/").is_none() && to("http://127.0.0.1/").is_none() && to("http://c.example/").is_none());
+        say("https://a.example/", "max-age=\"600\"; includeSubDomains");
+        say("https://b.example/", "MAX-AGE=600");
+        assert_eq!(to("http://a.example/x?y").as_deref(), Some("https://a.example/x?y"));
+        assert_eq!(to("ws://www.a.example:8080/").as_deref(), Some("wss://www.a.example:8080/"));
+        assert_eq!(to("http://b.example./").as_deref(), Some("https://b.example./"));
+        assert!(to("http://www.b.example/").is_none() && to("http://example/").is_none() && to("https://a.example/").is_none());
+        // Who follows by itself is told where to, and sees that it is another origin.
+        let r = ask(net, "GET", "http://a.example/x", |r| r.follow = false).recv().unwrap().unwrap();
+        assert_eq!((r.status, r.header("location")), (307, Some("https://a.example/x")));
+        // The server can take it back.
+        say("https://a.example/", "max-age=0");
+        assert!(to("http://a.example/").is_none());
+    }
+
+    #[test]
+    fn what_is_not_asked_at_all() {
+        let net = client();
+        // Other services, and parts of a safe page that would come openly.
+        assert_eq!(wait(ask(net, "GET", "http://127.0.0.1:6667/", |_| ())).unwrap_err(), "port 6667 is not for the web");
+        let from = Url::parse("https://a.example/");
+        for (kind, to, mixed) in [(Kind::Script, "http://b.example/", true), (Kind::Frame, "http://b.example/", true), (Kind::Script, "http://localhost:6667/", false), (Kind::Image, "http://127.0.0.1:6667/", false)] {
+            let e = wait(ask(net, "GET", to, |r| (r.kind, r.initiator) = (kind, from.clone()))).unwrap_err();
+            assert_eq!(e == "mixed content blocked", mixed, "{kind:?} {to}: {e}");
+        }
+        assert!(unpack("x,x,x,x,x,x", b"a").is_err());
+        assert_eq!(unpack("x, identity", b"a").unwrap(), b"a");
+    }
+
+    #[test]
+    fn nothing_is_kept_on_trust() {
+        let net = client();
+        let now = Instant::now();
+        let tok = "c".repeat(64);
+        net.cert_tokens.lock().unwrap().insert(tok.clone(), PendingCert { host: "example.test".into(), port: 8443, sha256: vec![7; 32], target: "https://example.test:8443/".into(), expires: now + Duration::from_secs(60) });
+        let on = |s: &str| net.on_trust(&Url::parse(s).unwrap());
+        assert!(!on("https://example.test:8443/a"));
+        net.redeem_cert(&tok, now).unwrap();
+        assert!(on("https://example.test:8443/a") && !on("https://example.test/a") && !on("http://example.test:8443/a") && !on("https://www.example.test:8443/a"));
+        // Also once it is taken back: an answer may still be on its way.
+        assert!(net.revoke_cert("example.test", 8443) && !net.is_cert_bypassed("example.test", 8443));
+        assert!(on("https://example.test:8443/a"));
+    }
+
+    /// A page that is locked away from its origin is a stranger to its own server as well.
+    #[test]
+    fn locked_away() {
+        let at = server(|_, h| (ok(&format!("{} {}", h.contains("Cookie: s=1"), h.split("Sec-Fetch-Site: ").nth(1).map_or("", |t| t.split('\r').next().unwrap()))), false));
+        let net = client();
+        let page = Url::parse(&at).unwrap();
+        net.set_cookie(&page, "s=1; SameSite=Strict", cookies::Reach::Same, "");
+        let mut shut = page.clone();
+        shut.around.origin = Some("null".into());
+        for (from, want) in [(page, "true same-origin"), (shut, "false cross-site")] {
+            assert_eq!(wait(ask(net, "GET", &format!("{at}/x"), |r| r.initiator = Some(from))).unwrap(), want);
+        }
     }
 }
 
