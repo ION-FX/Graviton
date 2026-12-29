@@ -816,6 +816,7 @@ impl Parser {
         }
         let (p, b) = self.place(dom, foster);
         dom.insert(p, el, b);
+        dom.news.iter_mut().for_each(|l| l.push(el));
         if self.form != 0 && !self.fragment && self.inner.is_empty() && matches!(tag, "button" | "fieldset" | "img" | "input" | "object" | "output" | "select" | "textarea") && !dom.contains(self.form, el) {
             dom.owners.insert(el, self.form);
         }
@@ -834,6 +835,7 @@ impl Parser {
         }
         let t = dom.text(s);
         dom.insert(p, t, b);
+        dom.news.iter_mut().for_each(|l| l.push(t));
     }
 
     fn in_scope(&self, dom: &Dom, name: &str, extra: &[&str]) -> bool {
