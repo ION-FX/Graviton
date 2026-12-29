@@ -462,7 +462,14 @@ fn copy(at: &Path, to: &Path) -> Result<(PathBuf, File)> {
 /// What Windows is to refuse to the process of a tab, or to do for it: no memory with data that can run by mistake,
 /// libraries always at another place and never from the network or from somebody with fewer rights, no programs
 /// that want to be in every other, and no fonts that are not the system's.
-const CARE: u64 = 1 | 1 << 8 | 1 << 16 | 1 << 20 | 1 << 32 | 1 << 48 | 1 << 52 | 1 << 56 | 1 << 60;
+///
+/// One thing it is not to do, though it does so for app containers by itself: end the process when anybody in there uses
+/// a handle that is closed already. NVIDIA's driver has a thread for every OpenGL context, and closes what that thread
+/// uses together with the context. If the thread gets to run only after that, as happens on a busy computer, it uses it
+/// all the same. Anywhere else that is an error that nobody looks at.
+const CARE: u64 = 1 | 1 << 8 | 1 << 16 | 1 << 20 | LENIENT | 1 << 32 | 1 << 48 | 1 << 52 | 1 << 56 | 1 << 60;
+/// `PROCESS_CREATION_MITIGATION_POLICY_STRICT_HANDLE_CHECKS_ALWAYS_OFF`
+const LENIENT: u64 = 2 << 24;
 
 /// Starts this program with these arguments, which gets these handles and nothing else. What it prints goes to `out`.
 fn launch(args: &str, env: &[(&str, OsString)], give: &[&OwnedHandle], out: Option<&OwnedHandle>, locked: bool) -> Result<Child> {
@@ -721,6 +728,8 @@ mod tests {
         fn GlobalLock(h: Handle) -> Handle;
         fn GetCurrentThreadId() -> u32;
         fn CreateMutexW(safe: *const c_void, mine: i32, name: *const u16) -> Handle;
+        fn CreateEventW(safe: *const c_void, manual: i32, set: i32, name: *const u16) -> Handle;
+        fn SetEvent(h: Handle) -> i32;
         fn GetModuleHandleW(name: *const u16) -> Handle;
         fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
     }
@@ -922,6 +931,10 @@ mod tests {
             for name in ["graviton-cage-1", "Local\\graviton-cage-2", "Global\\graviton-cage-3"] {
                 assert!(!CreateMutexW(null(), 0, wide(name).as_ptr()).is_null(), "{name}: {}", Error::last_os_error());
             }
+
+            // Drivers use handles that they have closed, and that must not be the end of the tab, see `CARE`.
+            let closed = own(CreateEventW(null(), 1, 0, null())).unwrap().as_raw_handle();
+            assert!(SetEvent(closed) == 0 && Error::last_os_error().raw_os_error() == Some(6));
 
             // What a page needs: machine code, threads, random numbers, memory for pictures, and the fonts of the system.
             let code = VirtualAlloc(null_mut(), 4096, 0x3000, 0x40);

@@ -301,18 +301,18 @@ fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, who: u
     k.say(&Down::Start(Box::new(start)));
     let me = k.clone();
     std::thread::Builder::new().name("tab-line".into()).stack_size(512 << 10).spawn(move || {
-        let mut r = me.line.reader();
+        let (mut r, mut refused) = (me.line.reader(), false);
         // Files go to the disk as they arrive.
         while let Some((b, tail, fd)) = r.next_or(|b, n| me.saves(b, n)) {
             let n = 1 + ((b.len() + tail.len()) >> 16);
             let ok = Up::get(&mut &b[..]).is_some_and(|m| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.hear(m, tail, fd, n))).is_ok());
             if !ok {
                 // Not one of ours any more.
-                me.line.close();
+                refused = true;
                 break;
             }
         }
-        me.ended();
+        me.ended(refused);
     })?;
     Ok(Peer(k))
 }
@@ -1102,8 +1102,24 @@ impl Kid {
         r.sessions.retain(|o, _| self.stores(o));
     }
 
-    /// Its line has come to an end.
-    fn ended(&self) {
+    /// Why nothing more is heard from it. The line is still open: the process would end if it was not.
+    fn why(&self, refused: bool) -> String {
+        let closed = |why| format!("the browser has closed its line, {why}");
+        if refused {
+            return closed("as it did not accept a message");
+        }
+        if self.line.full() {
+            return closed("as it does not read");
+        }
+        #[cfg(windows)]
+        return self.line.exit_code(Duration::from_secs(1)).map_or_else(|| closed("as a message made no sense"), |c| format!("its process has ended with code {c:#010x}"));
+        // Its helper says more, see `look_after` there.
+        #[cfg(not(windows))]
+        "its process has ended".into()
+    }
+    /// Its line has come to an end, or it was `refused` as it sent something wrong.
+    fn ended(&self, refused: bool) {
+        let why = if self.over.load(Ordering::Relaxed) { String::new() } else { self.why(refused) };
         self.line.close();
         for (_, j) in self.jobs.lock().unwrap().drain() {
             if !j.lasts {
@@ -1116,7 +1132,7 @@ impl Kid {
         self.bases.lock().unwrap().clear();
         self.maps.lock().unwrap().clear();
         if !self.over.load(Ordering::Relaxed) {
-            self.tell(Out::Crashed("its process has ended".into()), 0);
+            self.tell(Out::Crashed(why), 0);
         }
     }
 }
@@ -1534,7 +1550,34 @@ mod tests {
         let mut o = Line::message();
         o.extend([250, 1, 2]);
         b.0.send(o, None, None, false);
-        assert!(matches!(b.3.recv().unwrap(), Out::Crashed(_)));
+        assert!(matches!(b.3.recv().unwrap(), Out::Crashed(why) if why.contains("did not accept")));
+    }
+
+    /// The window hears how the process of a tab has ended, and whether it was the browser that did not want it any more.
+    #[cfg(windows)]
+    #[test]
+    fn what_a_tab_has_ended_with() {
+        use super::super::{line::End, pipe};
+        let ends = |code: &str| {
+            let [a, b] = pipe::pair().unwrap();
+            let mut c = std::process::Command::new("cmd.exe").args(["/d", "/c", "exit", code]).spawn().unwrap();
+            let kid = std::os::windows::io::AsHandle::as_handle(&c).try_clone_to_owned().unwrap();
+            let (tx, rx) = channel();
+            let tx = Mutex::new(tx);
+            let start = Start { size: (100., 100., 1.), look: Default::default(), visible: true, screen: (100., 100.), headless: true, around: (0, 0), home: None };
+            let _p = adopt(End { pipe: a, kid: Some(kid) }, start, None, 1, Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
+            drop(b);
+            c.wait().unwrap();
+            let Out::Crashed(why) = rx.recv_timeout(Duration::from_secs(20)).unwrap() else { panic!() };
+            why
+        };
+        assert_eq!(ends("7"), "its process has ended with code 0x00000007");
+        // As it is when a program has read where it must not.
+        assert_eq!(ends("-1073741819"), "its process has ended with code 0xc0000005");
+        // The other end is this process here, which goes on.
+        let b = Bad::new(Some("https://a.example/"));
+        pipe::tests::raw(&b.0, &[0xff; 12]);
+        assert!(matches!(b.3.recv().unwrap(), Out::Crashed(why) if why.contains("made no sense")));
     }
 
     #[test]
