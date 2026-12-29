@@ -2,3 +2,5 @@
 *.png
 !ui/**/*.png
 !tests/train/*.png
+!examples/**/*.png
+!tests/extensions/**/*.png
