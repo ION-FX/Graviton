@@ -42,9 +42,11 @@ const IDB_JS: &str = include_str!("js/idb.js");
 const FILES_JS: &str = include_str!("js/files.js");
 const WINDOWS_JS: &str = include_str!("js/windows.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
+const HIDE_JS: &str = include_str!("js/hide.js");
 static INTL: Own = OnceLock::new();
 static DOM: Own = OnceLock::new();
 static SCRIPTLETS: Own = OnceLock::new();
+static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 fn dom_text() -> String {
     DOM_JS.replacen("__MEDIA__", MEDIA_JS, 1).replacen("__CANVAS__", CANVAS_JS, 1).replacen("__WEBGL__", WEBGL_JS, 1).replacen("__EDIT__", EDIT_JS, 1).replacen("__WASM__", WASM_JS, 1).replacen("__XPATH__", XPATH_JS, 1).replacen("__CRYPTO__", CRYPTO_JS, 1).replacen("__IDB__", IDB_JS, 1).replacen("__FILES__", FILES_JS, 1).replacen("__WINDOWS__", WINDOWS_JS, 1)
@@ -54,13 +56,14 @@ pub fn prepare() {
     compile::prepare(&INTL, || INTL_JS.into(), "graviton:intl");
     compile::prepare(&DOM, dom_text, "graviton:dom");
     compile::prepare(&SCRIPTLETS, || SCRIPTLETS_JS.into(), "graviton:scriptlets");
+    compile::prepare(&HIDE, || HIDE_JS.into(), "graviton:hide");
     compile::prepare(&CHROME, || CHROME_JS.into(), "graviton:chrome");
 }
 /// The same for the processes of tabs, with the names that `compile` has for them.
 #[cfg(windows)]
 pub fn code() -> Vec<(&'static str, &'static [u8])> {
     prepare();
-    let l = [("graviton:intl", &INTL), ("graviton:dom", &DOM), ("graviton:scriptlets", &SCRIPTLETS), ("graviton:chrome", &CHROME)];
+    let l = [("graviton:intl", &INTL), ("graviton:dom", &DOM), ("graviton:scriptlets", &SCRIPTLETS), ("graviton:hide", &HIDE), ("graviton:chrome", &CHROME)];
     l.into_iter().filter_map(|(n, c)| Some((n, &**c.get()?.as_ref()?))).collect()
 }
 const INTL_JS: &str = include_str!("js/intl.js");
@@ -348,11 +351,14 @@ pub fn fill(cx: &Ctx, h: &Rc<Host>, world: u32) -> Result<Persistent<Object<'sta
 
 impl Js {
     /// Runs what the content blocker wants to do before the scripts of the page.
-    pub fn scriptlets(&self, calls: &str) {
-        if !calls.is_empty() {
+    pub fn scriptlets(&self, calls: &str, find: &str) {
+        for (what, code, js, name) in [(calls, &SCRIPTLETS, SCRIPTLETS_JS, "graviton:scriptlets"), (find, &HIDE, HIDE_JS, "graviton:hide")] {
+            if what.is_empty() {
+                continue;
+            }
             self.cx.with(|cx| {
-                let f = compile::builtin(&cx, &SCRIPTLETS, || SCRIPTLETS_JS.into(), "graviton:scriptlets");
-                if let Err(e) = f.and_then(|f| f.call::<_, ()>((calls,))) {
+                let f = compile::builtin(&cx, code, || js.into(), name);
+                if let Err(e) = f.and_then(|f| f.call::<_, ()>((what,))) {
                     self.host.log("warn", format!("Content blocker: {}", error_text(&cx, e)));
                 }
             });

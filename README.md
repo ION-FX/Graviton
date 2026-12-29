@@ -124,9 +124,13 @@ that you have built yourself finds them if `graviton-media.so` or `graviton-medi
   a blocker for those that no click asked for. Page questions (`alert`, `confirm`, `prompt`,
   `beforeunload`) and server password prompts (`Basic`)
 - Ad blocker with a built-in list. It fetches EasyList, EasyPrivacy and the uBlock filters from
-  their authors, updates them every four days, and keeps their 125,000 rules in a 3 MB file that is
-  mapped instead of loaded. Removes the ads from YouTube videos and blocks pop-ups. The shield in
-  the address bar turns it off for the site you are on
+  their authors (about 178,000 rules), updates them every four days, and keeps what it can use of
+  them in a 4 MB file that is mapped instead of loaded. Removes the ads from YouTube videos and
+  blocks pop-ups, hides what only its text gives away, gives players and pages something in place
+  of the ad scripts that they wait for, takes tracking parameters out of addresses, and warns of
+  pages that the lists call harmful. The shield in the address bar turns it off for the site you
+  are on. It knows most of what is in uBlock's lists, but not the rules that could put any script
+  into a page (`trusted-…`, `rpnt`)
 - HTML parser; CSS with flexbox, grid, tables, multi-column, custom properties,
   layers, nesting, container queries, `:has()`, transitions, animations,
   filters and blend modes
@@ -329,8 +333,9 @@ program if `tests/bin` comes first in `PATH`.
 `tests/pages/ext.html` and the extension in `tests/extensions/checks` check what extensions can do, see
 [docs/extensions.md](docs/extensions.md#for-the-engine).
 
-`tests/pages/shield.html` checks what the ad blocker does inside pages. It needs a web server at
-127.0.0.1 and `shield.txt` from there as the only filter list in the settings.
+`tests/pages/shield.html` and `shield_more.html` check what the ad blocker does inside pages. They need a web
+server at 127.0.0.1, `shield.txt` from there as the only filter list in the settings, and the browser with its
+interface (`--ui`), as `--headless` has no ad blocker.
 
 `--headless URL --screenshot FILE.png` renders a page without a window, and
 `--ui` drives the whole browser in memory; see `src/shell/test.rs`. Its `mem:`

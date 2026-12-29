@@ -427,10 +427,13 @@ fn guide(u: &Url) -> Option<Url> {
 fn barred(u: &str) -> bool {
     u.len() > LONG_URL || Url::parse(u).is_some_and(|u| u.scheme == "graviton-cert")
 }
-/// A line of what `Net::trouble` tells, without the word that leads on from a certificate warning. That one is
-/// for the tab that shows the warning; this is read by every process of the site that sent the user there.
+/// A line of what `Net::trouble` tells, without the word that leads on from a warning. That one is for the
+/// tab that shows the warning; this is read by every process of the site that sent the user there.
 fn tokenless(t: String) -> String {
-    let rest = t.strip_prefix("cert-error\t").and_then(|r| r.split_once('\t')).map(|(_, r)| format!("certificate  {}", r.replace('\t', "  ")));
+    let rest = [("cert-error\t", "certificate"), (crate::net::LISTED_ERR, "listed")].into_iter().find_map(|(p, name)| {
+        let r = t.strip_prefix(p)?.split_once('\t')?.1;
+        Some(format!("{name}  {}", r.replace('\t', "  ")))
+    });
     rest.unwrap_or(t)
 }
 /// Takes the places out of a history that are not to be there. Where it is stays the same place, or the one
@@ -1853,6 +1856,7 @@ mod tests {
         b.say(Up::Out(Out::OpenTab { url: "https://bank.example/pay".into(), background: false, from: Some(u) }));
         assert!(matches!(b.3.recv().unwrap(), Out::OpenTab { from: Some(u), .. } if u.origin() == "https://evil.example" && u.around.top.is_none()));
         // What leads on from a certificate warning is not in what a process reads of requests that failed.
+        assert_eq!(tokenless(format!("{}0123\thttps://a.example/  GET https://a.example/  (0 ms)", crate::net::LISTED_ERR)), "listed  https://a.example/  GET https://a.example/  (0 ms)");
         assert_eq!(tokenless("cert-error\t0123\thttps://a.example/\tit has expired  GET https://a.example/  (5 ms)".into()), "certificate  https://a.example/  it has expired  GET https://a.example/  (5 ms)");
         assert_eq!(tokenless("404  GET https://a.example/  (5 ms)".into()), "404  GET https://a.example/  (5 ms)");
     }

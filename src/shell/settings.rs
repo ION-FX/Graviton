@@ -62,8 +62,9 @@ fn defaults() -> Json {
             // Sites without the blocker, each with all that is below it.
             "spared": Vec::<Json>::new(),
             "lists": std::iter::once(obj! {"id": "core", "name": "Graviton Core (bundled)", "url": "", "enabled": true, "builtin": true}).chain(LISTS.iter().map(list)).collect::<Vec<Json>>(),
-            // Whether `lists` has had the chance to contain `LISTS`.
+            // Whether `lists` has had the chance to contain the first of `LISTS`, and with how many it has had it since.
             "withLists": true,
+            "offered": LISTS.len() as f64,
         },
         // Whether Graviton gets new versions of itself, and when it has looked last, in hours.
         "autoUpdate": true,
@@ -128,14 +129,17 @@ fn sound(j: &Json, like: &Json) -> Json {
 }
 
 /// Filter lists that are fetched from their authors and kept up to date.
-const LISTS: [(&str, &str, &str); 6] = [
+const LISTS: [(&str, &str, &str); 7] = [
     ("easylist", "EasyList", "https://easylist.to/easylist/easylist.txt"),
     ("easyprivacy", "EasyPrivacy", "https://easylist.to/easylist/easyprivacy.txt"),
     ("ublockfilters", "uBlock filters", "https://ublockorigin.github.io/uAssets/filters/filters.min.txt"),
     ("ublockprivacy", "uBlock filters – Privacy", "https://ublockorigin.github.io/uAssets/filters/privacy.min.txt"),
     ("ublockquick", "uBlock filters – Quick fixes", "https://ublockorigin.github.io/uAssets/filters/quick-fixes.min.txt"),
     ("ublockunbreak", "uBlock filters – Unbreak", "https://ublockorigin.github.io/uAssets/filters/unbreak.min.txt"),
+    ("ublockbadware", "uBlock filters – Badware risks", "https://ublockorigin.github.io/uAssets/filters/badware.min.txt"),
 ];
+/// How many of them there were before settings began to say which ones they have been offered.
+const FIRST: usize = 6;
 fn list(l: &(&str, &str, &str)) -> Json {
     obj! {"id": l.0, "name": l.1, "url": l.2, "enabled": true}
 }
@@ -146,11 +150,12 @@ impl Settings {
         if let Some(j) = std::fs::read_to_string(&file).ok().and_then(|t| json::parse(&t)) {
             let j = sound(&j, &v);
             merge(&mut v, &j);
-            // Settings of a version that only had its own list.
-            if let Some(a) = j.get("adblock").filter(|a| a.get("lists").is_some() && a.get("withLists").is_none()) {
+            // Settings of a version that had fewer lists get the new ones, but none that the user has taken out.
+            if let Some(a) = j.get("adblock").filter(|a| a.get("lists").is_some()) {
+                let had = if a.get("withLists").is_none() { 0 } else { a.get("offered").and_then(Json::as_f64).map_or(FIRST, |n| n as usize) };
                 let mut l = a.get("lists").unwrap().as_arr().to_vec();
-                l.extend(LISTS.iter().filter(|n| !l.iter().any(|l| l.s("url") == n.2)).map(list).collect::<Vec<_>>());
-                merge(&mut v, &obj! {"adblock": obj! {"lists": l}});
+                l.extend(LISTS.iter().skip(had).filter(|n| !l.iter().any(|l| l.s("url") == n.2)).map(list).collect::<Vec<_>>());
+                merge(&mut v, &obj! {"adblock": obj! {"lists": l, "offered": LISTS.len() as f64}});
             }
         }
         let mut s = Settings { v, file, dirty: false };
@@ -401,6 +406,23 @@ mod tests {
     fn files() {
         let u = crate::net::url::of_file("/tmp/50% off? #1 ü.html");
         assert_eq!(crate::net::url::percent_decode(&crate::net::url::Url::parse(&u).unwrap().path), "/tmp/50% off? #1 ü.html".as_bytes());
+    }
+    #[test]
+    fn new_lists_are_offered_once() {
+        let f = std::env::temp_dir().join(format!("graviton-offered-{}.json", std::process::id()));
+        let of = |t: &str| {
+            std::fs::write(&f, t).unwrap();
+            let s = Settings::load(f.clone());
+            (s.v.get("adblock").unwrap().get("lists").unwrap().as_arr().iter().map(|l| l.s("id").to_string()).collect::<Vec<_>>().join(" "), s.v.get("adblock").unwrap().n("offered"))
+        };
+        let all = LISTS.len() as f64;
+        // Somebody who has taken EasyPrivacy out gets what is new, and does not get that back.
+        let easy = r#"{"id": "easylist", "name": "EasyList", "url": "https://easylist.to/easylist/easylist.txt", "enabled": false}"#;
+        assert_eq!(of(&format!(r#"{{"adblock": {{"withLists": true, "lists": [{easy}]}}}}"#)), ("easylist ublockbadware".into(), all));
+        assert_eq!(of(&format!(r#"{{"adblock": {{"withLists": true, "offered": {all}, "lists": [{easy}]}}}}"#)), ("easylist".into(), all));
+        assert_eq!(of(&format!(r#"{{"adblock": {{"lists": [{easy}]}}}}"#)).0.split(' ').count(), LISTS.len());
+        assert_eq!(of("{}").0.split(' ').count(), LISTS.len() + 1);
+        std::fs::remove_file(&f).unwrap();
     }
     #[test]
     fn groups_merge() {
