@@ -618,6 +618,8 @@ struct Job {
     old: Option<cache::Entry>,
     /// The answer is not from a server: an extension leads elsewhere with it.
     led: bool,
+    /// The content blocker has changed its address. It does so once, or a server that changes it back would go on for ever.
+    cleaned: bool,
     hops: u8,
     tries: u8,
     /// The login that went along, see `login.rs`.
@@ -704,7 +706,13 @@ pub enum Verdict {
     Block,
     /// Not sent, but answered with this type and content, so that the page goes on.
     Give(&'static str, &'static [u8]),
+    /// Goes to this address instead.
+    To(String),
+    /// A page that lists warn of. It is only loaded if the user wants that all the same.
+    Warn,
 }
+/// Begins the error of such a page. The token for going on follows, and then the address.
+pub const LISTED_ERR: &str = "page-listed\t";
 
 /// The answer to a request that the blocker answers itself. Whoever has asked may read it, also with
 /// cookies and after a preflight, or the page would see the same error as without an answer. Nothing
@@ -717,6 +725,14 @@ pub fn stand_in(req: &Request, mime: &str, body: &[u8]) -> Response {
     let asked = [("access-control-allow-methods", sent("access-control-request-method")), ("access-control-allow-headers", sent("access-control-request-headers"))];
     headers.extend(asked.into_iter().filter_map(|(k, v)| Some((k.into(), v?))));
     Response { url: req.url.clone(), status: 200, status_text: "OK".into(), headers, body: Arc::new(body.into()), redirected: false }
+}
+
+/// The answer that leads a request elsewhere. Nobody has asked the server, so it cannot allow the page to see
+/// where this leads.
+fn lead(req: &Request, to: String) -> Response {
+    let from = req.initiator.as_ref().map_or("*".into(), Url::origin);
+    let headers = vec![("location".into(), to), ("access-control-allow-origin".into(), from), ("access-control-allow-credentials".into(), "true".into())];
+    Response { url: req.url.clone(), status: 307, status_text: "Internal Redirect".into(), headers, body: Default::default(), redirected: false }
 }
 
 /// A request that is under way or has failed, for reports.
@@ -741,6 +757,10 @@ pub struct Net {
     tls: OnceLock<[Arc<rustls::ClientConfig>; 2]>,
     /// One-time permissions to see a site's bad certificate page and choose to go on. Never written to disk.
     cert_tokens: Mutex<HashMap<String, PendingCert>>,
+    /// The same for pages that filter lists warn of, with the address of each.
+    listed_tokens: Mutex<HashMap<String, (Url, Instant)>>,
+    /// Hosts that the user has opened in spite of such a warning, until the browser ends.
+    passed: Mutex<std::collections::HashSet<String>>,
     /// Certificates the user approved for this session, by host and port, with the leaf's SHA-256.
     cert_ok: Mutex<HashMap<(String, u16), (Vec<u8>, Instant)>>,
     /// Every host and port that has been in `cert_ok` since the start, also once it is taken back: an answer
@@ -783,6 +803,8 @@ impl Net {
             cache: Default::default(),
             tls: OnceLock::new(),
             cert_tokens: Default::default(),
+            listed_tokens: Default::default(),
+            passed: Default::default(),
             cert_ok: Default::default(),
             cert_was: Default::default(),
             tls_info: Default::default(),
@@ -843,7 +865,7 @@ impl Net {
         }
         let key = req.url.server();
         let local = self.cache.has_fresh(&req);
-        let job = Job { req, done, key, got: None, local, old: None, led: false, hops, tries: 0, login: None };
+        let job = Job { req, done, key, got: None, local, old: None, led: false, cleaned: false, hops, tries: 0, login: None };
         // A one-time link from a certificate warning, which only a document navigation may follow.
         if job.req.url.scheme == "graviton-cert" {
             return self.open_cert_token(job);
@@ -857,6 +879,15 @@ impl Net {
         if req.kind != Kind::Document || req.method != "GET" || req.url.query.is_some() || !valid_token(&req.url.path) {
             return (job.done)(Err(CERT_EXPIRED.into()));
         }
+        let listed = self.listed_tokens.lock().unwrap().remove(&req.url.path).filter(|l| l.1.elapsed() < CERT_TOKEN_TTL);
+        if let Some((u, _)) = listed {
+            self.passed.lock().unwrap().insert(u.host.clone());
+            job.key = u.server();
+            job.req.url = u;
+            job.local = self.cache.has_fresh(&job.req);
+            job.hops += 1;
+            return self.push(job, true);
+        }
         match self.redeem_cert(&req.url.path, Instant::now()) {
             Ok(t) => {
                 // Old pooled connections were made before this approval; start with a fresh one.
@@ -869,6 +900,28 @@ impl Net {
             }
             Err(e) => (job.done)(Err(e)),
         }
+    }
+
+    /// The error for a page that filter lists warn of, with what the user needs to open it all the same.
+    fn listed(&self, u: &Url) -> String {
+        use ring::rand::SecureRandom;
+        let mut raw = [0u8; 32];
+        if ring::rand::SystemRandom::new().fill(&mut raw).is_err() {
+            return BLOCKED.into();
+        }
+        let (token, mut l) = (hex_lower(&raw), self.listed_tokens.lock().unwrap());
+        l.retain(|_, t| t.1.elapsed() < CERT_TOKEN_TTL);
+        if l.len() >= CERT_PENDING {
+            let oldest = l.iter().min_by_key(|t| t.1 .1).map(|t| t.0.clone());
+            oldest.iter().for_each(|k| drop(l.remove(k)));
+        }
+        let mut u = Url { fragment: None, ..u.clone() };
+        if u.to_string().len() > CERT_TARGET {
+            (u.path, u.query) = ("/".into(), None);
+        }
+        let e = format!("{LISTED_ERR}{token}\t{u}");
+        l.insert(token, (u, Instant::now()));
+        e
     }
 
     /// Takes a token out of the map (once, even if it is expired), approves that exact certificate
@@ -1080,7 +1133,7 @@ impl Net {
         }
         let mut req = Request::get(u, Kind::Fetch, Some(page.clone()));
         req.method = "CONNECT".into();
-        self.push(Job { req, done: Box::new(|_| ()), key, got: None, local: false, old: None, led: false, hops: 0, tries: 0, login: None }, false);
+        self.push(Job { req, done: Box::new(|_| ()), key, got: None, local: false, old: None, led: false, cleaned: false, hops: 0, tries: 0, login: None }, false);
     }
 
     fn begin(&self, req: &Request) -> u64 {
@@ -1460,10 +1513,7 @@ impl Net {
             })),
             Fate::To(u) => {
                 job.led = true;
-                // Nobody has asked the server, so it cannot allow the page to see where this leads.
-                let from = req.initiator.as_ref().map_or("*".into(), Url::origin);
-                let headers = vec![("location".into(), u), ("access-control-allow-origin".into(), from), ("access-control-allow-credentials".into(), "true".into())];
-                return Some(Ok(Response { url: req.url.clone(), status: 307, status_text: "Internal Redirect".into(), headers, body: Default::default(), redirected: false }));
+                return Some(Ok(lead(req, u)));
             }
         }
         // What a page that came safely is made of does not come openly, wherever a server sends the request
@@ -1476,6 +1526,12 @@ impl Net {
             Verdict::Pass => {}
             Verdict::Block => return Some(Err(BLOCKED.into())),
             Verdict::Give(mime, body) => return Some(Ok(stand_in(req, mime, body))),
+            Verdict::To(u) if !job.cleaned && req.method == "GET" => {
+                (job.led, job.cleaned) = (true, true);
+                return Some(Ok(lead(req, u)));
+            }
+            Verdict::Warn if !self.passed.lock().unwrap().contains(&req.url.host) => return Some(Err(self.listed(&req.url))),
+            Verdict::To(_) | Verdict::Warn => {}
         }
         job.old = self.cache.get(req);
         // If it cannot be unpacked, the server has to be asked after all.
@@ -1897,13 +1953,16 @@ struct PendingCert {
 
 /// The same failure in words alone, for who must not get the token.
 fn without_token(e: &str, u: &Url) -> String {
+    if e.starts_with(LISTED_ERR) {
+        return format!("{} is on a list of harmful pages", u.host);
+    }
     match e.strip_prefix(CERT_ERR).and_then(|r| r.splitn(3, '\t').nth(2)) {
         Some(why) => format!("no safe connection to {}: {why}", u.host.trim_matches(['[', ']'])),
         None => e.into(),
     }
 }
 
-fn valid_token(t: &str) -> bool {
+pub fn valid_token(t: &str) -> bool {
     t.len() == 64 && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
@@ -2586,6 +2645,39 @@ mod tests {
         assert!(net.cert_ok.lock().unwrap().get(&("sub.test".into(), 443)).is_none());
     }
 
+    /// One answer for each connection: `route` says what for.
+    #[test]
+    fn listed_pages_open_only_when_the_user_says_so() {
+        let net = client();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || for s in l.incoming() {
+            let mut s = s.unwrap();
+            let mut b = [0; 4096];
+            let n = std::io::Read::read(&mut s, &mut b).unwrap_or(0);
+            let body = String::from_utf8_lossy(&b[..n]).lines().next().unwrap_or("").to_string();
+            let _ = std::io::Write::write_all(&mut s, format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+        });
+        *net.filter.write().unwrap() = Some(Box::new(|u, k, _| match (k, u.path.as_str(), &u.query) {
+            (Kind::Document, "/bad", _) => Verdict::Warn,
+            (_, "/to", _) => Verdict::To(format!("{}/there?again", u.origin())),
+            // It would go on for ever if it could.
+            (_, "/there", Some(_)) => Verdict::To(format!("{}/to", u.origin())),
+            _ => Verdict::Pass,
+        }));
+        let page = |p: &str| wait(ask(net, "GET", p, |r| r.kind = Kind::Document));
+        let e = page(&format!("{at}/bad?x")).unwrap_err();
+        let (token, target) = e.strip_prefix(LISTED_ERR).and_then(|r| r.split_once('\t')).expect("a warning");
+        assert_eq!(target, format!("{at}/bad?x"));
+        // Only a page can use the link, and only once.
+        assert!(wait(ask(net, "GET", &format!("graviton-cert:{token}"), |r| r.kind = Kind::Fetch)).is_err());
+        assert_eq!(page(&format!("graviton-cert:{token}")).unwrap(), "GET /bad?x HTTP/1.1");
+        assert!(page(&format!("graviton-cert:{token}")).is_err());
+        // From then on the host is let through, without anything that is said about certificates.
+        assert!(page(&format!("{at}/bad")).is_ok() && net.cert_ok.lock().unwrap().is_empty());
+        assert_eq!(page(&format!("{at}/to")).unwrap(), "GET /there?again HTTP/1.1");
+    }
+
     #[test]
     fn pinned_verifier_checks_fingerprint_and_name() {
         let cert: CertificateDer<'static> = include_bytes!("../../tests/tls.crt").to_vec().into();
@@ -2613,6 +2705,7 @@ mod tests {
         let e = format!("{CERT_ERR}{}\thttps://[::1]:8443/a\tits certificate has expired", "a".repeat(64));
         assert_eq!(without_token(&e, &u), "no safe connection to ::1: its certificate has expired");
         assert_eq!(without_token("timed out", &u), "timed out");
+        assert!(!without_token(&client().listed(&u), &u).contains('\t'));
     }
 
     #[test]

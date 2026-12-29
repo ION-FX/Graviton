@@ -552,6 +552,8 @@ pub struct Shield {
     pub names: Option<crate::css::cascade::Names>,
     /// Calls for `scriptlets.js`, one per line.
     pub run: String,
+    /// Selectors for `hide.js`, one per line.
+    pub find: String,
 }
 pub static SHIELD: Mutex<Option<fn(&Url) -> Shield>> = Mutex::new(None);
 /// Whether the content blocker stops script from opening the first address on the page at the second.

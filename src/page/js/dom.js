@@ -3074,6 +3074,9 @@ addHandlers(Window.prototype, [...handlers, 'afterprint', 'beforeprint', 'before
 // Frameworks tell by these names what is no plain object that they may wrap.
 const tagged = l => { for (const C of l) if (typeof C === 'function' && C.prototype && /^[A-Z]/.test(C.name) && !Object.hasOwn(C.prototype, Symbol.toStringTag)) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: C.name.replace(/_$/, ''), configurable: true }); };
 tagged([...Object.values(evs), ...Object.values(own)]);
+// Players and older libraries copy events and rectangles with for…in, so what these have has to turn up there. Doing
+// that for every class would cost some milliseconds for each page.
+for (const C of new Set([Event, ...Object.values(evs), DOMRectReadOnly, DOMRect])) if (typeof C === 'function' && C.prototype) for (const k of Object.getOwnPropertyNames(C.prototype)) if (k !== 'constructor' && k[0] !== '_') Object.defineProperty(C.prototype, k, { enumerable: true });
 Object.defineProperty(G, Symbol.toStringTag, { value: 'Window', configurable: true });
 for (const k of Object.getOwnPropertyNames(svgProto)) Object.defineProperty(svgProto[k].prototype, Symbol.toStringTag, { value: svgProto[k].name, configurable: true });
 for (const k of Object.getOwnPropertyNames(tagProto)) if (tagProto[k] !== HTMLElement) Object.defineProperty(tagProto[k].prototype, Symbol.toStringTag, { value: tagProto[k].name, configurable: true });
@@ -3246,6 +3249,8 @@ return {
   named(l) { for (const k of l) if (byName(k) && !(k in document)) Object.defineProperty(document, k, { get: () => byName(k), set(v) { Object.defineProperty(document, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
     for (const k of l) if (!(k in G)) Object.defineProperty(G, k, { get() { const e = document.getElementById(k); if (e && N.tag(e[I]) !== 'iframe') return e; const f = frameNamed(k); return f ? f.contentWindow : e || byName(k); }, set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true }); },
   handlers(l) { for (const id of l) { const e = wrap(id), a = N.attrs(id); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('on')) attrHandler(e, a[i], a[i + 1]); } },
+  // What the parser has put into the page. Returns whether anybody observes that.
+  added(l) { let any = false; for (const id of l) { const p = N.parent(id), a = p ? askers(KIDS, p) : null; if (a) { any = true; record(a, KIDS, p, [id], NIL, wrap(N.prev(id)), null, null, null); } } return any; },
   upgrade(l) { whole(() => { for (const id of l) { const D = defined.get(N.tag(id)), w = wrap(id); if (D && w[S] !== 'custom') react(w, D); } }); },
   submit(f, b, x, y) { const w = wrap(f), s = b ? wrap(b) : null; if (s && s.type === 'image') hide(s, '_xy', [x, y]); w.requestSubmit(s); }, reset(f) { wrap(f).reset(); }, closeDialog(d) { wrap(d).requestClose(); }, unfold(d) { outside(() => wrap(d).toggleAttribute('open')); },
   popBy(b) { const e = wrap(b), p = popTarget(e); if (!p || !popKind(p)) return; const on = pops.includes(p), a = e.popoverTargetAction; outside(() => { if (on && a !== 'show') popHide(p); else if (!on && a !== 'hide') popShow(p, e); }); },

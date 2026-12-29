@@ -42,6 +42,14 @@ pub const FIRST: u8 = 2;
 /// Another host than that of the page, or the same.
 pub const OTHER: u8 = 4;
 pub const SAME: u8 = 32;
+/// The record says after its types what a request gets instead, as the number of a stand-in.
+pub const GIVES: u8 = 64;
+/// It blocks nothing, but changes addresses. How is said after its pattern: `PARAM` or `LEAD` and what else belongs to it.
+pub const MORE: u8 = 128;
+/// Takes parameters out of an address.
+pub const PARAM: char = '-';
+/// Goes to the address that is in an address.
+pub const LEAD: char = '>';
 
 /// Kinds of site records.
 pub const HIDE: u8 = 0;
@@ -49,11 +57,13 @@ pub const SHOW: u8 = 1;
 pub const CSS: u8 = 2;
 pub const RUN: u8 = 3;
 pub const SKIP: u8 = 4;
+/// Hides or changes what CSS cannot describe, see `hide.js`.
+pub const FIND: u8 = 5;
 
 pub const SECTIONS: usize = 7;
 /// Start of a block; changes with the format, and with what a list may put into one: a block that was packed
 /// before is then made again.
-pub const MAGIC: u64 = 0x3330_7466_7276_6147;
+pub const MAGIC: u64 = 0x3430_7466_7276_6147;
 
 pub fn hash(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, c| (h ^ *c as u64).wrapping_mul(0x100_0000_01b3))
@@ -82,7 +92,15 @@ pub fn word(c: u8) -> bool {
 /// Graviton's own list. `skip-player-ads` clicks on what its rule names, so no other list gets to use it.
 const OWN: &str = include_str!("../../filters/core.txt");
 /// Scriptlets that `scriptlets.js` knows, by all their names.
-const KNOWN: &str = " set set-constant json-prune json-prune-fetch-response json-prune-xhr-response aopr abort-on-property-read aopw abort-on-property-write acs abort-current-script abort-current-inline-script acis nostif prevent-setTimeout no-setTimeout-if nosiif prevent-setInterval no-setInterval-if nano-stb adjust-setTimeout nano-sib adjust-setInterval aeld prevent-addEventListener addEventListener-defuser no-fetch-if prevent-fetch no-xhr-if prevent-xhr nowoif prevent-window-open window.open-defuser noeval noeval-if prevent-eval-if ra remove-attr rc remove-class set-local-storage-item set-session-storage-item skip-player-ads ";
+const KNOWN: &str = " set set-constant json-prune json-prune-fetch-response json-prune-xhr-response aopr abort-on-property-read aopw abort-on-property-write acs abort-current-script abort-current-inline-script acis nostif prevent-setTimeout no-setTimeout-if nosiif prevent-setInterval no-setInterval-if nano-stb adjust-setTimeout nano-sib adjust-setInterval aeld prevent-addEventListener addEventListener-defuser no-fetch-if prevent-fetch no-xhr-if prevent-xhr nowoif prevent-window-open window.open-defuser noeval noeval-if prevent-eval-if ra remove-attr rc remove-class set-local-storage-item set-session-storage-item skip-player-ads \
+    aost abort-on-stack-trace rmnt remove-node-text href-sanitizer set-cookie set-cookie-reload remove-cookie cookie-remover norafif prevent-requestAnimationFrame no-requestAnimationFrame-if \
+    json-edit json-edit-fetch-response json-edit-xhr-response json-edit-fetch-request jsonl-edit-fetch-response jsonl-edit-xhr-response edit-object-on-setter xml-prune m3u-prune \
+    set-attr spoof-css prevent-innerHTML prevent-clipboard-write prevent-canvas disable-newtab-links window-close-if close-window alert-buster \
+    nofab prevent-fab nobab prevent-bab popads-dummy popads.net nowebrtc refresh-defuser prevent-refresh ";
+/// Selectors that `hide.js` knows, and what it can do with what it has found.
+const FINDS: [&str; 23] = ["has-text", "contains", "-abp-contains", "upward", "nth-ancestor", "xpath", "matches-css", "matches-css-before", "matches-css-after", "matches-attr", "matches-prop", "matches-path", "matches-media", "min-text-length", "watch-attr", "others", "if", "if-not", "remove", "style", "remove-attr", "remove-class", "-abp-has"];
+/// Those that nothing here knows.
+const UNKNOWN: [&str; 3] = [":-abp-properties(", ":shadow(", ":matches-media-query("];
 
 #[derive(Default)]
 struct Options {
@@ -93,7 +111,19 @@ struct Options {
     hosts: (Vec<u32>, Vec<u32>),
     flags: u8,
     stub: u8,
+    /// What belongs to `MORE`.
+    more: Option<String>,
     bad: bool,
+}
+
+/// At the commas between options. One in a regular expression has a `\` before it.
+fn parts(o: &str) -> impl Iterator<Item = &str> {
+    let mut last = 0;
+    o.split(move |c: char| {
+        let is = c == ',' && last != b'\\';
+        last = if c.is_ascii() { c as u8 } else { 0 };
+        is
+    }).map(str::trim).filter(|o| !o.is_empty())
 }
 
 /// Parses `$options`; `None` when the rule needs something this blocker cannot do.
@@ -107,7 +137,7 @@ fn options(o: &str) -> Option<Options> {
         }
         !v.contains('/') || !l.0.is_empty()
     };
-    for o in o.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+    for o in parts(o) {
         let (neg, name) = o.strip_prefix('~').map_or((false, o), |n| (true, n));
         let (name, val) = name.split_once('=').unwrap_or((name, ""));
         let ty = match name.to_ascii_lowercase().as_str() {
@@ -167,11 +197,15 @@ fn options(o: &str) -> Option<Options> {
                 continue;
             }
             n @ ("redirect" | "redirect-rule" | "rewrite") => {
-                // Stand-ins that do something, as `google-ima.js`, are not here. Players cope with an error, but not with an empty script.
-                r.stub = if val.contains("gif") || val.contains("png") { 1 } else { ["noop", "empty", "blank"].iter().any(|n| val.contains(n)) as u8 * 2 };
+                // Without a stand-in it is only blocked. Players cope with an error, but not with an empty script.
+                r.stub = super::instead::named(val);
                 if n == "redirect-rule" {
                     r.flags |= INSTEAD;
                 }
+                continue;
+            }
+            "removeparam" | "urlskip" if !neg && r.more.is_none() => {
+                r.more = Some(format!("{}{}", if name.starts_with('r') { PARAM } else { LEAD }, val.replace("\\,", ",")));
                 continue;
             }
             n if n.bytes().all(|c| c == b'_') => continue,
@@ -179,7 +213,13 @@ fn options(o: &str) -> Option<Options> {
         };
         if neg { not |= ty } else { only |= ty }
     }
-    r.types = if only != 0 { only } else { SUBRESOURCES } & !not;
+    // Addresses are cleaned where they can be seen, or where they ask for something.
+    let usual = match &r.more {
+        Some(m) if m.starts_with(LEAD) => DOCUMENT,
+        Some(_) => DOCUMENT | FRAME | FETCH,
+        None => SUBRESOURCES,
+    };
+    r.types = if only != 0 { only } else { usual } & !not;
     Some(r)
 }
 
@@ -297,18 +337,32 @@ impl Builder {
             }
             return true;
         }
-        if body.starts_with('^') || body.is_empty() {
+        if let Some(b) = body.strip_prefix('^') {
+            if let Some(call) = emptied(b) {
+                self.site(sites, if not { SKIP } else { RUN }, &call);
+            }
+            return true;
+        }
+        if body.is_empty() {
             return true;
         }
         let mut sel = body.replace(":-abp-has(", ":has(");
         let mut kind = if not { SHOW } else { HIDE };
+        let calls = |s: &str| FINDS.iter().any(|f| s.match_indices(f).any(|(i, _)| s[..i].ends_with(':') && s[i + f.len()..].starts_with('(')));
+        if UNKNOWN.iter().any(|u| sel.contains(u)) {
+            return true;
+        }
+        // On all sites this would take too long.
+        if !sites.is_empty() && calls(sel.rsplit_once(":style(").filter(|s| s.1.ends_with(')')).map_or(&sel, |s| s.0)) {
+            if sel.len() < 65535 && sel.rsplit_once(":style(").is_none_or(|(_, css)| css.strip_suffix(')').is_some_and(harmless)) {
+                self.site(sites, if not { SHOW } else { FIND }, &sel);
+            }
+            return true;
+        }
         if let Some(s) = sel.strip_suffix(":remove()") {
             sel = s.into();
         } else if let Some((s, css)) = sel.strip_suffix(')').and_then(|s| s.split_once(":style(")) {
-            // Declarations that end in their rule, and none that fetches: next to a selector for an attribute, an
-            // address would tell its server what is on the page.
-            let low = css.to_ascii_lowercase();
-            if css.contains(['{', '}', '\\', '@']) || !closed(css) || low.contains("url(") || low.contains("image-set(") || s.contains(['{', '}']) || not {
+            if !harmless(css) || s.contains(['{', '}']) || not {
                 return true;
             }
             (sel, kind) = (format!("{s}{{{css}}}"), CSS);
@@ -318,7 +372,7 @@ impl Builder {
             return true;
         }
         // Selectors only other blockers understand.
-        if kind != CSS && sel.contains(['{', '}']) || sel.contains("/*") || [":has-text(", ":contains(", "-abp-", ":upward(", ":xpath(", ":matches-", ":remove", ":style(", ":min-text", ":watch-attr", ":others(", ":shadow("].iter().any(|x| sel.contains(x)) {
+        if kind != CSS && sel.contains(['{', '}']) || sel.contains("/*") || calls(&sel) || sel.contains("-abp-") {
             return true;
         }
         self.site(sites, kind, &sel);
@@ -383,7 +437,7 @@ impl Builder {
         let Some(mut o) = options(opts) else { return };
         // Rules are the same if they mean the same: `$3p,xhr` and `$xmlhttprequest,third-party`.
         [&mut o.pages.0, &mut o.pages.1, &mut o.hosts.0, &mut o.hosts.1].into_iter().for_each(|l| l.sort_unstable());
-        let gives: Vec<&str> = opts.split(',').filter(|o| o.starts_with("re")).collect();
+        let gives: Vec<&str> = parts(opts).filter(|o| o.starts_with("re") || o.starts_with("urlskip")).collect();
         let same = if is_regex(body) || o.flags & CASE != 0 { body.to_string() } else { body.to_ascii_lowercase() };
         let id = hash(format!("{allow}{same}${gives:?}{} {} {} {:?}{:?}", o.types, o.party, o.flags, o.pages, o.hosts).as_bytes());
         if o.bad {
@@ -394,6 +448,8 @@ impl Builder {
         if !allow && o.types & !(1 << 15) == 0 {
             return;
         }
+        // The name of the parameter, if it is one that can be looked up.
+        let param = o.more.as_deref().and_then(|m| m.strip_prefix(PARAM)).map(|n| if !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.')) { key(format!("?{n}").as_bytes()) } else { key(b"?") });
         let mut flags = o.flags | if allow { ALLOW } else { 0 };
         let mut b = body;
         let mut texts = vec![];
@@ -419,7 +475,7 @@ impl Builder {
             if flags & END == 0 {
                 b = b.trim_end_matches('*');
             }
-            if b.is_empty() && o.pages.0.is_empty() && o.hosts.0.is_empty() || b.len() > 2000 {
+            if b.is_empty() && o.pages.0.is_empty() && o.hosts.0.is_empty() && param.is_none() || b.len() > 2000 {
                 return;
             }
         }
@@ -427,11 +483,12 @@ impl Builder {
         let end = p.find(['/', '^', '*', ':', '?']).unwrap_or(p.len());
         let plain = |s: &(Vec<u32>, Vec<u32>)| s.0.is_empty() && s.1.is_empty();
         // `||example.com^`, by far the most common kind.
-        if flags == HOST && &p[end..] == "^" && p.contains('.') && o.types == SUBRESOURCES && o.party & !THIRD == 0 && o.stub == 0 && plain(&o.pages) && plain(&o.hosts) {
+        if flags == HOST && &p[end..] == "^" && p.contains('.') && o.types == SUBRESOURCES && o.party & !THIRD == 0 && o.stub == 0 && o.more.is_none() && plain(&o.pages) && plain(&o.hosts) {
             self.hosts.push((host_hash(&p[..end], o.party == THIRD), id));
             return;
         }
         let first = self.keys.len() as u32;
+        self.keys.extend(param);
         if flags & REGEX == 0 {
             // `||example.com/…`, but not `||example.` or `||ads.*`.
             if flags & HOST != 0 && p[..end].contains('.') && !p[..end].ends_with('.') && !p[end..].starts_with('*') && end < p.len() {
@@ -446,8 +503,11 @@ impl Builder {
         let at = self.data.len() as u32;
         let d = &mut self.data;
         let (pages, hosts) = (!plain(&o.pages), !plain(&o.hosts));
-        d.extend([flags, o.party | if pages { 8 } else { 0 } | if hosts { 16 } else { 0 } | o.stub << 6]);
+        d.extend([flags, o.party | if pages { 8 } else { 0 } | if hosts { 16 } else { 0 } | if o.stub != 0 { GIVES } else { 0 } | if o.more.is_some() { MORE } else { 0 }]);
         d.extend(o.types.to_le_bytes());
+        if o.stub != 0 {
+            d.push(o.stub);
+        }
         for (on, l) in [(pages, &o.pages), (hosts, &o.hosts)] {
             if on {
                 put_list(d, l);
@@ -455,6 +515,10 @@ impl Builder {
         }
         d.extend((p.len() as u16).to_le_bytes());
         d.extend(p.as_bytes());
+        if let Some(m) = &o.more {
+            d.extend((m.len().min(65535) as u16).to_le_bytes());
+            d.extend(&m.as_bytes()[..m.len().min(65535)]);
+        }
         self.drafts.push(Draft { at, words: (first, self.keys.len() as u32), id, pages: o.pages.0 });
     }
 
@@ -505,6 +569,25 @@ impl Builder {
     }
 }
 
+/// The call that does the same as a rule about the HTML before it is parsed: `script:has-text(…)` empties scripts.
+fn emptied(rule: &str) -> Option<String> {
+    if rule.starts_with("meta[http-equiv=\"refresh\"") || rule == "responseheader(refresh)" {
+        return Some("refresh-defuser".into());
+    }
+    let mut l = rule.strip_prefix("script:has-text(")?.strip_suffix(')')?.split("):has-text(");
+    let arg = |s: &str| if s.starts_with(['"', '\'', '`']) { s.to_string() } else { s.replace("\\,", ",").replace(',', "\\,") };
+    let (a, b) = (l.next()?, l.next());
+    if l.next().is_some() || a.contains(":not(") {
+        return None;
+    }
+    Some(format!("rmnt, script, {}{}", arg(a), b.map_or(String::new(), |b| format!(", includes, {}", arg(b)))))
+}
+/// Declarations that end in their rule, and none that fetches: next to a selector for an attribute, an
+/// address would tell its server what is on the page.
+fn harmless(css: &str) -> bool {
+    let low = css.to_ascii_lowercase();
+    !css.contains(['{', '}', '\\', '@']) && closed(css) && !low.contains("url(") && !low.contains("image-set(")
+}
 /// Whether the strings and brackets that begin in `s` also end in it, so that it takes in nothing of what follows
 /// it in a style sheet.
 fn closed(s: &str) -> bool {

@@ -2158,14 +2158,16 @@ impl Tab {
         let (ext, css) = super::ext::Here::new(ext);
         css.iter().for_each(|c| d.st.add("", c));
         let mut shield = super::Shield::default();
-        if let Some(v) = r.header("refresh") {
-            d.refresh_from(v);
-        }
         if r.url.is_http() {
             if let Some(f) = *super::SHIELD.lock().unwrap() {
                 shield = f(&Url { around: d.site().around, ..r.url.clone() });
                 d.st.hide(&shield.css, shield.names.take());
+                // Pages that load themselves again for more ads.
+                d.stays = shield.run.lines().any(|l| l.starts_with("refresh-defuser") || l.starts_with("prevent-refresh"));
             }
+        }
+        if let Some(v) = r.header("refresh") {
+            d.refresh_from(v);
         }
         // What the engine has seen of the address must be right.
         let js = match self.spare.take().filter(|j| j.host.doc.borrow().url == d.url && j.host.origin() == d.site().origin()) {
@@ -2198,7 +2200,7 @@ impl Tab {
             (f.look, f.hidden) = (look, !self.seen);
         }
         host.ui.borrow_mut().touched = touched;
-        js.scriptlets(&shield.run);
+        js.scriptlets(&shield.run, &shield.find);
         host.ui.borrow_mut().look_again(self.pointer);
         // What script left for this place in the history, and where a video was.
         let film = std::mem::take(&mut self.film);
@@ -2321,8 +2323,18 @@ pub fn external_url_ok(s: &str) -> bool {
     Url::parse(s).is_some_and(|u| u.scheme == scheme)
 }
 
-/// The page for a load that failed, and the token of the link if that page is a certificate warning.
+/// The page for a load that failed, and the token of the link if that page is a warning.
 fn error_page(e: &str) -> (String, Option<&str>) {
+    if let Some((token, target)) = e.strip_prefix(crate::net::LISTED_ERR).and_then(|r| r.split_once('\t')) {
+        if let (true, Some(u)) = (crate::net::valid_token(token), Url::parse(target).filter(|u| u.is_http())) {
+            let mut host = String::new();
+            escape(&u.host_port(), false, &mut host);
+            let page = format!(
+                "<!doctype html><title>Page blocked</title><meta name=color-scheme content=\"light dark\"><style>body{{font:15px/1.6 sans-serif;margin:0;height:100vh;display:grid;place-items:center;background:#0d0d14;color:#d8d8e4}}main{{width:560px;max-width:86vw;padding:24px 28px;background:#151520;border:1px solid #2c2c3c;border-radius:10px;overflow-wrap:anywhere}}h1{{font-size:21px;margin:0 0 10px}}p{{margin:0 0 14px;color:#b8b8cc}}a{{display:block;padding:10px;text-align:center;border-radius:6px;text-decoration:none;background:#4a3418;color:#ffd28a;border:1px solid #7a5828}}</style><main><h1>{host} is on a list of harmful pages</h1><p>One of the ad blocker's filter lists warns of this page. Such pages often ask for passwords or money under a false name, or offer unwanted programs. Nothing has been loaded from it.</p><p>The best is to close this tab or to go back. Lists can be wrong, too: if you know the page, you can open it.</p><a href=\"graviton-cert:{token}\">Open {host} anyway (until the browser closes)</a></main>"
+            );
+            return (page, Some(token));
+        }
+    }
     // Only a well-formed warning from `net` with a random token and an `https:` target gets a proceed link.
     if let Some(rest) = e.strip_prefix("cert-error\t") {
         let parts: Vec<&str> = rest.splitn(3, '\t').collect();
@@ -2370,6 +2382,18 @@ mod tests {
         for e in ["connection refused".to_string(), format!("cert-error\t{token}\thttp://a.test/\tx"), "cert-error\tabc\thttps://a.test/\tx".to_string()] {
             let (page, t) = error_page(&e);
             assert!(t.is_none() && !page.contains("href="), "{e}");
+        }
+    }
+    #[test]
+    fn a_listed_page_has_a_way_on() {
+        let token = "0123456789abcdef".repeat(4);
+        let e = format!("{}{token}\thttp://<b>.test/x", crate::net::LISTED_ERR);
+        let of = |t: &str, u: &str| format!("{}{t}\t{u}", crate::net::LISTED_ERR);
+        let warning = of(&token, "http://bad.test:81/x\"><script>");
+        let (page, t) = error_page(&warning);
+        assert!(t == Some(token.as_str()) && page.contains(&format!("href=\"graviton-cert:{token}\"")) && page.contains("bad.test:81 is on a list") && !page.contains("<script"));
+        for e in [e, of("abc", "http://bad.test/"), of(&token, "javascript:alert(1)"), of(&token, "file:///c:/x")] {
+            assert!(error_page(&e).1.is_none(), "{e}");
         }
     }
     #[test]

@@ -3,8 +3,9 @@
 //! The rules come from filter lists; `filters.rs` packs them into one block of bytes that is mapped
 //! from disk. A request is only compared with the rules filed under its host or a word of its address.
 use super::filters::*;
+use super::instead;
 use super::regex::Regex;
-use crate::net::url::{site_of, Url};
+use crate::net::url::{percent_decode, site_of, Url};
 use crate::net::{Kind, Verdict};
 use crate::page::Shield;
 use crate::util::{Bytes, HashMap, HashSet};
@@ -79,6 +80,8 @@ struct Ask<'a> {
     same: bool,
     page: &'a [u32],
     to: &'a [u32],
+    /// Asks for the rules that change addresses, not for those that block.
+    more: bool,
     regexes: &'a RwLock<HashMap<usize, Option<Regex>>>,
 }
 
@@ -89,6 +92,10 @@ struct Rule<'a> {
     pages: Option<Lists<'a>>,
     hosts: Option<Lists<'a>>,
     text: &'a str,
+    /// The stand-in that a request gets, or 0.
+    gives: u8,
+    /// What it does with addresses.
+    more: &'a str,
 }
 /// Names a rule is for, and names it is not for.
 type Lists<'a> = (&'a [u8], &'a [u8]);
@@ -114,6 +121,8 @@ impl<'a> Rule<'a> {
         let mut i = at as usize;
         let (flags, party, types) = (*d.get(i)?, *d.get(i + 1)?, u16_at(d, i + 2)?);
         i += 4;
+        let gives = if party & GIVES != 0 { *d.get(i)? } else { 0 };
+        i += (party & GIVES != 0) as usize;
         let mut list = |on: bool| -> Option<Option<Lists<'a>>> {
             if !on {
                 return Some(None);
@@ -124,13 +133,18 @@ impl<'a> Rule<'a> {
             Some(Some((d.get(a..b)?, d.get(b..c)?)))
         };
         let (pages, hosts) = (list(party & 8 != 0)?, list(party & 16 != 0)?);
-        let n = u16_at(d, i)? as usize;
-        Some(Rule { flags, party, types, pages, hosts, text: std::str::from_utf8(d.get(i + 2..i + 2 + n)?).ok()? })
+        let text = |i: usize| -> Option<(&'a str, usize)> {
+            let end = i + 2 + u16_at(d, i)? as usize;
+            Some((std::str::from_utf8(d.get(i + 2..end)?).ok()?, end))
+        };
+        let (t, end) = text(i)?;
+        let more = if party & MORE != 0 { text(end)?.0 } else { "" };
+        Some(Rule { flags, party, types, pages, hosts, text: t, gives, more })
     }
 
     fn test(&self, a: &Ask) -> bool {
         let p = self.party;
-        if self.types & a.types == 0 || p & 3 == THIRD && !a.third || p & 3 == FIRST && a.third || p & OTHER != 0 && a.same || p & SAME != 0 && !a.same {
+        if self.types & a.types == 0 || (p & MORE != 0) != a.more || p & 3 == THIRD && !a.third || p & 3 == FIRST && a.third || p & OTHER != 0 && a.same || p & SAME != 0 && !a.same {
             return false;
         }
         if self.pages.is_some_and(|l| !listed(l, a.page)) || self.hosts.is_some_and(|l| !listed(l, a.to)) {
@@ -154,6 +168,42 @@ impl<'a> Rule<'a> {
         }
         suffixes(&u[a.host.0..a.host.1]).any(|h| pattern(p, &b[a.host.1 - h.len()..], true, has(END)))
     }
+}
+
+/// Takes the steps of a rule to the address that is in another: `?name` is a parameter, `&2` the name of the
+/// second one, `/(…)/` a part of it, and the rest says how that is written there.
+fn follow(u: &Url, rule: &str) -> Option<String> {
+    let mut s = u.without_fragment().to_string();
+    let mut left = rule.trim();
+    while !left.is_empty() {
+        let end = if left.starts_with('/') {
+            // To the slash that ends it.
+            let end = left[1..].char_indices().find(|(i, c)| *c == '/' && !left[1..1 + i].ends_with('\\') && left[i + 2..].chars().next().is_none_or(|c| c == ' '))?.0 + 1;
+            let re = Regex::new(&left[1..end], false)?;
+            let g = re.find(&s)?;
+            let (a, b) = g.get(1).copied().flatten().or(g[0])?;
+            s = s.get(a..b)?.to_string();
+            end + 1
+        } else {
+            let end = left.find(' ').unwrap_or(left.len());
+            let q = || Url::parse(&s).and_then(|u| u.query).unwrap_or_default();
+            let text = |t: &str| String::from_utf8(percent_decode(t)).ok();
+            s = match &left[..end] {
+                "-base64" | "-safebase64" => String::from_utf8(crate::net::base64_decode(s.replace('-', "+").replace('_', "/").as_bytes())).ok()?,
+                "-uricomponent" => text(&s)?,
+                "+https" => format!("https://{}", s.trim_start_matches("https://").trim_start_matches("http://")),
+                "#" => s.split_once('#')?.1.into(),
+                p if p.starts_with('?') => q().split('&').filter_map(|x| x.split_once('=')).find(|x| x.0 == &p[1..]).and_then(|x| text(&x.1.replace('+', " ")))?,
+                p if p.starts_with('&') => q().split('&').nth(p[1..].parse::<usize>().ok()?.checked_sub(1)?).and_then(|x| text(x.split('=').next()?))?,
+                // What nobody here knows, as `-blocked`.
+                _ => return None,
+            };
+            end
+        };
+        left = left[end..].trim_start();
+    }
+    let to = Url::parse(s.trim()).filter(|t| t.is_http() && t.host.contains('.') && t.username.is_empty())?;
+    (to.without_fragment() != u.without_fragment()).then(|| to.to_string())
 }
 
 /// Something filed under a site.
@@ -260,7 +310,7 @@ impl Engine {
         keys.sort_unstable();
         keys.dedup();
         let third = !host.is_empty() && site_of(host) != site_of(&u.host);
-        f(&Ask { raw: &raw, low: &low, host: (at, at + u.host.len()), types, third, same: host.is_empty() || host == u.host, page: &page, to: &to, regexes: &self.regexes }, &keys, &u.host)
+        f(&Ask { raw: &raw, low: &low, host: (at, at + u.host.len()), types, third, same: host.is_empty() || host == u.host, page: &page, to: &to, more: false, regexes: &self.regexes }, &keys, &u.host)
     }
 
     fn judge(&self, u: &Url, types: u16, page: Option<&Url>) -> Verdict {
@@ -270,7 +320,7 @@ impl Engine {
             let mut stub = 0;
             // Rules for third parties are about what is part of a page. A new tab is not.
             let hit = known(false) || a.third && types & POPUP == 0 && known(true) || self.each(a, keys, 0, &mut |r| {
-                stub = r.party >> 6;
+                stub = r.gives;
                 true
             });
             if !hit || self.each(a, keys, ALLOW, &mut |_| true) && !self.each(a, keys, 0, &mut |r| r.flags & IMPORTANT != 0) || page.is_some_and(|p| self.page_flags(p) & DOCUMENT != 0) {
@@ -279,17 +329,18 @@ impl Engine {
             // Often one rule blocks the whole host, and another knows what the page needs instead.
             for set in [0, INSTEAD] {
                 _ = stub != 0 || self.each(a, keys, set, &mut |r| {
-                    stub = r.party >> 6;
+                    stub = r.gives;
                     stub != 0
                 });
             }
-            if stub != 0 && self.each(a, keys, ALLOW | INSTEAD, &mut |r| [0, stub].contains(&(r.party >> 6))) {
+            if stub != 0 && self.each(a, keys, ALLOW | INSTEAD, &mut |r| [0, stub].contains(&r.gives)) {
                 stub = 0;
             }
-            out = match stub {
-                0 => Verdict::Block,
-                1 => Verdict::Give("image/gif", b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\0\0\0!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;"),
-                _ => Verdict::Give(if types == SCRIPT { "text/javascript" } else if types == STYLE { "text/css" } else { "text/plain" }, b""),
+            out = if stub == 0 {
+                Verdict::Block
+            } else {
+                let (mime, body) = instead::get(stub, types);
+                Verdict::Give(mime, body)
             };
         });
         out
@@ -297,7 +348,7 @@ impl Engine {
 
     pub fn request(&self, u: &Url, kind: Kind, page: Option<&Url>) -> Verdict {
         let ty = match kind {
-            Kind::Document => return Verdict::Pass,
+            Kind::Document => return self.document(u),
             Kind::Script => SCRIPT,
             Kind::Style => STYLE,
             Kind::Image => IMAGE,
@@ -307,7 +358,84 @@ impl Engine {
             Kind::Fetch if u.scheme.starts_with("ws") => SOCKET,
             Kind::Fetch => FETCH,
         };
-        self.judge(u, ty, page)
+        match self.judge(u, ty, page) {
+            Verdict::Pass if ty & (FRAME | FETCH) != 0 => self.cleaned(u, ty, page).map_or(Verdict::Pass, Verdict::To),
+            v => v,
+        }
+    }
+    /// A page of its own. Lists warn of some, and others are reached by another address.
+    fn document(&self, u: &Url) -> Verdict {
+        let mut listed = false;
+        self.ask(u, DOCUMENT, Some(u), |a, keys, _| {
+            // Only rules that say themselves that they are about pages.
+            listed = self.each(a, keys, 0, &mut |_| true) && (!self.each(a, keys, ALLOW, &mut |_| true) || self.each(a, keys, 0, &mut |r| r.flags & IMPORTANT != 0));
+        });
+        if listed {
+            return Verdict::Warn;
+        }
+        self.led(u).or_else(|| self.cleaned(u, DOCUMENT, Some(u))).map_or(Verdict::Pass, Verdict::To)
+    }
+
+    /// The rules of the kind `what` that are for a request, and the exceptions from them, without that sign.
+    fn changes<'a>(&'a self, a: &Ask, keys: &[u32], what: char) -> (Vec<&'a str>, Vec<&'a str>) {
+        let find = |want: u8| {
+            let mut l = vec![];
+            self.each(a, keys, want, &mut |r| {
+                l.extend(r.more.strip_prefix(what));
+                false
+            });
+            l
+        };
+        let yes = find(0);
+        let no = if yes.is_empty() { vec![] } else { find(ALLOW) };
+        (yes, no)
+    }
+
+    /// The address without the parameters that only say where somebody comes from, if it has any.
+    fn cleaned(&self, u: &Url, types: u16, page: Option<&Url>) -> Option<String> {
+        let q = u.query.as_deref().filter(|q| !q.is_empty())?;
+        let name = |p: &str| String::from_utf8_lossy(&percent_decode(p.split('=').next().unwrap_or(""))).into_owned();
+        let mut out = None;
+        self.ask(u, types, page, |a, keys, _| {
+            // Rules are filed under the name that they are about.
+            let mut keys = keys.to_vec();
+            keys.push(key(b"?"));
+            keys.extend(q.split('&').map(|p| key(format!("?{}", name(p)).as_bytes())));
+            keys.sort_unstable();
+            keys.dedup();
+            let (yes, no) = self.changes(&Ask { more: true, ..*a }, &keys, PARAM);
+            if yes.is_empty() || no.contains(&"") || page.is_some_and(|p| self.page_flags(p) & DOCUMENT != 0) {
+                return;
+            }
+            let rules: Vec<(bool, &str, bool, Option<Regex>)> = yes.into_iter().filter(|r| !no.contains(r)).map(|r| {
+                let (not, r) = r.strip_prefix('~').map_or((false, r), |r| (true, r));
+                let (body, fold) = r.strip_suffix("/i").map_or((r, false), |r| (r, true));
+                let body = if fold { Some(body) } else { body.strip_suffix('/') };
+                (not, r, fold, r.strip_prefix('/').and(body).and_then(|b| b.get(1..)).and_then(|b| Regex::new(b, fold)))
+            }).collect();
+            let goes = |p: &str| {
+                let (n, all) = (name(p), String::from_utf8_lossy(&percent_decode(p)).into_owned());
+                rules.iter().any(|(not, r, fold, x)| {
+                    let hit = r.is_empty() || x.as_ref().map_or(*r == n, |x| if *fold { x.is_match(&all.to_ascii_lowercase()) } else { x.is_match(&all) });
+                    hit != *not
+                })
+            };
+            let left: Vec<&str> = q.split('&').filter(|p| !goes(p)).collect();
+            if left.len() < q.split('&').count() {
+                out = Some(Url { query: Some(left.join("&")).filter(|q| !q.is_empty()), ..u.clone() }.to_string());
+            }
+        });
+        out
+    }
+
+    /// Where an address leads that only counts a click and then sends the visitor on.
+    fn led(&self, u: &Url) -> Option<String> {
+        let mut out = None;
+        self.ask(u, DOCUMENT, Some(u), |a, keys, _| {
+            let (yes, no) = self.changes(&Ask { more: true, ..*a }, keys, LEAD);
+            out = yes.into_iter().filter(|r| !no.contains(r) && !no.contains(&"")).find_map(|r| follow(u, r));
+        });
+        out
     }
     /// Whether script on `page` must not open `u` in a new tab.
     pub fn popup(&self, u: &Url, page: &Url) -> bool {
@@ -336,6 +464,7 @@ impl Engine {
         found.retain(|e| seen.insert((e.kind, e.text)));
         let not = |k: u8| found.iter().filter(|e| e.kind == k).map(|e| hash(e.text.as_bytes())).collect::<HashSet<u64>>();
         let (show, skip) = (not(SHOW), not(SKIP));
+        found.iter().filter(|e| hide && off & (HIDING | SPECIFIC) == 0 && e.kind == FIND && !show.contains(&hash(e.text.as_bytes()))).for_each(|e| s.find += &format!("{}\n", e.text));
         if !skip.contains(&hash(b"")) {
             found.iter().filter(|e| e.kind == RUN && !skip.contains(&hash(e.text.as_bytes()))).for_each(|e| s.run += &format!("{}\n", e.text));
         }
@@ -424,8 +553,9 @@ fn popup(u: &str, page: &Url) -> bool {
 pub fn install(e: Engine) {
     *ENGINE.write().unwrap() = Some(Arc::new(e));
     *crate::net::net().filter.write().unwrap() = Some(Box::new(|u, kind, page| {
-        let v = engine(page).map_or(Verdict::Pass, |e| e.request(u, kind, page));
-        count(!matches!(v, Verdict::Pass));
+        // A page of its own is not in the one that leads to it.
+        let v = engine(if kind == Kind::Document { Some(u) } else { page }).map_or(Verdict::Pass, |e| e.request(u, kind, page));
+        count(!matches!(v, Verdict::Pass | Verdict::To(_)));
         v
     }));
     *crate::page::POPUP.lock().unwrap() = Some(popup);
@@ -480,6 +610,65 @@ mod tests {
         assert!(!hit("||t.com^\n@@||t.com/ok/$script", "https://t.com/ok/a.js", Kind::Script, P));
     }
     #[test]
+    fn addresses_are_cleaned() {
+        let go = |r: &str, u: &str, k| match Engine::of(r).request(&Url::parse(u).unwrap(), k, Some(&Url::parse(P).unwrap())) {
+            Verdict::To(u) => u,
+            Verdict::Pass => "pass".into(),
+            _ => "other".into(),
+        };
+        let page = |r: &str, u: &str| go(r, u, Kind::Document);
+        let r = "$removeparam=utm_source\n$removeparam=/^fb_[a-z]+=/\n||shop.org^$removeparam=ref\n@@||keep.org^$removeparam=utm_source";
+        assert_eq!(page(r, "https://a.org/x?a=1&utm_source=b&c=%20d#e"), "https://a.org/x?a=1&c=%20d#e");
+        assert_eq!(page(r, "https://a.org/x?utm_source=b"), "https://a.org/x");
+        assert_eq!(page(r, "https://a.org/x?fb_id=2&ref=3&fbx=4"), "https://a.org/x?ref=3&fbx=4");
+        assert_eq!((page(r, "https://shop.org/?ref=3"), page(r, "https://keep.org/?utm_source=3")), ("https://shop.org/".into(), "pass".into()));
+        assert_eq!((page(r, "https://a.org/utm_source"), page(r, "https://a.org/?utm_sources=1"), page(r, "https://a.org/?")), ("pass".into(), "pass".into(), "pass".into()));
+        // Pages, frames and what script asks for, unless the rule says something else.
+        assert_eq!(go(r, "https://a.org/x?utm_source=b", Kind::Fetch), "https://a.org/x");
+        assert_eq!((go(r, "https://a.org/x?utm_source=b", Kind::Image), go("$image,removeparam=a", "https://a.org/?a=1", Kind::Image)), ("pass".into(), "pass".into()));
+        assert_eq!(page("||a.org^$removeparam=~keep", "https://a.org/?keep=1&b=2&c=3"), "https://a.org/?keep=1");
+        assert_eq!((page("||a.org^$removeparam", "https://a.org/?keep=1&b=2"), page("$removeparam=a\n@@||a.org^$removeparam", "https://a.org/?a=1")), ("https://a.org/".into(), "pass".into()));
+        // Such a rule blocks nothing.
+        assert!(matches!(Engine::of("||a.org^$script,removeparam=x").request(&Url::parse("https://a.org/s.js?x=1").unwrap(), Kind::Script, Url::parse(P).as_ref()), Verdict::Pass));
+    }
+    #[test]
+    fn links_lead_straight_there() {
+        let go = |r: &str, u: &str| match Engine::of(&format!("||t.org/go$urlskip={r}")).request(&Url::parse(u).unwrap(), Kind::Document, None) {
+            Verdict::To(u) => u,
+            _ => "-".into(),
+        };
+        assert_eq!(go("?to", "https://t.org/go?a=1&to=https%3A%2F%2Fx.org%2Fa%3Fb"), "https://x.org/a?b");
+        assert_eq!(go("?u -base64", "https://t.org/go?u=aHR0cHM6Ly94Lm9yZy8="), "https://x.org/");
+        assert_eq!(go("/go\\/(http[^?]+)/ -uricomponent", "https://t.org/go/https%3A%2F%2Fx.org%2F?q"), "https://x.org/");
+        assert_eq!((go("?to +https", "https://t.org/go?to=x.org/b"), go("&2 -base64", "https://t.org/go?a&aHR0cHM6Ly94Lm9yZy8")), ("https://x.org/b".into(), "https://x.org/".into()));
+        // Only to a page of the web, and never by a step that is not known.
+        for (r, to) in [("?to", "javascript:alert(1)"), ("?to", "file:///c:/x"), ("?to", "https://u:p@x.org/"), ("?to", "http://localhost/"), ("?to -blocked", "https://x.org/"), ("?no", "https://x.org/")] {
+            assert_eq!(go(r, &format!("https://t.org/go?to={to}")), "-", "{r} {to}");
+        }
+    }
+    #[test]
+    fn pages_that_lists_warn_of() {
+        let e = Engine::of("||bad.org^$document\n||all.org^$all\n||ads.org^\n||both.org^$doc\n@@||both.org^$doc\n||part.org/x/$doc");
+        let warns = |u: &str| matches!(e.request(&Url::parse(u).unwrap(), Kind::Document, None), Verdict::Warn);
+        assert!(warns("https://bad.org/") && warns("https://www.bad.org/a?b") && warns("https://all.org/") && warns("https://part.org/x/1"));
+        assert!(!warns("https://ads.org/") && !warns("https://both.org/") && !warns("https://part.org/") && !warns("https://notbad.org/"));
+        assert!(!hit("||bad.org^$document", "https://bad.org/a.js", Kind::Script, P));
+    }
+    #[test]
+    fn calls_for_pages() {
+        let r = "a.org##+js(rmnt, script, x)\na.org##^script:has-text(a,b):has-text(/c{1,2}/)\na.org#@#^script:has-text(no)\na.org##^script:has-text(no)\na.org##^meta[http-equiv=\"refresh\"]\na.org##+js(trusted-replace-node-text, script, a, b)\na.org##+js(rpnt, script, a, b)\n\
+            a.org##.x:has-text(y)\n##.all:has-text(y)\na.org##.z:has-text(q):style(color: red)\na.org##.w:has-text(q):style(background: url(//e.org))\na.org##.gone:remove()\na.org##.kept:remove()\na.org#@#.kept:remove()\na.org##.plain\na.org##.s:shadow(b)";
+        let s = Arc::new(Engine::of(r)).shield(&Url::parse("https://a.org/").unwrap(), true);
+        let mut run: Vec<&str> = s.run.lines().collect();
+        run.sort_unstable();
+        assert_eq!(run, ["refresh-defuser", "rmnt, script, a\\,b, includes, /c{1\\,2}/", "rmnt, script, x"]);
+        let mut find: Vec<&str> = s.find.lines().collect();
+        find.sort_unstable();
+        assert_eq!(find, [".gone:remove()", ".x:has-text(y)", ".z:has-text(q):style(color: red)"]);
+        assert_eq!(s.css, ".plain{display:none!important}\n");
+        assert_eq!(Arc::new(Engine::of(r)).shield(&Url::parse("https://a.org/").unwrap(), false).find, "");
+    }
+    #[test]
     fn more_options() {
         let js = |r: &str, u: &str, p: &str| hit(r, u, Kind::Script, p);
         // Named hosts, pages of a site in any country, order of exceptions.
@@ -509,7 +698,9 @@ mod tests {
         assert!(matches!(ask("||t.com^\n||t.com/a.js$script,redirect=noopjs", Kind::Script), Verdict::Give(..)));
         assert!(matches!(ask("||t.com^$script,redirect=noopjs\n@@||t.com/a.js$redirect-rule", Kind::Script), Verdict::Block));
         assert!(matches!(ask("||t.com^$script,redirect=none:5", Kind::Script), Verdict::Block));
-        assert!(matches!(ask("||t.com^$script\n||t.com/a.js$script,redirect-rule=google-ima.js:5", Kind::Script), Verdict::Block));
+        assert!(matches!(ask("||t.com^$script\n||t.com/a.js$script,redirect-rule=hd-main.js:5", Kind::Script), Verdict::Block));
+        assert!(matches!(ask("||t.com^$script\n||t.com/a.js$script,redirect-rule=google-ima.js:5", Kind::Script), Verdict::Give("text/javascript", b) if b.len() > 5000));
+        assert!(matches!(ask("||t.com^$script,redirect=google-ima.js\n@@||t.com^$script,redirect-rule=google-ima.js", Kind::Script), Verdict::Block));
         // The same rule in other words.
         assert!(!js("||t.com/a$third-party,xmlhttprequest,script,domain=b.org|news.example\n||t.com/a$3p,script,xhr,from=news.example|b.org,badfilter", "https://t.com/a", P));
         assert!(matches!(ask("||t.com/a$script,redirect=noopjs\n||t.com/a$script,redirect=noop.txt,badfilter", Kind::Script), Verdict::Give(..)));
@@ -570,18 +761,20 @@ mod tests {
     fn packed_rules() {
         let pack = |stamp| {
             let mut b = Builder::default();
-            b.add("||ads.com^\n/banner/\n##.ad");
+            b.add("||ads.com^\n/banner/\n##.ad\nads.com##.x:has-text(y)\n||ads.com/banner/$script,redirect=noopjs\n||ads.com/banner/$urlskip=?to\n$removeparam=to");
             b.finish(stamp)
         };
         assert!(Engine::open(Bytes::Own(pack(7)), 8).is_none() && Engine::open(Bytes::Own(vec![1; 9]), 0).is_none());
-        assert_eq!(Engine::open(Bytes::Own(pack(7)), 7).unwrap().rules(), 2);
+        assert_eq!(Engine::open(Bytes::Own(pack(7)), 7).unwrap().rules(), 5);
         // Damage must not bring the browser down.
         let good = pack(7);
         for i in 24..good.len() {
             let mut b = good.clone();
             b[i] ^= 0xff;
             if let Some(e) = Engine::open(Bytes::Own(b), 7) {
-                e.request(&Url::parse("https://ads.com/banner/").unwrap(), Kind::Image, Url::parse(P).as_ref());
+                for k in [Kind::Image, Kind::Script, Kind::Document] {
+                    e.request(&Url::parse("https://ads.com/banner/?to=https://a.org/").unwrap(), k, Url::parse(P).as_ref());
+                }
                 let mut css = String::new();
                 Arc::new(e).shield(&Url::parse(P).unwrap(), true).names.iter().for_each(|f| f("ad", &mut css));
             }

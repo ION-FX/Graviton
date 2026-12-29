@@ -29,3 +29,63 @@
 /shield-blocked.js$script
 /shield-stub.js$script,redirect=noopjs
 /shield-ad.
+! Rules for shield_more.html
+127.0.0.1##+js(rmnt, script, emptied-by-list)
+127.0.0.1##+js(rmnt, script, "both, one", excludes, but not)
+127.0.0.1##+js(remove-node-text, #text, /^Advertisement$/)
+127.0.0.1##^script:has-text(emptied-as-html):has-text(two)
+127.0.0.1##+js(aost, traced.value, spy)
+127.0.0.1##+js(set-cookie, seen_more, true)
+127.0.0.1##+js(set-cookie, session, 7a9bd2f04c)
+127.0.0.1##+js(remove-cookie, /^gone/)
+127.0.0.1##+js(href-sanitizer, a[href*="/out?to="], ?to)
+127.0.0.1##+js(href-sanitizer, a[href*="/out64?"], ?u -base64)
+127.0.0.1##+js(json-edit, ..items.*[?.kind=="ad"])
+127.0.0.1##+js(json-edit, .deepest[?.id*="shield"].html, matches, /ad-shield/)
+127.0.0.1##+js(json-edit-fetch-response, .list.*[?..type^="spon"], propsToMatch, /shield_more\.json/)
+127.0.0.1##+js(edit-object-on-setter, playerConf, .advertising)
+127.0.0.1##+js(xml-prune, Period[id^="ad"], , .mpd)
+127.0.0.1##+js(m3u-prune, /\/ads\//, .m3u8)
+127.0.0.1##+js(no-fetch-if, long-answer, length:100-120, {"type": "cors"})
+127.0.0.1##+js(no-xhr-if, empty-object, emptyObj)
+127.0.0.1##+js(norafif, popframe)
+127.0.0.1##+js(set-attr, img.lazy, title, [data-title])
+127.0.0.1##+js(set-attr, img.lazy, onclick, 1)
+127.0.0.1##+js(spoof-css, .bait, display, block)
+127.0.0.1##+js(prevent-innerHTML, .guarded, /adblock/)
+127.0.0.1##+js(prevent-clipboard-write, /^mshta /)
+127.0.0.1##+js(nofab)
+127.0.0.1##+js(refresh-defuser)
+127.0.0.1##.t1:has-text(Sponsored)
+127.0.0.1##.t2:has(span:has-text(/^Ad$/))
+127.0.0.1##.t3 > b:upward(2)
+127.0.0.1##.t4 b:upward(.t4)
+127.0.0.1##.t5:matches-css-before(content: /^"Ad/)
+127.0.0.1##.t6:not(:has-text(keep))
+127.0.0.1##:xpath(//div[contains(text(),"by path")])
+127.0.0.1##:matches-path(/shield_more) .t8
+127.0.0.1##:matches-path(/elsewhere) .t9
+127.0.0.1##.t10:remove()
+127.0.0.1##.t11[title]:remove-attr(title)
+127.0.0.1##.t12:remove-class(locked)
+127.0.0.1##.t13:has-text(narrow):style(width: 9px !important)
+127.0.0.1##.t14:has-text(first) + .t15
+127.0.0.1##.t16:matches-attr("data-n"="/^\d{3}$/")
+127.0.0.1##.t17:has-text(Sponsored)
+127.0.0.1#@#.t17:has-text(Sponsored)
+127.0.0.1##.t18:min-text-length(5)
+127.0.0.1##.t19:has-text(a):has-text(url(x)):style(background: url(//x.example/))
+127.0.0.1##.t20:has-text(open
+127.0.0.1##.t21 > :has-text(ad)
+127.0.0.1##.t22 :has-text(ad)
+/shield-ima.js$script,redirect=google-ima.js
+/shield-gpt.js$script,redirect=googletagservices_gpt.js:5
+/shield-ga.js$script,redirect=google-analytics_analytics.js
+/shield-apstag.js$script,redirect=amazon_apstag.js
+/shield-fp.js$script,redirect=fingerprint2.js
+/shield-silence.$media,redirect=noop-1s.mp4
+/shield-32.png$image,redirect=32x32.png
+$removeparam=utm_shield
+$removeparam=/^fbx_/
+/out?to=http$doc,urlskip=?to
+/shield-listed.html$doc

@@ -1009,10 +1009,11 @@ impl Host {
         // The parser goes on when the script has arrived that it waits for.
         while !self.has_job(Order::Block) {
             let Some(mut p) = self.s.borrow_mut().parser.take() else { break };
-            let (step, fresh) = {
+            let (step, fresh, news) = {
                 let mut d = self.doc.borrow_mut();
                 d.d.fresh.clear();
-                (p.run_written(&mut d.d), std::mem::take(&mut d.d.fresh))
+                d.d.news = self.heard().then(Vec::new);
+                (p.run_written(&mut d.d), std::mem::take(&mut d.d.fresh), d.d.news.take())
             };
             {
                 let mut s = self.s.borrow_mut();
@@ -1020,6 +1021,7 @@ impl Host {
                 s.parser = Some(p);
             }
             self.adopt(cx, fresh);
+            self.tell(cx, news);
             let Step::Script(n) = step else { break };
             let Some(j) = self.prepare(n, true) else { continue };
             match &j.what {
@@ -1160,8 +1162,9 @@ impl Host {
                 if let Some(mut p) = parser {
                     let mut d = self.doc.borrow_mut();
                     d.d.fresh.clear();
+                    d.d.news = self.heard().then(Vec::new);
                     let step = timed("parse page", || p.run(&mut d.d));
-                    let fresh = std::mem::take(&mut d.d.fresh);
+                    let (fresh, news) = (std::mem::take(&mut d.d.fresh), d.d.news.take());
                     drop(d);
                     self.s.borrow_mut().epoch += 1;
                     let done = matches!(step, Step::Done);
@@ -1169,6 +1172,7 @@ impl Host {
                         self.s.borrow_mut().parser = Some(p);
                     }
                     timed("adopt", || self.adopt(cx, fresh));
+                    self.tell(cx, news);
                     if matches!(step, Step::More) {
                         return false;
                     }
@@ -1246,6 +1250,19 @@ impl Host {
     }
     fn root(&self) -> i64 {
         self.doc.borrow().d.root as i64
+    }
+
+    /// Whether script observes anything, in this world or another.
+    fn heard(&self) -> bool {
+        !self.observed.borrow().is_empty() || !self.worlds.askers(0).is_empty()
+    }
+    /// Tells those who observe the page what the parser has added to it. As in other browsers they hear
+    /// of a script before it runs, and can still take it away.
+    fn tell(&self, cx: &Ctx, news: Option<Vec<NodeId>>) {
+        let Some(l) = news.filter(|l| !l.is_empty()) else { return };
+        if call::<_, bool>(cx, self, "added", (l,)) == Some(true) && !self.nested.get() {
+            js::checkpoint(cx, self);
+        }
     }
 
     /// Resources, inline handlers and custom elements among freshly parsed nodes.

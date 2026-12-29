@@ -6,6 +6,8 @@ window.R = []; window.order = [];
 const ok = (name, got, want) => { const a = JSON.stringify(got), b = JSON.stringify(want); if (a !== b) R.push(`${name}: got ${a}, want ${b}`); T++; }; let T = 0;
 const test = (name, f) => { try { const p = f(); if (p && p.then) { P.push(p.catch(e => R.push(`${name}: threw ${e && e.message}\n${e && e.stack}`))); } } catch (e) { R.push(`${name}: threw ${e && e.message}\n${e && e.stack}`); T++; } }; const P = [];
 order.push('inline-head');
+// What the parser adds counts as well, and is told before the next script runs.
+window.parsed = []; const early = new MutationObserver(l => { for (const m of l) for (const n of m.addedNodes) if (n.id && parsed.length < 3) parsed.push(n.id); }); early.observe(document, { childList: true, subtree: true });
 </script>
 <script defer src="data:text/javascript,order.push('defer')"></script>
 <script type="module">order.push('module')</script>
@@ -16,7 +18,7 @@ order.push('inline-head');
 <ul id="list"><li>1</li><li class="x">2</li><li>3</li></ul>
 <form id="f" action="/go"><input name="t" value="v"><input type="checkbox" name="c" checked><input type=radio name=r value=1><input type=radio name=r value=2 checked><select name="s"><option value=1>One<option value=2 selected>Two</select><textarea name=ta>x
 y</textarea><button name=b value=9>Go</button></form>
-<script>document.write('<i id="written">w</i>'); window.seen = !!document.getElementById('written'); order.push('inline-body');</script>
+<script>document.write('<i id="written">w</i>'); window.seen = !!document.getElementById('written'); order.push('inline-body'); window.parsedThen = parsed.slice();</script>
 <table hidden><form id=ft><tr><td><input name=q></td></tr></form></table>
 <template id="tpl"><p class="tp">hi <span></span></p></template>
 <script>
@@ -28,6 +30,7 @@ test('tree', () => {
   ok('class', [box.classList.contains('two'), box.className, [...box.classList]], [true, 'one two', ['one', 'two']]);
   ok('dataset', [box.dataset.fooBar, (box.dataset.newKey = 'q', box.getAttribute('data-new-key'))], ['1', 'q']);
   ok('written', [$('#written').textContent, seen], ['w', true]);
+  ok('told of parsed nodes', [window.parsedThen, parsed.length], [['box', 'abs', 'list'], 3]); early.disconnect();
   const d = document.createElement('div'); d.innerHTML = '<p>a<p>b<img src="x:y" alt=z>';
   ok('innerHTML', d.innerHTML, '<p>a</p><p>b<img src="x:y" alt="z"></p>');
   d.append('t', document.createElement('br')); d.prepend(new Text('s')); ok('append', [d.childNodes.length, d.firstChild.data], [5, 's']);
@@ -782,6 +785,7 @@ test('packed streams', async () => {
 });
 test('what classes call themselves', () => {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'a'), v = document.createElement('track'); s.setAttribute('href', '/x'); s.setAttribute('class', 'c');
+  const fields = o => { const l = []; for (const k in o) l.push(k); return l; }; ok('fields of events turn up in for…in', [['type', 'target', 'preventDefault', 'clientX', 'pageX'].every(k => fields(new MouseEvent('x')).includes(k)), fields(new MouseEvent('x')).filter(k => k[0] === '_' || k === 'constructor'), fields(new DOMRect()).length], [true, [], 9]);
   ok('tags', [new IntersectionObserver(() => { }), new MutationObserver(() => { }), new AbortController(), new MouseEvent('x'), new DOMRect(), document.createElement('canvas'), document.createElement('p').attributes].map(x => Object.prototype.toString.call(x).slice(8, -1)), ['IntersectionObserver', 'MutationObserver', 'AbortController', 'MouseEvent', 'DOMRect', 'HTMLCanvasElement', 'NamedNodeMap']);
   ok('svg', [s.href instanceof SVGAnimatedString, s.href.animVal, s.className instanceof SVGAnimatedString, s.className.baseVal, (s.href.baseVal = '/y', s.getAttribute('href'))], [true, '/x', true, 'c', '/y']); v.label = 'L'; ok('track', [v.track === v.track, v.track instanceof TextTrack, v.track.label, v.track.kind, v.track.cues], [true, true, 'L', 'subtitles', null]);
   const w = document.createElement('video'), l = w.textTracks; w.addTextTrack('captions'); w.append(v); ok('of videos', [w.textTracks === l, l.length, l[0] === v.track, l[1].kind, (v.remove(), w.textTracks.length)], [true, 2, true, 'captions', 1]);

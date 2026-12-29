@@ -11,6 +11,7 @@ mod unpacked;
 pub mod filters;
 mod give;
 pub mod helper;
+mod instead;
 #[cfg(target_os = "linux")]
 mod icon;
 pub mod links;

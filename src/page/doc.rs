@@ -178,6 +178,8 @@ pub struct Doc {
     pub icon: Option<String>,
     /// After how many seconds the page wants to go where, or load again, and whether scripts know.
     pub refresh: Option<(f64, String, bool)>,
+    /// The content blocker does not let it load itself again.
+    pub stays: bool,
     /// Image elements with a finished load: (node, ok).
     pub img_events: Vec<(NodeId, bool)>,
     pub sheet_events: Vec<(NodeId, bool)>,
@@ -307,6 +309,7 @@ impl Doc {
             frame_news: vec![],
             icon: None,
             refresh: None,
+            stays: false,
             img_events: vec![],
             sheet_events: vec![],
             scroll_events: vec![],
@@ -531,7 +534,7 @@ impl Doc {
     }
     /// From a `<meta>` or a header. The one that comes first counts.
     pub fn refresh_from(&mut self, v: &str) {
-        if let Some((t, u)) = refresh(v).filter(|r| self.refresh.as_ref().is_none_or(|o| r.0 <= o.0)) {
+        if let Some((t, u)) = refresh(v).filter(|r| !self.stays && self.refresh.as_ref().is_none_or(|o| r.0 <= o.0)) {
             let to = if u.is_empty() { Some(u) } else { self.resolve(&u).filter(|u| u.scheme != "javascript").map(|u| u.to_string()) };
             self.refresh = to.map(|u| (t, u, false));
         }

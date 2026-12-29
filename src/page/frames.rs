@@ -307,7 +307,7 @@ fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Body)>) -> u32 {
     shut(&mut d, n, matches!(v, Verdict::Block));
     let above: Vec<(u32, Url)> = std::iter::once((h.win, from.clone())).chain(h.within.iter().flat_map(|w| w.above.iter().cloned())).collect();
     let mut fr = h.frames.borrow_mut();
-    let bad = !matches!(v, Verdict::Pass) || matches!(&src, Source::At(u) if above.iter().filter(|a| a.1.without_fragment() == u.without_fragment()).count() > 1);
+    let bad = matches!(v, Verdict::Block | Verdict::Give(..)) || matches!(&src, Source::At(u) if above.iter().filter(|a| a.1.without_fragment() == u.without_fragment()).count() > 1);
     if bad || fr.kids.len() >= MAX || above.len() > DEEP {
         d.img_events.push((n, true));
         return 0;

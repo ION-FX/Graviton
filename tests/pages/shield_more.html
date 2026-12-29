@@ -1,0 +1,57 @@
+<!doctype html><meta charset=utf-8><title>shield more</title><meta http-equiv=refresh content="1;url=frame.html">
+<style>.t5::before { content: "Ad by x" }</style>
+<script>
+// Like shield.html, for the rules after "Rules for shield_more.html".
+var ran = [], lines = [], bad = 0, seen = [];
+const ok = (n, a, b) => { const x = JSON.stringify(a), y = JSON.stringify(b); if (x !== y) { bad++; lines.push(`${n}: got ${x}, want ${y}`); } };
+const shown = q => { const e = document.querySelector(q); return !!e && e.offsetHeight > 0; }, wait = ms => new Promise(r => setTimeout(r, ms));
+new MutationObserver(l => { for (const m of l) for (const n of m.addedNodes) if (n.nodeType === 1 && n.hasAttribute('data-new')) { seen.push(n.localName); if (n.localName === 'script') n.textContent = ''; } }).observe(document, { childList: true, subtree: true });
+document.cookie = 'gone_x=1; path=/'; document.cookie = 'stays=1; path=/';
+var traced = { value: 5 };
+</script>
+<script>ran.push('emptied-by-list');</script><script>ran.push('both, one');</script><script>ran.push('both, one', 'but not');</script><script>ran.push('emptied-as-html two');</script><script>ran.push('emptied-as-html');</script>
+<p data-new>x</p><script data-new>ran.push('taken away by the page');</script><script>ran.push(seen.join());</script>
+<script>function spy() { return traced.value; } function fine() { return traced.value; } try { ran.push(fine()); ran.push(spy()); } catch (e) { ran.push('stopped'); }</script>
+<script>ran.push(typeof fuckAdBlock, (() => { let r = 'none'; fuckAdBlock.onDetected(() => { r = 'found'; }); return r; })());</script>
+<script src=shield-ima.js></script><script src=shield-gpt.js></script><script src=shield-ga.js></script><script src=shield-apstag.js></script><script src=shield-fp.js></script><script src=shield-ima.js></script>
+<div class=t1>Sponsored</div><div class=t1 id=t1b>Content</div><div class=t2><span>Ad</span></div><div class=t2 id=t2b><span>Address</span></div>
+<div id=t3><div class=t3><b>x</b></div></div><div class=t4><p><b>x</b></p></div><div class=t5>x</div><div class=t6>drop</div><div class=t6 id=t6b>keep</div><div id=t7>by path</div>
+<div class=t8>x</div><div class=t9>x</div><div class=t10>x</div><div class=t11 title=y>x</div><div class="t12 locked">x</div><div class=t13>narrow</div>
+<div class=t14>first</div><div class=t15>x</div><div class=t14>second</div><div class=t15 id=t15b>x</div><div class=t16 data-n=123>x</div><div class=t16 id=t16b data-n=1234>x</div><div class=t17>Sponsored</div><div class=t18>long text</div><div class=t18 id=t18b>x</div><div class=t19>a url(x)</div><div class=t20>open</div><div class=t21><p>ad<p id=t21b>x</div><div class=t22>ad<i><u>ad</u></i></div>
+<p id=text>Advertisement</p><a id=l1 href="https://click.example/out?to=https%3A%2F%2Fshop.example%2Fa%3Fb%3D1">a</a><a id=l2 href="https://click.example/out64?u=aHR0cHM6Ly9zaG9wLmV4YW1wbGUvYw==">b</a><a id=l3 href="https://click.example/out?to=javascript:alert(1)">c</a>
+<img class=lazy data-title=hi><div class=bait style="display:none">x</div><div class=guarded>old</div>
+<script>
+const media = (u, n) => new Promise(r => { const v = document.createElement('video'); v.onloadedmetadata = () => r(Math.round(v.duration * 10) / 10); v.onerror = () => r('error'); v.src = u; setTimeout(r, 3000, 'nothing'); });
+addEventListener('load', async () => {
+  await wait(250);
+  ok('scripts', ran, ['both, one', 'but not', 'emptied-as-html', 'p,script', 5, 'stopped', 'object', 'none']); ok('text', document.querySelector('#text').textContent, '');
+  ok('cookies', document.cookie.split('; ').sort().filter(c => /^(gone|stays|seen_more|session)/.test(c)), ['seen_more=true', 'stays=1']);
+  ok('links', ['l1', 'l2', 'l3'].map(i => document.getElementById(i).href), ['https://shop.example/a?b=1', 'https://shop.example/c', 'https://click.example/out?to=javascript:alert(1)']);
+  ok('json-edit', JSON.parse('{"x":{"items":[{"kind":"ad"},{"kind":"b"},{"kind":"ad"}]}}'), { x: { items: [{ kind: 'b' }] } });
+  ok('json-edit matches', [JSON.parse('{"deepest":{"id":"my-shield","html":"ad-shield"}}'), JSON.parse('{"deepest":{"id":"my-shield","html":"other"}}')], [{ deepest: { id: 'my-shield' } }, { deepest: { id: 'my-shield', html: 'other' } }]);
+  ok('json-edit fetch', await (await fetch('shield_more.json')).json(), { list: [{ a: 1 }, { a: 2 }] });
+  window.playerConf = { file: 'a', advertising: { x: 1 } }; ok('object on setter', playerConf, { file: 'a' });
+  const text = (s, name) => { const r = new Response(s); Object.defineProperty(r, 'url', { value: 'https://x.example/' + name }); return r.text(); };
+  ok('xml', (await text('<?xml version="1.0"?><MPD><Period id="ad1"/><Period id="main"/></MPD>', 'a.mpd')).match(/<Period[^>]*>/g).length, 1);
+  ok('m3u', await text('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6,\n/film/1.ts\n#EXTINF:6,\n/ads/1.ts\n#EXTINF:6,\n/film/2.ts\n#EXT-X-ENDLIST', 'a.m3u8'), '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6,\n/film/1.ts\n#EXTINF:6,\n/film/2.ts\n#EXT-X-ENDLIST');
+  const f = await fetch('/long-answer'), n = (await f.text()).length; ok('fetch answer', [n >= 100 && n <= 120, f.type, f.url.endsWith('/long-answer')], [true, 'cors', true]);
+  ok('xhr answer', await new Promise(r => { const q = new XMLHttpRequest(); q.open('GET', '/empty-object'); q.responseType = 'json'; q.onload = () => r(q.response); q.send(); }), {});
+  let frames = 0; requestAnimationFrame(() => { frames++; 'popframe'; }); requestAnimationFrame(() => { frames += 10; }); await wait(60); ok('frames', frames, 10);
+  const i = document.querySelector('.lazy'); ok('set-attr', [i.title, i.hasAttribute('onclick')], ['hi', false]); ok('spoof', [getComputedStyle(document.querySelector('.bait')).display, getComputedStyle(document.querySelector('.bait')).getPropertyValue('display'), shown('.bait')], ['block', 'block', false]);
+  const g = document.querySelector('.guarded'); g.innerHTML = 'adblock found'; ok('innerHTML', g.innerHTML, 'old'); g.innerHTML = 'new'; ok('other innerHTML', g.innerHTML, 'new');
+  ok('clipboard', await navigator.clipboard.writeText('mshta https://evil.example').then(() => 'said yes', e => 'refused'), 'said yes');
+  ok('by text and place', ['.t1', '#t1b', '.t2', '#t2b', '#t3', '.t4', '.t5', '.t6', '#t6b', '#t7', '.t8', '.t9'].map(shown), [false, true, false, true, false, false, false, false, true, false, false, true]);
+  ok('what is done', [document.querySelector('.t10'), document.querySelector('.t11').title, document.querySelector('.t12').className, document.querySelector('.t13').offsetWidth], [null, '', 't12', 9]);
+  ok('more places', ['.t14', '.t15', '#t15b', '.t16', '#t16b', '.t17', '.t18', '#t18b', '.t19', '.t20', '.t21', '.t21 p', '#t21b', '.t22', '.t22 u'].map(shown), [true, false, true, false, true, true, false, true, true, true, true, false, true, true, false]);
+  const d = document.createElement('div'); d.className = 't1'; d.textContent = 'Sponsored'; document.body.append(d); await wait(400); const gone = d.offsetHeight; d.textContent = 'Something else'; await wait(400); ok('later on', [gone, d.offsetHeight > 0], [0, true]);
+  // Stand-ins.
+  const ima = await new Promise(r => { const l = [], loader = new google.ima.AdsLoader(new google.ima.AdDisplayContainer(document.body)); loader.addEventListener(google.ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED, e => { const m = e.getAdsManager({}, {}); for (const t of ['STARTED', 'CONTENT_PAUSE_REQUESTED', 'CONTENT_RESUME_REQUESTED', 'ALL_ADS_COMPLETED']) m.addEventListener(google.ima.AdEvent.Type[t], e => { l.push(e.type); if (t === 'ALL_ADS_COMPLETED') r(l); }); m.init(1, 1, google.ima.ViewMode.NORMAL); m.start(); }, false); const q = new google.ima.AdsRequest(); q.adTagUrl = 'x'; loader.requestAds(q); setTimeout(r, 2000, l); }); ok('ima', ima, ['contentPauseRequested', 'start', 'contentResumeRequested', 'allAdsCompleted']);
+  ok('gpt', await new Promise(r => { googletag.cmd.push(() => { const s = googletag.defineSlot('/1/a', [1, 1], 'spot').addService(googletag.pubads()).setTargeting('k', 'v'); googletag.pubads().addEventListener('slotRenderEnded', e => r([e.isEmpty, e.slot === s, s.getTargeting('k')])); googletag.enableServices(); googletag.display('spot'); }); setTimeout(r, 2000); }), [true, true, ['v']]);
+  ok('ga', await new Promise(r => { ga('create', 'UA-1'); ga('send', 'event', { hitCallback: () => r('sent') }); setTimeout(r, 2000); }), 'sent'); ok('tag manager', await new Promise(r => { dataLayer.push({ event: 'x', eventCallback: () => r('sent') }); setTimeout(r, 2000); }), 'sent');
+  ok('apstag', await new Promise(r => { apstag.fetchBids({}, r); setTimeout(r, 2000); }), []); ok('fingerprint', await new Promise(r => { new Fingerprint2().get(id => r(id.length)); setTimeout(r, 2000); }), 32);
+  ok('silence', await media('shield-silence.mp4'), 1); ok('picture', await new Promise(r => { const i = new Image(); i.onload = () => r([i.naturalWidth, i.naturalHeight]); i.onerror = r; i.src = 'shield-32.png'; }), [32, 32]);
+  ok('no parameters', new URL((await fetch('shield_more.json?a=1&utm_shield=2&fbx_y=3&b=4')).url).search, '?a=1&b=4');
+  ok('still here', location.pathname.endsWith('/shield_more.html'), true);
+  document.title = bad ? 'FAIL' : 'PASS'; window.summary = `${document.title} ${lines.join('\n')}`;
+});
+</script>
