@@ -347,6 +347,11 @@ impl Doc {
             }
             "file" | "graviton" => done(if self.url.scheme == req.url.scheme { super::local(&req.url) } else { Err("not allowed to load local resource".into()) }),
             _ => {
+                // What runs in a secure page or styles it does not come over an open line, see `fetch::mixed_load`.
+                let (page, kind) = (req.initiator.clone().unwrap_or_else(|| self.site()), req.kind);
+                if super::fetch::mixed_load(&page, &req.url, kind) {
+                    return done(Err("mixed content blocked".into()));
+                }
                 if let Some(stop) = self.early.as_ref().and_then(|e| e.claim(&req, &self.tx, gen, id)) {
                     if let Some(w) = self.wants.get_mut(&id) {
                         w.1 = stop;
@@ -354,7 +359,19 @@ impl Doc {
                     return;
                 }
                 req.cancel = Some(stop);
-                net::net().fetch(req, done);
+                net::net().fetch(req, move |res| done(super::fetch::unmixed(res, &page, kind)));
+            }
+        }
+    }
+    /// The answer to a request by the same rules, for somebody who waits for it.
+    pub fn request_now(&self, req: Request) -> Result<Response, String> {
+        match req.url.scheme.as_str() {
+            "blob" => self.blob(&req.url).ok_or("blob not found".into()),
+            "file" | "graviton" if self.url.scheme != req.url.scheme => Err("not allowed to load local resource".into()),
+            "file" | "graviton" => super::local(&req.url),
+            _ => {
+                let page = req.initiator.clone().unwrap_or_else(|| self.site());
+                super::fetch::wait(req, &page)
             }
         }
     }
@@ -617,7 +634,8 @@ impl Doc {
         let (from, how) = u.split_once(images::CORS).unwrap_or((u, ""));
         let own = |u: &Url| super::fetch::same(&page, u);
         let own = Url::parse(from).is_some_and(|u| own(&u)) && r.as_ref().is_some_and(|r| own(&r.url));
-        let r = r.filter(|r| own || how.is_empty() || super::fetch::allowed(r, &page.origin(), how == "c"));
+        // As in `get_image`: whatever is not 'a' went out with cookies, and then `*` is no leave.
+        let r = r.filter(|r| own || how.is_empty() || super::fetch::allowed(r, &page.origin(), how != "a"));
         if let Some(i) = self.imgs.map.get_mut(u) {
             i.open = own || !how.is_empty();
         }
@@ -705,8 +723,15 @@ impl Doc {
         self.request(Request { late, ..Request::get(u, Kind::Style, Some(self.site())) }, Want::Sheet(n));
     }
 
+    /// Whether an answer may be read as a style sheet, going by what the server calls it: the rules that
+    /// happen to be found in something else would tell the page what is in it. Old pages get their own
+    /// sheets under any name, as in other browsers, but nothing of another site.
+    fn is_sheet(&self, r: &Response) -> bool {
+        let (mime, own) = (r.mime(), !r.url.is_http() || super::fetch::same(&self.site(), &r.url));
+        r.status < 400 && (mime == "text/css" || !super::fetch::nosniff(r) && (mime.is_empty() || self.d.quirks && own))
+    }
     pub fn sheet_done(&mut self, n: NodeId, r: Result<Response, String>) {
-        let ok = matches!(&r, Ok(r) if r.status < 400 && (r.mime() == "text/css" || r.mime().is_empty() || self.d.quirks));
+        let ok = matches!(&r, Ok(r) if self.is_sheet(r));
         if let (true, Ok(r)) = (ok, r) {
             let rules = timed(format_args!("parse {}", r.url), || linked_sheet(&r.text(), &r.url, &mut self.st.layers, None));
             self.find_imports(&rules);
@@ -719,7 +744,7 @@ impl Doc {
     }
     pub fn import_done(&mut self, u: String, layer: Option<u32>, r: Result<Response, String>) {
         let rules = match r {
-            Ok(r) if r.status < 400 => linked_sheet(&r.text(), &r.url, &mut self.st.layers, layer),
+            Ok(r) if self.is_sheet(&r) => linked_sheet(&r.text(), &r.url, &mut self.st.layers, layer),
             _ => Rc::default(),
         };
         self.find_imports(&rules);

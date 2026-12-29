@@ -296,7 +296,8 @@ pub fn told(p: Option<&Page>, far: &Far, out: &Sink, c: Cmd) {
         }
         Cmd::Said { no, origin, to, text, data, .. } => {
             let n = text.len() + data.len();
-            if let Some(p) = p {
+            // A window that this page has lost touch with has nothing to say to it, whatever was on its way.
+            if let Some(p) = p.filter(|_| far.has(no)) {
                 p.js.cx.with(|cx| {
                     came(&cx, &p.host, no, origin, &to, text, data);
                     js::checkpoint(&cx, &p.host);

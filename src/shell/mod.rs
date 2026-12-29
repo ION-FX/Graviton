@@ -227,6 +227,12 @@ struct Coming {
     pushed: bool,
     /// How many places it is before or after those of the page that can be seen, if somebody goes back or forward.
     far: i32,
+    /// Where it goes, if a page wants that and not the user: until it is there, the address of the tab stays
+    /// that of the page that can be seen.
+    to: Option<String>,
+    /// How often the page that can be seen has said what remains of it. It is asked once, or once more if
+    /// somebody wanted it to sleep just before.
+    slept: u8,
 }
 /// What becomes of the history then.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -246,6 +252,33 @@ enum Side {
 /// How many places there are.
 fn places(l: &[Rest]) -> usize {
     l.iter().map(|r| r.hist.len()).sum()
+}
+/// Whether `helper::allow` gives no more for this address than the file and what is next to it. A page
+/// can say that it is at a folder, and next to a folder is everything around it.
+fn plain_file(url: &str) -> bool {
+    // Nowhere else does it give anything.
+    if !cfg!(windows) {
+        return true;
+    }
+    let Some(u) = Url::parse(url).filter(|u| u.scheme == "file") else { return false };
+    let p = String::from_utf8_lossy(&crate::net::url::percent_decode(&u.path)).into_owned();
+    crate::net::url::windows_path(&p).is_some_and(|p| std::path::Path::new(&p).is_file())
+}
+/// Takes out of a history what a new process must not get from the one before. A page that is all in its
+/// address (`data:`) would run there before the process belongs to any site, so it only stays where the
+/// process is for nothing else, see `Peer::send`.
+fn sift(r: &mut Rest) {
+    let data = |u: &str| Url::parse(u).is_some_and(|u| u.scheme == "data");
+    if data(r.url()) {
+        return;
+    }
+    let (at, mut i) = (r.at, 0);
+    r.hist.retain(|e| {
+        i += 1;
+        let ok = !data(&e.url);
+        r.at -= (!ok && i <= at) as usize;
+        ok
+    });
 }
 /// Gives a process what the sites it might belong to have in `sessionStorage`.
 fn hand_on(l: &HashMap<String, Map>, to: &Page) {
@@ -292,6 +325,8 @@ const CORE_LIST: &str = include_str!("../../filters/core.txt");
 const PACKED: &str = "filters/rules.bin";
 /// Lists are fetched again after this many days.
 const LIST_DAYS: f64 = 4.;
+/// How long one list may take. Nothing else about the lists takes effect until it is there.
+const LIST_WAIT: Duration = Duration::from_secs(120);
 
 /// An enabled filter list.
 struct List {
@@ -307,7 +342,15 @@ impl List {
     /// Fetches the list into its file.
     fn get(&self) -> Result<(), String> {
         let u = Url::parse(&self.url).filter(|u| u.is_http()).ok_or("not a web address")?;
-        let r = net().fetch_blocking(Request::get(u, Kind::Fetch, None))?;
+        // The server sets the pace of every read, so the whole has a limit of its own.
+        let (stop, (tx, rx)) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), channel());
+        net().fetch(Request { cancel: Some(stop.clone()), ..Request::get(u, Kind::Fetch, None) }, move |r| {
+            let _ = tx.send(r);
+        });
+        let r = rx.recv_timeout(LIST_WAIT).map_err(|_| {
+            stop.store(true, Ordering::Relaxed);
+            "the server takes too long".to_string()
+        })??;
         let t = r.text();
         if r.status != 200 || t.trim().is_empty() || t.trim_start().starts_with('<') {
             return Err(format!("the server did not send a list (HTTP {})", r.status));
@@ -670,9 +713,11 @@ impl Browser {
 
     fn nav(&mut self) {
         let Some(t) = self.tab() else { return };
+        // No lock for a certificate that was let through: nobody has verified who answers there.
+        let secure = Url::parse(&t.url).is_some_and(|u| u.scheme == "https" && !net().is_cert_bypassed(&u.host, u.port.unwrap_or(443)));
         let v = obj! {
             "activeId": self.active.to_string(), "id": t.id.to_string(), "url": t.url.as_str(), "title": t.title.as_str(), "loading": t.loading,
-            "canBack": t.back, "canFwd": t.forward, "favicon": t.icon.as_str(), "secure": t.url.starts_with("https:"), "isNtp": t.url.starts_with(NEW_TAB),
+            "canBack": t.back, "canFwd": t.forward, "favicon": t.icon.as_str(), "secure": secure, "isNtp": t.url.starts_with(NEW_TAB),
         };
         let title = if t.title.is_empty() { "Graviton".to_string() } else { format!("{} — Graviton", t.title) };
         self.win.title(&title);
@@ -694,10 +739,19 @@ impl Browser {
             "files:say" | "files:cancel" => self.give_say(&chan[6..], &p),
 
             "tabs:create" => {
+                // The address is a link of a page or from the history, not one that the user has typed: no file
+                // becomes one that the user has opened by it, and only a page from a file leads to a file.
                 let url = if p.s("url").is_empty() { NEW_TAB.to_string() } else { address(p.s("url"), &self.set) };
-                helper::allow(&url);
-                let id = self.create(&url, Some(p.s("category")).filter(|c| !c.is_empty()), None, true);
-                out = id.to_string().into();
+                let files = |t: &Tab| match &t.live {
+                    Some(Page::Process(k)) => k.site() == Some("file:"),
+                    _ => t.url.starts_with("file:"),
+                };
+                if Url::parse(&url).is_some_and(|u| u.scheme == "file") && !self.tab().is_some_and(files) {
+                    self.toast("toast", "Web pages cannot open files on this computer.");
+                } else {
+                    let id = self.create(&url, Some(p.s("category")).filter(|c| !c.is_empty()), None, true);
+                    out = id.to_string().into();
+                }
             }
             "tabs:activate" => self.activate(tab),
             "tabs:close" => self.close_asking(tab),
@@ -887,7 +941,13 @@ impl Browser {
             net().logins.clear();
             outside::cookies_changed();
             outside::cleared();
-            self.tabs.iter_mut().for_each(|t| t.sessions.clear());
+            // Also what sleeping pages have left of it, and what waits for a process to say where it belongs.
+            // A page that is there still has its own.
+            for t in &mut self.tabs {
+                t.sessions.clear();
+                t.rest.iter_mut().for_each(|r| r.sessions.clear());
+                t.coming.iter().map(|c| &c.page).chain(&t.live).for_each(|p| hand_on(&t.sessions, p));
+            }
         }
         if history {
             self.hist.clear();
@@ -1146,8 +1206,9 @@ impl Browser {
             .iter()
             .map(|t| {
                 let mut v = obj! {"id": t.id.to_string(), "url": t.url.as_str(), "title": t.title.as_str(), "favicon": t.icon.as_str(), "category": t.category.as_str(), "parked": t.parked || t.live.is_none() && !lazy};
-                // A page could say that it is some other file, only to be let at that after the next start.
-                if self.apart && t.url.starts_with("file:") && !helper::allowed(&t.url) {
+                // A page could say that it is some other file, or a folder, only to be let at that after the next
+                // start: also one that is a thread now, for a start when pages are locked in.
+                if t.url.starts_with("file:") && !(helper::allowed(&t.url) && plain_file(&t.url)) {
                     v.set("stray", true.into());
                 }
                 if let Some(r) = t.rest.as_ref().filter(|r| r.url() == t.url) {
@@ -1172,8 +1233,9 @@ impl Browser {
                 }
                 // Tabs in Waste stay listed but never load by themselves.
                 let parked = e.b("parked") || self.set.is_waste(&cat) || allow.as_ref().is_some_and(|a| !a.contains(&cat));
-                // It was the user who has opened it, unless it is said there that it was not.
-                if !e.b("stray") {
+                // It was the user who has opened it, unless it is said there that it was not. A folder would
+                // let pages at more than they had before.
+                if !e.b("stray") && plain_file(e.s("url")) {
                     helper::allow(e.s("url"));
                 }
                 let id = self.add(e.s("url"), &cat, None);
@@ -1401,7 +1463,17 @@ impl Browser {
         h.send(Cmd::Around(places(&t.past), places(&t.future)));
         known.into_iter().for_each(|c| h.send(c));
         h.send(match r {
-            Some(r) => Cmd::Restore(r),
+            Some(mut r) => {
+                if let Page::Process(p) = &h {
+                    sift(&mut r);
+                    // The address may lead to another site. What sites have stored comes when it is known
+                    // which one the process is for, and only that one's (`Kid::bind`).
+                    if p.site().is_none() && !r.url().starts_with("data:") {
+                        r.sessions.clear();
+                    }
+                }
+                Cmd::Restore(r)
+            }
             None => match t.from.take() {
                 Some(from) => Cmd::Open(Box::new(Open { nav: Nav { url: t.url.clone(), post: post.map(|(t, b)| (t, b.into())), ..Default::default() }, from, text: None })),
                 None => Cmd::Navigate(t.url.clone()),
@@ -1416,6 +1488,11 @@ impl Browser {
 
     /// Lets a new process load a page. The one before stays until that is there.
     fn swap(&mut self, id: u32, url: &str, way: Way, c: Cmd) {
+        self.swap_as(id, url, way, c, true);
+    }
+    /// `own`: the user wants to go there, and sees that address at once. Where a page wants to go is not
+    /// shown before that page is there: it would stand above the one that can still be seen and used.
+    fn swap_as(&mut self, id: u32, url: &str, way: Way, c: Cmd, own: bool) {
         self.unask(id);
         self.stay(id);
         let (home, visible) = (url.starts_with(NEW_TAB), self.visible && id == self.active);
@@ -1428,11 +1505,14 @@ impl Browser {
             Some(h) => h.send(Cmd::Sleep(true)),
             None => hand_on(&t.sessions, &page),
         }
-        let site = |u: &str| Url::parse(u).map(|u| u.host);
-        if site(&t.url) != site(url) {
-            t.icon.clear();
+        if own {
+            let site = |u: &str| Url::parse(u).map(|u| u.host);
+            if site(&t.url) != site(url) {
+                t.icon.clear();
+            }
+            t.url = url.into();
         }
-        (t.url, t.loading, t.coming) = (url.into(), true, Some(Coming { inst, page, way, was, rest: None, here: None, pushed: false, far: 0 }));
+        (t.loading, t.coming) = (true, Some(Coming { inst, page, way, was, rest: None, here: None, pushed: false, far: 0, to: (!own).then(|| url.into()), slept: 0 }));
         self.changed();
     }
     /// Nothing comes of it: what is there stays.
@@ -1445,13 +1525,22 @@ impl Browser {
     /// The new page is there.
     fn arrive(&mut self, id: u32) {
         let Some(t) = self.get_mut(id) else { return };
-        let Some(Coming { inst, page, way, was, rest, .. }) = t.coming.take() else { return };
+        let Some(Coming { inst, page, way, was, rest, to, .. }) = t.coming.take() else { return };
         // Its history, if it is too busy to tell.
         let old = *rest.unwrap_or_else(|| Box::new(Rest::new(&was, &t.title, (0., 0.), "")));
         let before = std::mem::take(&mut t.past);
         (t.past, t.future) = divide(before, old, std::mem::take(&mut t.future), way);
         page.send(Cmd::Around(places(&t.past), places(&t.future)));
         (t.inst, t.live, t.media, t.asleep, t.crashed, t.rest) = (inst, Some(page), 0, None, false, None);
+        // Now the address is that of the page that can be seen.
+        if let Some(to) = to {
+            let site = |u: &str| Url::parse(u).map(|u| u.host);
+            if site(&t.url) != site(&to) {
+                t.icon.clear();
+            }
+            t.url = to;
+            self.changed();
+        }
         if id == self.active {
             self.send(Cmd::Focus(self.focused && self.focus == Side::Page));
             self.cursors[1] = Cursor::Default;
@@ -1478,8 +1567,12 @@ impl Browser {
             None
         });
         drop(l);
-        if let Some((i, r)) = found {
-            self.swap(id, &r.url().to_string(), Way::To(i), Cmd::Restore(Box::new(r)));
+        if let Some((i, mut r)) = found {
+            if self.apart {
+                sift(&mut r);
+            }
+            // A page can ask for this as well as the user (`history.back()`), so the address waits for the page.
+            self.swap_as(id, &r.url().to_string(), Way::To(i), Cmd::Restore(Box::new(r)), false);
             self.get_mut(id).and_then(|t| t.coming.as_mut()).into_iter().for_each(|c| c.far = n);
         }
     }
@@ -1511,9 +1604,14 @@ impl Browser {
                 here.into_iter().chain([Out::Committed]).for_each(|o| self.page_out(id, o));
             }
             Out::Loading(false) => self.stay(id),
-            Out::Url(u) if t.url != u => {
-                t.url = u;
-                self.changed();
+            Out::Url(u) => {
+                if let Some(to) = t.coming.as_mut().and_then(|c| c.to.as_mut()) {
+                    // Not shown before the page is there, see `swap_as`.
+                    *to = u;
+                } else if t.url != u {
+                    t.url = u;
+                    self.changed();
+                }
             }
             Out::Crashed(e) => {
                 eprintln!("graviton: a new page crashed: {e}");
@@ -1562,7 +1660,6 @@ impl Browser {
         self.focus_side(to);
         let t = self.get_mut(id).unwrap();
         (t.seen, t.asleep) = (Instant::now(), None);
-        self.touched = Instant::now();
         self.cursors[1] = Cursor::Default;
         if self.over == Side::Page && self.grab.is_none() {
             // This tab has not heard where the pointer went in the meantime.
@@ -1627,7 +1724,8 @@ impl Browser {
                         continue;
                     };
                     (t.from, t.post, t.by) = (from, nav.post.and_then(|(t, b)| b.whole().ok().map(|v| (t, v.as_ref().clone()))), Some((by, true)));
-                    self.show_new(id, true);
+                    // In front only if the user has just asked for it there.
+                    self.show_new(id, self.used(by));
                 }
                 Act::Go(id, nav, from) => self.send_to(id, *nav, from),
                 Act::Reload(id) => self.get(id).and_then(|t| t.live.as_ref()).into_iter().for_each(|h| h.send(Cmd::Reload(false))),
@@ -1646,6 +1744,12 @@ impl Browser {
         self.opened += ok as u32;
         ok
     }
+    /// Whether the user has just clicked or typed in the page of this tab, which is the one in front.
+    /// What a page says about that itself may be a lie.
+    fn used(&self, id: u32) -> bool {
+        let inst = self.get(id).map(|t| t.inst);
+        id == self.active && self.give.used.get().is_some_and(|u| Some(u.0) == inst && u.1.elapsed() < Duration::from_secs(6))
+    }
     /// The page of another tab sends this one somewhere.
     fn send_to(&mut self, id: u32, nav: Nav, from: Option<Url>) {
         let Some(u) = Url::parse(&nav.url).filter(|u| u.is_http() || nav.url == "about:blank") else { return };
@@ -1654,7 +1758,7 @@ impl Browser {
         let (way, c) = (if nav.replace { Way::Replace } else { Way::Push }, |nav| Cmd::Open(Box::new(Open { nav, from: from.clone().unwrap(), text: None })));
         match &t.live {
             Some(Page::Process(p)) if p.site().is_some_and(|s| *s != *outside::site(&u)) => {
-                self.swap(id, &url, way, c(nav));
+                self.swap_as(id, &url, way, c(nav), false);
                 self.get_mut(id).and_then(|t| t.coming.as_mut()).into_iter().for_each(|c| c.pushed = true);
             }
             Some(_) => {
@@ -1784,6 +1888,10 @@ impl Browser {
             }
             "copySelection" | "cut" | "selectAll" | "paste" => {
                 self.focus_side(Side::Page);
+                if a == "copySelection" || a == "cut" {
+                    // What the user picks here counts like a click in the page, which may then write to the clipboard.
+                    self.give.used.set(self.tab().map(|t| (t.inst, Instant::now())));
+                }
                 match a {
                     "cut" => self.send(Cmd::Cut),
                     "selectAll" => self.send(Cmd::SelectAll),
@@ -1844,7 +1952,7 @@ impl Browser {
                     match o {
                         Out::Download { url, name, body } => self.download(0, url, name, body),
                         Out::Load(l) => self.saving(0, l),
-                        Out::Notify(s) => self.toast("toast", &s),
+                        Out::Notify(s) => self.toast("toast", &crate::page::ask::short(&s, 300)),
                         _ => {}
                     }
                 }
@@ -1939,8 +2047,9 @@ impl Browser {
                 }
             }
             Out::Title(s) => {
-                let http = t.url.starts_with("http");
-                let u = t.url.clone();
+                // While another page is on its way, the address may be that one's already. The title is not.
+                let u = t.coming.as_ref().map_or(&t.url, |c| &c.was).clone();
+                let http = u.starts_with("http");
                 t.title = s.clone();
                 if http && !s.is_empty() {
                     self.hist.title(&u, &s);
@@ -1952,9 +2061,12 @@ impl Browser {
                 self.changed();
             }
             Out::Url(u) => {
+                // While another page is on its way, the address of the tab may be that one's, see `swap_as`.
+                let shown = t.coming.as_ref().is_none_or(|c| c.to.is_some());
                 if let Some(c) = &mut t.coming {
-                    c.was = u;
-                } else if t.url != u {
+                    c.was = u.clone();
+                }
+                if shown && t.url != u {
                     let site = |u: &str| Url::parse(u).map(|u| u.host);
                     if site(&t.url) != site(&u) {
                         t.icon.clear();
@@ -1964,7 +2076,8 @@ impl Browser {
                 }
             }
             Out::Fullscreen(on) => {
-                if on && active && self.visible {
+                // Not out of the blue: a page that fills the screen can look like anything.
+                if on && active && self.visible && (self.full.tab == Some(id) || self.used(id)) {
                     self.full.tab = Some(id);
                 } else if self.full.tab == Some(id) {
                     self.full.tab = None;
@@ -1987,21 +2100,28 @@ impl Browser {
             }
             Out::Slept(r) if t.coming.is_some() => {
                 let c = t.coming.as_mut().unwrap();
-                if let Some(r) = r {
-                    t.sessions.extend(r.sessions.clone());
-                    c.rest = Some(r);
+                // What it says beyond what it was asked for would only pile up here.
+                if c.slept < 2 {
+                    c.slept += 1;
+                    if let Some(r) = r {
+                        t.sessions.extend(r.sessions.clone());
+                        c.rest = Some(r);
+                    }
+                    hand_on(&t.sessions, &c.page);
                 }
-                hand_on(&t.sessions, &c.page);
             }
             Out::Beyond(b) => {
                 let crate::apart::Beyond { nav, from } = *b;
                 let (url, way) = (nav.url.clone(), if nav.replace { Way::Replace } else { Way::Push });
                 // One that has no page yet makes way for another.
                 let way = t.coming.as_ref().map_or(way, |c| if way == Way::Push { way } else { c.way });
-                self.swap(id, &url, way, match from {
+                // The new-tab page is the browser's own, and goes where the user has said there.
+                let own = matches!(&t.live, Some(Page::Process(p)) if p.site() == Some("graviton:"));
+                let c = match from {
                     Some(from) => Cmd::Open(Box::new(Open { nav, from, text: None })),
                     None => Cmd::Navigate(url.clone()),
-                });
+                };
+                self.swap_as(id, &url, way, c, own);
             }
             // It did not know that it was asked for the second time.
             Out::Past(n) => {
@@ -2054,7 +2174,8 @@ impl Browser {
                 self.show_cursor();
             }
             Out::Status(s) if s == crate::page::input::PLOCK_ON || s == crate::page::input::PLOCK_OFF => {
-                if s == crate::page::input::PLOCK_ON && active && self.visible {
+                // Nor does a page take the pointer out of the blue.
+                if s == crate::page::input::PLOCK_ON && active && self.visible && (self.locked_tab == Some(id) || self.used(id)) {
                     self.locked_tab = Some(id);
                     self.win.mouse_lock(true);
                 } else if self.locked_tab == Some(id) || active {
@@ -2067,7 +2188,8 @@ impl Browser {
                     let new = self.add(&url, &cat, Some(id));
                     let t = self.get_mut(new).unwrap();
                     (t.from, t.by) = (from, Some((id, true)));
-                    self.show_new(new, !background);
+                    // In front only if the user has just asked for it there.
+                    self.show_new(new, !background && self.used(id));
                 }
             }
             Out::OpenWin { .. } | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } => {
@@ -2086,10 +2208,25 @@ impl Browser {
                 self.download(id, url, name, body)
             }
             Out::Load(l) => self.saving(id, l),
-            Out::Copy(s) => self.win.copy(&s),
-            Out::Notify(s) => self.toast("toast", &s),
-            Out::Advise(s) => self.toast("advice", &s),
-            Out::Report(s) => self.reported(s),
+            // What the user has copied is not lost to a page that nobody has just clicked or typed in.
+            Out::Copy(s) => if self.used(id) {
+                self.win.copy(&s);
+            }
+            // A page words this. So it is short and says whose it is, and only the page in front is heard.
+            Out::Notify(s) if active => {
+                let site = match &t.live {
+                    Some(Page::Process(p)) => p.site().filter(|s| !s.ends_with(':')).map(String::from),
+                    _ => Url::parse(&t.url).filter(|u| u.is_http()).map(|u| u.host),
+                };
+                let s = crate::page::ask::short(&s, 300);
+                self.toast("toast", &site.map_or(s.clone(), |w| format!("{w}: {s}")));
+            }
+            // The words are the browser's own: a page could put a command there for the user to run.
+            Out::Advise(_) if active => self.toast("advice", &crate::media::av::missing()),
+            // Only the report that the user has asked for.
+            Out::Report(s) => if active && self.report.is_some() {
+                self.reported(s);
+            }
             Out::Menu { x, y, link, img, text, editable } if active && menu => {
                 let (hx, hy, _, _) = self.hole();
                 let k = self.scale * self.get(id).unwrap().zoom;
@@ -2524,9 +2661,20 @@ impl Browser {
         while let Ok(_e) = self.rx.recv_timeout(end.saturating_duration_since(Instant::now())) {}
         net().cache.flush(Duration::from_millis(500));
         self.clear(a, b, c);
-        self.save_cookies();
+        if b {
+            // What was still on its way may have set a cookie since. Nothing gets in between this time.
+            let mut jar = net().jar.lock().unwrap();
+            jar.list.clear();
+            settings::write(&self.dir.join("cookies.tsv"), jar.serialize());
+        } else {
+            self.save_cookies();
+        }
         self.set.save();
         self.hist.save();
+        if b {
+            // The same for what pages have stored, as closely as it can be done from here.
+            crate::page::storage::clear();
+        }
         crate::page::storage::save();
         crate::idb::quit();
     }

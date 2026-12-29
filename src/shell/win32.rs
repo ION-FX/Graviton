@@ -187,6 +187,7 @@ extern "system" {
     fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn SetWindowTextW(hwnd: HWND, s: *const u16) -> i32;
     fn SetForegroundWindow(hwnd: HWND) -> i32;
+    fn GetForegroundWindow() -> HWND;
     fn AllowSetForegroundWindow(pid: u32) -> i32;
     fn FindWindowExW(parent: HWND, after: HWND, class: *const u16, title: *const u16) -> HWND;
     fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
@@ -1035,6 +1036,11 @@ unsafe fn lock_mouse(s: &WndState, hwnd: HWND, on: bool) {
     let device = |flags: u32, to: HWND| RegisterRawInputDevices(&RawDevice { page: 1, usage: 2, flags, to }, 1, size_of::<RawDevice>() as u32);
     match (on, s.lock.get()) {
         (true, None) => {
+            // Only for the window that the user is in. The cursor is held for the whole desktop, and what lets it go
+            // again, losing the focus, never comes to a window that has none.
+            if GetForegroundWindow() != hwnd {
+                return;
+            }
             let (mut p, mut r) = (Point::default(), RectW::default());
             GetCursorPos(&mut p);
             GetWindowRect(hwnd, &mut r);

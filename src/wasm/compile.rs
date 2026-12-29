@@ -410,11 +410,16 @@ impl Gen<'_> {
             }
             return;
         }
+        // The values go where the code behind the label reads them: from its height on, each as
+        // wide as its type. What is under them on the stack now may be wider or narrower, so the
+        // slots of those heights are not the ones.
+        let mut to = self.slot(self.ctl[l].height);
         for i in 0..n {
-            let ty = self.st[from + i].1;
-            self.put(self.st[from + i].0, from + i, self.slot(self.ctl[l].height + i), ty);
+            let (v, ty) = self.st[from + i];
+            self.put(v, from + i, to, ty);
+            to = to.wrapping_add(words(ty) as u16);
         }
-        let i = self.emit(K::Br, self.slot(self.ctl[l].height + n), 0, 0, 0);
+        let i = self.emit(K::Br, to, 0, 0, 0);
         self.lead(i, l);
     }
 
@@ -423,7 +428,10 @@ impl Gen<'_> {
     }
     fn table(&mut self) -> Res<(u16, u8)> {
         let i = self.r.u32()?;
-        self.m.tables.get(i as usize).map(|t| (i as u16, t.0.ty)).ok_or("unknown table".into())
+        let ty = self.m.tables.get(i as usize).ok_or("unknown table")?.0.ty;
+        // An operation has 16 bits for its table. A number that does not fit must not turn into
+        // that of another table, which may hold values of the other type.
+        Ok((u16::try_from(i).map_err(|_| "too many tables")?, ty))
     }
     /// Takes values off the stack and returns the slots they can be read from.
     fn take<const N: usize>(&mut self, t: [u8; N]) -> Res<[u16; N]> {

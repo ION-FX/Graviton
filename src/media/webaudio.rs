@@ -249,10 +249,15 @@ fn pack_decoded(r: Result<Decoded, ()>) -> Vec<u8> {
     }
 }
 
-fn dec_results() -> &'static Mutex<HashMap<u32, (Instant, Vec<u8>)>> {
-    static M: OnceLock<Mutex<HashMap<u32, (Instant, Vec<u8>)>>> = OnceLock::new();
+/// What has been decoded, by who asked for it: the thread, its host there and the number that the page
+/// chose, since every page counts from one. With it the time, the number of the request, and the
+/// result once it is there.
+type DecodedFor = HashMap<(std::thread::ThreadId, usize, u32), (Instant, u64, Option<Vec<u8>>)>;
+fn dec_results() -> &'static Mutex<DecodedFor> {
+    static M: OnceLock<Mutex<DecodedFor>> = OnceLock::new();
     M.get_or_init(|| Mutex::new(HashMap::new()))
 }
+static DEC_NO: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------- AudioParam timelines
 
@@ -810,6 +815,8 @@ pub fn close_host_key(host: usize) {
         let keys: Vec<u32> = m.iter().filter(|(_, e)| e.host == host).map(|(&k, _)| k).collect();
         for k in keys { m.remove(&k); }
     });
+    // What is being decoded for it is for nobody now.
+    dec_results().lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.1 != host);
 }
 
 fn with_engine<T>(id: u32, f: impl FnOnce(&Engine) -> T) -> Option<T> {
@@ -1182,19 +1189,41 @@ pub fn ended(ctx: u32) -> Vec<u32> {
     }).unwrap_or_default()
 }
 
-pub fn decode_start(id: u32, data: Vec<u8>, out_rate: u32) {
+/// Decodes for one host. Only that host gets the result, on the thread that asked, and only while it
+/// still waits for it: another page must not get it by asking under the same number.
+pub fn decode_start_for(host: usize, id: u32, data: Vec<u8>, out_rate: u32) {
+    let key = (std::thread::current().id(), host, id);
+    let no = DEC_NO.fetch_add(1, Relaxed);
+    dec_results().lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), no, None));
     crate::pool::run(move || {
         let work = std::panic::catch_unwind(|| decode_to_rate(&data, out_rate)).unwrap_or(Err(()));
         let packed = pack_decoded(work);
         let mut m = dec_results().lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        m.retain(|_, (t, _)| now.duration_since(*t) < Duration::from_secs(120));
-        m.insert(id, (now, packed));
+        m.retain(|_, (t, _, r)| r.is_none() || now.duration_since(*t) < Duration::from_secs(120));
+        // Nobody waits if the host has gone, or has asked anew under this number.
+        if let Some(e) = m.get_mut(&key).filter(|e| e.1 == no) {
+            *e = (now, no, Some(packed));
+        }
     });
 }
 
+pub fn decode_poll_for(host: usize, id: u32) -> Option<Vec<u8>> {
+    let key = (std::thread::current().id(), host, id);
+    let mut m = dec_results().lock().unwrap_or_else(|e| e.into_inner());
+    if m.get(&key)?.2.is_none() {
+        return None;
+    }
+    m.remove(&key)?.2
+}
+
+/// The same for callers that do not say which host they are: those of one thread share the numbers.
+pub fn decode_start(id: u32, data: Vec<u8>, out_rate: u32) {
+    decode_start_for(0, id, data, out_rate)
+}
+
 pub fn decode_poll(id: u32) -> Option<Vec<u8>> {
-    dec_results().lock().unwrap_or_else(|e| e.into_inner()).remove(&id).map(|(_, v)| v)
+    decode_poll_for(0, id)
 }
 
 #[cfg(test)]
@@ -1521,5 +1550,26 @@ mod tests {
         let mut mh = BqMem::default();
         for _ in 0..2000 { last = biquad_run(&ch, &mut mh, 1.0); }
         assert!(last.abs() < 0.01, "highpass blocks DC: {last}");
+    }
+
+    /// Hosts that ask under the same number each get their own sound, and nobody gets that of another.
+    #[test]
+    fn decoded_for_the_host_that_asked() {
+        let (a, b, c) = (usize::MAX - 1, usize::MAX - 2, usize::MAX - 3);
+        let me = std::thread::current().id();
+        for (host, frames) in [(a, 8), (b, 4), (c, 2)] {
+            decode_start_for(host, 1, wav16(1, 48_000, frames, |_, _| 1000), 48_000);
+        }
+        // This one goes away while it waits.
+        close_host_key(c);
+        let there = |host: usize| dec_results().lock().unwrap().get(&(me, host, 1)).is_some_and(|e| e.2.is_some());
+        for _ in 0..4000 {
+            if there(a) && there(b) { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(std::thread::spawn(move || decode_poll_for(a, 1)).join().unwrap().is_none());
+        let frames = |host: usize| decode_poll_for(host, 1).map(|v| v[8]);
+        assert_eq!((frames(a), frames(b), frames(c), decode_poll(1).is_some()), (Some(8), Some(4), None, false));
+        assert_eq!(frames(a), None);
     }
 }

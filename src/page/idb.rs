@@ -273,7 +273,9 @@ impl Drop for Own {
 fn is_object(v: Raw) -> bool {
     unsafe { qjs::JS_IsObject(v) }
 }
-/// The bytes of an `ArrayBuffer`, until a script runs again.
+/// The bytes of an `ArrayBuffer`, until a script runs again: it can give the buffer away, and then they are freed.
+/// A script can run in every call into the engine that reads a property, converts or calls something, and even in one
+/// that only fails, as making the error may call the page's `Error.prepareStackTrace`. So they are copied before.
 fn bytes<'a>(c: *mut qjs::JSContext, v: Raw) -> Option<&'a [u8]> {
     unsafe {
         if !qjs::JS_IsArrayBuffer(v) {
@@ -377,7 +379,8 @@ fn write_key(c: *mut qjs::JSContext, v: Raw, o: &mut Vec<u8>, around: &mut Vec<*
                 qjs::JS_FreeValue(c, qjs::JS_GetException(c));
                 return Ok(false);
             };
-            let Some(b) = bytes(c, b.1).and_then(|b| b.get(at..at + n)) else { return Ok(false) };
+            // Of a `DataView` these are what its getters say, which the page can replace.
+            let Some(b) = bytes(c, b.1).and_then(|b| b.get(at..at.checked_add(n)?)) else { return Ok(false) };
             key::bytes(o, b);
             return Ok(true);
         }
@@ -907,7 +910,8 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> Result<()> 
         iBegin |n: u32, conn: u32, write: bool, strict: bool, stores: Vec<u32>| h.idb.op(Op::Begin { n, conn, write, strict, stores });
         iKey |c: Ctx<'js>, v: Value<'js>| key_of(&c, &v).map(|k| k.map(Buf));
         iUnkey |c: Ctx<'js>, v: Value<'js>| buf(&v).map(|b| unkey(&c, &b)).transpose();
-        iCmp |a: Value<'js>, b: Value<'js>| { let c = a.ctx().as_raw().as_ptr(); bytes(c, a.as_raw()).cmp(&bytes(c, b.as_raw())) as i32 };
+        // Copies: reading the second one can run a script if it has been given away, and that could free the first.
+        iCmp |a: Value<'js>, b: Value<'js>| buf(&a).cmp(&buf(&b)) as i32;
         iAddStore |tx: u32, id: u32, name: Value<'js>, path: Value<'js>, auto: bool| path_of(&path).map(|path| h.idb.op(Op::AddStore(tx, Store { id, name: buf(&name).unwrap_or_default(), path, auto, indexes: vec![] })));
         iAddIndex |tx: u32, store: u32, id: u32, name: Value<'js>, path: Value<'js>, unique: bool, many: bool| path_of(&path).map(|path| h.idb.op(Op::AddIndex(tx, store, Index { id, name: buf(&name).unwrap_or_default(), path, unique, many })));
         iDrop |tx: u32, id: u32, index: bool| h.idb.op(if index { Op::DropIndex(tx, id) } else { Op::DropStore(tx, id) });
@@ -954,21 +958,27 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> Result<()> 
         };
         // One of them: 0 its key, 1 its key in the store, 2 the value.
         iRead |c: Ctx<'js>, b: Value<'js>, at: u32, what: u32, far: Value<'js>, first: u32, help: Value<'js>| {
-            // Scripts of the page may run while a value is made, but nobody else has this buffer.
-            let i = bytes(c.as_raw().as_ptr(), b.as_raw()).and_then(|b| talk::item(&mut b.get(at as usize..)?)).ok_or(Error::Unknown)?;
+            // Scripts of the page run while a value is made, and before that if `far` has getters. The page can get hold of
+            // this buffer (its state hangs on a symbol that can be listed) and give it away, which frees the bytes. So what
+            // is needed of it is copied before anything else is done.
+            let (part, n) = {
+                let i = bytes(c.as_raw().as_ptr(), b.as_raw()).and_then(|b| talk::item(&mut b.get(at as usize..)?)).ok_or(Error::Unknown)?;
+                (match what { 0 => i.key, 1 => i.prime, _ => i.value }.to_vec(), i.far.len())
+            };
             match what {
-                0 => unkey(&c, i.key),
-                1 => unkey(&c, i.prime),
+                0 | 1 => unkey(&c, &part),
                 _ => {
-                    let far: Vec<Value> = if i.far.is_empty() { vec![] } else { far.get()? };
-                    let far: Vec<Raw> = far.iter().skip(first as usize).take(i.far.len()).map(|v| v.as_raw()).collect();
-                    unpack(&c, i.value, &far, help.as_raw())
+                    let far: Vec<Value> = if n == 0 { vec![] } else { far.get()? };
+                    let far: Vec<Raw> = far.iter().skip(first as usize).take(n).map(|v| v.as_raw()).collect();
+                    unpack(&c, &part, &far, help.as_raw())
                 }
             }
         };
         // The same with all of them.
         iAll |c: Ctx<'js>, b: Value<'js>, what: u32, far: Value<'js>, help: Value<'js>| {
-            let mut i = bytes(c.as_raw().as_ptr(), b.as_raw()).unwrap_or(&[]);
+            // A copy, for the same reason as in `iRead`, and it is made before `far` is read.
+            let all = buf(&b).unwrap_or_default();
+            let mut i = &all[..];
             let far: Vec<Value> = if far.is_array() { far.get()? } else { vec![] };
             let (mut l, mut n) = (vec![], 0);
             while !i.is_empty() {

@@ -6,8 +6,8 @@ use std::io::{self, Error};
 use std::os::fd::OwnedFd;
 #[cfg(windows)]
 use std::os::windows::io::OwnedHandle as OwnedFd;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::time::UNIX_EPOCH;
@@ -72,10 +72,14 @@ pub const MOST: usize = 4000;
 /// How many parts a body can have.
 pub const PARTS: usize = 100_000;
 
+/// The numbers of the files that there are. They are drawn by lot: script knows its files by them, and must
+/// not be able to tell which ones others have.
+static NUMBERS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
 /// A file that is open for reading. Nobody who has it learns where it is.
 #[derive(Debug)]
 pub struct Given {
-    /// Its number in this process.
+    /// Its number in this process, which no other one has as long as it is there. Never 0.
     pub no: u32,
     file: File,
     pub size: u64,
@@ -86,7 +90,6 @@ pub struct Given {
 }
 impl Given {
     pub fn new(file: File, one: Option<Arc<()>>) -> io::Result<Arc<Given>> {
-        static NO: AtomicU32 = AtomicU32::new(1);
         #[cfg(windows)]
         if !can_be_read(&file) {
             return Err(Error::other("not a file"));
@@ -95,7 +98,14 @@ impl Given {
         if !m.is_file() {
             return Err(Error::other("not a file"));
         }
-        Ok(Arc::new(Given { no: NO.fetch_add(1, Ordering::Relaxed), file, size: m.len(), time: mtime(&m), _one: one }))
+        let no = loop {
+            // Not the highest bit: script has such a number as a whole one, like those that were counted before.
+            let n = crate::crypto::random(4).iter().fold(0u32, |n, b| n << 8 | *b as u32) >> 1;
+            if n != 0 && NUMBERS.lock().unwrap().insert(n) {
+                break n;
+            }
+        };
+        Ok(Arc::new(Given { no, file, size: m.len(), time: mtime(&m), _one: one }))
     }
     /// Milliseconds since 1970.
     pub fn date(&self) -> i64 {
@@ -114,24 +124,47 @@ impl Given {
         self.file.try_clone().ok().map(Into::into)
     }
 }
-
-/// Files on their way from one thread to another, for instance to a worker. Nobody says when they have arrived.
-static WAY: Mutex<Vec<(Instant, Arc<Given>)>> = Mutex::new(vec![]);
-/// Those that somebody has asked about.
-static KNOWN: Mutex<Vec<Weak<Given>>> = Mutex::new(vec![]);
-pub fn put(g: &Arc<Given>) {
-    let mut l = WAY.lock().unwrap();
-    l.retain(|w| w.0.elapsed() < Duration::from_secs(600) && !Arc::ptr_eq(&w.1, g));
-    if l.len() >= MOST {
-        l.remove(0);
+impl Drop for Given {
+    fn drop(&mut self) {
+        let _ = NUMBERS.lock().map(|mut l| l.remove(&self.no));
     }
-    l.push((Instant::now(), g.clone()));
-    let mut l = KNOWN.lock().unwrap();
-    l.retain(|w| w.strong_count() > 0 && w.as_ptr() != Arc::as_ptr(g));
-    l.push(Arc::downgrade(g));
+}
+
+/// Files on their way from one thread to another, for instance to a worker, each with the time and with how
+/// many wrong numbers had been asked for by then; and how many there have been at all. Nobody says when they
+/// have arrived.
+struct Way(Vec<(Instant, u64, Arc<Given>)>, u64);
+static WAY: Mutex<Way> = Mutex::new(Way(vec![], 0));
+/// After so many wrong numbers a file is on its way no more: somebody tries them out. Nothing else asks for
+/// a number that no file has, but a message from another process with files in it.
+const GUESSES: u64 = 256;
+impl Way {
+    fn put(&mut self, g: &Arc<Given>) {
+        let wrong = self.1;
+        self.0.retain(|w| on_way(w, wrong) && !Arc::ptr_eq(&w.2, g));
+        if self.0.len() >= MOST {
+            self.0.remove(0);
+        }
+        self.0.push((Instant::now(), wrong, g.clone()));
+    }
+    /// Only what is on its way: a number alone, which script can make up, is no right to a file that the user
+    /// has given to another page.
+    fn get(&mut self, no: u32) -> Option<Arc<Given>> {
+        let wrong = self.1;
+        let g = self.0.iter().find(|w| w.2.no == no && on_way(w, wrong)).map(|w| w.2.clone());
+        // 0 is what script has for a file that it did not get.
+        self.1 += (g.is_none() && no != 0) as u64;
+        g
+    }
+}
+fn on_way(w: &(Instant, u64, Arc<Given>), wrong: u64) -> bool {
+    w.0.elapsed() < Duration::from_secs(600) && wrong - w.1 < GUESSES
+}
+pub fn put(g: &Arc<Given>) {
+    WAY.lock().unwrap().put(g)
 }
 pub fn get(no: u32) -> Option<Arc<Given>> {
-    KNOWN.lock().unwrap().iter().filter_map(Weak::upgrade).find(|g| g.no == no)
+    WAY.lock().unwrap().get(no)
 }
 
 #[derive(Clone, Debug)]
@@ -322,6 +355,7 @@ impl std::fmt::Debug for Gone {
 pub mod tests {
     use super::*;
     use std::io::{Seek, Write};
+    use std::sync::atomic::{AtomicU32, Ordering};
     /// A file that has no name any more.
     pub fn file(b: &[u8]) -> File {
         static NO: AtomicU32 = AtomicU32::new(0);
@@ -360,5 +394,27 @@ pub mod tests {
         w.write_all(b"x").unwrap();
         assert!(b.whole().is_err());
         assert!(File::open("/").and_then(|f| Given::new(f, None)).is_err());
+    }
+    #[test]
+    fn a_number_is_no_file() {
+        let [a, b, c] = [b"a", b"b", b"c"].map(|t| Given::new(file(t), None).unwrap());
+        assert!(a.no != 0 && a.no != b.no && a.no != c.no && b.no != c.no);
+        // Nobody gets one that is not on its way to another thread, whatever number they say.
+        let mut way = Way(vec![], 0);
+        assert!(way.get(a.no).is_none() && way.get(0).is_none());
+        way.put(&a);
+        // Whoever hears the message that it is in gets it.
+        assert!([0; 3].iter().all(|_| way.get(a.no).is_some_and(|g| Arc::ptr_eq(&g, &a))) && way.get(b.no).is_none());
+        // Nor does anybody who tries one number after the other: then it is on its way no more.
+        way.put(&b);
+        assert!((1..GUESSES).all(|_| way.get(c.no).is_none()) && way.get(b.no).is_some());
+        assert!(way.get(c.no).is_none() && way.get(b.no).is_none() && way.get(a.no).is_none());
+        way.put(&b);
+        assert!(way.get(b.no).is_some() && way.0.len() == 1);
+        // When it is gone, another one can have its number.
+        let no = a.no;
+        assert!(NUMBERS.lock().unwrap().contains(&no));
+        drop(a);
+        assert!(!NUMBERS.lock().unwrap().contains(&no));
     }
 }

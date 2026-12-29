@@ -10,12 +10,17 @@ use std::time::{Duration, Instant};
 pub type Map = BTreeMap<String, String>;
 /// UTF-16 units for the keys and values of an origin.
 const QUOTA: usize = 5 << 20;
+/// Bytes that the other origins of a site may hold in memory before one more of them gets nothing: a site has as
+/// many origins as it wants, and each has a quota of its own.
+const SITE: usize = 5 * QUOTA;
 
 struct Store {
     dir: Option<PathBuf>,
     maps: HashMap<String, Kept>,
 }
 struct Kept {
+    /// The site of the origin, see `SITE`.
+    site: String,
     map: Map,
     /// Has something that is not on disk.
     dirty: bool,
@@ -38,7 +43,20 @@ pub fn set_dir(d: PathBuf) {
 }
 
 fn file(origin: &str) -> String {
-    origin.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect::<String>() + ".tsv"
+    // An underscore of a host is written in another way than the `_` that the signs between the parts become: with
+    // it, a host could take the name of what a frame keeps apart for the site around it (`^`).
+    origin.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else if c == '_' { '~' } else { '_' }).collect::<String>() + ".tsv"
+}
+/// The site that an origin belongs to, also one that is kept apart for the site around a frame.
+fn site_of(origin: &str) -> String {
+    let o = origin.split('^').next().unwrap_or("");
+    crate::net::url::Url::parse(o).map_or_else(|| o.to_string(), |u| u.site())
+}
+/// Whether the other origins of its site hold too much already for this one to get more.
+fn crowded(origin: &str, more: usize) -> bool {
+    let (s, site) = (store(), site_of(origin));
+    let rest = s.maps.iter().filter(|(o, k)| o.as_str() != origin && k.site == site);
+    rest.map(|(_, k)| k.map.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()).sum::<usize>() + more > SITE
 }
 fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t").replace('\r', "\\r")
@@ -79,7 +97,7 @@ fn kept<'a>(s: &'a mut Store, origin: &str) -> &'a mut Kept {
         let text = dir.and_then(|d| std::fs::read_to_string(d.join(file(origin))).ok()).unwrap_or_default();
         let mut map: Map = text.lines().filter_map(|l| l.split_once('\t').map(|(k, v)| (unesc(k), unesc(v)))).collect();
         let dirty = forgive(origin, &mut map);
-        Kept { map, dirty, used: Instant::now(), pending: HashMap::new() }
+        Kept { site: site_of(origin), map, dirty, used: Instant::now(), pending: HashMap::new() }
     });
     e.used = Instant::now();
     e
@@ -101,6 +119,11 @@ pub fn local<R>(origin: &str, f: impl FnOnce(&Map) -> R) -> R {
 /// Stores something, unless there is too much already. Without a value it is removed, and without a key
 /// everything.
 pub fn store_local(origin: &str, key: Option<&str>, value: Option<&str>) -> bool {
+    if let (Some(k), Some(v)) = (key, value) {
+        if crowded(origin, k.len() + v.len()) {
+            return false;
+        }
+    }
     with(origin, |k| {
         if !k.change(key, value) {
             return false;
@@ -132,7 +155,7 @@ pub fn change(m: &mut Map, key: Option<&str>, value: Option<&str>) -> bool {
 
 /// In the process of a tab: what the browser says is stored, and what has been changed.
 pub fn fill(origin: &str, map: Map) {
-    store().maps.entry(origin.into()).or_insert(Kept { map, dirty: false, used: Instant::now(), pending: HashMap::new() });
+    store().maps.entry(origin.into()).or_insert(Kept { site: site_of(origin), map, dirty: false, used: Instant::now(), pending: HashMap::new() });
 }
 pub fn changed(origin: &str, key: Option<String>, value: Option<String>, mine: bool) {
     let mut s = store();
@@ -376,5 +399,19 @@ mod tests {
     #[test]
     fn escaping() {
         assert_eq!(unesc(&esc("a\tb\\n\nc")), "a\tb\\n\nc");
+    }
+    #[test]
+    fn names_of_files() {
+        // What profiles have keeps its name.
+        assert_eq!(file("https://a.test:8080^b.test"), "https___a.test_8080_b.test.tsv");
+        assert_ne!(file("https://a.test^b.test"), file("https://a.test_b.test"));
+    }
+    #[test]
+    fn sites_share() {
+        // However one origin came to hold that much, the others of its site get no more.
+        fill("https://a.shared.test", Map::from([("k".to_string(), "x".repeat(SITE))]));
+        assert!(!store_local("https://b.shared.test", Some("k"), Some("v")) && !store_local("https://b.shared.test^other.test", Some("k"), Some("v")));
+        assert!(store_local("https://a.shared.test", Some("k"), Some("v")) && store_local("https://shared.example", Some("k"), Some("v")));
+        assert!(store_local("https://b.shared.test", Some("k"), Some("v")));
     }
 }

@@ -703,7 +703,14 @@ impl Stylist {
     pub fn look(&mut self) -> bool {
         let Some(f) = &self.names else { return false };
         let mut css = String::new();
-        self.looked = Atom::since(self.looked, |n| f(n, &mut css));
+        // These are the names of every document that this thread has had, and the answer is read as a sheet of the
+        // browser's own. So only what can be nothing but a name in there is asked about.
+        let plain = |n: &str| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'));
+        self.looked = Atom::since(self.looked, |n| {
+            if plain(n) {
+                f(n, &mut css)
+            }
+        });
         if css.is_empty() {
             return false;
         }
@@ -2235,6 +2242,18 @@ mod tests {
     fn get(html: &str, id: &str) -> Rc<Style> {
         let (d, st) = page(html);
         st.styles[d.by_id(id) as usize].clone().unwrap()
+    }
+    /// The content blocker is only asked about names that can be nothing else in a style sheet.
+    #[test]
+    fn looks_at_plain_names() {
+        let asked = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let to = asked.clone();
+        let mut st = Stylist::new(env());
+        st.hide("", Some(Box::new(move |n, _| to.borrow_mut().push(n.into()))));
+        _ = (Atom::new("look-plain_1"), Atom::new("look}*{color:red"), Atom::new("look plain"));
+        assert!(!st.look());
+        let asked = asked.take();
+        assert!(asked.iter().any(|n| n == "look-plain_1") && asked.iter().all(|n| !n.contains(['}', ' '])));
     }
     /// Random edits followed by an incremental restyle must give the same result as a full one.
     #[test]

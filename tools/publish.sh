@@ -23,6 +23,8 @@ cp target/media/source.tar.xz "$O/$M"
 cp "$BIN" target/media/graviton-media.so LICENSE NOTICE README.md THIRD-PARTY-LICENSES.txt "$D"; strip "$D/graviton"
 tar --owner=0 --group=0 -C "$O" -czf "$O/$F" "graviton-$V"
 printf 'graviton %s\nfor %s\nfile %s\nsize %s\nsha256 %s\n' "$V" "$FOR" "$F" "$(stat -c %s "$O/$F")" "$(sha256sum "$O/$F" | cut -d' ' -f1)" > "$O/$L"
+# As in tools/sign-release.sh: a list that only holds for so many days.
+[ -z "${GRAVITON_VALID_DAYS:-}" ] || printf 'until %s\n' "$(($(date +%s) + GRAVITON_VALID_DAYS * 86400))" >> "$O/$L"
 openssl pkeyutl -sign -rawin -inkey "$KEY" -in "$O/$L" -out "$O/sign"
 printf 'signature %s\n' "$(od -An -v -tx1 "$O/sign" | tr -d ' \n')" >> "$O/$L"; cat "$O/$L"
 [ -z "${DRY:-}" ] || exit 0

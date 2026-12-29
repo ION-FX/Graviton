@@ -4,6 +4,7 @@ use crate::net::url::{default_port, Url};
 use crate::net::net;
 use crate::obj;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, Mutex};
 
 const SEQ: u8 = 0x30;
 
@@ -80,11 +81,9 @@ impl TlsRecord {
         let certs = c.peer_certificates()?;
         let leaf_der = certs.first()?.as_ref();
         let leaf = parse_cert(leaf_der)?;
-        let root_cn = if certs.len() > 1 {
-            parse_cert(certs.last().unwrap().as_ref()).map(|c| if c.subject_cn.is_empty() { c.subject_o } else { c.subject_cn }).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        // No root is named: nobody says here which path was verified, and the last certificate a server sends
+        // may be any that it likes, with any name on it.
+        let root_cn = String::new();
         let version = match c.protocol_version() {
             Some(rustls::ProtocolVersion::TLSv1_3) => "TLS 1.3",
             Some(rustls::ProtocolVersion::TLSv1_2) => "TLS 1.2",
@@ -303,6 +302,25 @@ fn split_url(url: &str) -> (String, String, u16) {
     (u.scheme.clone(), host, port)
 }
 
+/// Sites whose approval the user has withdrawn, each with the connection that was known then, if any.
+static REVOKED: Mutex<Vec<(String, u16, Option<Arc<TlsRecord>>)>> = Mutex::new(Vec::new());
+
+/// Whether nothing has connected to a site since the approval of its certificate was withdrawn: what a tab
+/// shows of it then still came with that certificate.
+fn revoked(host: &str, port: u16, now: &Option<Arc<TlsRecord>>) -> bool {
+    let mut l = REVOKED.lock().unwrap();
+    let Some(i) = l.iter().position(|e| e.0 == host && e.1 == port) else { return false };
+    let same = match (&l[i].2, now) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same {
+        l.remove(i);
+    }
+    same
+}
+
 /// `security:info` payload for a tab URL.
 pub fn info(url: &str) -> Json {
     let (scheme, host, port) = split_url(url);
@@ -310,12 +328,15 @@ pub fn info(url: &str) -> Json {
     let (state, tls) = match scheme.as_str() {
         "https" if !host.is_empty() => {
             let bypassed = net().is_cert_bypassed(&host, port);
-            let rec = net().tls_info(&host, port).map(|r| r.to_json()).unwrap_or(Json::Null);
-            (if bypassed { "bypassed-cert" } else { "secure" }, rec)
+            let now = net().tls_info(&host, port);
+            let rec = now.as_ref().map(|r| r.to_json()).unwrap_or(Json::Null);
+            (if bypassed { "bypassed-cert" } else if revoked(&host, port, &now) { "revoked-cert" } else { "secure" }, rec)
         }
         "http" => ("insecure-http", Json::Null),
         "file" => ("local", Json::Null),
-        _ => ("internal", Json::Null),
+        "graviton" => ("internal", Json::Null),
+        // A page can fill `about:blank` or a `data:` address with what it likes: that is no page of the browser.
+        _ => ("other", Json::Null),
     };
     obj! {
         "state": state,
@@ -334,8 +355,18 @@ pub fn revoke(url: &str) -> Json {
     if scheme != "https" || host.is_empty() {
         return obj! {"ok": false, "bypassed": false};
     }
+    let was = net().tls_info(&host, port);
     let removed = net().revoke_cert(&host, port);
     let still = net().is_cert_bypassed(&host, port);
+    if removed {
+        // The page that is shown is not loaded again by this, see `revoked`.
+        let mut l = REVOKED.lock().unwrap();
+        l.retain(|e| !(e.0 == host && e.1 == port));
+        if l.len() >= 64 {
+            l.remove(0);
+        }
+        l.push((host, port, was));
+    }
     obj! {"ok": removed || !still, "bypassed": still}
 }
 
@@ -392,6 +423,16 @@ mod tests {
         assert!(!c.is_ca);
         assert_eq!(c.serial_hex, "1A2083B82194C755C421B222EB1FF5E932F68B90");
         assert_eq!(c.sha256.len(), 95); // 32 hex bytes + 31 colons
+    }
+
+    #[test]
+    fn only_graviton_pages_are_built_in() {
+        let state = |u: &str| info(u).s("state").to_string();
+        assert_eq!(state("graviton://newtab/"), "internal");
+        for u in ["about:blank", "data:text/html,<h1>Graviton</h1>", "blob:https://a.example/1", ""] {
+            assert_eq!(state(u), "other", "{u}");
+        }
+        assert_eq!((state("http://a.example/"), state("file:///a.html")), ("insecure-http".to_string(), "local".to_string()));
     }
 
     #[test]

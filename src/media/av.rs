@@ -766,7 +766,11 @@ impl Context {
     fn layout(&self, h: &FrameHead) -> Option<Layout> {
         let layout = self.lib.formats.iter().find(|f| f.0 == h.format)?.1;
         let planes = if layout.mixed { 2 } else { 3 };
-        let wide = |i: usize| ((h.w >> if i == 0 { 0 } else { layout.sub.0 }) * if layout.bits > 8 { 2 } else { 1 } * if layout.mixed && i > 0 { 2 } else { 1 }) as i64;
+        // Half of an odd width is rounded up, as `Picture::row` reads it.
+        let wide = |i: usize| {
+            let k = if i == 0 { 0 } else { layout.sub.0 };
+            (((h.w + (1 << k) - 1) >> k) * if layout.bits > 8 { 2 } else { 1 } * if layout.mixed && i > 0 { 2 } else { 1 }) as i64
+        };
         if h.w < 1 || h.h < 1 || h.w > 16384 || h.h > 16384 || (0..planes).any(|i| h.data[i].is_null() || (h.line[i] as i64) < wide(i)) {
             return None;
         }
@@ -780,7 +784,8 @@ impl Context {
         let split = (5..10).contains(&h.format);
         let width = [1, 2, 4, 4, 8][usize::try_from(h.format).ok()? % 5];
         let ch = if split { h.data.iter().take_while(|p| !p.is_null()).count() } else { track.channels.clamp(1, 8) as usize };
-        if ch == 0 || h.format > 9 || h.data[0].is_null() || (h.line[0] as usize) < n * width * if split { 1 } else { ch } {
+        // A size below zero would be a huge one as a `usize`.
+        if ch == 0 || h.format > 9 || h.data[0].is_null() || h.line[0] < 0 || (h.line[0] as usize) < n * width * if split { 1 } else { ch } {
             return None;
         }
         let read = |c: usize, i: usize| -> f32 {

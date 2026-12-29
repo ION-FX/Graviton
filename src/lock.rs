@@ -28,6 +28,9 @@ mod imp {
     pub fn state() -> String {
         let Some(s) = STATE.get() else { return "Not locked in: it was started with --unlocked".into() };
         match (&s.files, &s.calls) {
+            // Before that version, Landlock does not say which sockets of other programs may be used, and the desktop
+            // has some that start programs for whoever asks. A tab has no sockets at all.
+            (Ok(v), Ok(())) if *v < 9 => format!("Locked in by Linux: a web page that finds a bug still cannot read your files, start programs, or get at the logins of other sites. This Linux has version {v} of Landlock: only from version 9 on is the browser around the tabs also kept from the other services of your desktop"),
             (Ok(_), Ok(())) => "Locked in by Linux: a web page that finds a bug still cannot read your files, start programs, or get at the logins of other sites".into(),
             (Err(e), _) => format!("Not locked in, your files are only protected by Graviton itself: {e}"),
             (_, Err(e)) => format!("Partly locked in: {e}"),
@@ -167,7 +170,13 @@ mod imp {
             struct Beneath(u64, i32);
             let b = Beneath(how, f.as_raw_fd());
             // SAFETY: a rule of kind 1 is described by this structure.
-            last(unsafe { syscall(ADD_RULE, set.as_raw_fd(), 1 as c_int, &b as *const Beneath, 0u32) }).map_err(|e| format!("Landlock, {}: {e}", p.display()))?;
+            let added = last(unsafe { syscall(ADD_RULE, set.as_raw_fd(), 1 as c_int, &b as *const Beneath, 0u32) });
+            // Without a rule, less is allowed. To stop here would leave all files open instead.
+            if let Err(e) = added {
+                if crate::util::logs("lock") {
+                    eprintln!("lock: nothing is allowed in {} ({e})", p.display());
+                }
+            }
         }
         // SAFETY: plain system call.
         last(unsafe { syscall(RESTRICT_SELF, set.as_raw_fd(), 0u32) }).map_err(fail)?;
@@ -177,11 +186,14 @@ mod imp {
     // ---------------------------------------------------------------- system calls
 
     /// Calls that no part of a browser makes: starting programs, looking into other ones, the kernel's own
-    /// store of keys, changing the system, and some that are known for their bugs.
+    /// store of keys, changing the system, and some that are known for their bugs. Landlock has no say in who
+    /// may read a file of the user or when it was changed, so those are not set by name either.
     #[cfg(target_arch = "x86_64")]
     const NEVER: &[u32] = &[
         57, 58, 59, 322, // fork, vfork, execve, execveat
         76, // truncate, which Landlock knows since Linux 6.2 only
+        90, 268, 452, 92, 94, 260, 132, 235, 261, 188, 189, 197, 198, 463, 466, // chmod, chown, utime, setxattr, removexattr and their kin, for a file by its name
+        253, 294, 254, 255, 301, // inotify, fanotify
         101, 310, 311, 312, 279, 434, 438, 440, // ptrace, process_vm_readv, process_vm_writev, kcmp, move_pages, pidfd_open, pidfd_getfd, process_madvise
         62, 200, 129, 297, 424, // kill, tkill, rt_sigqueueinfo, rt_tgsigqueueinfo, pidfd_send_signal
         248, 249, 250, // add_key, request_key, keyctl
@@ -198,8 +210,8 @@ mod imp {
     const NEVER_IN_TAB: &[u32] = &[
         41, 42, 43, 288, 49, 50, 53, // socket, connect, accept, accept4, bind, listen, socketpair
         29, 30, 31, 67, 64, 65, 66, 220, 68, 69, 70, 71, 240, 241, 242, 243, 244, 245, // shared memory, semaphores and messages by number and by name
-        90, 91, 268, 452, 92, 93, 94, 260, 132, 235, 261, 280, 188, 189, 190, 197, 198, 199, 463, 466, // chmod, chown, utime, setxattr, removexattr and their kin
-        253, 294, 254, 255, 301, // inotify, fanotify
+        91, 93, 280, 190, 199, // fchmod, fchown, utimensat, fsetxattr, fremovexattr: the same for a file that is open
+        191, 192, 194, 195, 464, 465, // getxattr, listxattr and their kin, for a file by its name
         142, 144, 203, 251, 256, 314, // sched_setparam, sched_setscheduler, sched_setaffinity, ioprio_set, migrate_pages, sched_setattr: also for others
     ];
 
@@ -232,13 +244,17 @@ mod imp {
             f.extend([Op(IS, 0, 6, 141), Op(LOAD, 0, 0, 16), Op(IS, 0, 2, 0), Op(LOAD, 0, 0, 24), Op(IS, 1, 0, 0), no(PERM), ALLOW]);
             // prctl: it cannot outlive the helper.
             f.extend([Op(IS, 0, 4, 157), Op(LOAD, 0, 0, 16), Op(IS, 0, 1, 1), no(PERM), ALLOW]);
+        } else {
+            // utimensat: only without a name, for a file that is open. That is how the cache notes that an entry was used.
+            f.extend([Op(IS, 0, 6, 280), Op(LOAD, 0, 0, 24), Op(IS, 0, 3, 0), Op(LOAD, 0, 0, 28), Op(IS, 0, 1, 0), ALLOW, no(PERM)]);
         }
         // clone3 and openat2 hide what they are for; without them, the C library uses clone and openat.
         f.extend([Op(IS, 0, 1, 435), no(38), Op(IS, 0, 1, 437), no(38)]);
         // open, openat: the fourth kind of access is neither to read nor to write, so that Landlock has no
-        // objections, but before Linux 6.2 it can empty files. So can reading, and a tab never does that.
+        // objections, but before Linux 6.2 it can empty files. So can reading: a tab never empties a file, and the
+        // browser only one that it opens to write.
         for (n, at) in [(2, 24), (257, 32)] {
-            f.extend([Op(IS, 0, 6, n), Op(LOAD, 0, 0, at), Op(HAS, 2, 0, if tab { 0o1000 } else { 0 }), Op(AND, 0, 0, 3), Op(IS, 0, 1, 3), no(PERM), ALLOW]);
+            f.extend([Op(IS, 0, 8, n), Op(LOAD, 0, 0, at), Op(HAS, if tab { 4 } else { 0 }, 2, 0o1000), Op(AND, 0, 0, 3), Op(IS, 2, 0, 0), Op(AND, 0, 0, 3), Op(IS, 0, 1, 3), no(PERM), ALLOW]);
         }
         // prlimit64: only for itself. Others end when they have used up their time.
         f.extend([Op(IS, 0, 4, 302), Op(LOAD, 0, 0, 16), Op(IS, 1, 0, 0), no(PERM), ALLOW]);
@@ -390,6 +406,10 @@ mod imp {
                 for (what, r) in [("truncate", syscall(76, s, 0usize)), ("open", syscall(2, s, 0o1003)), ("openat", syscall(257, -100, s, 0o1003))] {
                     assert_eq!((r, *errno()), (-1, 1), "{what}");
                 }
+                // Nor emptied by reading, or changed in who may read them and when they were written.
+                for (what, r) in [("open to empty", syscall(2, s, 0o1000)), ("openat to empty", syscall(257, -100, s, 0o1000)), ("chmod", syscall(90, s, 0o600)), ("utimensat", syscall(280, -100, s, 0usize, 0))] {
+                    assert_eq!((r, *errno()), (-1, 1), "{what}");
+                }
                 assert_eq!((syscall(437, -100, s, [0u64; 3].as_ptr(), 24usize), *errno()), (-1, 38), "openat2");
             }
         }
@@ -438,6 +458,8 @@ mod imp {
                     assert_eq!(syscall(234, std::process::id(), syscall(186), 0), 0, "signal to itself");
                 }
                 leaves_others_alone();
+                // What the cache does with an entry that was used.
+                std::fs::File::open(mine.join("a")).and_then(|f| f.set_modified(std::time::SystemTime::now())).unwrap();
             }
             assert_eq!(std::thread::spawn(|| 7).join().unwrap(), 7);
             drop(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());

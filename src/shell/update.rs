@@ -69,6 +69,12 @@ fn read(list: &[u8], key: &str) -> Res<Offer> {
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, unhex(key).ok_or_else(bad)?).verify(&list[..end], &sign).map_err(|_| bad())?;
     let t = std::str::from_utf8(&list[..end]).map_err(|e| e.to_string())?;
     let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix(' ')).unwrap_or_default().to_string();
+    // A list can say until when it holds, in seconds since 1970. After that it is an old one that somebody plays back,
+    // to keep a newer version from being found.
+    let (until, now) = (get("until"), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+    if !until.is_empty() && !until.parse::<u64>().is_ok_and(|t| t >= now) {
+        return Err("the list of the new version is out of date".into());
+    }
     let o = Offer { version: get("graviton"), file: get("file"), size: get("size").parse().unwrap_or(0), sum: get("sha256") };
     // The file belongs to this kind of computer: a signed list for another one is of no use here.
     let fits = get("for") == format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH) && !o.file.contains('/') && numbers(&o.version).is_some();
@@ -473,7 +479,9 @@ fn swap_and_exit(exe: &Path) -> ! {
     let _ = std::fs::remove_file(swap_info_path(exe));
     let _ = std::fs::remove_file(swap_restart_path(exe));
     if let Some(l) = restart {
-        let _ = Command::new(exe).args(parse_restart(&l)).stdin(Stdio::null()).spawn();
+        // Only the options that `mark_restart` writes, and no addresses: the file lies next to the program, where
+        // not only Graviton may have written it.
+        let _ = Command::new(exe).args(kept(parse_restart(&l).into_iter().map(|a| a.into()))).stdin(Stdio::null()).spawn();
     }
     std::process::exit(0)
 }
@@ -516,7 +524,8 @@ fn finish_with(exe: &Path, args: impl Iterator<Item = std::ffi::OsString>, own: 
     if win::runs(pid, exe) {
         return false;
     }
-    let version = version_of(&next).filter(|v| next == new_sibling(exe) && newer(v, env!("CARGO_PKG_VERSION")));
+    // Only what `swap` has put there is started, to ask for its version or for anything else.
+    let version = (next == new_sibling(exe)).then(|| version_of(&next)).flatten().filter(|v| newer(v, env!("CARGO_PKG_VERSION")));
     let ok = version.as_ref().is_some_and(|_| push_in(exe, &next));
     // Whatever has become of it, it is not tried again and again.
     for p in [info, swap_restart_path(exe), new_sibling(exe)] {
@@ -747,6 +756,9 @@ mod tests {
         // Signed, but not for here.
         assert!(read(&signed(&key, "graviton 9.9.9\nfor moon-z80\nfile a\nsize 1\nsha256 0\n"), &public(&key)).is_err());
         assert!(read(&signed(&key, &list("9.9.9", b"abc").replace("g.tar.gz", "../g")), &public(&key)).is_err());
+        // One that says until when it holds is not taken after that.
+        let until = |t: &str| read(&signed(&key, &format!("{}until {t}\n", list("9.9.9", b"abc"))), &public(&key));
+        assert!(until(&u64::MAX.to_string()).is_ok() && until("1").is_err() && until("soon").is_err());
         assert_eq!(unhex(include_str!("release.pub")).unwrap().len(), 32);
     }
 
@@ -796,6 +808,8 @@ mod tests {
         assert_eq!(parse_restart("1\n--profile\nC:\\a b\n"), ["--profile", "C:\\a b"]);
         // Versions before this one have only written the first line.
         assert!(parse_restart("1").is_empty() && parse_restart("").is_empty());
+        // What is started from that file gets no more than what was written into it.
+        assert_eq!(keep(&parse_restart("1\n--unlocked\nhttps://a.example\n--url\nx\n")), ["--unlocked"]);
     }
 
     #[test]

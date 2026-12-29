@@ -462,17 +462,25 @@ impl Url {
         }
     }
 
+    /// The server that the address leads to: scheme, host and port, and nothing of what is around it.
+    /// Connections and whatever else is kept for a server go by this, never by `origin`, which a
+    /// document can have another one of.
+    pub fn server(&self) -> String {
+        format!("{}://{}", self.scheme, self.host_port())
+    }
+
     pub fn origin(&self) -> String {
         if let Some(o) = &self.around.origin {
             return o.to_string();
         }
         if self.scheme == "blob" {
-            return Url::parse(&self.path).map_or("null".into(), |u| u.origin());
+            // The address inside is none of these again: it would go as deep as the text is long.
+            return Url::parse(&self.path).filter(|u| u.scheme != "blob").map_or("null".into(), |u| u.origin());
         }
         if self.opaque || self.scheme == "file" {
             "null".into()
         } else {
-            format!("{}://{}", self.scheme, self.host_port())
+            self.server()
         }
     }
 
@@ -512,19 +520,57 @@ impl Url {
     }
 }
 
-pub fn site_of(host: &str) -> String {
-    if host.starts_with('[') || host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return host.into();
-    }
-    let l: Vec<&str> = host.split('.').collect();
+/// Names under which unrelated people get names of their own, besides what `suffix` knows by rule: where
+/// sites are hosted, addresses that follow a computer, and second levels of countries. Far from all
+/// there are: the Public Suffix List has thousands.
+const SUFFIXES: &[&str] = &[
+    "github.io", "githubusercontent.com", "gitlab.io", "bitbucket.io", "codeberg.page", "pages.dev", "workers.dev", "r2.dev", "trycloudflare.com", "vercel.app", "vercel.dev", "now.sh",
+    "netlify.app", "herokuapp.com", "web.app", "firebaseapp.com", "appspot.com", "cloudfunctions.net", "run.app", "translate.goog", "usercontent.goog", "blogspot.com",
+    "cloudfront.net", "s3.amazonaws.com", "elb.amazonaws.com", "compute.amazonaws.com", "elasticbeanstalk.com", "amplifyapp.com", "azurewebsites.net", "azurestaticapps.net", "azureedge.net",
+    "cloudapp.net", "cloudapp.azure.com", "trafficmanager.net", "blob.core.windows.net", "web.core.windows.net", "akamaized.net", "akamaihd.net", "b-cdn.net", "digitaloceanspaces.com",
+    "ondigitalocean.app", "onrender.com", "fly.dev", "deno.dev", "glitch.me", "repl.co", "replit.dev", "replit.app", "ngrok.io", "ngrok.app", "ngrok.dev", "ngrok-free.app", "surge.sh",
+    "neocities.org", "readthedocs.io", "pythonanywhere.com", "000webhostapp.com", "altervista.org", "supabase.co", "streamlit.app", "hf.space", "csb.app", "webcontainer.io",
+    "githubpreview.dev", "framer.app", "framer.website", "carrd.co", "notion.site", "bubbleapps.io", "webflow.io", "wixsite.com", "myshopify.com", "mystrikingly.com", "js.org", "is-a.dev",
+    "eu.org", "dyndns.org", "duckdns.org", "ddns.net", "no-ip.org", "no-ip.biz", "hopto.org", "zapto.org", "sytes.net", "myftp.org", "mooo.com", "sslip.io", "nip.io", "ts.net",
+    "synology.me", "myds.me", "diskstation.me", "dscloud.me", "familyds.com", "dsmynas.com",
+    "uk.com", "us.com", "eu.com", "de.com", "br.com", "cn.com", "ru.com", "za.com", "jpn.com", "co.com", "gb.net", "uk.net", "se.net",
+    "me.uk", "ltd.uk", "plc.uk", "nhs.uk", "police.uk", "id.au", "asn.au", "school.nz", "geek.nz", "gen.nz", "kiwi.nz", "maori.nz", "iwi.nz", "ad.jp", "ed.jp", "gr.jp", "lg.jp",
+    "re.kr", "pe.kr", "gv.at", "asso.fr", "tm.fr", "info.pl", "biz.pl", "waw.pl", "web.za", "law.za", "school.za", "web.id", "my.id", "biz.id", "firm.in", "gen.in", "ind.in", "res.in",
+    "nic.in", "gen.tr", "web.tr", "info.tr", "biz.tr", "bel.tr", "k12.tr", "av.tr", "dr.tr", "name.tr", "tv.tr", "k12.il", "muni.il", "idv.tw", "idv.hk", "per.sg", "in.th", "mi.th",
+    "in.ua", "pp.ua", "kiev.ua", "kyiv.ua", "adv.br", "app.br", "art.br", "blog.br", "dev.br", "eng.br", "esp.br", "eti.br", "ind.br", "inf.br", "med.br", "pro.br", "tur.br", "tv.br", "wiki.br",
+];
+
+/// How many labels at the end of a name belong to nobody in particular: one in `com`, two in `co.uk`
+/// and in `github.io`. A guess where the list ends.
+fn suffix(name: &str, l: &[&str]) -> usize {
+    let listed = SUFFIXES.iter().filter(|s| name.strip_suffix(**s).is_some_and(|r| r.is_empty() || r.ends_with('.'))).map(|s| s.split('.').count()).max();
     let n = l.len();
-    if n <= 2 {
+    let second = n >= 2 && l[n - 1].len() == 2 && matches!(l[n - 2], "co" | "com" | "net" | "org" | "gov" | "edu" | "ac" | "or" | "ne" | "go" | "gob" | "nom" | "mil" | "gouv" | "govt" | "sch");
+    listed.unwrap_or(0).max(1 + second as usize)
+}
+
+/// Whether a host is an address in numbers, which has no parts that belong to others.
+fn numbers(host: &str) -> bool {
+    host.starts_with('[') || host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+pub fn site_of(host: &str) -> String {
+    if numbers(host) {
         return host.into();
     }
-    let sld = l[n - 2];
-    let three = l[n - 1].len() == 2 && matches!(sld, "co" | "com" | "net" | "org" | "gov" | "edu" | "ac" | "or" | "ne" | "go" | "gob" | "nom")
-        || matches!(&*format!("{}.{}", sld, l[n - 1]), "github.io" | "pages.dev" | "workers.dev" | "vercel.app" | "netlify.app" | "herokuapp.com" | "web.app" | "blogspot.com" | "cloudfront.net");
-    l[n - if three { 3 } else { 2 }..].join(".")
+    // A dot at the end only says that the name is complete: `a.com.` is no part of a site `com.`.
+    let name = host.trim_end_matches('.');
+    let l: Vec<&str> = name.split('.').collect();
+    let n = (suffix(name, &l) + 1).min(l.len());
+    format!("{}{}", l[l.len() - n..].join("."), &host[name.len()..])
+}
+
+/// Whether unrelated people have their names under this one, as far as that is known here: `com`,
+/// `co.uk`, `github.io`.
+pub fn is_suffix(host: &str) -> bool {
+    let name = host.trim_end_matches('.');
+    let l: Vec<&str> = name.split('.').collect();
+    !numbers(host) && suffix(name, &l) >= l.len()
 }
 
 impl fmt::Display for Url {
@@ -601,6 +647,23 @@ mod tests {
         assert_eq!(Url::parse("https://bücher.de/").unwrap().host, "xn--bcher-kva.de");
         assert_eq!(site_of("a.b.example.co.uk"), "example.co.uk");
         assert_eq!(site_of("www.g2g.com"), "g2g.com");
+        // Where everybody gets a name, each name is a site.
+        assert_eq!([site_of("a.evil.appspot.com"), site_of("b.s3.amazonaws.com"), site_of("x.y.me.uk"), site_of("github.io")], ["evil.appspot.com", "b.s3.amazonaws.com", "y.me.uk", "github.io"]);
+        // A dot at the end makes no site of `com`.
+        assert_eq!([site_of("www.evil.com."), site_of("com."), site_of("127.0.0.1")], ["evil.com.", "com.", "127.0.0.1"]);
+        assert!(["com", "co.uk", "co.uk.", "github.io", "localhost"].into_iter().all(|h| is_suffix(h)));
+        assert!(!["g2g.com", "a.co.uk", "a.github.io", "127.0.0.1", "[::1]", ""].into_iter().any(|h| is_suffix(h)));
+    }
+    #[test]
+    fn origins() {
+        let mut u = Url::parse("https://a.example:8443/x").unwrap();
+        assert_eq!([u.origin(), u.server()], ["https://a.example:8443", "https://a.example:8443"]);
+        // What a document says about itself is no part of where its address leads.
+        u.around.origin = Some("https://bank.example".into());
+        assert_eq!([u.origin(), u.server()], ["https://bank.example", "https://a.example:8443"]);
+        let o = |s: &str| Url::parse(s).unwrap().origin();
+        assert_eq!([o("blob:https://a.example/1"), o("blob:blob:https://a.example/1"), o("data:,x")], ["https://a.example", "null", "null"]);
+        assert_eq!(o(&format!("{}https://a.example/", "blob:".repeat(100_000))), "null");
     }
     #[test]
     fn decode() {

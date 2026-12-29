@@ -204,6 +204,11 @@ impl Load {
             return;
         }
         let Some(u) = Url::parse(&self.from.url).filter(|_| self.from.again) else { return self.set(Phase::Failed("It can only be loaded again from its page".into())) };
+        // Only what is a file somewhere. Asked for from here, the link of a certificate warning would approve
+        // the certificate without the user having seen the warning.
+        if !u.is_http() && u.scheme != "data" {
+            return self.set(Phase::Failed(format!("unsupported scheme {}", u.scheme)));
+        }
         let mut r = Request::get(u, Kind::Document, self.from.page.clone());
         // Files are mostly packed already, and only what is sent as it is can go on after a break.
         r.headers.push(("Accept-Encoding".into(), "identity".into()));
@@ -493,6 +498,8 @@ pub struct Loads {
     tick: Option<Instant>,
     /// People have heard that there are too many.
     full: bool,
+    /// How many files have come for tabs that are not there, since the user has done something in a page.
+    pub(super) stray: u32,
 }
 impl Loads {
     /// How many would be lost now, and whether any of them is under way.
@@ -528,9 +535,24 @@ impl Browser {
             *lock(&l.body) = Some(b);
             l
         } else {
-            Load::new(Source { url, page: None, again: true }, &name)
+            Load::new(Source { page: self.wants(id), url, again: true }, &name)
         };
         self.saving(id, l);
+    }
+    /// The page that asks for a file through a tab, as this process knows it by itself: the tab is not asked.
+    /// Without one the request would count as the user's own, with all cookies of the site it goes to. So one
+    /// that cannot be told for sure is a stranger to every site.
+    fn wants(&self, id: u32) -> Option<Url> {
+        // While another page is on its way, the address is that one's already.
+        let page = self.get(id).filter(|t| t.coming.is_none()).and_then(|t| {
+            let u = Url::parse(&t.url)?;
+            match &t.live {
+                Some(Page::Process(p)) if p.site().is_none_or(|s| *s != *outside::site(&u)) => None,
+                Some(_) => Some(u),
+                None => None,
+            }
+        });
+        page.or_else(|| Url::parse("about:blank"))
     }
     /// A file has begun to arrive, or can.
     pub(super) fn saving(&mut self, id: u32, load: Arc<Load>) {
@@ -646,6 +668,11 @@ impl Browser {
     }
     /// `None` if a page may save one more file, or whether the user has to be asked: he may have said no.
     fn saves_much(&mut self, id: u32) -> Option<bool> {
+        // Nobody can be asked about a tab that is gone, so there are no more than the free ones for all of them.
+        if self.get(id).is_none() {
+            self.loads.stray += 1;
+            return (self.loads.stray > FREE).then_some(false);
+        }
         let t = &mut self.get_mut(id)?.told;
         t.saves += 1;
         if t.saves > FREE && t.saver != Some(true) { Some(t.saver.is_none()) } else { None }
@@ -825,6 +852,13 @@ mod tests {
         assert!(there("long.bin.part") && !there("long.bin"));
         l.cancel(true);
         assert!(!there("long.bin.part"));
+    }
+
+    #[test]
+    fn only_files() {
+        // The link of a certificate warning is for the tab that shows the warning. Here it is never asked for.
+        let e = run(&load(&format!("graviton-cert:{}", "a".repeat(64)))).unwrap_err();
+        assert!(e.contains("unsupported scheme"), "{e}");
     }
 
     #[test]

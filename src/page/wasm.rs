@@ -178,7 +178,8 @@ fn from_js<'js>(cx: &Ctx<'js>, h: &Host, v: Value<'js>, ty: u8) -> Result<u64> {
         }
         FUNCREF if v.is_null() => 0,
         FUNCREF => match call::<_, i32>(cx, h, "wasmFnId", (v,)) {
-            Some(i) if i >= 0 => i as u64 + 1,
+            // Script says which function it is: it has to be one that is there.
+            Some(i) if i >= 0 && h.wasm.store.func(i as u32).is_some() => i as u64 + 1,
             _ => return Err(fail(cx, h, "TypeError", "function-typed object expected")),
         },
         _ if v.is_null() => 0,
@@ -223,7 +224,8 @@ pub fn customs(h: &Host, m: u32, name: &str) -> Vec<Vec<u8>> {
 pub fn host<'js>(cx: &Ctx<'js>, h: &Host, m: u32, i: u32, f: Function<'js>) -> u32 {
     let w = &h.wasm;
     let m = w.store.modules.borrow()[m as usize].clone();
-    let Kind::Func(t) = m.imports[i as usize].kind else { return 0 };
+    // The number is from script, so there may be no such import.
+    let Some(&Kind::Func(t)) = m.imports.get(i as usize).map(|i| &i.kind) else { return 0 };
     let id = w.store.host(&m.types[t as usize]);
     w.hosts.borrow_mut().insert(id, Persistent::save(cx, f));
     id
@@ -233,12 +235,20 @@ pub fn host<'js>(cx: &Ctx<'js>, h: &Host, m: u32, i: u32, f: Function<'js>) -> u
 pub fn link<'js>(cx: &Ctx<'js>, h: &Host, m: u32, imports: Vec<u32>) -> Result<Value<'js>> {
     let s = &h.wasm.store;
     let m = s.modules.borrow()[m as usize].clone();
-    let l = imports.into_iter().zip(&m.imports).map(|(id, i)| match i.kind {
-        Kind::Func(_) => Extern::Func(id),
-        Kind::Table(_) => Extern::Table(s.tables.borrow()[id as usize].clone()),
-        Kind::Memory(_) => Extern::Memory(s.mems.borrow()[id as usize].clone()),
-        Kind::Global(_) => Extern::Global(s.globals.borrow()[id as usize].clone()),
-    }).collect();
+    // The list is made by script from what the page gives it. There has to be a number for every
+    // import, or what comes after the imports would get their numbers, and each has to be the
+    // number of something. Whether a function is one and of the right type, `Store::link` says.
+    let l: Option<Vec<Extern>> = if imports.len() != m.imports.len() {
+        None
+    } else {
+        imports.into_iter().zip(&m.imports).map(|(id, i)| Some(match i.kind {
+            Kind::Func(_) => Extern::Func(id),
+            Kind::Table(_) => Extern::Table(s.tables.borrow().get(id as usize)?.clone()),
+            Kind::Memory(_) => Extern::Memory(s.mems.borrow().get(id as usize)?.clone()),
+            Kind::Global(_) => Extern::Global(s.globals.borrow().get(id as usize)?.clone()),
+        })).collect()
+    };
+    let Some(l) = l else { return String::from("the imports are not those of the module").into_js(cx) };
     match s.link(&m, l) {
         Ok(id) => id.into_js(cx),
         Err(Ok(why)) => why.into_js(cx),

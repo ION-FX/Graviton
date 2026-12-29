@@ -6,7 +6,12 @@
   const invoke = (ch, p) => window.graviton.invoke(ch, p);
   // Keys pressed so soon were meant for something else.
   const SOON = 250;
-  let now = null, since = 0;
+  // A click may be the second of two that were meant for the page, and these do something outside of it.
+  const SURE = { external: 500, save: 500, login: 500 };
+  // The element that saw the space bar go down, since the question is there.
+  let now = null, since = 0, down = null;
+  /** Whether the question has been there long enough to be meant. */
+  const meant = () => performance.now() - since >= (SURE[now?.kind] || SOON);
 
   const some = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
   /** Title, text, small print, buttons. */
@@ -15,7 +20,8 @@
     switch (a.kind) {
       case 'leave': return ['Leave this page?', 'Changes you made may not be saved.', '', 'Stay', 'Leave'];
       case 'save': return ['Save more files?', `${a.who || 'This page'} wants to save one file after the other.`, '', 'Don’t save', 'Save'];
-      case 'external': return ['Open this link in another app?', a.text, `${site} wants to open another program on this computer. Only open it if you expected this link.`, 'Cancel', 'Open'];
+      // Who asked is not known for certain: it may be a frame of another site.
+      case 'external': return ['Open this link in another app?', a.text, `${a.who || 'This page'}, or something embedded in it, wants to open another program on this computer. Only open it if you expected this link.`, 'Cancel', 'Open'];
       case 'quit': return ['Quit Graviton?', [
         a.loads && `${some(a.loads, 'download')} ${a.loads === 1 ? 'is' : 'are'} ${a.runs ? 'still running' : 'not finished'}.`,
         a.pages && `Changes on ${some(a.pages, 'page')} may not be saved.`,
@@ -49,6 +55,7 @@
     const box = $('#ask'), had = box.contains(document.activeElement);
     now = a;
     since = performance.now();
+    down = null;
     box.hidden = !a;
     if (!a) {
       box.replaceChildren();
@@ -81,7 +88,7 @@
     Object.assign(b, { type: 'submit', id: 'ask-yes' });
     row.append(b);
     card.append(row);
-    card.addEventListener('submit', (e) => { e.preventDefault(); answer(true); });
+    card.addEventListener('submit', (e) => { e.preventDefault(); if (meant()) answer(true); });
     box.replaceChildren(card);
     const t = card.querySelector('.ask-text');
     if (t && t.scrollHeight > t.clientHeight + 1) t.tabIndex = 0;
@@ -119,7 +126,15 @@
       const l = [...$('#ask').querySelectorAll('input, button, [tabindex]')], i = l.indexOf(document.activeElement);
       e.preventDefault();
       l[(i + (e.shiftKey ? l.length - 1 : 1)) % l.length].focus();
+    } else if (e.key === ' ') {
+      down = e.target;
     }
+  });
+  // Letting go of the space bar presses a button. Not if it went down in the page, before the question was there.
+  $('#ask').addEventListener('keyup', (e) => {
+    if (e.key !== ' ') return;
+    if (down !== e.target) e.preventDefault();
+    down = null;
   });
 
   window.graviton.on('ui:ask', show);

@@ -26,6 +26,12 @@ const PONG: u8 = 10;
 const AHEAD: usize = 8 << 20;
 /// How long the other side may take to say goodbye.
 const FAREWELL: Duration = Duration::from_secs(3);
+/// How many answers to its pings a server may leave lying before it is asked to take them first.
+const OWED: usize = 1 << 20;
+/// How much all pages together may have said that the network has not taken yet. Past that, a connection
+/// with more than a little of it is at its end, as the standard has it for when no more can be kept.
+const KEEP: usize = 4 * MAX_BODY;
+static KEPT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, PartialEq)]
 pub enum Ev {
@@ -43,6 +49,8 @@ struct Queue {
     close: Option<(Option<u16>, String)>,
     /// The page is no longer there.
     gone: bool,
+    /// The page has said more than is kept for it.
+    full: bool,
 }
 
 #[derive(Default)]
@@ -52,6 +60,13 @@ struct Shared {
     unsent: AtomicUsize,
     /// Bytes that have come in and the page has not seen yet.
     unseen: AtomicUsize,
+    /// Bytes that the page has sent and that are still here, waiting or on their way out.
+    kept: AtomicUsize,
+}
+impl Drop for Shared {
+    fn drop(&mut self) {
+        KEPT.fetch_sub(*self.kept.get_mut(), Ordering::Relaxed);
+    }
 }
 
 /// The page's end of a connection. Dropping it closes the connection.
@@ -114,7 +129,7 @@ impl Ws {
                     return Err("closed before it was open".into());
                 }
                 out(Ev::Open(proto));
-                Talk { link, sh: &s, bell: &bell, out: &out, inp: rest, part: None, left: None, told: None }.run()
+                Talk { link, sh: &s, bell: &bell, out: &out, inp: rest, part: None, left: None, told: None, owed: 0, handed: 0 }.run()
             }));
             let end = r.unwrap_or_else(|_| Err("internal network error".into()));
             if log_enabled() {
@@ -162,8 +177,19 @@ impl Here {
         let _ = (&self.wake).write(&[1]);
     }
     fn send(&self, text: bool, data: Vec<u8>) {
-        self.sh.unsent.fetch_add(data.len(), Ordering::Relaxed);
-        self.sh.q.lock().unwrap().out.push((if text { TEXT } else { BINARY }, data));
+        let n = data.len();
+        let mut q = self.sh.q.lock().unwrap();
+        // A server that does not listen must not make pages fill this process instead of their own. Who has
+        // little waiting does not pay for the others.
+        if q.full || KEPT.load(Ordering::Relaxed) + n > KEEP && self.sh.kept.load(Ordering::Relaxed) + n > 1 << 20 {
+            q.full = true;
+        } else {
+            self.sh.unsent.fetch_add(n, Ordering::Relaxed);
+            self.sh.kept.fetch_add(n, Ordering::Relaxed);
+            KEPT.fetch_add(n, Ordering::Relaxed);
+            q.out.push((if text { TEXT } else { BINARY }, data));
+        }
+        drop(q);
         self.ring();
     }
     fn close(&self, code: Option<u16>, reason: String) {
@@ -266,24 +292,31 @@ fn random<const N: usize>() -> [u8; N] {
 
 /// Connects and shakes hands. Returns the chosen protocol and what the server has said since.
 fn link(net: &'static Net, url: &Url, page: Option<&Url>, protocols: &[String], bound: Option<&str>) -> Result<(Link, String, Vec<u8>), String> {
+    // To a server that wants safe connections only, this is one as well.
+    let safe = net.safely(url);
+    let url = safe.as_ref().unwrap_or(url);
     if !matches!(net.verdict(url, Kind::Fetch, page), super::Verdict::Pass) {
         return Err("blocked".into());
     }
-    let (s, tls) = net.connect(url, true)?;
+    // No page of a tab: nobody could be asked about a wrong certificate.
+    let (s, tls) = net.connect(url, true, false)?;
     let mut l = Link { s, tls: tls.map(Box::new), out: vec![] };
     let key = crate::page::js::base64(&random::<16>());
-    let third = page.is_some_and(|p| p.site() != url.site());
+    // As for a request: a page that came without `https` is a stranger to what its own site has with it.
+    let third = page.is_some_and(|p| p.site() != url.site() || (p.scheme == "http" && matches!(url.scheme.as_str(), "wss" | "https")));
+    // A page that is locked away from its origin is a stranger everywhere, as it is for a request.
+    let shut = page.is_some_and(|p| p.around.origin.is_some());
     let part = page.and_then(|p| p.around.top.as_deref()).filter(|t| *t != url.site()).unwrap_or_default();
     let part = &super::kept_apart(part.into(), &url.site(), bound, page.map(|p| p.site()).as_deref());
-    let reach = if third || !part.is_empty() { Reach::Any } else { Reach::Same };
+    let reach = if third || shut || !part.is_empty() { Reach::Any } else { Reach::Same };
     let port = url.port.map_or(String::new(), |p| format!(":{p}"));
     let q = url.query.as_ref().map_or(String::new(), |q| format!("?{q}"));
     let mut head = format!("GET {}{q} HTTP/1.1\r\nHost: {}{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nUser-Agent: {USER_AGENT}\r\nAccept-Language: en-US,en;q=0.9\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nSec-Fetch-Dest: websocket\r\nSec-Fetch-Mode: websocket\r\n", url.path, url.host);
     if let Some(p) = page {
         // A socket has the same origin as the page at the same host.
-        let own = (&p.host, p.port) == (&url.host, url.port) && (p.scheme == "https") == (url.scheme == "wss");
-        head += &format!("Origin: {}\r\nSec-Fetch-Site: {}\r\n", if p.is_http() { p.origin() } else { "null".into() }, if own { "same-origin" } else if !third { "same-site" } else { "cross-site" });
-        if let Some(a) = net.logins.at(&p.origin()).filter(|_| own && p.around.origin.is_none() && bound.is_none_or(|b| b == url.site())) {
+        let own = !shut && (&p.host, p.port) == (&url.host, url.port) && (p.scheme == "https") == (url.scheme == "wss");
+        head += &format!("Origin: {}\r\nSec-Fetch-Site: {}\r\n", if p.is_http() { p.origin() } else { "null".into() }, if own { "same-origin" } else if !third && !shut { "same-site" } else { "cross-site" });
+        if let Some(a) = net.logins.at(&p.server()).filter(|_| own && p.around.origin.is_none() && bound.is_none_or(|b| b == url.site())) {
             head += &format!("Authorization: {a}\r\n");
         }
     }
@@ -397,6 +430,10 @@ struct Talk<'a> {
     left: Option<Instant>,
     /// What the server said as its goodbye.
     told: Option<(u16, String)>,
+    /// Bytes of answers to pings since the network last had taken everything.
+    owed: usize,
+    /// Bytes of the page that the network had not taken when it was last looked at.
+    handed: usize,
 }
 impl Talk<'_> {
     fn bye(&mut self, code: Option<u16>, reason: &str) {
@@ -435,6 +472,7 @@ impl Talk<'_> {
                     let mut o = vec![];
                     frame(&mut o, PONG, &body);
                     let _ = self.link.put(&o);
+                    self.owed += o.len();
                 }
                 PONG => {}
                 _ => {
@@ -469,8 +507,19 @@ impl Talk<'_> {
         Ok(())
     }
 
+    /// Once the network has taken everything, nothing of it is kept here any more, and no answer is owed.
+    fn taken(&mut self) {
+        if !self.link.waits() {
+            let n = std::mem::take(&mut self.handed);
+            self.sh.kept.fetch_sub(n, Ordering::Relaxed);
+            KEPT.fetch_sub(n, Ordering::Relaxed);
+            self.owed = 0;
+        }
+    }
+
     /// Takes over what the page has queued, once the network has taken what came before.
     fn give(&mut self) -> io::Result<bool> {
+        self.taken();
         if self.link.waits() || self.left.is_some() {
             return Ok(self.sh.q.lock().unwrap().gone);
         }
@@ -487,7 +536,9 @@ impl Talk<'_> {
             self.bye(code, &reason);
         }
         self.link.flush()?;
-        self.sh.unsent.fetch_sub(out.iter().map(|m| m.1.len()).sum(), Ordering::Relaxed);
+        self.handed = out.iter().map(|m| m.1.len()).sum();
+        self.sh.unsent.fetch_sub(self.handed, Ordering::Relaxed);
+        self.taken();
         Ok(gone)
     }
 
@@ -512,6 +563,9 @@ impl Talk<'_> {
             // In this order: nobody rings again for what is queued when the last bytes leave.
             self.link.flush().map_err(e)?;
             let gone = self.give().map_err(e)?;
+            if self.sh.q.lock().unwrap().full {
+                return Err("the page says more than the network takes".into());
+            }
             if let Some(t) = self.left {
                 // The server hangs up first, unless it takes too long.
                 let over = t.elapsed() > FAREWELL || !open || gone && !self.link.waits();
@@ -521,7 +575,8 @@ impl Talk<'_> {
             } else if !open {
                 return Err("connection lost".into());
             }
-            let full = self.sh.unseen.load(Ordering::Relaxed) > AHEAD;
+            // A server that pings on and on without taking the answers waits until it has taken them.
+            let full = self.sh.unseen.load(Ordering::Relaxed) > AHEAD || self.owed > OWED;
             #[cfg(unix)]
             let (sfd, bfd) = (self.link.s.as_raw_fd(), self.bell.as_raw_fd());
             #[cfg(windows)]
@@ -633,6 +688,26 @@ mod tests {
         p.put(0x88, &[&3001u16.to_be_bytes()[..], b"ok"].concat());
         drop(p);
         assert_eq!(next(&rx), Ev::Closed { code: 3001, reason: "ok".into(), clean: true });
+    }
+
+    /// A page that is locked away from its origin is a stranger to its own server too.
+    #[test]
+    fn from_a_page_locked_away() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let net: &'static Net = Box::leak(Box::new(Net::new()));
+        let u = |s: &str| Url::parse(&format!("{s}://{}/chat", l.local_addr().unwrap())).unwrap();
+        for c in ["k=v; SameSite=Strict", "open=1"] {
+            net.jar.lock().unwrap().set(&u("http"), c, false, Reach::Same, "");
+        }
+        let mut page = u("http");
+        page.around.origin = Some("null".into());
+        let (tx, rx) = channel();
+        let _w = Ws::open(net, u("ws"), Some(page), vec![], None, move |e| drop(tx.send(e))).unwrap();
+        let (_p, head) = Peer::new(&l, "");
+        for h in ["Origin: null\r\n", "Sec-Fetch-Site: cross-site\r\n", "Cookie: open=1\r\n"] {
+            assert!(head.contains(h), "{h} in {head}");
+        }
+        assert_eq!(next(&rx), Ev::Open(String::new()));
     }
 
     /// What the page says while the network is still busy with what it said before must go out as well.

@@ -31,7 +31,7 @@ addEventListener('DOMContentLoaded', async () => {
   const h = document.createElement('div'); h.innerHTML = '<img src=shield-ad.gif loading=lazy width=9 height=9 alt=ad><iframe src=shield-ad.html loading=lazy></iframe><img src=shield-none.gif width=9 height=9>'; document.body.append(h); await wait(90);
   const sizes = () => [...h.children].map(e => e.offsetHeight > 0); ok('no holes', sizes(), [false, false, true]); h.children[0].src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'; h.children[1].src = 'shield.json'; await wait(90); ok('something else', sizes(), [true, true, true]);
   const d = document.createElement('div'); d.innerHTML = '<p class=generic-ad>ad</p><p class="outer inner-ad"><u>ad</u></p>'; document.body.append(d); await wait(50); ok('names that turn up', [shown('.generic-ad'), shown('u')], [false, false]);
-  await wait(450); document.querySelector('#player').className = 'ad-showing'; await wait(100); ok('player ad', [skipped, document.querySelector('video').muted], [true, true]);
+  await wait(450); document.querySelector('#player').className = 'ad-showing'; await wait(100); ok('no player ad from a list', [skipped, document.querySelector('video').muted], [false, false]);
   document.querySelector('#player').className = ''; await wait(100); ok('sound again', document.querySelector('video').muted, false);
   document.title = bad ? 'FAIL' : 'PASS'; window.summary = `${document.title} ${lines.join('\n')}`;
 });

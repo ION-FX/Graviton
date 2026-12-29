@@ -51,8 +51,9 @@ pub const RUN: u8 = 3;
 pub const SKIP: u8 = 4;
 
 pub const SECTIONS: usize = 7;
-/// Start of a block; changes with the format.
-pub const MAGIC: u64 = 0x3230_7466_7276_6147;
+/// Start of a block; changes with the format, and with what a list may put into one: a block that was packed
+/// before is then made again.
+pub const MAGIC: u64 = 0x3330_7466_7276_6147;
 
 pub fn hash(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325, |h, c| (h ^ *c as u64).wrapping_mul(0x100_0000_01b3))
@@ -78,6 +79,8 @@ pub fn word(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'%'
 }
 
+/// Graviton's own list. `skip-player-ads` clicks on what its rule names, so no other list gets to use it.
+const OWN: &str = include_str!("../../filters/core.txt");
 /// Scriptlets that `scriptlets.js` knows, by all their names.
 const KNOWN: &str = " set set-constant json-prune json-prune-fetch-response json-prune-xhr-response aopr abort-on-property-read aopw abort-on-property-write acs abort-current-script abort-current-inline-script acis nostif prevent-setTimeout no-setTimeout-if nosiif prevent-setInterval no-setInterval-if nano-stb adjust-setTimeout nano-sib adjust-setInterval aeld prevent-addEventListener addEventListener-defuser no-fetch-if prevent-fetch no-xhr-if prevent-xhr nowoif prevent-window-open window.open-defuser noeval noeval-if prevent-eval-if ra remove-attr rc remove-class set-local-storage-item set-session-storage-item skip-player-ads ";
 
@@ -224,6 +227,8 @@ pub struct Builder {
     never: HashSet<u64>,
     sites: Vec<(u32, u32)>,
     seen: HashSet<u64>,
+    /// Whether the list that is being added is `OWN`.
+    own: bool,
 }
 
 fn put_list(d: &mut Vec<u8>, l: &(Vec<u32>, Vec<u32>)) {
@@ -243,6 +248,7 @@ fn condition(c: &str) -> bool {
 
 impl Builder {
     pub fn add(&mut self, text: &str) {
+        self.own = text == OWN;
         // For each open `!#if`: whether its lines count, and whether those around it do.
         let mut ifs: Vec<(bool, bool)> = vec![];
         for line in text.lines().map(str::trim) {
@@ -286,7 +292,7 @@ impl Builder {
         };
         if js {
             let name = body.split(',').next().unwrap_or("").trim().trim_end_matches(".js");
-            if name.is_empty() && not || KNOWN.contains(&format!(" {name} ")) {
+            if name.is_empty() && not || KNOWN.contains(&format!(" {name} ")) && (self.own || not || name != "skip-player-ads") {
                 self.site(sites, if not { SKIP } else { RUN }, body);
             }
             return true;
@@ -299,10 +305,17 @@ impl Builder {
         if let Some(s) = sel.strip_suffix(":remove()") {
             sel = s.into();
         } else if let Some((s, css)) = sel.strip_suffix(')').and_then(|s| s.split_once(":style(")) {
-            if css.contains(['{', '}', '\\']) || not {
+            // Declarations that end in their rule, and none that fetches: next to a selector for an attribute, an
+            // address would tell its server what is on the page.
+            let low = css.to_ascii_lowercase();
+            if css.contains(['{', '}', '\\', '@']) || !closed(css) || low.contains("url(") || low.contains("image-set(") || s.contains(['{', '}']) || not {
                 return true;
             }
             (sel, kind) = (format!("{s}{{{css}}}"), CSS);
+        }
+        // What would begin a rule of another kind, as `@import`, and what `record` would cut off in the middle.
+        if sel.starts_with('@') || sel.contains("<!--") || sel.contains("-->") || sel.len() > 65535 {
+            return true;
         }
         // Selectors only other blockers understand.
         if kind != CSS && sel.contains(['{', '}']) || sel.contains("/*") || [":has-text(", ":contains(", "-abp-", ":upward(", ":xpath(", ":matches-", ":remove", ":style(", ":min-text", ":watch-attr", ":others(", ":shadow("].iter().any(|x| sel.contains(x)) {
@@ -490,6 +503,27 @@ impl Builder {
         parts.iter().for_each(|p| out.extend(p));
         out
     }
+}
+
+/// Whether the strings and brackets that begin in `s` also end in it, so that it takes in nothing of what follows
+/// it in a style sheet.
+fn closed(s: &str) -> bool {
+    let (mut open, mut quote) = (vec![], 0);
+    for c in s.bytes() {
+        match c {
+            _ if quote != 0 => quote = if c == quote { 0 } else { quote },
+            b'"' | b'\'' => quote = c,
+            b'(' => open.push(b')'),
+            b'[' => open.push(b']'),
+            b')' | b']' => {
+                if open.pop() != Some(c) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    open.is_empty() && quote == 0
 }
 
 /// A class or id that every element matching `s` has, so that the rule can wait until it turns up.

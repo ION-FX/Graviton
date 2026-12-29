@@ -34,6 +34,8 @@ const FRAME: usize = 16 << 10;
 /// How much the server may send ahead, per response and in total.
 const AHEAD: usize = 4 << 20;
 const AHEAD_ALL: usize = 12 << 20;
+/// The most requests at once over one connection, whatever the server allows. Servers say 100 to 256.
+const MOST: usize = 256;
 
 const QUIET: Duration = Duration::from_secs(60);
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -122,6 +124,13 @@ impl H2 {
     pub fn room(&self, n: usize) -> bool {
         let st = self.st.lock().unwrap();
         st.closed || n < st.limit
+    }
+
+    /// Ends the connection from here, for instance because it should never have been. The reader
+    /// tells everybody.
+    pub fn hang_up(&self) {
+        self.st.lock().unwrap().closed = true;
+        let _ = self.sock.shutdown(Shutdown::Both);
     }
 
     /// Sends a request, or gives it back if the connection has been closed.
@@ -328,6 +337,11 @@ impl H2 {
             }
             inp.drain(..at);
             self.flush();
+            // While somebody is stuck in writing, the answers to what the server goes on asking pile up. That
+            // is far more than requests ever make.
+            if self.out.lock().unwrap().len() > 8 << 20 {
+                return Err("the server does not listen".into());
+            }
             match (&self.sock).read(&mut wire) {
                 Ok(0) => return Err("closed by server".into()),
                 Ok(n) => {
@@ -415,7 +429,8 @@ impl H2 {
                     return if last { self.done(net, id) };
                 }
                 if let Some(n) = list.iter().find(|f| f.0 == "content-length").and_then(|f| f.1.parse::<usize>().ok()) {
-                    s.raw.body.reserve_exact(n.min(8 << 20));
+                    // Little of it: the server can say any size for many requests at once and send nothing.
+                    s.raw.body.reserve_exact(n.min(64 << 10));
                 }
                 (s.raw.status, s.raw.headers) = (code, list);
             }
@@ -435,7 +450,8 @@ impl H2 {
                     let v = u32_at(e, 2).unwrap();
                     match u16::from_be_bytes([e[0], e[1]]) {
                         1 => st.enc.set_max(v as usize),
-                        3 => st.limit = v as usize,
+                        // As many as the server likes, but not without end: each one keeps its answer in memory.
+                        3 => st.limit = (v as usize).min(MOST),
                         4 => {
                             let d = v as i64 - st.initial;
                             st.initial = v as i64;
@@ -450,6 +466,7 @@ impl H2 {
                 self.moved.notify_all();
                 net.stir();
             }
+            PING if b.len() != 8 => return Err("bad frame".into()),
             PING if flags & ACK == 0 => self.post(PING, ACK, 0, b),
             WINDOW => {
                 let n = (word(0)? & !(1 << 31)) as i64;
@@ -648,6 +665,14 @@ mod tests {
             let r = wait(a).unwrap();
             assert_eq!((r.status, r.text(), r.header("x-path")), (200, format!("path /{i}"), Some(format!("/{i}").as_str())));
         }
+    }
+
+    #[test]
+    fn not_as_many_as_the_server_likes() {
+        let (_l, mut p, _get, c) = open();
+        p.put(SETTINGS, 0, 0, &[0, 3, 0xff, 0xff, 0xff, 0xff]);
+        while !matches!(p.get().unwrap(), (SETTINGS, ACK, ..)) {}
+        assert_eq!(c.st.lock().unwrap().limit, MOST);
     }
 
     #[test]
@@ -850,7 +875,7 @@ mod tests {
 
     #[test]
     fn nonsense() {
-        let bad: [(u8, u8, &[u8]); 6] = [(HEADERS, END_HEADERS, &[0xff; 9]), (CONTINUATION, 0, &[]), (DATA, PADDED, &[200, 1]), (PUSH, END_HEADERS, &[0; 8]), (GOAWAY, 0, &[1]), (HEADERS, PADDED, &[])];
+        let bad: [(u8, u8, &[u8]); 7] = [(HEADERS, END_HEADERS, &[0xff; 9]), (CONTINUATION, 0, &[]), (DATA, PADDED, &[200, 1]), (PUSH, END_HEADERS, &[0; 8]), (GOAWAY, 0, &[1]), (HEADERS, PADDED, &[]), (PING, 0, &[0; 9])];
         for (kind, flags, b) in bad {
             let (l, mut p, get) = pair();
             let a = get("/x", &[]);
