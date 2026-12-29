@@ -207,6 +207,12 @@ impl Moment {
 
 /// Text in an old encoding, read with the tables of the system's C library. `None` if it has none for `name`.
 pub fn recode(b: &[u8], name: &str) -> Option<String> {
+    // A page picks the number of a code page. Only those are read that are the same on every system and
+    // keep ASCII as it is: 0 to 3 stand for whatever this system is set to, and in others, like those of
+    // EBCDIC, bytes that look harmless to the server are tags.
+    if name.strip_prefix("CP").is_some_and(|n| !matches!(n.parse::<u32>(), Ok(437 | 720 | 737 | 775 | 819 | 850 | 852 | 855 | 857 | 858 | 860..=866 | 869 | 874 | 932 | 936 | 949 | 950 | 1250..=1258))) {
+        return None;
+    }
     #[cfg(windows)]
     return recode_win(b, name);
     #[cfg(unix)]

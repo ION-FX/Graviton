@@ -509,6 +509,10 @@ impl Line {
         #[cfg(windows)]
         let mut tries = 20;
         let mut o = loop {
+            // Nobody waits for it any more.
+            if self.lock().over {
+                return;
+            }
             if let Some(o) = Out::open(hz) {
                 break o;
             }
@@ -765,6 +769,28 @@ impl Speaker {
     }
 }
 
+/// How many threads feed a device, in this whole process. One whose sound has been let go lives a
+/// moment longer, so a tab that lets go and asks anew all the time would add threads without end.
+/// A tab holds 32 sounds at most and a page seldom more than a few, so this is far from what is used.
+static LIVE: AtomicU32 = AtomicU32::new(0);
+const MOST: u32 = 256;
+/// A place among them, given back when its thread ends, however it ends.
+struct Live;
+impl Live {
+    fn new() -> Option<Live> {
+        if LIVE.fetch_add(1, Relaxed) >= MOST {
+            LIVE.fetch_sub(1, Relaxed);
+            return None;
+        }
+        Some(Live)
+    }
+}
+impl Drop for Live {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Relaxed);
+    }
+}
+
 /// The sound of this process.
 pub struct Here(Arc<Line>);
 impl Here {
@@ -776,11 +802,17 @@ impl Here {
         (seen.len >= size_of::<Seen>()).then(|| Here::start(hz, Some(seen)))?
     }
     fn start(hz: u32, seen: Option<Map>) -> Option<Here> {
+        let live = Live::new()?;
         let l = Arc::new(Line::default());
         (l.lock().hz, l.lock().now, l.lock().seen) = (hz, -1., seen);
         l.lock().note();
         let s = l.clone();
-        std::thread::Builder::new().name("sound".into()).stack_size(256 << 10).spawn(move || s.run(hz)).ok()?;
+        let run = move || {
+            // Kept until the thread ends, and given back as well if it never starts.
+            let _live = live;
+            s.run(hz)
+        };
+        std::thread::Builder::new().name("sound".into()).stack_size(256 << 10).spawn(run).ok()?;
         Some(Here(l))
     }
     pub fn add(&self, s: impl IntoIterator<Item = [f32; 2]>) -> u64 {
