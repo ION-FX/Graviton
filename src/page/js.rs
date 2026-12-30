@@ -20,6 +20,7 @@ use crate::dom::*;
 use crate::gfx::*;
 use crate::html::Parser;
 use crate::layout::Kind as BoxKind;
+use crate::net::csp::{Dir, Trust};
 use crate::net::url::Url;
 use rquickjs::function::{IntoArgs, Rest};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -348,6 +349,10 @@ pub fn fill(cx: &Ctx, h: &Rc<Host>, world: u32) -> Result<Persistent<Object<'sta
     let dom = compile::builtin(cx, &DOM, dom_text, "graviton:dom").map_err(fail)?;
     let e: Object = dom.call((n, g)).map_err(fail)?;
     compile::set_import(cx, e.get("import").map_err(fail)?);
+    // Scripts of extensions have rules of their own, see `chrome.js`.
+    if world == 0 {
+        compile::set_eval(cx, e.get("mayEval").map_err(fail)?);
+    }
     Ok(Persistent::save(cx, e))
 }
 
@@ -416,7 +421,7 @@ pub fn selectors(h: &Host, s: &str) -> Option<Sels> {
 }
 
 fn inline_decls(d: &Dom, n: NodeId) -> Vec<Decl> {
-    d.attr(n, "style").map_or(vec![], |s| parse_decls(&tokenize(s)))
+    d.style(n).map_or(vec![], |s| parse_decls(&tokenize(s)))
 }
 /// Writes a value like other browsers do, as scripts compare them: `rgb(255, 255, 255)` for
 /// `#fff`, `0px` for `0`, and a space after each comma.
@@ -642,6 +647,8 @@ fn style_set(h: &Host, n: NodeId, p: &str, v: &str, important: bool) -> bool {
         h.s.borrow_mut().epoch += 1;
     }
     d.d.set_attr(n, "style", &write_decls(&l));
+    // Scripts may style as they like, and of what was not allowed there is nothing left in this.
+    d.d.barred.remove(&n);
     true
 }
 
@@ -904,13 +911,18 @@ fn utf16_at(s: &str, i: usize) -> usize {
 pub fn set_attr(h: &Host, n: NodeId, k: &str, v: &str) -> bool {
     let mut d = h.doc.borrow_mut();
     d.d.set_attr(n, k, v);
+    match k {
+        "nonce" => drop(d.d.nonces.remove(&n)),
+        "style" => d.judge_style(n, true),
+        _ => {}
+    }
     let script = k == "src" && d.d.tag(n) == "script" && d.d.connected(n);
     d.attr_changed(n, k);
     drop(d);
     let mut s = h.s.borrow_mut();
     s.epoch += 1;
     if script && !s.started.contains(&n) {
-        s.inserted.push(n);
+        s.inserted.push((n, bind::world()));
         return true;
     }
     false
@@ -922,6 +934,7 @@ pub fn after_insert(h: &Host, l: &[NodeId]) -> u32 {
     let mut s = h.s.borrow_mut();
     s.epoch += 1;
     let any_custom = !d.d.defined.is_empty();
+    let hides = d.csp.get().hides();
     for &r in l {
         if !d.d.connected(r) {
             continue;
@@ -930,7 +943,7 @@ pub fn after_insert(h: &Host, l: &[NodeId]) -> u32 {
         d.style_text(p);
         // A script that was empty until now.
         if d.d.tag(p) == "script" && !s.started.contains(&p) {
-            s.inserted.push(p);
+            s.inserted.push((p, bind::world()));
             flags |= 1;
         }
         let mut stack = vec![r];
@@ -942,12 +955,15 @@ pub fn after_insert(h: &Host, l: &[NodeId]) -> u32 {
                 }
                 match tag.as_str() {
                     "script" => {
-                        s.inserted.push(n);
+                        s.inserted.push((n, bind::world()));
                         flags |= 1;
                     }
-                    "img" | "video" | "audio" | "iframe" | "input" | "source" | "style" | "link" | "base" | "meta" => d.discover_one(n),
+                    "img" | "video" | "audio" | "iframe" | "object" | "embed" | "input" | "source" | "style" | "link" | "base" | "meta" => d.discover_one(n),
                     t if any_custom && t.contains('-') => flags |= 2,
                     _ => {}
+                }
+                if hides {
+                    d.hide_nonce(n);
                 }
                 if sh != 0 {
                     stack.push(sh);
@@ -1287,9 +1303,31 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         attr |c: Ctx<'js>, n: u32, k: T| bind::js(&c, Nul(h.doc.borrow().d.attr(n, k.0)));
         attrs |n: u32| h.doc.borrow().d.el(n).map_or(vec![], |e| e.attrs.iter().flat_map(|(k, v)| [k.as_str().to_string(), v.to_string()]).collect::<Vec<String>>());
         setAttr |n: u32, k: T, v: T| set_attr(&h, n, k.0, v.0);
+        // The `style` attribute from a script that has the style itself in hand: no policy has anything against that.
+        setCss |n: u32, v: T| {
+            let mut d = h.doc.borrow_mut();
+            d.d.set_attr(n, "style", v.0);
+            d.d.barred.remove(&n);
+            d.attr_changed(n, "style");
+            h.s.borrow_mut().epoch += 1;
+        };
+        nonce |n: u32| h.doc.borrow().d.nonce(n).to_string();
+        setNonce |n: u32, v: T| { h.doc.borrow_mut().d.nonces.insert(n, v.0.into()); };
+        mayHandle |n: u32, t: T, tell: bool| h.doc.borrow_mut().may_handle(n, t.0, tell);
+        // Whether a text may become code. The browser's own scripts have asked in another way before `passEval`.
+        mayEval |c: Ctx<'js>, v: Value<'js>| h.passes.replace(false) || h.doc.borrow().csp.get().is_empty() || h.doc.borrow_mut().may_eval(false, &String::from_js(&c, v).unwrap_or_default());
+        passEval |on: bool| h.passes.set(on);
+        // For which world the next call does something, see `bind::next_for`.
+        actFor |w: u32| bind::next_for(w);
+        // What the `style` attribute says, if the policy of the page lets it say something.
+        css |n: u32| h.doc.borrow().d.style(n).unwrap_or("").to_string();
+        sheetBarred |n: u32| h.doc.borrow_mut().sheet_barred(n);
         removeAttr |n: u32, k: T| {
             let mut d = h.doc.borrow_mut();
             d.d.remove_attr(n, &k.0);
+            if k.0 == "nonce" {
+                d.d.nonces.remove(&n);
+            }
             d.attr_changed(n, &k.0);
             h.s.borrow_mut().epoch += 1;
         };
@@ -1356,7 +1394,12 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
                 let (tag, ns) = d.d.el(n).map_or(("body", Ns::Html), |e| (e.tag.as_str(), e.ns));
                 d.d.fresh.clear();
                 let f = Parser::parse_fragment(&mut d.d, tag, ns, &s.0, shades.0.first() == Some(&true));
-                (f, std::mem::take(&mut d.d.fresh))
+                let fresh = std::mem::take(&mut d.d.fresh);
+                if !d.csp.get().is_empty() {
+                    let l: Vec<u32> = fresh.iter().copied().filter(|&n| d.d.attr(n, "style").is_some()).collect();
+                    l.into_iter().for_each(|n| d.judge_style(n, true));
+                }
+                (f, fresh)
             };
             h.shaded();
             h.mark_started(f);
@@ -1404,7 +1447,10 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
                 while let crate::html::Step::Script(_) = p.run(&mut d.d) {}
             }
             (d.d.root, d.d.ids, d.d.quirks) = (root, ids, quirks);
-            d.d.fresh.clear();
+            // What is in there can come into the page as it is.
+            for n in std::mem::take(&mut d.d.fresh) {
+                d.judge_style(n, false);
+            }
             drop(d);
             h.shaded();
             h.mark_started(r);
@@ -1877,13 +1923,16 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         wsData |id: u32, b: Buf| if let Some(w) = h.sockets.borrow().get(&id) { w.send(false, b.0); };
         wsClose |id: u32, code: u32, why: S| if let Some(w) = h.sockets.borrow().get(&id) { w.close((code != 0).then_some(code as u16), why.0); };
         wsUnsent |id: u32| h.sockets.borrow().get(&id).map_or(0, |w| w.unsent()) as f64;
+        maySend |u: S| Url::parse(&u.0).is_none_or(|u| h.doc.borrow_mut().may_load(Dir::Form, &u, &Trust::default()));
         // `GET` is what links do, `get` and `POST` come from forms.
         navigate |c: Ctx<'js>, u: S, replace: bool, method: S, ct: S, body: Value<'js>, target: S| if method.0 != "GET" && !h.allowed(|a| a.forms) {
             h.log("error", format!("A frame may not send forms: {:.200}", u.0));
+        } else if method.0 != "GET" && !Url::parse(&u.0).is_none_or(|u| h.doc.borrow_mut().may_load(Dir::Form, &u, &Trust::default())) {
+            h.log("error", format!("The Content Security Policy of the page does not allow a form to be sent there: {:.200}", u.0));
         } else {
             let post = method.0.eq_ignore_ascii_case("post").then(|| (ct.0, files::body(&h, &c, body).unwrap_or_default()));
             let was = h.nested.replace(true);
-            h.go_to(&c, Nav { url: u.0, replace, post, target: target.0 });
+            h.go_to(&c, Nav { url: u.0, replace, post, target: target.0, form: method.0 != "GET", ..Default::default() });
             h.nested.set(was);
         };
         reload | | h.s.borrow_mut().reload = true;
@@ -1938,7 +1987,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
 
 fn web_assembly<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {
     prims! { o, cx, h;
-        wasmModule |c: Ctx<'js>, b: Buf| match wasm::module(&h, b.0) { Ok(n) => n.into_js(&c), Err(e) => e.into_js(&c) };
+        wasmModule |c: Ctx<'js>, b: Buf| match if h.doc.borrow_mut().may_eval(true, "") { wasm::module(&h, b.0) } else { Err("the Content Security Policy of the page does not allow it ('wasm-unsafe-eval' is missing)".into()) } { Ok(n) => n.into_js(&c), Err(e) => e.into_js(&c) };
         wasmValid |b: Buf| crate::wasm::Module::new(b.0).is_ok();
         wasmParts |m: u32| wasm::parts(&h, m);
         wasmCustoms |m: u32, n: S| wasm::customs(&h, m, &n.0).into_iter().map(Buf).collect::<Vec<_>>();

@@ -9,6 +9,7 @@ use crate::gfx::{IRect, Rect};
 use crate::given::Picked;
 use crate::page::drag::{Drag, Step};
 use crate::net::cookies::Reach;
+use crate::net::csp::{Dir, Guard, Trust};
 use crate::net::url::{Around, Url};
 use crate::net::ws::Ev;
 use crate::net::{Kept, Kind, Response};
@@ -262,6 +263,7 @@ names! {
     Coop: None Popups Same Alone NoOpener;
     When: Start End Idle;
     Part: Content Page Worker User Outer;
+    Dir: Script ScriptElem ScriptAttr StyleElem StyleAttr Img Font Media Connect Worker Frame Object Base Form;
     Cursor: Auto Default Pointer Text Move Grab Grabbing NotAllowed ColResize RowResize Wait Crosshair Help None Other;
 }
 records! {
@@ -273,11 +275,13 @@ records! {
     Mods { ctrl, shift, alt, meta }
     Mouse { kind, x, y, on, button, mods }
     Key { down, key, code, mods, repeat }
-    Nav { url, replace, post, target }
+    Nav { url, replace, post, target, rules, form }
+    Trust { nonce, parsed, sums, free }
+    Guard { rules, dir, trust, upgrade, also }
     Picked { name, path, date, body }
     Drag { x, y, mods, step }
     Open { nav, from, text }
-    Entry { url, title, state, doc, scroll, post }
+    Entry { url, title, state, doc, scroll, post, rules }
     Rest { hist, at, sessions, film, back }
     Policy { coop, origin, first }
     Word { end, ext, what }
@@ -287,7 +291,7 @@ records! {
 }
 choices!(Say { 1 Open { url, frame, kind }, 2 Say(a), 3 Log(a, b), 4 Shut });
 choices!(At { 1 Blank, 2 Foreign, 3 Here(a), 4 Gone });
-choices!(Do { 1 Go { nav, from }, 2 Write(a, b), 3 Close, 4 Focus, 5 Reload, 6 Disown });
+choices!(Do { 1 Go { nav, from }, 2 Write(a, b, c), 3 Close, 4 Focus, 5 Reload, 6 Disown });
 choices!(Cmd {
     1 Navigate(a), 2 Sleep(a), 3 Trim, 4 Restore(a), 5 Open(a), 6 Seen(a), 7 TabIn(a), 8 Reload(a), 9 Stop, 10 Go(a), 11 Resize { w, h, scale, outer }, 12 Show(a), 13 Look(a), 14 Focus(a),
     15 Fullscreen(a), 16 Mouse(a), 17 Wheel { x, y, dx, dy, mods, smooth }, 18 Key(a), 19 Paste(a), 20 Copy, 21 Cut, 22 SelectAll, 23 Find { text, step }, 24 Eval(a), 25 Emit { chan, args },
@@ -360,9 +364,9 @@ mod tests {
     #[test]
     fn there_and_back() {
         let u = Url::parse("https://a.b:81/c?d#e").unwrap();
-        let rest = Rest { hist: vec![Entry { url: "u".into(), title: "é".into(), state: "{}".into(), doc: 3, scroll: (1., 2.5), post: Some(("t".into(), vec![1, 2].into())) }], at: 0, sessions: HashMap::from([("o".into(), BTreeMap::from([("k".into(), "v".into())]))]), film: "f".into(), back: true };
+        let rest = Rest { hist: vec![Entry { url: "u".into(), title: "é".into(), state: "{}".into(), doc: 3, scroll: (1., 2.5), post: Some(("t".into(), vec![1, 2].into())), rules: Default::default() }], at: 0, sessions: HashMap::from([("o".into(), BTreeMap::from([("k".into(), "v".into())]))]), film: "f".into(), back: true };
         for c in [
-            Cmd::Open(Box::new(Open { nav: Nav { url: "x".into(), replace: true, post: None, target: "_top".into() }, from: u.clone(), text: Some(("t".into(), u.clone())) })),
+            Cmd::Open(Box::new(Open { nav: Nav { url: "x".into(), replace: true, post: None, target: "_top".into(), rules: Default::default(), form: true }, from: u.clone(), text: Some(("t".into(), u.clone())) })),
             Cmd::Restore(Box::new(rest)),
             Cmd::Resize { w: 1.5, h: 2., scale: 1.25, outer: (3., 4.5) },
             Cmd::Mouse(Mouse { kind: MouseKind::Up, x: 1., y: -1., on: (3., 4.5), button: 2, mods: Mods { ctrl: true, ..Default::default() } }),

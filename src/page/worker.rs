@@ -5,6 +5,7 @@ use super::host::{Due, Host};
 use super::js::{self, call, Js};
 use super::compile::Loaded;
 use super::{fetch, Cmd, Msg, Out};
+use crate::net::csp::{self, Csp, Dir, Guard, Live, Trust};
 use crate::net::url::Url;
 use crate::net::{Kind, Request, Response};
 use rquickjs::function::Rest;
@@ -104,6 +105,9 @@ struct Start {
     inside: Inside,
     /// Where the page says something.
     up: super::Sink,
+    /// The policies of the page, for a script that no server has given any, and what they say about others.
+    rules: Csp,
+    guard: Option<Arc<Guard>>,
 }
 
 /// `new Worker()`. An error here means that the page is not allowed to use the address.
@@ -114,11 +118,17 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
     if !(url.scheme == "data" || url.scheme == "file" && site.scheme == "file" || url.origin() == site.origin() && (url.origin() != "null" || url.scheme == "blob")) {
         return Err(bad());
     }
-    let d = h.doc.borrow();
+    let mut d = h.doc.borrow_mut();
+    let url = if d.csp.get().upgrades() { csp::safer(&url) } else { url };
     let inside = Inside { tx: d.tx.clone(), gen: d.gen, id, site: site.clone(), name, ready: Cell::new(false), module };
     let mut l = h.workers.borrow_mut();
     if l.len() >= MAX {
         inside.say(Ev::Missing("The page has too many workers".into()));
+        return Ok(());
+    }
+    let t = Trust { free: super::bind::world() != 0, ..Default::default() };
+    if !d.may_load(Dir::Worker, &url, &t) {
+        inside.say(Ev::Missing("The Content Security Policy of the page does not allow it".into()));
         return Ok(());
     }
     let body = d.blob(&url);
@@ -128,7 +138,7 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
     }
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let s = Start { url, module, body, blobs: d.blobs.clone(), headless: h.headless, visible: d.visible, inside, up: h.out.clone() };
+    let s = Start { url, module, body, blobs: d.blobs.clone(), headless: h.headless, visible: d.visible, inside, up: h.out.clone(), rules: if t.free { Csp::default() } else { d.csp.get() }, guard: d.guard(Dir::Worker, t) };
     let (t, halt) = (tx.clone(), stop.clone());
     let made = std::thread::Builder::new().name("worker".into()).stack_size(8 << 20).spawn(move || {
         run(s, t, rx, halt);
@@ -140,12 +150,12 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
     Ok(())
 }
 
-fn load(u: &Url, site: &Url, stop: &Arc<AtomicBool>) -> Result<Response, String> {
+fn load(u: &Url, site: &Url, guard: Option<Arc<Guard>>, stop: &Arc<AtomicBool>) -> Result<Response, String> {
     let r = if u.scheme == "file" {
         super::local(u)?
     } else {
         let mut q = Request::get(u.clone(), Kind::Script, Some(site.clone()));
-        q.cancel = Some(stop.clone());
+        (q.cancel, q.guard) = (Some(stop.clone()), guard);
         // Not over an open line for a secure page.
         fetch::wait(q, site)?
     };
@@ -163,8 +173,8 @@ fn load(u: &Url, site: &Url, stop: &Arc<AtomicBool>) -> Result<Response, String>
 }
 
 fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
-    let Start { url, module, body, blobs, headless, visible, inside, up } = s;
-    let r = match body.map_or_else(|| load(&url, &inside.site, &stop), Ok) {
+    let Start { url, module, body, blobs, headless, visible, inside, up, rules, guard } = s;
+    let r = match body.map_or_else(|| load(&url, &inside.site, guard, &stop), Ok) {
         Ok(r) => r,
         Err(e) => {
             inside.say(Ev::Missing(format!("{:.200}: {e}", url.to_string())));
@@ -174,6 +184,9 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
     // Around it is what is around its page.
     let mut d = Doc::new(Url { around: inside.site.around.clone(), ..r.url.clone() }, env_for(0., 0., 1., false), tx, 1);
     (d.blobs, d.visible) = (blobs, visible);
+    let own = if matches!(r.url.scheme.as_str(), "blob" | "data") { rules.clone() } else { Csp::of(&r) };
+    (d.csp, d.status) = (Live::new(own.within(&rules)), r.status);
+    d.outside = Some(rules).filter(|c| module && !c.is_empty());
     let (to, gen, id) = (inside.tx.clone(), inside.gen, inside.id);
     let out = Arc::new(move |o| match o {
         Out::Console(level, text) => drop(to.send(Msg::Worker { gen, id, ev: Ev::Log(level, text) })),
@@ -214,7 +227,7 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
 
 fn turn(js: &Js, h: &Host, rx: &Receiver<Msg>) {
     let ready = || h.worker.as_ref().is_some_and(|w| w.ready.get());
-    let (mut more, mut held, mut frame) = (false, vec![], Instant::now());
+    let (mut more, mut held, mut frame) = (h.breached(), vec![], Instant::now());
     const FRAME: Duration = Duration::from_micros(16_667);
     while !h.stop.load(Ordering::Relaxed) && !h.s.borrow().close {
         let raf = h.s.borrow().raf && h.doc.borrow().visible;
@@ -262,6 +275,7 @@ fn turn(js: &Js, h: &Host, rx: &Receiver<Msg>) {
             }
             more = h.progress(&cx);
             h.run_timers(&cx, Due::All);
+            h.tell_breaches(&cx);
             if raf && frame.elapsed() >= FRAME {
                 frame = Instant::now();
                 h.s.borrow_mut().raf = false;
@@ -270,6 +284,7 @@ fn turn(js: &Js, h: &Host, rx: &Receiver<Msg>) {
                 }
                 js::checkpoint(&cx, h);
             }
+            more |= h.breached();
         });
     }
 }
@@ -279,6 +294,7 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
     match m {
         Msg::Net { id, res, .. } => {
             let w = h.doc.borrow_mut().wants.remove(&id);
+            let res = h.doc.borrow_mut().answered(id, res, |r| r.redirected.then(|| r.url.clone()));
             match w {
                 Some((Want::Js(id), _)) => {
                     let d = fetch::finish(h, id, res);
@@ -349,7 +365,14 @@ pub fn import(cx: &Ctx, h: &Host, url: &str) -> rquickjs::Result<Option<String>>
     if !h.trusts(url) {
         return Ok(Some(format!("Extensions only run their own files, not '{url:.200}'.")));
     }
+    let u = if h.doc.borrow().csp.get().upgrades() { csp::safer(&u) } else { u };
+    let t = Trust { free: super::bind::world() != 0, ..Default::default() };
+    if !h.doc.borrow_mut().may_load(Dir::ScriptElem, &u, &t) {
+        return Ok(Some(format!("The script at '{url:.200}' failed to load: the Content Security Policy does not allow it.")));
+    }
+    let guard = h.doc.borrow().guard(Dir::ScriptElem, t);
     let known = h.doc.borrow().blob(&u);
+    let (asked, wants) = (u.clone(), guard.clone());
     let site = h.site();
     // Of the script of another origin the worker only learns whether it ran: how the server answered,
     // where it sent on to and what went wrong in the script would all tell what is in the answer.
@@ -359,11 +382,15 @@ pub fn import(cx: &Ctx, h: &Host, url: &str) -> rquickjs::Result<Option<String>>
         (Some(r), _) => Ok(r),
         (_, "http" | "https" | "data" | crate::ext::store::SCHEME) => {
             let mut q = Request::get(u, Kind::Script, Some(site.clone()));
-            q.cancel = Some(h.stop.clone());
+            (q.cancel, q.guard) = (Some(h.stop.clone()), guard);
             // Not over an open line for a secure page, also not in the end.
             fetch::wait(q, &site)
         }
         _ => Err("The address does not exist".into()),
+    };
+    let r = match wants {
+        Some(g) => h.doc.borrow_mut().judged(&g, &asked, r, |r| r.redirected.then(|| r.url.clone())),
+        None => r,
     };
     far |= r.as_ref().is_ok_and(|r| away(&r.url));
     match r {

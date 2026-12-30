@@ -5,6 +5,7 @@ use super::host::{Host, Nav};
 use super::js::{self, call};
 use super::tab::Page;
 use super::{frames, Cmd, Out, Sink};
+use crate::net::csp::Csp;
 use crate::net::url::Url;
 use crate::net::Response;
 use rquickjs::{ArrayBuffer, Ctx};
@@ -41,7 +42,8 @@ pub enum Role {
 pub enum Do {
     Go { nav: Box<Nav>, from: Option<Url> },
     /// `document.write()` into the empty page: the text, and what its links are relative to.
-    Write(String, Url),
+    /// The text, what its links are relative to, and the policies that the page there inherits.
+    Write(String, Url, Csp),
     Close,
     Focus,
     Reload,
@@ -186,10 +188,13 @@ pub fn open(h: &Host, mut nav: Nav, way: Way) -> u32 {
         return 0;
     }
     // What a page has made itself is saved, see there.
-    if nav.url.starts_with("blob:") || !way.link && nav.post.is_none() {
+    // A form goes on with the policy of the page, for all the places that servers may send it on to.
+    let held = nav.form && !h.doc.borrow().csp.get().is_empty();
+    if nav.url.starts_with("blob:") || !way.link && nav.post.is_none() && !held {
         h.open_tab(nav.url, false, way.quiet);
         return 0;
     }
+    nav.rules = h.doc.borrow().csp.get();
     let no = if way.link { frames::number() } else { 0 };
     if way.link {
         h.far.l.borrow_mut().push(Wind { no, name: name.clone(), role: Role::Opened, at: At::Blank, last: At::Blank });
@@ -200,7 +205,7 @@ pub fn open(h: &Host, mut nav: Nav, way: Way) -> u32 {
     no
 }
 /// `location` of another window has been set.
-pub fn go(h: &Host, no: u32, nav: Nav) {
+pub fn go(h: &Host, no: u32, mut nav: Nav) {
     if nav.url.starts_with("javascript:") || !h.far.has(no) {
         return;
     }
@@ -213,6 +218,7 @@ pub fn go(h: &Host, no: u32, nav: Nav) {
         // Nothing comes into the new window any more.
         return if empty { close(h, no) };
     }
+    nav.rules = h.doc.borrow().csp.get();
     let from = h.sender(&nav.url, false);
     act(h, no, Do::Go { nav: Box::new(nav), from });
 }
@@ -228,8 +234,8 @@ pub fn act(h: &Host, no: u32, what: Do) {
 }
 pub fn write(h: &Host, no: u32, text: String) {
     if text.len() < MOST {
-        let base = h.doc.borrow().base.clone();
-        act(h, no, Do::Write(text, base));
+        let (base, rules) = (h.doc.borrow().base.clone(), h.doc.borrow().csp.get());
+        act(h, no, Do::Write(text, base, rules));
     }
 }
 /// `postMessage()`. False if it is too much.

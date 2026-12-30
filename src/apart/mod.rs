@@ -307,14 +307,14 @@ impl Lent {
 /// Without what only makes sense in its own process.
 impl Wire for Request {
     fn put(&self, o: &mut Vec<u8>) {
-        let Request { url, method, headers, body, kind, initiator, cors, credentials, follow, kept, late, replace, gone: _, cancel: _, pieces: _, bound: _, away: _, asks: _, who: _, track: _ } = self;
+        let Request { url, method, headers, body, kind, initiator, cors, credentials, follow, kept, late, replace, guard, gone: _, cancel: _, pieces: _, bound: _, away: _, asks: _, who: _, track: _ } = self;
         (url.put(o), method.put(o), headers.put(o), body.put(o), kind.put(o), initiator.put(o));
-        ([cors, credentials, follow, late, replace].map(|b| b.put(o)), kept.put(o));
+        ([cors, credentials, follow, late, replace].map(|b| b.put(o)), kept.put(o), guard.put(o));
     }
     fn get(i: &mut &[u8]) -> Option<Request> {
         let mut r = Request::get(Wire::get(i)?, crate::net::Kind::Fetch, None);
         (r.method, r.headers, r.body, r.kind, r.initiator) = (Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?);
-        (r.cors, r.credentials, r.follow, r.late, r.replace, r.kept) = (Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?);
+        (r.cors, r.credentials, r.follow, r.late, r.replace, r.kept, r.guard) = (Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?);
         Some(r)
     }
 }

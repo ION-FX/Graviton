@@ -11,6 +11,7 @@ use crate::gfx::font::Fonts;
 use crate::gfx::*;
 use crate::media::player::{self, Answer, Ev, Fetch, Got, Peek, Player, Shown};
 use crate::media::*;
+use crate::net::csp::{self, Dir, Trust};
 use crate::net::url::Url;
 use crate::net::{self, Kind, Request};
 use rquickjs::Ctx;
@@ -133,7 +134,7 @@ pub fn micros(t: f64) -> Us {
 
 /// How the player gets the bytes at an address. `cors`: the element has `crossorigin`, and `include`
 /// if that says `use-credentials`.
-fn fetcher(d: &Doc, url: &Url, cors: bool, include: bool, stop: &Arc<AtomicBool>, foreign: &Arc<AtomicBool>) -> Result<Fetch, String> {
+fn fetcher(d: &Doc, url: &Url, cors: bool, include: bool, stop: &Arc<AtomicBool>, foreign: &Arc<AtomicBool>, trust: Trust) -> Result<Fetch, String> {
     match url.scheme.as_str() {
         "blob" => {
             let b = d.held(url).ok_or("The address does not exist any more.")?.0;
@@ -173,12 +174,22 @@ fn fetcher(d: &Doc, url: &Url, cors: bool, include: bool, stop: &Arc<AtomicBool>
             let cookies = !cors || include || super::fetch::same(&from, &url);
             // The origin that the first part came from.
             let first: Arc<std::sync::OnceLock<String>> = Arc::default();
+            // Each part can be sent on elsewhere, but the page hears only once that it may not be from there.
+            let (guard, live, told) = (d.guard(Dir::Media, trust), d.csp.clone(), Arc::new(AtomicBool::new(false)));
             Ok(Box::new(move |a, b, answer: Answer| {
                 let mut r = Request::get(url.clone(), Kind::Media, Some(from.clone()));
                 r.headers = vec![("Range".into(), format!("bytes={a}-{}", b - 1)), ("Accept-Encoding".into(), "identity".into())];
                 (r.cors, r.credentials, r.cancel) = (cors, cookies, Some(stop.clone()));
+                r.guard = guard.clone();
                 let (from, foreign, first) = (from.clone(), foreign.clone(), first.clone());
+                let (guard, live, told, asked) = (guard.clone(), live.clone(), told.clone(), csp::told_as(&url));
                 net::net().fetch(r, move |r| {
+                    if let Some(g) = guard {
+                        let l = g.end(&r, |r| r.redirected.then(|| r.url.clone()));
+                        if !l.is_empty() && !told.swap(true, Ordering::Relaxed) {
+                            live.tell(g.rules.clone(), l, asked);
+                        }
+                    }
                     // The address can lead to another site.
                     if r.as_ref().is_ok_and(|r| !super::fetch::same(&from, &r.url)) {
                         if !cors {
@@ -226,10 +237,17 @@ pub fn open(h: &Host, n: NodeId, url: &str, cors: bool) -> Result<(), String> {
     let fetch = if url.is_empty() {
         None
     } else {
-        let u = d.resolve(url).ok_or("The address is not valid.")?;
+        let mut u = d.resolve(url).ok_or("The address is not valid.")?;
+        if d.csp.get().upgrades() {
+            u = csp::safer(&u);
+        }
+        let t = Trust { free: super::bind::world() != 0, ..Default::default() };
+        if !d.may_load(Dir::Media, &u, &t) {
+            return Err(csp::error(&[]));
+        }
         foreign.store(u.is_http() && u.origin() != d.site().origin() && !cors, Ordering::Relaxed);
         let include = cors && d.d.attr(n, "crossorigin").is_some_and(|c| c.eq_ignore_ascii_case("use-credentials"));
-        Some(fetcher(&d, &u, cors, include, &stop, &foreign)?)
+        Some(fetcher(&d, &u, cors, include, &stop, &foreign, t)?)
     };
     let (tx, gen, stage) = (d.tx.clone(), d.gen, d.stage.clone());
     let player = Player::new(fetch, Box::new(move |new| stage.show(no, new)), Box::new(move |ev| {

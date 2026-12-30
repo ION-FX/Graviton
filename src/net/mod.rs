@@ -2,6 +2,7 @@
 //! Requests run on worker threads.
 pub mod cache;
 pub mod cookies;
+pub mod csp;
 mod h2;
 mod hpack;
 pub mod labels;
@@ -120,6 +121,8 @@ pub struct Request {
     pub who: u32,
     /// What extensions have to do with it.
     pub track: Option<Arc<Track>>,
+    /// What the page has ruled out, which goes for every address that a server sends it on to.
+    pub guard: Option<Arc<csp::Guard>>,
 }
 #[derive(Clone)]
 pub struct Away(pub Arc<dyn Fn(Request) + Send + Sync>);
@@ -141,7 +144,7 @@ pub fn kept_apart(part: String, site: &str, bound: Option<&str>, from: Option<&s
 
 impl Request {
     pub fn get(url: Url, kind: Kind, initiator: Option<Url>) -> Self {
-        Request { url, method: "GET".into(), headers: vec![], body: Body::default(), gone: None, kind, initiator, cors: false, credentials: true, follow: true, kept: Kept::Fresh, late: false, cancel: None, pieces: None, replace: false, bound: None, away: None, asks: None, who: traffic::me(), track: None }
+        Request { url, method: "GET".into(), headers: vec![], body: Body::default(), gone: None, kind, initiator, cors: false, credentials: true, follow: true, kept: Kept::Fresh, late: false, cancel: None, pieces: None, replace: false, bound: None, away: None, asks: None, who: traffic::me(), track: None, guard: None }
     }
     /// How soon it is needed, in the words of RFC 9218.
     fn urgency(&self) -> &'static str {
@@ -1434,6 +1437,10 @@ impl Net {
             if let Some(next) = resp.header("location").filter(|l| !l.is_empty()).and_then(|l| job.req.url.join(l)) {
                 // Not openly to a server that wants to be reached safely.
                 let next = self.safely(&next).unwrap_or(next);
+                let next = match job.req.guard.as_ref().map_or(Ok(next.clone()), |g| g.turn(&next)) {
+                    Ok(u) => u,
+                    Err(e) => return (job.done)(Err(e)),
+                };
                 let req = &mut job.req;
                 if job.hops >= 20 {
                     return (job.done)(Err("too many redirects".into()));

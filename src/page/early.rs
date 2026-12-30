@@ -5,7 +5,8 @@ use super::doc::style_request;
 use super::frames::{may_show, Within};
 use super::host::script_request;
 use super::Msg;
-use crate::html::{lines, Scan};
+use crate::html::{lines, Scan, TWICE};
+use crate::net::csp::{self, Csp, Dir, Guard, Trust};
 use crate::net::pieces::{Piece, Pieces, Took, Utf8};
 use crate::net::url::Url;
 use crate::net::{charset, decode_as, decode_text, net, old_charset, page_charset, unsaid, Kept, Kind, Request, Response};
@@ -28,9 +29,12 @@ enum Slot {
 /// A script, module or import map that the text of the page has.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Found {
-    Script(String, bool),
-    /// Its text and what addresses in it are relative to.
-    Map(String, Url),
+    /// The address, whether it is a module, and why it may be trusted.
+    Script(String, bool, Trust),
+    /// Its text, what addresses in it are relative to, and its nonce.
+    Map(String, Url, String),
+    /// A policy, and where `'self'` is.
+    Rules(String, Url),
 }
 
 #[derive(Default)]
@@ -84,6 +88,8 @@ pub struct Early {
     warm: AtomicUsize,
     /// Who asks. Nothing is asked for without one.
     site: Mutex<Option<(Url, bool)>>,
+    /// The policies of the page, as far as it has come. The document asks them again and tells the page.
+    rules: Mutex<Csp>,
 }
 
 impl Early {
@@ -107,7 +113,8 @@ impl Early {
     }
 
     fn head(self: &Arc<Self>, r: &Response, within: Option<&Within>) -> bool {
-        if !matches!(r.mime().as_str(), "text/html" | "application/xhtml+xml") || r.attached() {
+        // Text in an address is there at once, and has the policy of whoever has given it, which is not known here.
+        if !matches!(r.mime().as_str(), "text/html" | "application/xhtml+xml") || r.attached() || r.url.scheme == "data" {
             return false;
         }
         let mut site = r.url.clone();
@@ -123,6 +130,11 @@ impl Early {
         (t.ct, t.base, t.head) = (r.header("content-type").map(str::to_string), Some(site.clone()), Some(r.clone()));
         drop(t);
         *self.site.lock().unwrap() = Some((site, scripts));
+        let rules = Csp::of(r);
+        *self.rules.lock().unwrap() = match within {
+            Some(w) => rules.within(&w.csp.get()),
+            None => rules,
+        };
         for (_, v) in r.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("link")) {
             for (href, attrs) in links(v) {
                 let a = |k: &str| attrs.iter().find(|a| a.0 == k).map(|a| a.1.as_str());
@@ -188,8 +200,16 @@ impl Early {
             let at = *start + at;
             let a = |k: &str| attrs.iter().find(|a| a.0 == k).map(|a| a.1.as_str());
             match name {
+                "meta" => {
+                    if a("http-equiv").is_some_and(|k| k.trim().eq_ignore_ascii_case("content-security-policy")) {
+                        let text = a("content").unwrap_or("");
+                        self.rules.lock().unwrap().meta(text, base);
+                        found.push((at, Found::Rules(text.into(), base.clone())));
+                    }
+                }
                 "base" => {
-                    if let Some(u) = a("href").and_then(|h| base.join(h)) {
+                    let may = |u: &Url| { let c = self.rules.lock().unwrap(); !c.stops(&c.request(Dir::Base, u, false, &Trust::default())) };
+                    if let Some(u) = a("href").and_then(|h| base.join(h)).filter(may) {
                         *base = Url { around: base.around.clone(), ..u };
                     }
                 }
@@ -202,12 +222,17 @@ impl Early {
                 _ if a("nomodule").is_some() => {}
                 _ => {
                     let ty = a("type").unwrap_or("").trim().to_ascii_lowercase();
+                    let trust = || {
+                        let t = trust(a);
+                        if csp::torn(attrs.iter().map(|a| (a.0.as_str(), a.1.as_str()))) { Trust { nonce: String::new(), ..t } } else { t }
+                    };
                     match (a("src").filter(|s| !s.trim().is_empty()), ty.as_str()) {
-                        (_, "importmap") => found.push((at, Found::Map(inside.into(), base.clone()))),
+                        (_, "importmap") if a("src").is_none() => found.push((at, Found::Map(inside.into(), base.clone(), trust().nonce))),
                         (Some(s), "" | "module" | "text/javascript" | "application/javascript") => {
                             if let Some(u) = base.join(s.trim()) {
-                                found.push((at, Found::Script(u.to_string(), ty == "module")));
-                                self.script(u, ty == "module", a("async").or(a("defer")).is_some());
+                                let t = trust();
+                                found.push((at, Found::Script(u.to_string(), ty == "module", t.clone())));
+                                self.script(u, ty == "module", a("async").or(a("defer")).is_some(), t);
                             }
                         }
                         _ => {}
@@ -225,45 +250,60 @@ impl Early {
         let has = |k: &str| rel.split_ascii_whitespace().any(|t| t == k);
         let u = base.join(href.trim()).filter(|_| !href.trim().is_empty())?;
         if has("modulepreload") {
-            self.script(u.clone(), true, true);
-            return Some(Found::Script(u.to_string(), true));
+            let t = trust(a);
+            self.script(u.clone(), true, true, t.clone());
+            return Some(Found::Script(u.to_string(), true, t));
         }
         if has("preconnect") {
             if let Some((site, _)) = self.site.lock().unwrap().as_ref().filter(|_| self.warm.fetch_add(1, Ordering::Relaxed) < 8) {
                 net().warm(u, site);
             }
         } else if has("stylesheet") && !has("alternate") && a("disabled").is_none() {
-            self.style(u, a("crossorigin"), a("media").is_some_and(|m| m.trim().eq_ignore_ascii_case("print")));
+            self.style(u, a("crossorigin"), a("media").is_some_and(|m| m.trim().eq_ignore_ascii_case("print")), trust(a));
         } else if has("preload") && a("media").is_none_or(|m| matches!(m.trim(), "" | "all" | "screen")) {
             match a("as").unwrap_or("").to_ascii_lowercase().as_str() {
-                "script" => self.script(u, false, false),
-                "style" => self.style(u, a("crossorigin"), false),
-                "font" if a("type").is_none_or(|t| t.is_empty() || t.contains("woff") || t.contains("ttf") || t.contains("otf")) => self.file(false, |site| Request::get(u, Kind::Font, Some(site))),
+                "script" => self.script(u, false, false, trust(a)),
+                "style" => self.style(u, a("crossorigin"), false, trust(a)),
+                "font" if a("type").is_none_or(|t| t.is_empty() || t.contains("woff") || t.contains("ttf") || t.contains("otf")) => self.file(false, Trust::default(), |site| Request::get(u, Kind::Font, Some(site))),
                 _ => {}
             }
         }
         None
     }
 
-    fn script(self: &Arc<Self>, u: Url, module: bool, late: bool) {
+    fn script(self: &Arc<Self>, u: Url, module: bool, late: bool, t: Trust) {
         let Some((site, true)) = self.site.lock().unwrap().clone() else { return };
         let (name, from) = (u.to_string(), site.origin());
         let r = script_request(u, module, &site);
-        self.ask(Request { late: late || r.late, ..r }, move |res| {
+        self.ask(Request { late: late || r.late, ..r }, t, move |res| {
             let res = Loaded::new(res, &name, module, &from).map(Box::new);
             Box::new(move |gen, id| Msg::Script { gen, id, res })
         });
     }
-    fn style(self: &Arc<Self>, u: Url, how: Option<&str>, late: bool) {
-        self.file(late, |site| style_request(u, how, site));
+    fn style(self: &Arc<Self>, u: Url, how: Option<&str>, late: bool, t: Trust) {
+        self.file(late, t, |site| style_request(u, how, site));
     }
-    fn file(self: &Arc<Self>, late: bool, make: impl FnOnce(Url) -> Request) {
+    fn file(self: &Arc<Self>, late: bool, t: Trust, make: impl FnOnce(Url) -> Request) {
         let Some((site, _)) = self.site.lock().unwrap().clone() else { return };
-        self.ask(Request { late, ..make(site) }, |res| Box::new(move |gen, id| Msg::Net { gen, id, res }));
+        self.ask(Request { late, ..make(site) }, t, |res| Box::new(move |gen, id| Msg::Net { gen, id, res }));
     }
-    fn ask(self: &Arc<Self>, mut req: Request, make: impl FnOnce(Result<Response, String>) -> Make + Send + 'static) {
+    fn ask(self: &Arc<Self>, mut req: Request, t: Trust, make: impl FnOnce(Result<Response, String>) -> Make + Send + 'static) {
         // What a secure page runs or is styled by is not asked for over an open line, as in `Doc::request_as`.
         let (page, kind) = (req.initiator.clone(), req.kind);
+        let rules = self.rules.lock().unwrap().clone();
+        let upgrade = rules.upgrades();
+        if upgrade {
+            req.url = csp::safer(&req.url);
+        }
+        // What the policy of the page does not allow is not asked for either: whoever has slipped it into the page
+        // may only want to hear that. And what is trusted for what is in it is looked at by the document.
+        let dir = super::doc::dir_of(kind);
+        if rules.stops(&rules.request(dir, &req.url, false, &t)) || rules.by_sum(dir, &req.url, &t) {
+            return;
+        }
+        if upgrade || !rules.is_empty() {
+            req.guard = Some(Arc::new(Guard { rules, dir, trust: t, upgrade, also: None }));
+        }
         if !req.url.is_http() || page.as_ref().is_some_and(|p| super::fetch::mixed_load(p, &req.url, kind)) {
             return;
         }
@@ -407,6 +447,11 @@ impl Drop for Early {
     }
 }
 
+/// Why an element may be trusted that has these attributes, see `Doc::trust`.
+fn trust<'a>(a: impl Fn(&str) -> Option<&'a str>) -> Trust {
+    let nonce = if a(TWICE).is_some() { "" } else { a("nonce").unwrap_or("") };
+    Trust { nonce: nonce.into(), parsed: true, sums: a("integrity").unwrap_or("").into(), free: false }
+}
 fn key(r: &Request) -> Key {
     // What was asked for with cookies is not for a script that says it wants none.
     (Url { fragment: None, ..r.url.clone() }.to_string(), r.kind, r.cors, r.kind == Kind::Style && r.credentials)
@@ -474,10 +519,11 @@ mod tests {
         e.read(html, &Url::parse("https://x.org/p/q").unwrap());
         let l = e.scripts(html.find("<base").unwrap());
         let d = |f: &str| format!("https://x.org/d/{f}");
+        let parsed = Trust { parsed: true, ..Default::default() };
         assert_eq!(l.len(), 3, "{l:?}");
-        assert_eq!(l[0], Found::Script(d("b.js"), true));
-        assert!(matches!(&l[1], Found::Map(t, u) if t == "{}" && u.to_string() == d("")));
-        assert_eq!(l[2], Found::Script(d("e.js"), true));
+        assert_eq!(l[0], Found::Script(d("b.js"), true, parsed.clone()));
+        assert!(matches!(&l[1], Found::Map(t, u, _) if t == "{}" && u.to_string() == d("")));
+        assert_eq!(l[2], Found::Script(d("e.js"), true, parsed));
         assert!(e.scripts(0).is_empty());
     }
 

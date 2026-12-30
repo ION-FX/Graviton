@@ -36,6 +36,7 @@ use crate::apart::outside::{self, Peer};
 use crate::css::style::Cursor;
 use crate::gfx::{IRect, Rect};
 use crate::json::{self, Json};
+use crate::net::csp::Csp;
 use crate::net::login::Asker;
 use crate::net::url::Url;
 use crate::net::{net, Kind, Request};
@@ -218,6 +219,8 @@ struct Tab {
     from: Option<Url>,
     /// A form that goes there.
     post: Option<(String, Vec<u8>)>,
+    /// What the policies of that page say, and whether it is a form.
+    rules: (Csp, bool),
     /// The tab with that page, and whether nothing has been shown here since then.
     by: Option<(u32, bool)>,
     /// What plays, as bits from `rest.rs`.
@@ -1345,6 +1348,7 @@ impl Browser {
             rest: None,
             from: None,
             post: None,
+            rules: Default::default(),
             by: None,
             media: 0,
             docs: 0,
@@ -1524,7 +1528,7 @@ impl Browser {
         }
         (t.here, t.said, t.drawn) = Default::default();
         let (r, home) = (t.rest.take().filter(|r| r.url() == t.url), t.url.starts_with(NEW_TAB));
-        let post = t.post.take();
+        let (post, (rules, form)) = (t.post.take(), std::mem::take(&mut t.rules));
         if let Some(r) = &r {
             t.sessions.extend(r.sessions.clone());
         }
@@ -1551,7 +1555,7 @@ impl Browser {
                 Cmd::Restore(r)
             }
             None => match t.from.take() {
-                Some(from) => Cmd::Open(Box::new(Open { nav: Nav { url: t.url.clone(), post: post.map(|(t, b)| (t, b.into())), ..Default::default() }, from, text: None })),
+                Some(from) => Cmd::Open(Box::new(Open { nav: Nav { url: t.url.clone(), post: post.map(|(t, b)| (t, b.into())), rules, form, ..Default::default() }, from, text: None })),
                 None => Cmd::Navigate(t.url.clone()),
             },
         });
@@ -1801,7 +1805,7 @@ impl Browser {
                         self.acts(l);
                         continue;
                     };
-                    (t.from, t.post, t.by) = (from, nav.post.and_then(|(t, b)| b.whole().ok().map(|v| (t, v.as_ref().clone()))), Some((by, true)));
+                    (t.from, t.rules, t.post, t.by) = (from, (nav.rules, nav.form), nav.post.and_then(|(t, b)| b.whole().ok().map(|v| (t, v.as_ref().clone()))), Some((by, true)));
                     // In front only if the user has just asked for it there.
                     self.show_new(id, self.used(by));
                 }
@@ -1846,7 +1850,7 @@ impl Browser {
                 self.get(id).and_then(|t| t.live.as_ref()).into_iter().for_each(|h| h.send(c(nav.clone())));
             }
             None => {
-                (t.url, t.from, t.post, t.rest) = (url, from, nav.post.and_then(|(t, b)| b.whole().ok().map(|v| (t, v.as_ref().clone()))), None);
+                (t.url, t.from, t.rules, t.post, t.rest) = (url, from, (nav.rules, nav.form), nav.post.and_then(|(t, b)| b.whole().ok().map(|v| (t, v.as_ref().clone()))), None);
                 self.wake(id, self.visible && id == self.active);
                 self.changed();
             }

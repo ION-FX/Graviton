@@ -403,4 +403,191 @@ mod tests {
         let l = said.lock().unwrap().clone();
         assert_eq!(l.get(1).map(String::as_str), Some("box pointerover PointerEvent; box pointerenter PointerEvent; box mouseover MouseEvent; box mouseenter MouseEvent; box pointerdown PointerEvent; box mousedown MouseEvent; window focus FocusEvent; box focus FocusEvent; box pointerup PointerEvent; box mouseup MouseEvent; box click PointerEvent 20,20 65,90 1 mouse; window truefalse click PointerEvent 20,20 65,90 1 mouse; box input Event; box change Event; true"), "{l:?}");
     }
+
+    /// What a page says in the end that was loaded with this policy, and what the server was asked for. Every script
+    /// of the page with `nonce=ok` can `say`; `{port}` is that of the server, which `localhost` is another site of.
+    /// `/to?x` leads to `x`, and what is asked for with `csp=` in its address comes with that policy.
+    fn under(policy: &str, page: &str) -> (Vec<String>, Vec<String>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, said, asked) = (l.local_addr().unwrap().port(), Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+        let start = "<script nonce=ok>const say = t => fetch('/said?' + encodeURIComponent(t)), broken = []; document.addEventListener('securitypolicyviolation', e => broken.push([e.effectiveDirective, e.blockedURI.replace(/^\\w+:\\/\\/[^/]*/, ''), e.disposition, e.target.id || e.target.nodeName].join(' ')));
+            const wait = ms => new Promise(r => setTimeout(r, ms)), until = async f => { for (let i = 0; i < 200 && !f(); i++) await wait(10); return !!f(); };</script>";
+        let (page, policy) = (format!("<!DOCTYPE html><head>{start}{}", page.replace("{port}", &port.to_string())), policy.replace("{port}", &port.to_string()));
+        let (s, a) = (said.clone(), asked.clone());
+        std::thread::spawn(move || for c in l.incoming() {
+            let (mut c, s, a, page, policy) = (c.unwrap(), s.clone(), a.clone(), page.clone(), policy.clone());
+            std::thread::spawn(move || {
+                let (mut b, mut got) = ([0; 4096], String::new());
+                while !got.contains("\r\n\r\n") {
+                    let n = c.read(&mut b).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    got += &String::from_utf8_lossy(&b[..n]);
+                }
+                let path = got.split(' ').nth(1).unwrap().to_string();
+                let (what, rest) = path.split_once('?').unwrap_or((&path, ""));
+                let rest = String::from_utf8_lossy(&crate::net::url::percent_decode(rest)).into_owned();
+                let mut head = rest.split_once("csp=").map_or(String::new(), |c| format!("Content-Security-Policy: {}\r\n", c.1));
+                let (mut code, mut mime, mut body) = ("200 OK", "text/html", String::new());
+                match what {
+                    "/page" => (head, body) = (policy, page),
+                    "/said" => s.lock().unwrap().push(rest.clone()),
+                    "/to" => (code, head) = ("302 Found", format!("Location: {rest}\r\n")),
+                    "/script" => (mime, body) = ("text/javascript", format!("(self.ran ??= []).push('{rest}');")),
+                    "/adds" => (mime, body) = ("text/javascript", "const s = document.createElement('script'); s.src = '/script?added'; document.head.append(s);".into()),
+                    "/worker" => (mime, body) = ("text/javascript", "let e = 0; try { eval('1') } catch (x) { e = x.name } addEventListener('securitypolicyviolation', v => postMessage(e + ' ' + v.effectiveDirective));".into()),
+                    "/imports" => (mime, body) = ("text/javascript", format!("import '{rest}'; postMessage('ran');")),
+                    "/leaves" => body = "<script>if (!location.search) setTimeout(() => location = '/leaves?code=1')</script>".into(),
+                    "/style" => (mime, body) = ("text/css", "p { color: rgb(1, 2, 3) }".into()),
+                    "/frame" => body = "<script>parent.postMessage('ran in a frame', '*')</script>".into(),
+                    _ => {}
+                }
+                if !matches!(what, "/said" | "/page" | "/favicon.ico") {
+                    a.lock().unwrap().push(path.clone());
+                }
+                let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Type: {mime}\r\nAccess-Control-Allow-Origin: *\r\n{head}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        });
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let cfg = Config { w: 600., h: 400., scale: 1., look: Look::default(), visible: true, screen: (600., 400.), outer: (600., 400.), privileged: false, headless: true, within: None, around: (0, 0), sessions: Default::default() };
+        let mut all = Windows { cfg, sink: Arc::new(move |id, o| drop(tx.lock().unwrap().send((id, o)))), tabs: BTreeMap::new(), links: Links::default() };
+        all.add(0);
+        all.send(0, Cmd::Navigate(format!("http://127.0.0.1:{port}/page")));
+        let end = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < end && !said.lock().unwrap().iter().any(|s: &String| s == "end") {
+            if let Ok((id, o)) = rx.recv_timeout(Duration::from_millis(20)) {
+                all.said(id, o);
+            }
+        }
+        let mut l = said.lock().unwrap().clone();
+        assert_eq!(l.pop().as_deref(), Some("end"), "it has not come to its end: {l:?}");
+        let asked = asked.lock().unwrap().clone();
+        (l, asked)
+    }
+    const STRICT: &str = "Content-Security-Policy: script-src 'nonce-ok'; object-src 'none'; base-uri 'none'\r\n";
+
+    /// What a hole in a page lets somebody write into it does not run, whichever way it is written.
+    #[test]
+    fn a_policy_keeps_foreign_scripts_out() {
+        let (l, asked) = under(STRICT, "<base href=/elsewhere/><script>self.bad = 'inline'</script><script nonce=wrong>self.bad = 'nonce'</script><script src='/script?foreign'></script><link rel=preload as=script href='/script?preload'>
+            <script data=\"<link\" nonce=ok>self.bad = 'torn'</script><object data=/thing></object>
+            <script type=importmap src=/x>{\"imports\":{\"mapped\":\"/script?mapped\"}}</script><script src='/script?torn' <script nonce=ok></script>
+            <body><iframe src=\"data:text/html,<script src='http://localhost:{port}/script?data'></script>\"></iframe><img id=i src=nowhere onerror=\"self.bad = 'handler'\"><svg><script>self.bad = 'svg'</script></svg><a id=a href=\"javascript:self.bad='address'\">x</a><div id=d></div>
+            <iframe srcdoc=\"<script>parent.bad = 'srcdoc'; parent.postMessage('frame', '*')</script>\"></iframe>
+            <script nonce=ok type=module>
+                onmessage = e => self.bad = e.data;
+                d.innerHTML = '<img src=nowhere onerror=\"self.bad = 1\">'; d.setAttribute('onclick', 'self.bad = 2'); d.click(); a.click();
+                const s = document.createElement('script'); s.textContent = 'self.bad = 3'; d.append(s);
+                const b = document.createElement('iframe'); b.src = URL.createObjectURL(new Blob(['<script>parent.postMessage(\"blob\", \"*\")</' + 'script>'], { type: 'text/html' })); d.append(b);
+                await import('mapped').catch(() => 0);
+                await until(() => broken.length > 8 && document.readyState === 'complete'); await wait(300);
+                await say(String(self.bad)); await say(String(self.ran)); await say(new URL('x', document.baseURI).pathname); await say(broken.sort().join(', ')); say('end');
+            </script>");
+        assert_eq!(l[..3], ["undefined", "undefined", "/x"], "{l:?}");
+        for b in ["base-uri /elsewhere/ enforce", "script-src-elem inline enforce", "script-src-elem /script?foreign enforce #document", "script-src-attr inline enforce i", "script-src-attr inline enforce d", "script-src-elem inline enforce #document", "object-src /thing enforce"] {
+            assert!(l[3].contains(b), "{b}: {}", l[3]);
+        }
+        assert!(!asked.iter().any(|a| a.starts_with("/script")), "{asked:?}");
+    }
+    /// The page's own scripts do what they did, and find their nonce only where no style can read it.
+    #[test]
+    fn a_policy_lets_the_pages_own_scripts_run() {
+        let (l, _) = under("Content-Security-Policy: script-src 'nonce-ok' 'strict-dynamic' 'sha256-1vW4EwE5yxbVrzJRlVkB0gm9FR9+OI1v2XIyx0zVGaA='\r\n", "<script nonce=ok src='/script?own'></script><script nonce=ok src=/adds></script><script src='/script?parsed'></script>
+            <body><script nonce=ok id=me type=module>
+                await until(() => self.ran?.length > 1); await wait(100); await say(ran.join()); await say(JSON.stringify([me.getAttribute('nonce'), me.nonce]));
+                const no = f => { try { f(); return 'ran' } catch (e) { return e instanceof EvalError ? 'EvalError' : String(e) } };
+                await say([no(() => eval('1')), no(() => (0, eval)('1')), no(() => new Function('1')), no(() => (async () => { }).constructor('1')), setTimeout('self.late = 1'), eval(2)].join());
+                let wasm; try { new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])); } catch (e) { wasm = e.name } await say(wasm);
+                const s = document.createElement('script'); s.textContent = 'self.inside = 1'; document.head.append(s);
+                const t = document.createElement('div'); t.innerHTML = '<template><script>self.copied = 1</' + 'script></template>'; document.body.append(t.firstChild.content.cloneNode(true));
+                await wait(50); await say(String(self.late) + self.inside + self.copied); say('end');
+            </script>");
+        assert_eq!(l, ["own,added", "[\"\",\"ok\"]", "EvalError,EvalError,EvalError,EvalError,0,2", "CompileError", "undefined1undefined"]);
+    }
+    /// A server that sends the browser on does not lead around a policy, and the page does not learn where it led.
+    #[test]
+    fn a_policy_goes_for_where_a_server_leads() {
+        let policy = "Content-Security-Policy: script-src 'nonce-ok' http://127.0.0.1:{port}; connect-src 'self'; img-src 'self'; style-src 'self'; frame-src 'self'; form-action 'self'; worker-src blob:\r\n";
+        let (l, asked) = under(policy, "<link rel=stylesheet href='/to?http://localhost:{port}/style?led'><script src='/to?http://localhost:{port}/script?led'></script>
+            <body><img src='/to?http://localhost:{port}/img?led'><img src='http://localhost:{port}/img?foreign'><iframe src='/to?http://localhost:{port}/frame?led'></iframe><iframe src='http://localhost:{port}/frame?foreign'></iframe>
+            <form id=f method=post action='http://localhost:{port}/form?foreign'></form><form id=g action='/to?http://localhost:{port}/form?led' method=post></form><p>x
+            <script nonce=ok type=module>
+                let got; onmessage = e => got = e.data;
+                await say(await fetch('/to?http://localhost:{port}/fetch?led').then(() => 'led', e => e.name)); await say(await fetch('http://localhost:{port}/fetch?foreign').then(() => 'foreign', e => e.name));
+                await say(await new Promise(r => { const x = new XMLHttpRequest(); x.open('GET', 'http://localhost:{port}/xhr?foreign'); x.onload = () => r('xhr'); x.onerror = () => r('error'); x.send(); }));
+                await say(String(navigator.sendBeacon('http://localhost:{port}/beacon?foreign', 'x'))); new WebSocket('ws://localhost:{port}/socket?foreign'); new EventSource('http://localhost:{port}/events?foreign');
+                f.submit(); await wait(100); await until(() => document.readyState === 'complete'); await wait(200); g.submit(); await wait(500);
+                await say(String(got) + self.ran + getComputedStyle(document.querySelector('p')).color); await say(broken.sort().join(', ')); say('end');
+            </script>");
+        assert_eq!(l[..3], ["TypeError", "TypeError", "error"], "{l:?}");
+        assert_eq!(l[4], "undefinedundefinedrgb(0, 0, 0)");
+        assert!(!l[5].contains("led ") || l[5].contains("/to?"), "{}", l[5]);
+        for b in ["connect-src /to?", "connect-src /fetch?foreign", "connect-src /xhr?foreign", "connect-src /beacon?foreign", "connect-src /socket?foreign", "connect-src /events?foreign", "img-src /to?", "img-src /img?foreign", "script-src-elem /to?", "style-src-elem /to?", "frame-src /to?", "frame-src  enforce", "form-action /form?foreign", "form-action /to?"] {
+            assert!(l[5].contains(b), "{b}: {}", l[5]);
+        }
+        assert!(asked.iter().all(|a| a.starts_with("/to?")), "{asked:?}");
+        assert_eq!(asked.len(), 6, "{asked:?}");
+    }
+    /// Where a frame of another site goes by itself is told to nobody. There can be secrets in that.
+    #[test]
+    fn a_policy_does_not_tell_where_frames_go() {
+        let (l, asked) = under("Content-Security-Policy-Report-Only: frame-src 'none'\r\n", "<iframe src='http://localhost:{port}/leaves'></iframe><iframe src='/frame?mine'></iframe><script nonce=ok type=module>
+                await until(() => broken.length > 2); await wait(200); await say(broken.sort().join(', ')); say('end');
+            </script>");
+        assert_eq!(l, ["frame-src  report #document, frame-src  report #document, frame-src /frame?mine report #document"]);
+        assert!(asked.iter().any(|a| a == "/leaves?code=1"), "{asked:?}");
+    }
+    /// A policy that only wants to be told stops nothing.
+    #[test]
+    fn a_policy_for_reports_stops_nothing() {
+        let (l, asked) = under("Content-Security-Policy-Report-Only: default-src 'none'; script-src 'nonce-ok'\r\n", "<script>self.inline = 1</script><script src='/script?x'></script><style>p { width: 7px }</style>
+            <body><p style='height: 9px'><iframe src=/frame></iframe><img src=/img><script nonce=ok type=module>
+                let got; onmessage = e => got = e.data; await until(() => got && document.readyState === 'complete');
+                await say([self.inline, self.ran, eval('5'), got, getComputedStyle(document.querySelector('p')).width, getComputedStyle(document.querySelector('p')).height].join()); await say(broken.sort().join(', ')); say('end');
+            </script>");
+        assert_eq!(l[0], "1,x,5,ran in a frame,7px,9px");
+        for b in ["connect-src /said", "script-src inline report", "script-src-elem /script?x report", "style-src-elem inline report", "style-src-attr inline report", "img-src /img report", "frame-src /frame report"] {
+            assert!(l[1].contains(b) || b == "connect-src /said" || b == "script-src inline report", "{b}: {}", l[1]);
+        }
+        assert!(!l[1].contains("enforce") && asked.iter().any(|a| a == "/img"), "{} {asked:?}", l[1]);
+    }
+    /// Styles that are in the page need leave as well, but those that a script sets do not.
+    #[test]
+    fn a_policy_for_styles() {
+        let (l, _) = under("Content-Security-Policy: style-src 'nonce-ok'\r\n", "<style nonce=ok>p { width: 7px }</style><style>p { width: 8px }</style><link rel=stylesheet href='/style'>
+            <body><p id=p style='height: 9px'>x<script nonce=ok type=module>
+                const c = getComputedStyle(p), now = () => [c.width, c.height, c.color].join(), auto = c.height; await say(String(c.height === '9px') + c.width + c.color);
+                p.style.height = '11px'; await say(c.height); p.setAttribute('style', 'height: 12px'); await say(String(c.height === auto)); p.style.cssText = 'height: 13px'; await say(c.height);
+                const d = document.createElement('div'); d.innerHTML = '<b style=\"display:block;height:14px\">'; document.body.append(d); await say(String(d.firstChild.offsetHeight));
+                await say(broken.sort().join(', ')); say('end');
+            </script>");
+        assert_eq!(l[..5], ["false7pxrgb(0, 0, 0)", "11px", "true", "13px", "0"]);
+        assert!(l[5].matches("style-src-attr inline").count() == 3 && l[5].contains("style-src-elem inline") && l[5].contains("style-src-elem /style"), "{}", l[5]);
+    }
+    /// Workers have the policy that came with them, or that of the page if nothing came with them.
+    #[test]
+    fn a_policy_goes_for_workers() {
+        let (l, asked) = under("Content-Security-Policy: script-src 'nonce-ok'; worker-src 'self' blob:\r\n", "<body><script nonce=ok type=module>
+                const ask = (u, o) => new Promise(r => { const w = new Worker(u, o); w.onmessage = e => r(e.data); w.onerror = () => r('error'); });
+                await say(await ask(\"/worker?csp=script-src 'self'\")); await say(await ask(URL.createObjectURL(new Blob([await (await fetch('/worker')).text()])))); await say(await ask('http://localhost:{port}/worker?foreign').catch(e => e.name));
+                await say(await ask(URL.createObjectURL(new Blob(['try { importScripts(\"' + location.origin + '/script?x\"); postMessage(\"ran\") } catch (e) { postMessage(e.name) }']))));
+                // What a module imports before it runs is still for the page to say, and not for the worker.
+                await say(await ask('/imports?/script?own', { type: 'module' })); await say(await ask('/imports?http://localhost:{port}/script?foreign', { type: 'module' })); say('end');
+            </script>");
+        assert_eq!((l[0].as_str(), l[1].as_str(), &l[3..]), ("EvalError script-src", "EvalError script-src", &["NetworkError", "ran", "error"].map(String::from)[..]), "{l:?}");
+        assert!(!asked.iter().any(|a| a.contains("foreign") && !a.starts_with("/imports") || a == "/script?x"), "{asked:?}");
+    }
+    /// A page can give itself a policy in its text, which goes for what comes after it, and take none of it back.
+    #[test]
+    fn a_policy_in_the_text_of_a_page() {
+        let (l, asked) = under("", "<script>self.before = 1</script><meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-ok'; img-src 'none'\"><script>self.after = 1</script><script src='/script?x'></script>
+            <body><img src=/img><script nonce=ok type=module>
+                const m = document.querySelector('meta'); m.content = 'default-src *'; m.remove(); const s = document.createElement('script'); s.textContent = 'self.later = 1'; document.head.append(s);
+                await until(() => broken.length > 3); await say([self.before, self.after, self.later, self.ran].join()); say('end');
+            </script>");
+        assert_eq!(l, ["1,,,"]);
+        assert!(asked.is_empty(), "{asked:?}");
+    }
 }

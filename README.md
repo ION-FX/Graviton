@@ -158,6 +158,11 @@ that you have built yourself finds them if `graviton-media.so` or `graviton-medi
   `postMessage()` and give `null` for `contentDocument`. `sandbox`, `X-Frame-Options` and
   `frame-ancestors` are respected, and cookies and storage of foreign frames are kept apart for
   each site they are part of
+- `Content-Security-Policy`, from the server and from `<meta>`: what a page rules out is neither
+  fetched nor run, also after a redirect, in workers and in frames without a server of their own
+  (`srcdoc`, `blob:`). Scripts hear of it through `securitypolicyviolation`. Reports are not sent to
+  servers (`report-uri`, `report-to`), and Trusted Types are not supported. Extensions and the ad
+  blocker are not bound by the policy of a page
 - WebAssembly (version 2 with SIMD 1.0), checked and then turned into machine code on x86-64;
   other computers interpret it
 - `crypto.subtle` with everything that is common: AES, HMAC, HKDF, PBKDF2, RSA, ECDSA, ECDH, Ed25519

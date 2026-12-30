@@ -124,8 +124,9 @@ pub struct Loaded {
     pub json: bool,
     /// A module may read it: it is the page's own, or was asked for as a module and allowed.
     pub open: bool,
-    /// Where it came from in the end.
+    /// Where it came from in the end, and whether a server has sent the browser there.
     pub url: String,
+    pub turned: bool,
     /// What it imports, if it is a module.
     pub imports: Vec<String>,
     ahead: Option<Arc<Ahead>>,
@@ -151,11 +152,11 @@ impl Loaded {
         // The bytecode is kept on disk for the next visit. Not for the process of a tab: it would get
         // back whatever an earlier one of the site has handed in, and the engine runs bytecode unchecked.
         let site = (r.url.is_http() && !secret && crate::apart::inside::me().is_none()).then(|| from.to_string());
-        let url = r.url.to_string();
+        let (url, turned) = (r.url.to_string(), r.redirected);
         let text = Arc::new(r.into_text());
         let imports = if module && !json { catch_unwind(|| modules::imports(&text)).unwrap_or_default() } else { vec![] };
         let ahead = (text.len() >= MIN && !(json && module)).then(|| Ahead::start(text.clone(), name.into(), module, site));
-        Ok(Loaded { text, module, json, open: module || !far, url, imports, ahead })
+        Ok(Loaded { text, module, json, open: module || !far, url, turned, imports, ahead })
     }
 }
 
@@ -266,6 +267,12 @@ pub fn set_packer(cx: &Ctx) {
 /// Makes `f` answer `import()`; it gets the name of the script and the specifier.
 pub fn set_import<'js>(cx: &Ctx<'js>, f: Function<'js>) {
     unsafe { qjs::JS_SetImportFunction(cx.as_raw().as_ptr(), f.as_raw()) }
+}
+
+/// Has `f` asked whether a text may become code, by `eval` or as the body of a function.
+pub fn set_eval<'js>(cx: &Ctx<'js>, f: Function<'js>) {
+    // SAFETY: the function belongs to this context, which takes a reference of its own.
+    unsafe { qjs::JS_SetEvalFunction(cx.as_raw().as_ptr(), f.as_raw()) }
 }
 
 /// Makes an object count as undefined, like `document.all`.

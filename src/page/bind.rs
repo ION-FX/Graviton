@@ -27,6 +27,28 @@ thread_local! {
     /// The contexts of this thread; nearly always there is just one.
     static HOMES: RefCell<Vec<Box<Home>>> = const { RefCell::new(vec![]) };
     static LAST: Cell<*const Home> = const { Cell::new(null()) };
+    static WORLD: Cell<u32> = const { Cell::new(0) };
+    static NEXT: Cell<u32> = const { Cell::new(0) };
+}
+/// The world of the script that is calling the browser at the moment, or for which the page's own world does it.
+/// 0 is the page itself, and also if none does.
+pub fn world() -> u32 {
+    WORLD.get()
+}
+/// As long as it is there, what is done counts as done by one world.
+pub struct Acting(u32);
+pub fn acting(w: u32) -> Acting {
+    Acting(WORLD.replace(w))
+}
+impl Drop for Acting {
+    fn drop(&mut self) {
+        WORLD.set(self.0);
+    }
+}
+/// The page's own world changes something for the world `w`, for which the next call counts. Only that one: scripts of
+/// the page have their turn before a change is over, and must not get what an extension may.
+pub fn next_for(w: u32) {
+    NEXT.set(w);
 }
 
 pub fn enter(cx: &Ctx, h: &Rc<Host>, world: u32) {
@@ -82,7 +104,10 @@ impl Argv<'_> {
 pub unsafe fn run(cx: *mut qjs::JSContext, this: Raw, n: c_int, v: *mut Raw, f: impl for<'a> FnOnce(&'a Home, &'a Argv<'a>) -> Result<Raw>) -> Raw {
     let Some(x) = home(cx) else { return qjs::JS_ThrowTypeError(cx, c"The page is gone".as_ptr()) };
     let a = Argv { this, v: if n > 0 { std::slice::from_raw_parts(v, n as usize) } else { &[] } };
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(x, &a))) {
+    let was = WORLD.replace(if x.world == 0 { NEXT.replace(0) } else { x.world });
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(x, &a)));
+    WORLD.set(was);
+    match r {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => throw(&x.cx, e),
         Err(p) => carry(&x.cx, p),

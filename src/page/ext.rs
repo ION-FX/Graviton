@@ -384,6 +384,7 @@ pub fn chrome(cx: &Ctx, h: &Rc<Host>, id: &str, about: &str, kind: Kind) -> Resu
         })?)?;
         let own = h.worlds.entry(h, cx, "shade").ok_or(rquickjs::Error::Unknown)?;
         n.set("shade", own.get::<_, Function>("shade")?)?;
+        n.set("noTexts", own.get::<_, Function>("noTexts")?)?;
         let k = match kind {
             Kind::Content => "content",
             Kind::Page => "page",

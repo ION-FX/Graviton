@@ -231,8 +231,8 @@ impl Links {
                         nav.replace |= first;
                         vec![Act::Go(far, nav, from)]
                     }
-                    Do::Write(text, base) if mine && first && text.len() <= MOST => {
-                        let nav = Nav { url: "about:blank".into(), replace: true, ..Default::default() };
+                    Do::Write(text, base, rules) if mine && first && text.len() <= MOST => {
+                        let nav = Nav { url: "about:blank".into(), replace: true, rules, ..Default::default() };
                         vec![Act::Tell(far, Cmd::Open(Box::new(Open { nav, from: base.clone(), text: Some((text, base)) })))]
                     }
                     // Script may close what script has opened.
@@ -356,9 +356,9 @@ mod tests {
         // Nobody closes a tab that the user has opened.
         assert!(go(&mut l, 2, FAR | 1, Do::Close).is_empty());
         assert!(matches!(&go(&mut l, 1, 7, Do::Go { nav: nav(SHOP), from: None })[..], [Act::Go(2, n, _)] if n.replace));
-        assert!(matches!(&go(&mut l, 1, 7, Do::Write("x".into(), Url::parse(SHOP).unwrap()))[..], [Act::Tell(2, Cmd::Open(_))]));
+        assert!(matches!(&go(&mut l, 1, 7, Do::Write("x".into(), Url::parse(SHOP).unwrap(), Default::default()))[..], [Act::Tell(2, Cmd::Open(_))]));
         l.page(2, "https://id.example/".into(), Coop::None, true);
-        assert!(go(&mut l, 1, 7, Do::Write("x".into(), Url::parse(SHOP).unwrap())).is_empty());
+        assert!(go(&mut l, 1, 7, Do::Write("x".into(), Url::parse(SHOP).unwrap(), Default::default())).is_empty());
         assert!(go(&mut l, 2, FAR | 1, Do::Reload).is_empty());
         l.page(2, "https://www.shop.example/".into(), Coop::None, true);
         assert!(matches!(&go(&mut l, 2, FAR | 1, Do::Reload)[..], [Act::Reload(1)]));

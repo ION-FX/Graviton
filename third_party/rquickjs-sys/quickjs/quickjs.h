@@ -1404,6 +1404,10 @@ JS_EXTERN void JS_RestFunctions(JSRuntime *rt);
    the specifier, for hosts that load the files of a module beforehand. */
 JS_EXTERN void JS_SetImportFunction(JSContext *ctx, JSValueConst func);
 
+/* graviton: 'func' gets every text that eval() or a constructor of functions is
+   about to make into code. If it does not return true, there is an EvalError. */
+JS_EXTERN void JS_SetEvalFunction(JSContext *ctx, JSValueConst func);
+
 #define JS_READ_OBJ_BYTECODE  (1 << 0) /* allow function/module */
 #define JS_READ_OBJ_ROM_DATA  (0)      /* avoid duplicating 'buf' data (obsolete, broken by ICs) */
 #define JS_READ_OBJ_SAB       (1 << 2) /* allow SharedArrayBuffer */

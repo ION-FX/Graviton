@@ -15,6 +15,7 @@ use crate::dom::escape;
 use crate::ext::traffic;
 use crate::given::Body;
 use crate::html::Parser;
+use crate::net::csp::{self, Broken, Csp, Dir, Guard, Live, Trust};
 use crate::net::url::Url;
 use crate::apart::{inside, ELSEWHERE, SAVED};
 use crate::shell::downloads::{self, Saver, Source};
@@ -130,6 +131,8 @@ pub struct Entry {
     pub doc: u32,
     pub scroll: (f32, f32),
     pub post: Option<(String, Body)>,
+    /// The policies that a page without a server of its own has inherited.
+    pub rules: Csp,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum How {
@@ -158,6 +161,8 @@ pub struct Load {
     /// For frames: who wants it, and what links in a text without an address are relative to.
     from: Option<Url>,
     base: Option<Url>,
+    /// The policies of who wants it, for a page that has no server to give it some.
+    rules: Csp,
     stop: Arc<AtomicBool>,
     early: Option<Arc<Early>>,
 }
@@ -652,7 +657,7 @@ impl Tab {
                 if timers {
                     timed("timers", || h.run_timers(&cx, Due::All));
                 }
-                more || h.chose() || h.waits()
+                more || h.chose() || h.waits() || h.breached()
             });
             if h.s.borrow().ready == 3 {
                 self.page.as_mut().unwrap().loaded.get_or_insert_with(Instant::now);
@@ -739,8 +744,9 @@ impl Tab {
                 if let Some(e) = self.hist.get_mut(self.at) {
                     e.scroll = scroll;
                 }
+                let rules = self.rules_here();
                 self.hist.truncate(self.at + 1);
-                self.push(Entry { url: url.clone(), title: String::new(), state, doc, scroll: (0., 0.), post: None });
+                self.push(Entry { url: url.clone(), title: String::new(), state, doc, scroll: (0., 0.), post: None, rules });
             }
             self.moved(&url);
             (self.out)(Out::Url(url));
@@ -1154,6 +1160,7 @@ impl Tab {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
                 let h = &p.host;
                 let Some((w, _)) = h.doc.borrow_mut().wants.remove(&id) else { return };
+                let res = h.doc.borrow_mut().answered(id, res, |r| r.redirected.then(|| r.url.clone()));
                 let body = |r: Result<Response, String>| r.ok().filter(|r| r.status < 400);
                 match w {
                     Want::Sheet(n, how) => h.doc.borrow_mut().sheet_done(n, how.as_deref(), res),
@@ -1567,6 +1574,10 @@ impl Tab {
         }
     }
 
+    /// The policies that the place in the history has where the tab is.
+    fn rules_here(&self) -> Csp {
+        self.hist.get(self.at).map_or(Default::default(), |e| e.rules.clone())
+    }
     /// Adds to the end of the history, which holds so and so many places.
     fn push(&mut self, e: Entry) {
         self.hist.push(e);
@@ -1630,7 +1641,7 @@ impl Tab {
             p.js.cx.with(|cx| input::unlock_pointer(&cx, &p.host));
         }
         self.agreed = agreed;
-        self.start(u, how, n.post, referrer, from, Kept::Fresh);
+        self.start(u, how, n.post, referrer, from, Kept::Fresh, (n.rules, n.form));
     }
 
     /// Where a frame goes is decided outside.
@@ -1645,10 +1656,10 @@ impl Tab {
         let referrer = if !from.is_http() || from.scheme == "https" && u.scheme == "http" { String::new() } else if from.origin() == u.origin() { from.without_fragment().to_string() } else { format!("{}/", from.origin()) };
         // Such a text is in standards mode without saying so.
         let Some((text, base)) = text else {
-            return self.start(u, how, nav.post, referrer, Some(from), Kept::Fresh);
+            return self.start(u, how, nav.post, referrer, Some(from), Kept::Fresh, (nav.rules, nav.form));
         };
         let r = Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(format!("<!doctype html>{text}").into_bytes()), redirected: false };
-        self.start(u, how, None, referrer, Some(from), Kept::Fresh);
+        self.start(u, how, None, referrer, Some(from), Kept::Fresh, (nav.rules, false));
         if let Some(l) = &mut self.load {
             // Not the empty page that `start` has found.
             l.base = Some(base);
@@ -1669,12 +1680,17 @@ impl Tab {
         }
     }
 
-    pub fn start(&mut self, u: Url, how: How, post: Option<(String, Body)>, referrer: String, from: Option<Url>, kept: Kept) {
+    /// `rules`: the policies of who wants it, and whether that is a form.
+    pub fn start(&mut self, u: Url, how: How, post: Option<(String, Body)>, referrer: String, from: Option<Url>, kept: Kept, (rules, form): (Csp, bool)) {
         // Only `navigate` says so, and for this one load: frames, other windows and the history never do.
         let agreed = std::mem::take(&mut self.agreed);
         if external_url_ok(&u.to_string()) {
             return self.open_external(&u, from.is_some());
         }
+        let around = self.cfg.within.as_ref().map(|w| w.csp.get());
+        // A page that wants a safe line wants it for its frames, forms and links to itself.
+        let upgrade = around.as_ref().is_some_and(|c| c.upgrades()) || rules.upgrades() && (form || from.as_ref().is_some_and(|f| f.host == u.host));
+        let u = if upgrade { csp::safer(&u) } else { u };
         if let Some(l) = self.load.take() {
             l.stop.store(true, Ordering::Relaxed);
         }
@@ -1694,7 +1710,7 @@ impl Tab {
         }
         (self.out)(Out::Loading(true));
         (self.out)(Out::Url(u.to_string()));
-        self.load = Some(Load { id, how, kept, post: post.clone(), referrer, asked: u.to_string(), from: from.clone(), base: None, stop: stop.clone(), early: None });
+        self.load = Some(Load { id, how, kept, post: post.clone(), referrer, asked: u.to_string(), from: from.clone(), base: None, rules: rules.clone(), stop: stop.clone(), early: None });
         let (tx, halt, away) = (self.tx.clone(), self.stop.clone(), self.away.clone());
         let send = move |res| {
             // The page that is there may have asked something. It is over, and must not hold the next one.
@@ -1703,6 +1719,14 @@ impl Tab {
             let _ = tx.send(Msg::Net { gen: 0, id, res });
         };
         let framed = self.cfg.within.as_ref();
+        // What the page around says about its frames goes for whoever sends them somewhere.
+        if let (Some(w), Some(c)) = (framed, around.as_ref().filter(|_| u.scheme != "about")) {
+            let l = c.request(Dir::Frame, &u, false, &Trust::default());
+            w.csp.tell(c.clone(), l.clone(), csp::told_around(&u, w.above.first().map(|a| &a.1)));
+            if c.stops(&l) {
+                return send(Err(csp::error(&l)));
+            }
+        }
         let blobs = framed.map(|w| w.blobs.clone()).or_else(|| Some(self.page.as_ref()?.host.doc.borrow().blobs.clone()));
         if let Some(l) = blobs.filter(|_| u.scheme == "blob") {
             let b = l.lock().unwrap().get(&u.to_string()).cloned();
@@ -1731,6 +1755,9 @@ impl Tab {
         }
         (r.kept, r.replace) = (kept, how != How::Push || self.hist.is_empty());
         r.cancel = Some(stop);
+        let guard = |rules: Csp, dir, also| Guard { rules, dir, trust: Trust::default(), upgrade, also };
+        let of_frame = around.filter(|c| !c.is_empty()).map(|c| guard(c, Dir::Frame, None));
+        r.guard = if form && !rules.is_empty() { Some(guard(rules, Dir::Form, of_frame.map(Box::new))) } else { of_frame.or_else(|| upgrade.then(|| guard(Csp::default(), Dir::Frame, None))) }.map(Arc::new);
         if let Some(l) = &mut self.load {
             let (begin, within) = (send.clone(), self.cfg.within.clone());
             let (away, out, from, saved) = (send.clone(), self.out.clone(), Source { url: r.url.to_string(), page: r.initiator.clone(), again: r.method == "GET" }, Arc::new(Mutex::new(None)));
@@ -1801,7 +1828,8 @@ impl Tab {
             How::Push if old != new => {
                 self.hist.truncate(self.at + 1);
                 let title = p.title.clone();
-                self.push(Entry { url: new.clone(), title, state: "null".into(), doc, scroll: (0., 0.), post: None });
+                let rules = self.rules_here();
+                self.push(Entry { url: new.clone(), title, state: "null".into(), doc, scroll: (0., 0.), post: None, rules });
             }
             How::To(i) => self.at = i,
             _ => {
@@ -1878,9 +1906,9 @@ impl Tab {
             return;
         }
         let to = to as usize;
-        let (url, doc, post) = {
+        let (url, doc, post, rules) = {
             let e = &self.hist[to];
-            (e.url.clone(), e.doc, e.post.clone())
+            (e.url.clone(), e.doc, e.post.clone(), e.rules.clone())
         };
         let Some(u) = Url::parse(&url) else { return };
         if self.page.as_ref().is_some_and(|p| p.doc == doc) {
@@ -1892,7 +1920,7 @@ impl Tab {
             }
             return;
         }
-        self.start(u, How::To(to), post, String::new(), None, Kept::Recent);
+        self.start(u, How::To(to), post, String::new(), None, Kept::Recent, (rules, false));
     }
 
     /// `own`: the page has asked for it itself.
@@ -1900,13 +1928,13 @@ impl Tab {
         let Some(e) = self.hist.get(self.at) else {
             return self.asked.take().map_or((), |u| self.navigate(Nav { url: u, ..Default::default() }, How::Push, By::User));
         };
-        let (Some(u), post) = (Url::parse(&e.url), e.post.clone()) else { return };
+        let (Some(u), post, rules) = (Url::parse(&e.url), e.post.clone(), e.rules.clone()) else { return };
         self.save_scroll();
         let referrer = self.page.as_ref().map_or(String::new(), |p| {
             let d = p.host.doc.borrow();
             if own && d.url.is_http() { d.url.without_fragment().to_string() } else { d.referrer.clone() }
         });
-        self.start(u, How::To(self.at), post, referrer, None, if hard { Kept::Never } else { Kept::Checked });
+        self.start(u, How::To(self.at), post, referrer, None, if hard { Kept::Never } else { Kept::Checked }, (rules, false));
     }
 
     /// The page does not load itself again any more (`<meta http-equiv=refresh>`).
@@ -1990,6 +2018,27 @@ impl Tab {
     fn commit(&mut self, l: Load, res: Result<Response, String>) {
         self.ahead = None;
         let within = self.cfg.within.clone();
+        if let Some((name, no)) = res.as_ref().err().and_then(|e| csp::told(e)) {
+            let asked = Url::parse(&l.asked);
+            let blocked = asked.as_ref().map_or(String::new(), csp::told_as);
+            let broken = |dir| no.iter().map(|no| Broken { no: *no, dir, sample: false }).collect::<Vec<_>>();
+            if name == Dir::Form.name() {
+                // The server has sent the form on to where it may not go, and the page is still there.
+                if let Some(p) = &self.page {
+                    p.host.doc.borrow_mut().broken(&l.rules, &broken(Dir::Form), 0, &blocked, "");
+                }
+                self.spare = None;
+                (self.out)(Out::Url(self.hist.get(self.at).map(|e| e.url.clone()).unwrap_or_default()));
+                return (self.out)(Out::Loading(false));
+            }
+            // What was wrong from the start has been told then.
+            if let (Some(w), Some(u)) = (&within, &asked) {
+                let c = w.csp.get();
+                if !c.stops(&c.request(Dir::Frame, u, false, &Trust::default())) {
+                    w.csp.tell(c, broken(Dir::Frame), csp::told_around(u, w.above.first().map(|a| &a.1)));
+                }
+            }
+        }
         let res = res.and_then(|r| if within.as_ref().is_none_or(|w| frames::may_show(&r, w)) { Ok(r) } else { Err(format!("{} does not want to be shown inside of other pages.", r.url.host)) });
         // The server may have sent the frame on to an address without encryption.
         let res = res.and_then(|r| if within.as_ref().is_some_and(|w| mixed_frame(&w.above, &r.url)) { Err(MIXED.into()) } else { Ok(r) });
@@ -2004,7 +2053,7 @@ impl Tab {
             Err(e) => {
                 failed = true;
                 let u = Url::parse("about:blank").unwrap();
-                let (body, token) = if within.is_some() && e == BLOCKED { (String::new(), None) } else { error_page(&e) };
+                let (body, token) = if within.is_some() && (e == BLOCKED || csp::told(&e).is_some()) { (String::new(), None) } else { error_page(&e) };
                 cert = token.filter(|_| within.is_none()).and_then(|t| Url::parse(&format!("graviton-cert:{t}"))).map(|u| u.to_string());
                 Response { url: u, status: 0, status_text: String::new(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(body.into_bytes()), redirected: false }
             }
@@ -2034,6 +2083,11 @@ impl Tab {
         self.leave();
         // Every other page forgets the warning that was there.
         self.cert = cert;
+        // A page without a server of its own has the policies of the one that wanted it, and what the browser
+        // has written around a picture or a text needs none.
+        let own_none = matches!(r.url.scheme.as_str(), "about" | "blob" | "data");
+        let rules = if failed || !html { Csp::default() } else if own_none { l.rules.clone() } else { Csp::of(&r) };
+        let handed = if own_none { rules.clone() } else { Csp::default() };
         // The address bar keeps showing what failed, but the history does not keep what the page before must not open.
         let shown = if !failed { r.url.to_string() } else if stands(&l, within.is_some()) { l.asked.clone() } else { "about:blank".into() };
         self.next += 1;
@@ -2066,14 +2120,14 @@ impl Tab {
                 } else {
                     e.state = "null".into();
                 }
-                (e.url, e.doc, e.post) = (shown.clone(), doc, l.post.clone());
+                (e.url, e.doc, e.post, e.rules) = (shown.clone(), doc, l.post.clone(), handed);
             }
             None => {
                 self.hist.truncate(self.at + 1);
                 if self.hist.is_empty() {
                     self.at = 0;
                 }
-                self.push(Entry { url: shown.clone(), title: String::new(), state: "null".into(), doc, scroll: (0., 0.), post: l.post.clone() });
+                self.push(Entry { url: shown.clone(), title: String::new(), state: "null".into(), doc, scroll: (0., 0.), post: l.post.clone(), rules: handed });
             }
         }
         let early = l.early.clone().filter(|_| !failed).unwrap_or_default();
@@ -2114,6 +2168,11 @@ impl Tab {
         d.d.no_scroll = within.as_ref().is_some_and(|w| w.no_scroll);
         d.d.aside = within.is_some() && !self.focused;
         d.from = from;
+        d.csp = Live::new(match &within {
+            Some(w) => rules.within(&w.csp.get()),
+            None => rules,
+        });
+        d.status = r.status;
         let own = d.site().origin();
         if let Some(w) = within.as_ref().filter(|w| own != "null" && w.above[0].1.origin() == own) {
             // Pages of one origin can use each other's blobs.
@@ -2243,6 +2302,7 @@ fn films(e: &Early) {
 pub fn script_came(h: &Host, id: u32, res: Result<Box<super::compile::Loaded>, String>) {
     let w = h.doc.borrow_mut().wants.remove(&id);
     if let Some((Want::Module(u), _)) = w {
+        let res = h.doc.borrow_mut().answered(id, res, |l| Url::parse(&l.url).filter(|_| l.turned));
         h.src_done(u, res);
     }
 }

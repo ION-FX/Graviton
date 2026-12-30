@@ -46,6 +46,7 @@ extern "C" {
     pub fn JS_HostResize(p: *mut u8, size: usize) -> *mut u8;
     pub fn JS_HostTrim();
     pub fn JS_SetImportFunction(ctx: *mut JSContext, func: JSValue);
+    pub fn JS_SetEvalFunction(ctx: *mut JSContext, func: JSValue);
     pub fn JS_ListProperties(ctx: *mut JSContext, obj: JSValue, ctor: bool) -> c_int;
     pub fn JS_GuardProperties(ctx: *mut JSContext, obj: JSValue, guard: c_int) -> c_int;
     pub fn JS_SetFunctionCalls(func: JSValue, how: c_int);

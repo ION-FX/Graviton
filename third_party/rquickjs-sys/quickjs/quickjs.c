@@ -646,6 +646,7 @@ struct JSContext {
     JSValue array_ctor;
     JSValue regexp_ctor;
     JSValue import_func; /* graviton: see JS_SetImportFunction() */
+    JSValue eval_func; /* graviton: see JS_SetEvalFunction() */
     JSValue promise_ctor;
     JSValue native_error_proto[JS_NATIVE_ERROR_COUNT];
     JSValue error_ctor;
@@ -3370,6 +3371,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->regexp_last_str = JS_UNDEFINED;
     ctx->regexp_last_code = JS_UNDEFINED;
     ctx->import_func = JS_UNDEFINED;
+    ctx->eval_func = JS_UNDEFINED;
     ctx->promise_ctor = JS_NULL;
     ctx->error_ctor = JS_NULL;
     ctx->error_back_trace = JS_UNDEFINED;
@@ -3530,6 +3532,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     JS_MarkValue(rt, ctx->array_ctor, mark_func);
     JS_MarkValue(rt, ctx->regexp_ctor, mark_func);
     JS_MarkValue(rt, ctx->import_func, mark_func);
+    JS_MarkValue(rt, ctx->eval_func, mark_func);
     JS_MarkValue(rt, ctx->function_ctor, mark_func);
     JS_MarkValue(rt, ctx->function_proto, mark_func);
 
@@ -3620,6 +3623,7 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->regexp_last_str);
     JS_FreeValue(ctx, ctx->regexp_last_code);
     JS_FreeValue(ctx, ctx->import_func);
+    JS_FreeValue(ctx, ctx->eval_func);
     JS_FreeAtom(ctx, ctx->brands[0]);
     JS_FreeAtom(ctx, ctx->brands[1]);
     JS_FreeValue(ctx, ctx->function_ctor);
@@ -34879,6 +34883,25 @@ void JS_SetImportFunction(JSContext *ctx, JSValueConst func)
     set_value(ctx, &ctx->import_func, js_dup(func));
 }
 
+/* graviton */
+void JS_SetEvalFunction(JSContext *ctx, JSValueConst func)
+{
+    set_value(ctx, &ctx->eval_func, js_dup(func));
+}
+
+/* graviton */
+static JSValue JS_PRINTF_FORMAT_ATTR(2, 3)
+js_throw_eval_error(JSContext *ctx, JS_PRINTF_FORMAT const char *fmt, ...)
+{
+    JSValue val;
+    va_list ap;
+
+    va_start(ap, fmt);
+    val = JS_ThrowError(ctx, JS_EVAL_ERROR, fmt, ap);
+    va_end(ap);
+    return val;
+}
+
 static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
                                  JSValueConst options)
 {
@@ -41473,6 +41496,13 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
 
     if (!JS_IsString(val))
         return js_dup(val);
+    if (!JS_IsUndefined(ctx->eval_func)) { /* graviton */
+        ret = JS_Call(ctx, ctx->eval_func, JS_UNDEFINED, 1, &val);
+        if (JS_IsException(ret))
+            return ret;
+        if (!JS_ToBoolFree(ctx, ret))
+            return js_throw_eval_error(ctx, "The Content Security Policy of the page does not allow text to become code: 'unsafe-eval' is missing");
+    }
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
