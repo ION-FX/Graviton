@@ -580,6 +580,22 @@ mod tests {
         let told = "script-src-attr inline enforce B, script-src-attr inline enforce B, style-src-attr inline enforce B, style-src-attr inline enforce B";
         assert_eq!(l, ["false,,ok false,,ok", "true,, false,,", told, "false,,ok false,,ok", told, "false,,ok false,,ok", "undefined"]);
     }
+    /// What a second `<body>` brings is held to the policy as well, and so are nodes that have been read as XML.
+    #[test]
+    fn a_policy_goes_for_second_tags_and_xml() {
+        let policy = "Content-Security-Policy: script-src 'nonce-ok'; style-src 'nonce-ok'\r\n";
+        let (l, _) = under(policy, "<body><script nonce=ok>document.body.onkeydown = () => { self.own = 1; }</script><body nonce=n style='margin: 7px' onclick='self.bad = 1' onkeydown='self.bad = 2'><script nonce=ok type=module>
+                const b = document.body; b.click(); b.dispatchEvent(new Event('keydown')); await wait(50); await say([getComputedStyle(b).marginLeft === '7px', b.getAttribute('nonce'), b.nonce, self.own, self.bad].join()); await say(broken.sort().join(', ')); say('end');
+            </script>");
+        assert_eq!(l, ["false,,n,1,", "script-src-attr inline enforce BODY, script-src-attr inline enforce BODY, style-src-attr inline enforce BODY"]);
+        let (l, _) = under(policy, "<body><script nonce=ok type=module>
+                const H = 'xmlns=\"http://www.w3.org/1999/xhtml\"', S = 'style=\"display: block; height: 14px\"', read = (s, t) => new DOMParser().parseFromString(s, t).documentElement, tall = async e => { document.body.append(e); const l = [e, ...e.querySelectorAll('*')].filter(e => e.getAttribute('style')).map(e => e.getBoundingClientRect().height === 14); e.remove(); await say(l.join()); };
+                await tall(read(`<p ${H} ${S}/>`, 'application/xhtml+xml')); await tall(read(`<h:div xmlns:h=\"http://www.w3.org/1999/xhtml\"><h:p ${S}/><h:p><h:i ${S}/></h:p></h:div>`, 'text/xml'));
+                read(`<p ${H} ${S}><b ${S}></p>`, 'text/xml'); const d = document.createElement('p'); d.style.cssText = 'display: block; height: 14px'; await tall(d);
+                await wait(50); await say(broken.join()); say('end');
+            </script>");
+        assert_eq!(l, ["false", "false,false", "true", ""]);
+    }
     /// Workers have the policy that came with them, or that of the page if nothing came with them.
     #[test]
     fn a_policy_goes_for_workers() {

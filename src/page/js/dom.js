@@ -1310,7 +1310,8 @@ function attrHandler(e, n, code, by, came = false) {
 }
 const handlersOf = l => { for (const id of l) { const e = wrap(id), a = N.attrs(id); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('on')) attrHandler(e, a[i], a[i + 1]); } };
 // The same for copies and for nodes that have come from elsewhere, with the names of those that said something there. Whether they do here as well is up to the policy of this page.
-const handlersIn = l => { for (const [id, n] of l) attrHandler(wrap(id), n, N.attr(id, n), 0, true); };
+// Without `came` they are new ones.
+const handlersIn = (l, came = true) => { for (const [id, n] of l) attrHandler(wrap(id), n, N.attr(id, n), 0, came); };
 const handlers = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend wheel'.split(' ');
 const onProps = Object.create(null);
 // Three may be asked for on a prototype too, see `JS_GuardProperties()`: then they are nothing.
@@ -3743,8 +3744,8 @@ return {
   named(l) { for (const k of l) if (byName(k) && !(k in document)) Object.defineProperty(document, k, { get: () => byName(k), set(v) { Object.defineProperty(document, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
     for (const k of l) if (!(k in G)) Object.defineProperty(G, k, { get() { const e = document.getElementById(k); if (e && N.tag(e[I]) !== 'iframe') return e; const f = frameNamed(k); return f ? f.contentWindow : e || byName(k); }, set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true }); },
   handlers: handlersOf, handlersIn,
-  // What the parser has put into the page. Returns whether anybody observes that.
-  added(l) { let any = false; for (const id of l) { const p = N.parent(id), a = p ? askers(KIDS, p) : null; if (a) { any = true; record(a, KIDS, p, [id], NIL, wrap(N.prev(id)), null, null, null); } } return any; },
+  // What the parser has done to the page, in five numbers each, see `News`. Returns whether anybody observes that.
+  news(l) { let any = false; for (let i = 0; i < l.length; i += 5) { const p = l[i], a = askers(KIDS, p); if (a) { any = true; const n = [l[i + 1]], came = l[i + 2] !== 0; record(a, KIDS, p, came ? n : NIL, came ? NIL : n, wrap(l[i + 3]), wrap(l[i + 4]), null, null); } } return any; },
   upgrade(l) { whole(() => { for (const id of l) { const D = defined.get(N.tag(id)), w = wrap(id); if (D && w[S] !== 'custom') react(w, D); } }); },
   submit(f, b, x, y) { const w = wrap(f), s = b ? wrap(b) : null; if (s && s.type === 'image') hide(s, '_xy', [x, y]); w.requestSubmit(s); }, reset(f) { wrap(f).reset(); }, closeDialog(d) { wrap(d).requestClose(); }, unfold(d) { outside(() => wrap(d).toggleAttribute('open')); },
   popBy(b) { const e = wrap(b), p = popTarget(e); if (!p || !popKind(p)) return; const on = pops.includes(p), a = e.popoverTargetAction; outside(() => { if (on && a !== 'show') popHide(p); else if (!on && a !== 'hide') popShow(p, e); }); },

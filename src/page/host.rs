@@ -14,7 +14,7 @@ use crate::net::csp::{self, Csp, Dir, Trust};
 use crate::net::url::Url;
 use crate::util::timed;
 use crate::net::{Kind, Request};
-use rquickjs::{Ctx, Module, Object, Persistent, Promise, Value};
+use rquickjs::{prelude::List, Ctx, Module, Object, Persistent, Promise, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -1429,11 +1429,12 @@ impl Host {
     fn heard(&self) -> bool {
         !self.observed.borrow().is_empty() || !self.worlds.askers(0).is_empty()
     }
-    /// Tells those who observe the page what the parser has added to it. As in other browsers they hear
+    /// Tells those who observe the page what the parser has done to it. As in other browsers they hear
     /// of a script before it runs, and can still take it away.
-    fn tell(&self, cx: &Ctx, news: Option<Vec<NodeId>>) {
+    fn tell(&self, cx: &Ctx, news: Option<Vec<News>>) {
         let Some(l) = news.filter(|l| !l.is_empty()) else { return };
-        if call::<_, bool>(cx, self, "added", (l,)) == Some(true) && !self.nested.get() {
+        let l: Vec<u32> = l.iter().flat_map(|n| [n.parent, n.node, n.came as u32, n.prev, n.next]).collect();
+        if call::<_, bool>(cx, self, "news", (l,)) == Some(true) && !self.nested.get() {
             js::checkpoint(cx, self);
         }
     }
@@ -1454,9 +1455,15 @@ impl Host {
             call::<_, ()>(cx, self, "shadowed", ());
         }
         let (mut on, mut up, mut pre) = (vec![], vec![], vec![]);
-        {
+        let late = {
             let mut d = self.doc.borrow_mut();
             d.parsing = true;
+            let mut late = std::mem::take(&mut d.d.late);
+            if !late.is_empty() {
+                // All of an element that is new itself is looked at below.
+                let new: Vec<NodeId> = fresh.iter().copied().filter(|&n| matches!(d.d.tag(n), "html" | "body")).collect();
+                late.retain(|l| !new.contains(&l.0));
+            }
             for n in fresh {
                 let Some(e) = d.d.el(n) else { continue };
                 if e.attrs.iter().any(|a| a.0.as_str().starts_with("on")) {
@@ -1482,16 +1489,29 @@ impl Host {
                     d.hide_nonce(n);
                 }
             }
+            for (n, k) in &late {
+                match k.as_str() {
+                    "style" => d.judge_style(*n, true),
+                    "nonce" if d.csp.get().hides() => d.hide_nonce(*n),
+                    _ => {}
+                }
+            }
             d.parsing = false;
-        }
+            late.into_iter().filter(|l| l.1.as_str().starts_with("on")).collect::<Vec<_>>()
+        };
         for (u, t) in pre {
             self.want_src(&u, true, &t);
         }
-        if !on.is_empty() && self.allowed(|a| a.scripts) {
-            call::<_, ()>(cx, self, "handlers", (on,));
+        if self.allowed(|a| a.scripts) {
+            if !on.is_empty() {
+                call::<_, ()>(cx, self, "handlers", (on,));
+            }
+            if !late.is_empty() {
+                call::<_, ()>(cx, self, "handlersIn", (late.into_iter().map(|(n, k)| List((n, k.as_str()))).collect::<Vec<_>>(), false));
+            }
         } else {
             let mut d = self.doc.borrow_mut();
-            on.into_iter().for_each(|n| d.judge_handlers(n, true));
+            on.into_iter().chain(late.into_iter().map(|l| l.0)).for_each(|n| d.judge_handlers(n, true));
         }
         if !up.is_empty() {
             call::<_, ()>(cx, self, "upgrade", (up,));

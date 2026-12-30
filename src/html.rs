@@ -877,7 +877,7 @@ impl Parser {
         }
         let (p, b) = self.place(dom, foster);
         dom.insert(p, el, b);
-        dom.news.iter_mut().for_each(|l| l.push(el));
+        dom.note(el, true);
         if self.form != 0 && !self.fragment && self.inner.is_empty() && matches!(tag, "button" | "fieldset" | "img" | "input" | "object" | "output" | "select" | "textarea") && !dom.contains(self.form, el) {
             dom.owners.insert(el, self.form);
         }
@@ -896,7 +896,7 @@ impl Parser {
         }
         let t = dom.text(s);
         dom.insert(p, t, b);
-        dom.news.iter_mut().for_each(|l| l.push(t));
+        dom.note(t, true);
     }
 
     fn in_scope(&self, dom: &Dom, name: &str, extra: &[&str]) -> bool {
@@ -981,6 +981,7 @@ impl Parser {
             let c = self.again(dom, self.fmt[i]);
             let (p, b) = self.place(dom, foster);
             dom.insert(p, c, b);
+            dom.note(c, true);
             self.stack.push(c);
             self.fmt[i] = c;
             i += 1;
@@ -1050,9 +1051,12 @@ impl Parser {
                 if last == furthest {
                     bookmark = fp + 1;
                 }
+                // Nobody hears of what comes into the new one, as that is not in the page yet.
+                dom.note(last, false);
                 dom.append(node, last);
                 last = node;
             }
+            dom.note(last, false);
             if matches!(dom.tag(common), "table" | "tbody" | "tfoot" | "thead" | "tr") {
                 let save = self.stack.split_off(self.stack.iter().position(|&n| n == common).unwrap() + 1);
                 let (p, b) = self.place(dom, true);
@@ -1062,12 +1066,15 @@ impl Parser {
                 let p = dom.el(common).map_or(common, |e| if e.content != 0 { e.content } else { common });
                 dom.append(p, last);
             }
+            dom.note(last, true);
             let c = self.again(dom, fe);
             let kids: Vec<_> = dom.children(furthest).collect();
             for k in kids {
+                dom.note(k, false);
                 dom.append(c, k);
             }
             dom.append(furthest, c);
+            dom.note(c, true);
             let p = self.fmt.iter().position(|&n| n == fe).unwrap();
             self.fmt.remove(p);
             if p < bookmark {
@@ -1733,13 +1740,14 @@ impl Parser {
                         }
                         let target = if n == "html" { self.stack.first().copied() } else { self.stack.get(1).copied() }.unwrap_or(0);
                         if !self.fragment && target != 0 && dom.is_html(target, n) {
-                            // What comes with them is looked at like that of a new element.
-                            if attrs.iter().any(|a| matches!(a.0.as_str(), "style" | "nonce") && dom.attr(target, &a.0).is_none()) {
-                                dom.fresh.push(target);
-                            }
                             for (k, v) in attrs {
                                 if dom.attr(target, &k).is_none() {
                                     dom.set_attr(target, &k, &v);
+                                    // Only this is looked at. A script may have put something else in the place of a
+                                    // handler that was there before.
+                                    if looked_at(&k) {
+                                        dom.late.push((target, Atom::new(&k)));
+                                    }
                                 }
                             }
                         }
@@ -2047,6 +2055,9 @@ pub fn parse_xml(dom: &mut Dom, src: String) -> Result<(), &'static str> {
             }
             let e = dom.el_mut(el).unwrap();
             attrs.iter().for_each(|(k, v)| e.give(k, v));
+            if attrs.iter().any(|a| looked_at(a.0)) {
+                dom.fresh.push(el);
+            }
             let to = dom.el(top).filter(|e| e.content != 0).map_or(top, |e| e.content);
             dom.append(to, el);
             if empty {
@@ -2100,6 +2111,10 @@ mod tests {
         for bad in ["", "x", "<a>", "<a></b>", "<a/><b/>", "<a b/>", "<a b=c/>", "<a b='1' b='2'/>", "<a><", "<a", "<a>x < y</a>", "</a>", "<a/>x", "<!--", "<a b='"] {
             assert!(run(bad).is_err(), "{bad}");
         }
+        // What the page has to look at is found here too.
+        let mut d = Dom::new();
+        parse_xml(&mut d, "<a><b c='1'/><h:p xmlns:h='http://www.w3.org/1999/xhtml' style='color: red'><h:i onclick='x'/><h:u/></h:p></a>".into()).unwrap();
+        assert_eq!(d.fresh.iter().map(|&n| d.tag(n)).collect::<Vec<_>>(), ["p", "i"]);
         let mut d = Dom::new();
         let mut p = Parser::new("<svg><use xlink:href='#a'/></svg><br><p>".into());
         p.run(&mut d);
@@ -2153,6 +2168,56 @@ mod tests {
         for n in l.into_iter().skip(1) {
             assert!(d.attr(n, "class") == Some("k") && d.attr(n, "onclick").is_none());
         }
+    }
+    /// The words are those of Chrome, for the same markup.
+    #[test]
+    fn who_observes_hears_of_every_step() {
+        let told = |html: &str| {
+            let (mut d, mut p) = (Dom::new(), Parser::new(format!("<!DOCTYPE html><body>{html}")));
+            d.news = Some(vec![]);
+            assert!(matches!(p.run(&mut d), Step::Done));
+            let (mut names, mut count) = (HashMap::<NodeId, String>::default(), HashMap::<&str, u32>::default());
+            for n in 1..d.nodes.len() as u32 {
+                let name = match &d.n(n).data {
+                    Data::Text(t) => t.to_string(),
+                    _ => {
+                        let c = count.entry(d.tag(n)).or_default();
+                        *c += 1;
+                        if *c > 1 { format!("{}{c}", d.tag(n)) } else { d.tag(n).into() }
+                    }
+                };
+                names.insert(n, name);
+            }
+            let of = |n: NodeId, how: &str| if n == 0 { String::new() } else { format!(" {how} {}", names[&n]) };
+            let l: Vec<_> = d.news.take().unwrap().iter().map(|n| format!("{} {}{}{}{}", names[&n.parent], if n.came { '+' } else { '-' }, names[&n.node], of(n.prev, "after"), of(n.next, "before"))).collect();
+            // The first ones are `html`, `head` and `body`.
+            l[3..].join(", ")
+        };
+        assert_eq!(told("<p><b>1<p>2</b>3</p>"), "body +p, p +b, b +1, body +p2 after p, p2 +b2, b2 +2, p2 +3 after b2");
+        assert_eq!(told("<b>1<p>2</b>3</p>4"), "body +b, b +1, b +p after 1, p +2, b -p after 1, body +p after b, p -2, p +b2, p +3 after b2, body +4 after p");
+        assert_eq!(
+            told("<b>1<i>2<p>3</b>4</i>5</p>"),
+            "body +b, b +1, b +i after 1, i +2, i +p after 2, p +3, i -p after 2, body +i2 after b, p -3, p +b2, p +4 after b2, i2 -p, body +p after i2, p -b2 before 4, p -4, p +i3, p +5 after i3"
+        );
+        assert_eq!(
+            told("<b>1<p>2<u>3</u><s>4</s></b>5</p>"),
+            "body +b, b +1, b +p after 1, p +2, p +u after 2, u +3, p +s after u, s +4, b -p after 1, body +p after b, p -2 before u, p -u before s, p -s, p +b2, p +5 after b2"
+        );
+        assert_eq!(
+            told("<table><tr><b>1<p>2</b>3<td>4</table>"),
+            "body +table, table +tbody, tbody +tr, body +b before table, b +1, b +p after 1, p +2, b -p after 1, body +p after b before table, p -2, p +b2, p +3 after b2, tr +td, td +4"
+        );
+    }
+    #[test]
+    fn what_a_second_tag_brings() {
+        let of = |html: &str| {
+            let mut d = parse_document(html.into());
+            let l = std::mem::take(&mut d.late);
+            (l.iter().map(|(n, k)| format!("{} {}", d.tag(*n), k.as_str())).collect::<Vec<_>>().join(", "), d.fresh.iter().map(|&n| d.tag(n)).collect::<Vec<_>>().join(", "))
+        };
+        // Only what was not there before, and only what is to be looked at.
+        assert_eq!(of("<body onclick=1><p><body onclick=2 onkeydown=3 title=t style=x><html nonce=n lang=sv>"), ("body onkeydown, body style, html nonce".into(), "body".into()));
+        assert_eq!(of("<body><template><body onclick=1></template>"), (String::new(), String::new()));
     }
     #[test]
     fn tables() {
