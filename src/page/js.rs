@@ -47,6 +47,7 @@ const WINDOWS_JS: &str = include_str!("js/windows.js");
 const GEOMETRY_JS: &str = include_str!("js/geometry.js");
 const SHAPE_JS: &str = include_str!("js/shape.js");
 const MOVES_JS: &str = include_str!("js/moves.js");
+const SHARED_JS: &str = include_str!("js/shared.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 const HIDE_JS: &str = include_str!("js/hide.js");
 static INTL: Own = OnceLock::new();
@@ -55,7 +56,7 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 /// The parts of the browser's own script, where `dom.js` has lines with their names.
-const PARTS: [(&str, &str); 13] = [
+const PARTS: [(&str, &str); 14] = [
     ("__MEDIA__", MEDIA_JS),
     ("__CANVAS__", CANVAS_JS),
     ("__WEBGL__", WEBGL_JS),
@@ -69,6 +70,7 @@ const PARTS: [(&str, &str); 13] = [
     ("__GEOMETRY__", GEOMETRY_JS),
     ("__SHAPE__", SHAPE_JS),
     ("__MOVES__", MOVES_JS),
+    ("__SHARED__", SHARED_JS),
 ];
 fn dom_text() -> String {
     // In one go, as every copy of a text of this length takes time when the browser starts.
@@ -1950,6 +1952,9 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         frameNode |id: u32| super::frames::node_of_win(&h, id);
         // Extensions only see the pages in frames with scripts that run in there.
         frameBridge |c: Ctx<'js>, id: u32, v: Value<'js>| if worlds::number(&c) == 0 { super::frame_doc::ask(&c, &h, id, v).map(Nul) } else { Ok(Nul(None)) };
+        frameTell |c: Ctx<'js>, id: u32, v: Value<'js>| if worlds::number(&c) == 0 { super::frame_doc::tell(&c, &h, id, v) } else { Ok(false) };
+        // Deals with what other windows have sent.
+        frameHear |c: Ctx<'js>| if worlds::number(&c) == 0 { super::frame_doc::pump(&c, &h); };
         frameFn |c: Ctx<'js>, win: u32, id: u32, name: S, len: u32, ctor: bool, inst: S| super::frame_doc::make_win_fn(&c, &h, win, id, &name.0, len, ctor, &inst.0);
         // Channels between documents of the same origin.
         tune |c: Ctx<'js>, name: S, on: bool| if h.origin() != "null" {

@@ -51,6 +51,10 @@ extern "C" {
     pub fn JS_GuardProperties(ctx: *mut JSContext, obj: JSValue, guard: c_int) -> c_int;
     pub fn JS_SetFunctionCalls(func: JSValue, how: c_int);
     pub fn JS_IsOwnProxy(ctx: *mut JSContext, val: JSValue) -> bool;
+    pub fn JS_PropertyKinds(ctx: *mut JSContext, obj: JSValue) -> c_int;
+    pub fn JS_PlainPart(ctx: *mut JSContext, obj: JSValue, most: f64) -> JSValue;
+    pub fn JS_ReadsQuietly(ctx: *mut JSContext, obj: JSValue, prop: JSValue) -> bool;
+    pub fn JS_CalledOn(ctx: *mut JSContext) -> JSValue;
     pub fn JS_NewPlainOrder(ctx: *mut JSContext, places: *const u8) -> JSValue;
     pub fn JS_SetBrands(ctx: *mut JSContext, a: JSValue, b: JSValue, c: JSValue, func: JSValue);
     pub fn JS_InnerName(ctx: *mut JSContext, name: JSValue) -> JSValue;

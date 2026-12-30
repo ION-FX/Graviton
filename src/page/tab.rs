@@ -1985,6 +1985,8 @@ impl Tab {
         p.host.deadline.set(Some(Instant::now() + FAREWELL));
         p.js.cx.with(|cx| {
             fire(&cx, &p.host, -1, "PageTransitionEvent", "pagehide", false, false, None);
+            // Other windows keep what they know of its objects.
+            call::<_, ()>(&cx, &p.host, "bequeath", ());
             let (root, seen) = { let mut d = p.host.doc.borrow_mut(); (d.d.root, std::mem::replace(&mut d.visible, false)) };
             if seen {
                 fire(&cx, &p.host, root as i64, "Event", "visibilitychange", true, false, None);

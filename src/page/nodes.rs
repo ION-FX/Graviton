@@ -423,6 +423,27 @@ unsafe extern "C" fn def(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw)
     JS_FreePropertyEnum(cx, tab, len);
     if ok { JS_UNDEFINED } else { JS_EXCEPTION }
 }
+/// `shape(o)`: what kinds of properties an object has, see `JS_PropertyKinds`. Runs nothing of it. `shape(o, true)`: only
+/// whether it is a proxy.
+// SAFETY: the engine calls this with its own context and `n` live values, and no more than those are read.
+unsafe extern "C" fn shape(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
+    match n {
+        0 => qjs::JS_UNDEFINED,
+        1 => qjs::JS_MKVAL(qjs::JS_TAG_INT, qjs::JS_PropertyKinds(cx, *v)),
+        _ => if qjs::JS_IsProxy(*v) { qjs::JS_TRUE } else { qjs::JS_FALSE },
+    }
+}
+/// `part(o, most)`: what another window gets of an ordinary list or record, see `JS_PlainPart`.
+// SAFETY: the engine calls this with its own context and `n` live values, and no more than those are read.
+unsafe extern "C" fn part(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
+    let mut most = 0.0;
+    if n < 2 || qjs::JS_ToFloat64(cx, &mut most, *v.add(1)) < 0 { qjs::JS_UNDEFINED } else { qjs::JS_PlainPart(cx, *v, most) }
+}
+/// `quiet(o, k)`: whether nothing runs when the property is read, see `JS_ReadsQuietly`.
+// SAFETY: the engine calls this with its own context and `n` live values, and no more than those are read.
+unsafe extern "C" fn quiet(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
+    if n > 1 && qjs::JS_ReadsQuietly(cx, *v, *v.add(1)) { qjs::JS_TRUE } else { qjs::JS_FALSE }
+}
 /// `kept(proto, k, set)`: gives a class an attribute that its instances keep in `_k`. Without `set` only our script can
 /// change it, with an assignment.
 unsafe extern "C" fn kept(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
@@ -600,7 +621,7 @@ unsafe extern "C" fn brands(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut R
     }
     qjs::JS_UNDEFINED
 }
-pub const HIDE: &[Entry] = &[bind::fun("brands\0", 0, brands), bind::fun("listed\0", 0, listed), bind::fun("shaped\0", 0, shaped), bind::fun("hide\0", 0, hide), bind::fun("def\0", 0, def), bind::fun("prop\0", 0, prop), bind::fun("kept\0", 0, kept), bind::fun("inner\0", 0, inner)];
+pub const HIDE: &[Entry] = &[bind::fun("brands\0", 0, brands), bind::fun("listed\0", 0, listed), bind::fun("shaped\0", 0, shaped), bind::fun("hide\0", 0, hide), bind::fun("def\0", 0, def), bind::fun("shape\0", 0, shape), bind::fun("part\0", 0, part), bind::fun("quiet\0", 0, quiet), bind::fun("prop\0", 0, prop), bind::fun("kept\0", 0, kept), bind::fun("inner\0", 0, inner)];
 
 /// What is wrong with `n` as a child of `p`, before `b` or in the place of `old` if they are not 0: 0 for nothing, 1 if
 /// it cannot be there, 2 if `b` or `old` is no child of `p`. No node can be in itself, not even by way of a shadow tree.

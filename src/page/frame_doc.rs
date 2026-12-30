@@ -3,6 +3,7 @@
 //! frame's document sends small requests over an in-process channel and waits for the answer.
 //! While it waits, it answers requests that came the other way (events, or a callback that calls
 //! back into the frame), so two windows never wait for each other without doing work.
+//! What needs no answer, such as that a window has nothing left of another one's objects, goes the same way.
 //!
 //! Security: the outer envelope (caller's window number and origin) is written by native code on
 //! the calling thread, never by script. The thread that owns the document checks it against its
@@ -216,6 +217,24 @@ pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquick
     }
 }
 
+/// Sends something to a related window that needs no answer, and does not wait. The window that gets it checks it like a
+/// request, and nothing goes to one that is known to be foreign. Says whether there is such a window.
+pub fn tell<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquickjs::Result<bool> {
+    let Some(p) = Some(target).filter(|&t| t != 0 && t != h.win && kin_windows(h, t)).and_then(|t| peers(|p| p.get(&t).cloned())) else { return Ok(false) };
+    let own = h.origin();
+    if foreign(target, &own) {
+        return Ok(true);
+    }
+    let env = Object::new(cx.clone())?;
+    env.set("req", req)?;
+    env.set("fromOrigin", own.as_str())?;
+    env.set("fromWin", h.win)?;
+    let sent = p.tx.send(BridgeMsg { req: worker::pack(&env.into_value())?, reply: None, asker: thread::current() }).is_ok();
+    let _ = p.wake.send(Msg::Bridge);
+    p.thread.unpark();
+    Ok(sent)
+}
+
 /// The shared inbox type of one tab window, used by all of its documents in turn.
 pub type Inbox = Rc<RefCell<Receiver<BridgeMsg>>>;
 
@@ -238,10 +257,11 @@ unsafe extern "C" fn fn_magic_c(raw_cx: *mut qjs::JSContext, this: qjs::JSValue,
         let Some((win, id, ctor, inst)) = h.fn_handles.borrow().get(&magic).cloned() else { return Err(rquickjs::Error::Unknown) };
         // SAFETY: called by the engine while this context is running and argv holds argc values.
         let cx = home.cx.clone();
-        // SAFETY: this is a live JS value on this context's stack.
-        let this_val = unsafe { Value::from_raw(cx.clone(), qjs::JS_DupValue(raw_cx, this)) };
         // For constructor_or_func C functions `this` is new_target on `new`, undefined on a call.
-        let is_new = ctor && !this_val.is_undefined();
+        // SAFETY: this only looks at the value.
+        let is_new = ctor && !unsafe { qjs::JS_IsUndefined(this) };
+        // SAFETY: both are live JS values on this context's stack: no script has run since the call.
+        let this_val = unsafe { Value::from_raw(cx.clone(), qjs::JS_DupValue(raw_cx, if ctor && !is_new { qjs::JS_CalledOn(raw_cx) } else { this })) };
         let args = rquickjs::Array::new(cx.clone())?;
         for i in 0..argc.max(0) as usize {
             // SAFETY: argv[i] is a live JS value for this call.
