@@ -8,6 +8,7 @@
 //! the calling thread, never by script. The thread that owns the document checks it against its
 //! own current origin when it executes the request, not before it was sent. An opaque origin
 //! (`sandbox` without `allow-same-origin`, `data:`) or a cross-origin document never answers.
+//! What is known here of a window's origin is only good for saying no at once, never for saying yes.
 use super::host::Host;
 use super::js::call;
 use super::{Msg, worker};
@@ -44,6 +45,10 @@ struct Peer {
     thread: Thread,
     /// Windows above the one owning this inbox, closest first.
     above: Vec<u32>,
+    /// The origin of its page, or of the one that it is about to get if it has none yet.
+    origin: Option<String>,
+    /// Whether it still waits for that page.
+    coming: bool,
 }
 
 static PEERS: Mutex<Option<HashMap<u32, Peer>>> = Mutex::new(None);
@@ -55,7 +60,21 @@ fn peers<R>(f: impl FnOnce(&mut HashMap<u32, Peer>) -> R) -> R {
 /// Gives a window's bridge inbox to the windows of this process; called on the thread of that window. One per tab thread, shared by
 /// every document that window has while it lives, so messages never land in a retired engine.
 pub fn register(win: u32, above: Vec<u32>, tx: &Sender<BridgeMsg>, wake: &Sender<Msg>) {
-    peers(|p| p.insert(win, Peer { tx: tx.clone(), wake: wake.clone(), thread: thread::current(), above }));
+    peers(|p| p.insert(win, Peer { tx: tx.clone(), wake: wake.clone(), thread: thread::current(), above, origin: None, coming: false }));
+}
+
+/// Says of which origin the page of a window is, or will be if nothing leads it somewhere else on its way. A page must
+/// not stand still until another server has sent a frame that will not answer it anyway.
+pub fn is_from(win: u32, origin: String, coming: bool) {
+    peers(|p| p.get_mut(&win).map(|p| (p.origin, p.coming) = (Some(origin), coming)));
+}
+/// Whether a window has no page yet because a server has not sent it. Then there is nothing in it.
+pub fn is_coming(win: u32) -> bool {
+    peers(|p| p.get(&win).is_some_and(|p| p.coming))
+}
+/// Whether a window is known to be of another origin than `own`.
+fn foreign(win: u32, own: &str) -> bool {
+    peers(|p| p.get(&win).and_then(|p| p.origin.as_deref()).is_some_and(|o| !same_origin(o, own)))
 }
 
 /// Forgets a window that closed. Old engines of a page that moved on keep no inbox once dropped.
@@ -90,13 +109,11 @@ fn same_origin(doc_origin: &str, caller_origin: &str) -> bool {
     doc_origin != "null" && doc_origin == caller_origin
 }
 
-fn answer(cx: &Ctx, ok: bool, denied: bool) -> Option<Vec<u8>> {
-    let o = Object::new(cx.clone()).ok()?;
-    o.set("ok", ok).ok()?;
-    if denied {
-        o.set("denied", true).ok()?;
-    }
-    worker::pack(&o.into_value()).catch(cx).ok()
+fn refusal<'js>(cx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    let o = Object::new(cx.clone())?;
+    o.set("ok", false)?;
+    o.set("denied", true)?;
+    Ok(o.into_value())
 }
 
 /// Runs one request on this thread's document, if the sender and its origin allow it.
@@ -106,13 +123,10 @@ fn serve(cx: &Ctx, h: &Host, bytes: &[u8]) -> Option<Vec<u8>> {
     let req: Value = obj.get("req").ok()?;
     let from_origin: String = obj.get("fromOrigin").ok()?;
     let from_win: u32 = obj.get("fromWin").ok()?;
-    // Workers are not windows, and unrelated windows are not part of this frame tree.
-    if h.worker.is_some() || !kin_windows(h, from_win) {
-        return answer(cx, false, true);
-    }
-    // Also for a call of a function that was handed over: only a window of this origin has been given one.
-    if !same_origin(&h.origin(), &from_origin) {
-        return answer(cx, false, true);
+    // Workers are not windows, and unrelated windows are not part of this frame tree. The origin also counts for a call of
+    // a function that was handed over: only a window of this origin has been given one.
+    if h.worker.is_some() || !kin_windows(h, from_win) || !same_origin(&h.origin(), &from_origin) {
+        return worker::pack(&refusal(cx).ok()?).catch(cx).ok();
     }
     let res = call::<_, Value>(cx, h, "bridge", (req, from_win))?;
     Some(worker::pack(&res).catch(cx).ok()?)
@@ -142,9 +156,13 @@ pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquick
     if target == 0 || target == h.win || !kin(target) {
         return Ok(None);
     }
+    let own = h.origin();
+    if foreign(target, &own) {
+        return refusal(cx).map(Some);
+    }
     let env = Object::new(cx.clone())?;
     env.set("req", req)?;
-    env.set("fromOrigin", h.origin())?;
+    env.set("fromOrigin", own.as_str())?;
     env.set("fromWin", h.win)?;
     let bytes = worker::pack(&env.into_value())?;
     let (tx, rx) = sync_channel(1);
@@ -190,6 +208,10 @@ pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquick
             thread::yield_now();
         } else {
             thread::park_timeout(Duration::from_millis(20));
+            // One that has just been made may only know by now where it goes.
+            if foreign(target, &own) {
+                return refusal(cx).map(Some);
+            }
         }
     }
 }
@@ -278,6 +300,46 @@ mod tests {
         assert!(same_origin("https://a.test", "https://a.test"));
         assert!(!same_origin("null", "null") && !same_origin("https://a.test", "http://a.test"));
         assert!(!same_origin("https://a.test:8443", "https://a.test") && !same_origin("https://b.test", "https://a.test"));
+    }
+
+    #[test]
+    fn foreign_windows_are_not_waited_for() {
+        super::super::worlds::tests::page("<p>x", |js, _| {
+            js.cx.with(|cx| {
+                let (h, win) = (&js.host, super::super::frames::number());
+                let ((tx, inbox), (wake, _woken)) = (channels(), channel());
+                register(win, vec![h.win], &tx, &wake);
+                let denied = || ask(&cx, h, win, Value::new_null(cx.clone())).unwrap().is_some_and(|r| r.as_object().unwrap().get::<_, bool>("denied").unwrap());
+                // Nobody looks into the inbox: whoever waits for an answer does so for 15 seconds.
+                let start = Instant::now();
+                for other in ["https://elsewhere.example", "http://shop.example", "https://shop.example:8443", "null"] {
+                    is_from(win, other.into(), true);
+                    assert!(denied(), "{other}");
+                }
+                assert!(start.elapsed() < Duration::from_secs(5) && inbox.borrow().try_recv().is_err());
+                // One that only knows where it goes while it is being asked.
+                peers(|p| p.get_mut(&win).unwrap().origin = None);
+                let late = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(100));
+                    is_from(win, "https://elsewhere.example".into(), true);
+                });
+                assert!(denied() && start.elapsed() < Duration::from_secs(5));
+                late.join().unwrap();
+                assert!(inbox.borrow().try_recv().is_ok());
+                // Being of the same origin is not enough: the window itself has to say so.
+                let (tx, rx) = channel::<BridgeMsg>();
+                register(win, vec![h.win], &tx, &wake);
+                assert!(!is_coming(win));
+                is_from(win, h.origin(), true);
+                assert!(is_coming(win));
+                is_from(win, h.origin(), false);
+                assert!(!is_coming(win));
+                let there = thread::spawn(move || drop(rx.recv().unwrap()));
+                assert!(ask(&cx, h, win, Value::new_null(cx.clone())).unwrap().is_none());
+                there.join().unwrap();
+                forget(win);
+            });
+        });
     }
 
     #[test]
