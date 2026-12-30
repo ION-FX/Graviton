@@ -197,6 +197,8 @@ pub struct Host {
     pub bridge_tx: std::sync::mpsc::Sender<super::frame_doc::BridgeMsg>,
     /// Native bridge functions in this context by magic number: window, object id, constructor and instance.
     pub fn_handles: RefCell<std::collections::HashMap<i32, super::frame_doc::FnTarget>>,
+    /// The same the other way round: a function has one number, however often a page asks for it.
+    pub fn_numbers: RefCell<std::collections::HashMap<super::frame_doc::FnTarget, i32>>,
     pub fn_next: Cell<i32>,
     /// Those in other tabs that it has to do with.
     pub far: Rc<super::windows::Far>,
@@ -344,6 +346,7 @@ impl Host {
             bridge_rx,
             bridge_tx,
             fn_handles: Default::default(),
+            fn_numbers: Default::default(),
             fn_next: Cell::new(1),
             far: Default::default(),
             frames: Default::default(),

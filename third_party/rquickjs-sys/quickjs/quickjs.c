@@ -685,7 +685,8 @@ struct JSContext {
     JSValue regexp_last_str;
     JSValue regexp_last_code;
     int64_t regexp_last_pos;
-    JSAtom brands[2]; /* graviton: see JS_SetBrands() */
+    JSAtom brands[3]; /* graviton: see JS_SetBrands() */
+    JSValue far_func; /* graviton: see JS_SetBrands() */
     JSAtom own_script; /* graviton: see JS_DefineKept(). Its functions keep the name */
 };
 
@@ -1299,12 +1300,13 @@ struct JSObject {
                the home object for 'super' access: js_home_object() */
             JSVarRef *var_refs[1];
         } func;
-        struct { /* JS_CLASS_C_FUNCTION: 12/20 bytes */
+        struct { /* JS_CLASS_C_FUNCTION: 16/24 bytes */
             JSContext *realm;
             JSCFunctionType c_function;
             uint8_t length;
             uint8_t cproto;
-            int16_t magic;
+            int magic; /* graviton: every function of a frame has a number of its own here,
+                          and there can be more than 16 bits have room for */
         } cfunc;
         /* array part for fast arrays and typed arrays */
         struct { /* JS_CLASS_ARRAY, JS_CLASS_ARGUMENTS, JS_CLASS_MAPPED_ARGUMENTS, JS_CLASS_UINT8C_ARRAY..JS_CLASS_FLOAT64_ARRAY */
@@ -3368,6 +3370,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->iterator_ctor_getset = JS_NULL;
     ctx->regexp_ctor = JS_NULL;
     ctx->regexp_last_str = JS_UNDEFINED;
+    ctx->far_func = JS_UNDEFINED;
     ctx->regexp_last_code = JS_UNDEFINED;
     ctx->import_func = JS_UNDEFINED;
     ctx->promise_ctor = JS_NULL;
@@ -3530,6 +3533,7 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     JS_MarkValue(rt, ctx->array_ctor, mark_func);
     JS_MarkValue(rt, ctx->regexp_ctor, mark_func);
     JS_MarkValue(rt, ctx->import_func, mark_func);
+    JS_MarkValue(rt, ctx->far_func, mark_func);
     JS_MarkValue(rt, ctx->function_ctor, mark_func);
     JS_MarkValue(rt, ctx->function_proto, mark_func);
 
@@ -3620,8 +3624,9 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->regexp_last_str);
     JS_FreeValue(ctx, ctx->regexp_last_code);
     JS_FreeValue(ctx, ctx->import_func);
-    JS_FreeAtom(ctx, ctx->brands[0]);
-    JS_FreeAtom(ctx, ctx->brands[1]);
+    JS_FreeValue(ctx, ctx->far_func);
+    for(i = 0; i < countof(ctx->brands); i++)
+        JS_FreeAtom(ctx, ctx->brands[i]);
     JS_FreeValue(ctx, ctx->function_ctor);
     JS_FreeValue(ctx, ctx->function_proto);
 
@@ -7491,16 +7496,21 @@ int JS_ListProperties(JSContext *ctx, JSValueConst obj, bool ctor)
 }
 
 /* graviton: the marks of the objects that JS_GUARD_BRAND is about: private
-   symbols, of which they have one. */
-void JS_SetBrands(JSContext *ctx, JSValueConst a, JSValueConst b)
+   symbols, of which they have one. What has the mark 'c' instead stands for
+   something in another window: 'func' is called with it, the function that was
+   called on it and the arguments, in place of any function that wants an
+   object of the browser for 'this'. */
+void JS_SetBrands(JSContext *ctx, JSValueConst a, JSValueConst b, JSValueConst c,
+                  JSValueConst func)
 {
-    JSAtom l[2] = { JS_ValueToAtom(ctx, a), JS_ValueToAtom(ctx, b) };
+    JSAtom l[3] = { JS_ValueToAtom(ctx, a), JS_ValueToAtom(ctx, b), JS_ValueToAtom(ctx, c) };
     int i;
 
-    for(i = 0; i < 2; i++) {
+    for(i = 0; i < countof(l); i++) {
         JS_FreeAtom(ctx, ctx->brands[i]);
         ctx->brands[i] = l[i];
     }
+    set_value(ctx, &ctx->far_func, js_dup(func));
 }
 
 /* graviton: 'p' is the prototype of a class of the browser */
@@ -7736,8 +7746,26 @@ bool JS_IsOwnProxy(JSContext *ctx, JSValueConst val)
     return JS_IsProxy(val) && js_is_own_proxy(ctx, JS_VALUE_GET_OBJ(val));
 }
 
+/* graviton: whether an object stands for something in another window, see
+   JS_SetBrands() */
+static bool js_is_far(JSContext *ctx, JSValueConst val)
+{
+    JSObject *p;
+
+    while (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT) {
+        p = JS_VALUE_GET_OBJ(val);
+        if (p->class_id != JS_CLASS_PROXY)
+            return find_own_property1(p, ctx->brands[2]) != NULL;
+        if (!js_is_own_proxy(ctx, p))
+            break;
+        val = p->u.proxy_data->target;
+    }
+    return false;
+}
+
 /* graviton: before a call of a function that JS_GuardProperties() has been
-   asked to look after. Returns -1 if it must not happen. */
+   asked to look after. Returns -1 if it must not happen, and 1 if it is for
+   js_far_call(). */
 static no_inline int js_guard_call(JSContext *ctx, JSObject *func, JSValueConst this_obj,
                                    int argc, int flags)
 {
@@ -7747,8 +7775,10 @@ static no_inline int js_guard_call(JSContext *ctx, JSObject *func, JSValueConst 
     JSProperty *pr;
     JSObject *p;
 
+    /* what our own scripts do needs no check, but the object can have left */
     if (js_is_own_script(ctx, b->filename))
-        return 0;
+        return guard != JS_GUARD_ARGS && guard != JS_GUARD_CLASS &&
+            !(flags & JS_CALL_FLAG_CONSTRUCTOR) && js_is_far(b->realm, this_obj);
     ctx = b->realm;
     if (guard == JS_GUARD_CLASS) {
         JS_ThrowTypeError(ctx, "Illegal constructor");
@@ -7770,6 +7800,8 @@ static no_inline int js_guard_call(JSContext *ctx, JSObject *func, JSValueConst 
         if (guard != JS_GUARD_THIS && (find_own_property1(p, ctx->brands[0]) ||
                                        find_own_property1(p, ctx->brands[1]))) {
             /* a node, whatever a page has made its prototype */
+        } else if (find_own_property1(p, ctx->brands[2])) {
+            return 1;
         } else if (guard == JS_GUARD_BRAND) {
             goto fail;
         } else if (p == JS_VALUE_GET_OBJ(this_obj)) {
@@ -7800,6 +7832,25 @@ static no_inline int js_guard_call(JSContext *ctx, JSObject *func, JSValueConst 
  fail:
     JS_ThrowTypeError(ctx, "Illegal invocation");
     return -1;
+}
+
+/* graviton: a call on something that is in another window, see JS_SetBrands() */
+static no_inline JSValue js_far_call(JSObject *func, JSValueConst this_obj,
+                                     int argc, JSValueConst *argv)
+{
+    JSContext *ctx = func->u.func.function_bytecode->realm;
+    JSValueConst l[3];
+    JSValue args, ret;
+
+    args = js_create_array(ctx, argc, argv);
+    if (JS_IsException(args))
+        return args;
+    l[0] = this_obj;
+    l[1] = JS_MKPTR(JS_TAG_OBJECT, func);
+    l[2] = args;
+    ret = JS_Call(ctx, ctx->far_func, JS_UNDEFINED, 3, l);
+    JS_FreeValue(ctx, args);
+    return ret;
 }
 
 /* graviton: an object with elements like those of 'arguments' and a 'length',
@@ -18749,6 +18800,9 @@ static JSValue build_for_in_iterator(JSContext *ctx, JSValue obj)
     tag = JS_VALUE_GET_TAG(obj);
     if (tag != JS_TAG_OBJECT && tag != JS_TAG_NULL && tag != JS_TAG_UNDEFINED) {
         obj = JS_ToObjectFree(ctx, obj);
+        /* graviton: it can fail */
+        if (JS_IsException(obj))
+            return JS_EXCEPTION;
     }
 
     it = js_malloc(ctx, sizeof(*it));
@@ -20443,8 +20497,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     /* graviton: its first call */
     if (unlikely(!b->byte_code_buf) && js_load_function(caller_ctx, b))
         return JS_EXCEPTION;
-    if (unlikely(b->guard) && js_guard_call(caller_ctx, p, this_obj, argc, flags))
-        return b->rejects ? js_rejected(b->realm) : JS_EXCEPTION;
+    if (unlikely(b->guard)) {
+        int how = js_guard_call(caller_ctx, p, this_obj, argc, flags);
+        if (unlikely(how > 0))
+            return js_far_call(p, this_obj, argc, argv);
+        if (unlikely(how < 0))
+            return b->rejects ? js_rejected(b->realm) : JS_EXCEPTION;
+    }
 
     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
         arg_allocated_size = b->arg_count;

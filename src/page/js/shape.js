@@ -38,5 +38,5 @@ ofGlobal('event', 1, () => current);
 { const { subtle } = crypto; prop(Crypto.prototype, 'subtle', getter('subtle', () => subtle, crypto)); }
 // All that is not the language's own, which the engine brings some parts of along. Nodes are known by their numbers, and
 // attributes, which have none, by their names.
-F.brands(I, AN);
+F.brands(I, AN, TO, farCall);
 F.listed(G, atFirst.filter(k => k !== 'queueMicrotask' && k !== 'atob' && k !== 'btoa' && k !== 'DOMException'), Node, EventTarget);

@@ -68,6 +68,9 @@ pub struct Argv<'a> {
     v: &'a [Raw],
 }
 impl Argv<'_> {
+    pub fn all(&self) -> &[Raw] {
+        self.v
+    }
     #[inline]
     pub fn at(&self, i: usize) -> Raw {
         self.v.get(i).copied().unwrap_or(qjs::JS_UNDEFINED)

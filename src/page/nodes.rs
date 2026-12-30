@@ -1,6 +1,6 @@
 //! What scripts do with nodes all the time, without a detour through `js/dom.js`: these
 //! functions take the place of methods and getters that could as well be written there.
-use super::bind::{self, int, made, string, Entry, Home, Js, Raw, Ret, T};
+use super::bind::{self, int, made, string, Argv, Entry, Home, Js, Raw, Ret, T};
 use super::host::Host;
 use super::js::{after_insert, before_remove, selectors, set_attr, Nul};
 use crate::css::select;
@@ -24,6 +24,8 @@ pub struct Web {
     set: Raw,
     /// `NodeList.prototype`
     list: Raw,
+    /// Does something with a node that is in another window.
+    far: Raw,
     /// Whether there are documents besides that of the page.
     pub others: Cell<bool>,
 }
@@ -33,14 +35,14 @@ impl Web {
         // SAFETY: the references are given back in `drop`.
         let v = |i: usize| l.get(i).map_or(qjs::JS_UNDEFINED, |v| unsafe { qjs::JS_DupValue(c, v.as_raw()) });
         let id = unsafe { qjs::JS_ValueToAtom(c, l[0].as_raw()) };
-        Web { c, id, wraps: v(1), make: v(2), bad: v(3), set: v(4), list: v(5), others: Cell::new(false) }
+        Web { c, id, wraps: v(1), make: v(2), bad: v(3), set: v(4), list: v(5), far: v(6), others: Cell::new(false) }
     }
 }
 impl Drop for Web {
     fn drop(&mut self) {
         // SAFETY: goes before the context (`bind::leave`).
         unsafe {
-            [self.wraps, self.make, self.bad, self.set, self.list].into_iter().for_each(|v| qjs::JS_FreeValue(self.c, v));
+            [self.wraps, self.make, self.bad, self.set, self.list, self.far].into_iter().for_each(|v| qjs::JS_FreeValue(self.c, v));
             qjs::JS_FreeAtom(self.c, self.id);
         }
     }
@@ -70,12 +72,22 @@ impl Home {
             })
         }
     }
-    fn this(&self, v: Raw) -> Result<NodeId> {
-        self.id(self.web()?, v).ok_or_else(|| self.type_error("Illegal invocation"))
+    fn this(&self, v: Raw) -> Result<Option<NodeId>> {
+        Ok(self.id(self.web()?, v))
     }
+    /// What has been asked of something that is no node of this window: `name` is got, set or called (`how` is 0, 1 or
+    /// 2) where it is, or it is an error. With 3 this only finds out whether `this` is a node of another window.
     #[cold]
-    fn type_error(&self, s: &str) -> Error {
-        rquickjs::Exception::throw_type(&self.cx, s)
+    fn far(&self, this: Raw, name: &str, how: i32, a: &Argv) -> Result<Raw> {
+        let mut l = vec![name.ret(&self.cx)?, how.ret(&self.cx)?];
+        // SAFETY: the values live until the call is over, and the text goes after it.
+        unsafe {
+            l.insert(0, this);
+            l.extend_from_slice(a.all());
+            let r = self.call(self.web()?.far, &mut l);
+            qjs::JS_FreeValue(self.c(), l[1]);
+            r
+        }
     }
     /// Nothing of the document may be borrowed, as this can run scripts.
     #[inline]
@@ -144,8 +156,7 @@ impl Home {
             _ => bind::js(&self.cx, &*d.d.full_name(n)),
         }
     }
-    fn set(&self, this: Raw, k: Raw, v: Raw) -> Result<()> {
-        let n = self.this(this)?;
+    fn set(&self, this: Raw, n: NodeId, k: Raw, v: Raw) -> Result<()> {
         let (k, v) = (string(&self.cx, k)?, string(&self.cx, v)?);
         let k = key(&self.h.doc.borrow().d, n, k.0);
         self.set_as(this, n, &k, v.0)
@@ -342,14 +353,14 @@ macro_rules! natives {
     };
     (@ get, $name:literal, |$x:ident, $n:ident| $body:expr) => {{
         unsafe extern "C" fn c(cx: *mut qjs::JSContext, this: Raw) -> Raw {
-            bind::run(cx, this, 0, std::ptr::null_mut(), |$x, a| { let $n = $x.this(a.this)?; Ret::ret($body, &$x.cx) })
+            bind::run(cx, this, 0, std::ptr::null_mut(), |$x, a| { let Some($n) = $x.this(a.this)? else { return $x.far(a.this, $name, 0, a) }; Ret::ret($body, &$x.cx) })
         }
         bind::getter(concat!("get ", $name, "\0"), c)
     }};
     (@ set, $name:literal, |$x:ident, $n:ident, $a:ident| $body:expr) => {{
         unsafe extern "C" fn c(cx: *mut qjs::JSContext, this: Raw, v: Raw) -> Raw {
             let mut v = v;
-            bind::run(cx, this, 1, &mut v, |$x, $a| { let $n = $x.this($a.this)?; Ret::ret($body, &$x.cx) })
+            bind::run(cx, this, 1, &mut v, |$x, $a| { let Some($n) = $x.this($a.this)? else { return $x.far($a.this, $name, 1, $a) }; Ret::ret($body, &$x.cx) })
         }
         bind::setter(concat!("set ", $name, "\0"), c)
     }};
@@ -361,7 +372,7 @@ macro_rules! natives {
             if n < $len {
                 return qjs::JS_ThrowTypeError(cx, concat!($len, " argument(s) required for '", $name, "'.\0").as_ptr().cast());
             }
-            bind::run(cx, this, n, v, |$x, $a| { let $n = $x.this($a.this)?; Ret::ret($body, &$x.cx) })
+            bind::run(cx, this, n, v, |$x, $a| { let Some($n) = $x.this($a.this)? else { return $x.far($a.this, $name, 2, $a) }; Ret::ret($body, &$x.cx) })
         }
         bind::fun(concat!($name, "\0"), $len, c)
     }};
@@ -581,10 +592,11 @@ unsafe extern "C" fn shaped(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut R
     }
     JS_UNDEFINED
 }
-/// `brands(a, b)`: nodes have one of these two private symbols.
+/// `brands(a, b, far, f)`: nodes have one of the first two private symbols, and what is in another window has `far`:
+/// `f` is called with it, the function that somebody has called on it and the arguments.
 unsafe extern "C" fn brands(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
-    if n == 2 {
-        qjs::JS_SetBrands(cx, *v, *v.add(1));
+    if n == 4 {
+        qjs::JS_SetBrands(cx, *v, *v.add(1), *v.add(2), *v.add(3));
     }
     qjs::JS_UNDEFINED
 }
@@ -592,6 +604,7 @@ pub const HIDE: &[Entry] = &[bind::fun("brands\0", 0, brands), bind::fun("listed
 
 /// What is wrong with `n` as a child of `p`, before `b` or in the place of `old` if they are not 0: 0 for nothing, 1 if
 /// it cannot be there, 2 if `b` or `old` is no child of `p`. No node can be in itself, not even by way of a shadow tree.
+/// If `n` is 0 only the rest counts, as for one that is still in another window.
 pub fn wrong(d: &Dom, p: NodeId, n: NodeId, b: NodeId, old: NodeId) -> u32 {
     let doctype = |n: NodeId| matches!(d.n(n).data, Data::Doctype(_));
     if matches!(d.n(p).data, Data::Text(_) | Data::Comment(_) | Data::Doctype(_)) || around(d, n, p) {
@@ -600,18 +613,21 @@ pub fn wrong(d: &Dom, p: NodeId, n: NodeId, b: NodeId, old: NodeId) -> u32 {
     if [b, old].iter().any(|&c| c != 0 && d.n(c).parent != p) {
         return 2;
     }
+    if n == 0 {
+        return 0;
+    }
     let top = matches!(d.n(p).data, Data::Document);
-    // An element in a document: only one, and after the doctype.
+    // An element in a document: only one, and after the doctype. Even the one that is there already is one too many.
     let element = || {
         let from = if old != 0 { d.n(old).next } else { b };
-        d.children(p).any(|c| c != n && c != old && d.el(c).is_some()) || std::iter::successors(Some(from), |&c| Some(d.n(c).next)).take_while(|&c| c != 0).any(|c| c != n && doctype(c))
+        d.children(p).any(|c| c != old && d.el(c).is_some()) || std::iter::successors(Some(from), |&c| Some(d.n(c).next)).take_while(|&c| c != 0).any(doctype)
     };
     let ok = match &d.n(n).data {
         Data::Document | Data::Shadow { .. } | Data::Free => false,
         Data::Text(_) => !top,
         Data::Doctype(_) => {
             let to = if old != 0 { old } else { b };
-            top && !d.children(p).any(|c| c != n && c != old && doctype(c)) && !d.children(p).take_while(|&c| c != to).any(|c| d.el(c).is_some())
+            top && !d.children(p).any(|c| c != old && doctype(c)) && !d.children(p).take_while(|&c| c != to).any(|c| d.el(c).is_some())
         }
         Data::Element(_) => !top || !element(),
         Data::Fragment if top => {
@@ -750,12 +766,13 @@ pub const LIST: &[Entry] = natives! {
         let v = a.at(0);
         // SAFETY: only looks at the tag.
         if unsafe { qjs::JS_IsNull(v) || qjs::JS_IsUndefined(v) } { return false.ret(&x.cx) }
-        let m = x.id(x.web()?, v).ok_or_else(|| x.type_error("parameter is not of type 'Node'"))?;
+        // One of another window is not in here.
+        let Some(m) = x.id(x.web()?, v) else { return x.far(v, "", 3, a).map(|_| qjs::JS_FALSE) };
         x.h.doc.borrow().d.contains(n, m)
     };
     one "getAttribute" |x, n, a| { let k = string(&x.cx, a.at(0))?; let d = &x.h.doc.borrow().d; bind::js(&x.cx, Nul(d.attr(n, &key(d, n, k.0)))) };
     one "hasAttribute" |x, n, a| { let k = string(&x.cx, a.at(0))?; let d = &x.h.doc.borrow().d; d.attr(n, &key(d, n, k.0)).is_some() };
-    two "setAttribute" |x, _n, a| x.set(a.this, a.at(0), a.at(1));
+    two "setAttribute" |x, n, a| x.set(a.this, n, a.at(0), a.at(1));
     one "matches" |x, n, a| {
         let s = string(&x.cx, a.at(0))?;
         let l = selectors(&x.h, s.0).ok_or_else(|| x.bad(s.0))?;
@@ -830,7 +847,8 @@ mod tests {
         let l = [(a, t), (a, b), (s, t), (doc, a), (t, a), (a, two), (doc, t), (b, a), (s, a), (a, a), (a, s)].map(|(p, n)| wrong(&d, p, n, 0, 0) == 0);
         assert_eq!(l, [true, true, true, true, false, false, false, false, false, false, false]);
         d.append(doc, a);
-        assert_eq!((wrong(&d, doc, b, 0, 0), wrong(&d, doc, b, 0, a), wrong(&d, doc, a, 0, 0), wrong(&d, a, t, b, 0)), (1, 0, 0, 2));
+        assert_eq!((wrong(&d, doc, b, 0, 0), wrong(&d, doc, b, 0, a), wrong(&d, doc, a, 0, 0), wrong(&d, a, t, b, 0)), (1, 0, 1, 2));
+        assert_eq!((wrong(&d, doc, 0, 0, 0), wrong(&d, a, 0, b, 0), wrong(&d, t, 0, 0, 0)), (0, 2, 1));
         // The doctype comes first, and there is one.
         let (x, y, f) = (d.alloc(Data::Doctype("x".into())), d.alloc(Data::Doctype("y".into())), d.alloc(Data::Fragment));
         assert_eq!((wrong(&d, doc, x, 0, 0), wrong(&d, doc, x, a, 0), wrong(&d, a, x, 0, 0)), (1, 0, 1));

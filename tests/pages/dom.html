@@ -1106,6 +1106,99 @@ test('functions of the page stay out of what a frame is asked', async () => {
   try { [1, 2].slice(1); } finally { Array.prototype.slice = was; }
   ok('one that asks', [most, kind], [1, ['function']]); f.remove(); g.remove();
 });
+// Nodes that go to a frame of the same origin and back.
+const near = location.protocol.startsWith('http') && location.origin !== 'null';
+const el = (t, h) => { const e = document.createElement(t); if (h) e.innerHTML = h; return e; };
+const frameOf = (o = {}) => { const f = el('iframe'); for (const k in o) f.setAttribute(k, o[k]); document.body.append(f); return f; };
+const loadedFrame = o => { const f = frameOf(o); return new Promise(r => f.onload = () => r(f)); };
+const failsWith = f => { try { f(); return 'none'; } catch (e) { return e.name; } };
+test('nodes go to a frame and back', () => {
+  if (!near) return;
+  const f = frameOf(), d = f.contentDocument, b = d.body, x = el('div', '<i class=a>1</i><b>2</b>'), i = x.firstChild; x.id = 'gone'; x.mine = { a: 1 };
+  ok('the same object', [b.appendChild(x) === x, d.getElementById('gone') === x, b.lastChild === x, x.firstChild === i, i.parentNode === x, x.parentNode === b, x.mine.a, x instanceof HTMLDivElement], [true, true, true, true, true, true, 1, true]);
+  ok('of the other document', [x.ownerDocument === d, i.ownerDocument === d, x.isConnected, x.textContent, x.outerHTML, document.contains(x), b.contains(x), document.getElementById('gone')], [true, true, true, '12', '<div id="gone"><i class="a">1</i><b>2</b></div>', false, true, null]);
+  x.className = 'c'; x.classList.add('d'); x.style.color = 'red'; x.dataset.k = 'v'; i.innerHTML = '<u>u</u>'; const p = el('p', 'new'); x.append(p, 'text');
+  ok('changed there', [d.querySelector('.c.d') === x, x.getAttribute('style'), x.dataset.k, i.firstChild.localName, x.childNodes[2] === p, x.lastChild.data, p.ownerDocument === d, getComputedStyle(x).color, x.getBoundingClientRect().width > 0], [true, 'color: red;', 'v', 'u', true, 'text', true, 'rgb(255, 0, 0)', true]);
+  document.body.append(x);
+  ok('and back', [x.ownerDocument === document, document.getElementById('gone') === x, d.getElementById('gone'), x.firstChild === i, x.children[2] === p, x.classList.contains('d'), x.style.color, x.mine.a], [true, true, null, true, true, true, 'red', 1]); x.remove();
+  const y = d.createElement('p'); y.textContent = 'y'; b.append(y); document.body.append(y);
+  ok('one of the frame', [y.ownerDocument === document, y.parentNode === document.body, y.textContent, y instanceof HTMLParagraphElement, b.contains(y)], [true, true, 'y', true, false]); b.append(y); ok('is there again', [b.lastChild === y, y.ownerDocument === d], [true, true]);
+  const g = document.createDocumentFragment(), s = el('s'), t = document.createTextNode('t'); g.append(s, t); b.append(g); ok('a fragment', [s.parentNode === b, b.lastChild === t, g.childNodes.length, g.ownerDocument === document], [true, true, 0, true]);
+  const n = el('em'); b.replaceChild(n, s); b.insertBefore(s, n); ok('in a place', [n.previousSibling === s, n.nextSibling === t, b.removeChild(n) === n, n.parentNode, n.ownerDocument === d], [true, true, true, null, true]);
+  const c = document.createComment('c'); d.insertBefore(c, d.documentElement); ok('in the document', [c.ownerDocument === d, failsWith(() => d.appendChild(el('p')))], [true, 'HierarchyRequestError']);
+  const r = d.createRange(), m = el('mark'); y.textContent = 'abcd'; r.setStart(y.firstChild, 1); r.setEnd(y.firstChild, 3); r.surroundContents(m); ok('around a range', [y.innerHTML, y.childNodes[1] === m], ['a<mark>bc</mark>d', true]);
+  f.remove();
+});
+test('adopted, imported and compared', () => {
+  if (!near) return;
+  const f = frameOf(), d = f.contentDocument, x = el('p', '<b>1</b>'), y = d.createElement('p'); document.body.append(x);
+  const c = d.importNode(x, true), o = document.importNode(d.documentElement, true), e = document.importNode(y); ok('imported', [c !== x, c.ownerDocument === d, c.innerHTML, x.ownerDocument === document, o.ownerDocument === document, o.localName, o.lastChild.localName, e !== y && e.ownerDocument === document], [true, true, '<b>1</b>', true, true, 'html', 'body', true]);
+  y.innerHTML = '<b>1</b>'; ok('compared', [x.isEqualNode(y), y.isEqualNode(x), x.isEqualNode(d.body), x.isSameNode(y), x.contains(y), !!(x.compareDocumentPosition(y) & 1)], [true, true, false, false, false, true]);
+  ok('adopted', [d.adoptNode(x) === x, x.ownerDocument === d, x.parentNode, x.isConnected, document.adoptNode(y) === y, y.ownerDocument === document], [true, true, null, false, true, true]);
+  ok('not adopted', [failsWith(() => d.adoptNode(document)), failsWith(() => document.adoptNode(d)), failsWith(() => document.importNode(d)), failsWith(() => d.adoptNode({}))], ['NotSupportedError', 'NotSupportedError', 'NotSupportedError', 'TypeError']);
+  const w = f.contentWindow, no = (o, f) => { try { f(); } catch (e) { return [e.name, e.constructor === o.DOMException, e instanceof DOMException]; } };
+  ok('what cannot be', [no(w, () => d.body.append(document)), no(w, () => d.body.append(document.body)), no(window, () => x.append(x)), no(w, () => d.body.removeChild(y)), no(w, () => d.body.insertBefore(el('i'), y)), failsWith(() => d.body.append(document.doctype)), failsWith(() => d.body.appendChild({}))],
+    [['HierarchyRequestError', true, true], ['HierarchyRequestError', true, true], ['HierarchyRequestError', true, true], ['NotFoundError', true, true], ['NotFoundError', true, true], 'HierarchyRequestError', 'TypeError']);
+  ok('all is where it was', [!!document.doctype, d.body.childNodes.length], [true, 0]); f.remove();
+});
+test('listeners of nodes in a frame', () => {
+  if (!near) return;
+  const f = frameOf(), d = f.contentDocument, x = el('div', '<button>'), k = x.firstChild, l = [], a = new AbortController(), h = e => l.push('h'), o = { handleEvent(e) { l.push(this === o && e.target === k); } };
+  x.addEventListener('click', h); x.addEventListener('click', o); x.addEventListener('click', e => l.push(e.target === k, e.currentTarget === x), true); x.addEventListener('click', () => l.push('once'), { once: true }); x.addEventListener('click', () => l.push('signal'), { signal: a.signal });
+  k.onclick = () => l.push('on'); x.setAttribute('onclick', 'this.setAttribute("seen", ownerDocument === document)');
+  d.body.append(x); k.click(); ok('all of them', [l.splice(0), x.getAttribute('seen')], [[true, true, 'on', 'h', true, 'once', 'signal'], 'true']);
+  x.removeEventListener('click', h); a.abort(); k.onclick = null; k.click(); ok('fewer', l.splice(0), [true, true, true]);
+  x.removeEventListener('click', o); const late = () => l.push('late'); k.addEventListener('click', late); document.body.append(x); k.click(); k.removeEventListener('click', late); k.click(); ok('back here', l.splice(0), [true, true, 'late', true, true]);
+  d.body.append(x); let got; x.addEventListener('own', e => { got = e; e.preventDefault(); }); const ev = new CustomEvent('own', { detail: { a: 1 }, bubbles: true, cancelable: true }); let up; d.addEventListener('own', e => up = e.target);
+  ok('an event from here', [k.dispatchEvent(ev), got === ev, ev.defaultPrevented, ev.detail.a, up === k, failsWith(() => k.dispatchEvent(document.createEvent('Event')))], [false, true, true, 1, true, 'InvalidStateError']);
+  document.body.append(x); x.addEventListener('go', e => l.push(e.target === k)); k.addEventListener('go', () => { d.body.append(x); l.push(x.ownerDocument === d); }); k.dispatchEvent(new Event('go', { bubbles: true })); ok('gone on the way', l.splice(0), [true, true]);
+  f.remove();
+});
+test('what else goes along to a frame', async () => {
+  if (!near) return;
+  const f = await loadedFrame({ srcdoc: '<!doctype html><body>' }), w = f.contentWindow, d = f.contentDocument, b = d.body, log = [];
+  const X = class extends HTMLElement { static observedAttributes = ['a']; connectedCallback() { log.push('in'); } disconnectedCallback() { log.push('out'); } adoptedCallback(o, n) { log.push(o === document, n === d); } attributeChangedCallback(k, o, n) { log.push(k + n); } hi() { return this.localName; } };
+  customElements.define('x-traveller', X); const x = el('x-traveller'); document.body.append(x); b.append(x); x.setAttribute('a', 1); x.setAttribute('b', 1); x.remove(); document.body.append(x); x.remove();
+  ok('custom elements', [log, x instanceof X, x.hi()], [['in', 'out', true, true, 'in', 'a1', 'out', false, false, 'in', 'out'], true, 'x-traveller']);
+  const s = el('div'), r = s.attachShadow({ mode: 'closed' }); r.innerHTML = '<b>s</b><slot></slot>'; const sb = r.firstChild, tp = el('template', '<u>1</u>'), tc = tp.content, u = tc.firstChild; b.append(s, tp);
+  ok('shadow trees and templates', [r.host === s, sb.getRootNode() === r, sb.ownerDocument === d, s.shadowRoot, r.innerHTML, tp.content === tc, tc.firstChild === u, tp.innerHTML], [true, true, true, null, '<b>s</b><slot></slot>', true, true, '<u>1</u>']);
+  const sc = el('script'); sc.textContent = 'window.ran = (window.ran || 0) + 1'; b.append(sc); document.body.append(sc); b.append(sc); sc.remove(); ok('a script runs once, and there', [w.ran, window.ran], [1, undefined]);
+  const fm = el('form', '<select name=s><option value=1>1<option value=2 selected>2</select><input name=t value=z>'), se = fm.elements.s, te = fm.elements.t; te.value = 'typed'; b.append(fm); const at = [fm.elements.length, fm.s === se, fm.t === te, se.value, se.options.length, te.value]; se.value = '1'; document.body.append(fm);
+  ok('forms', [at, fm.s === se, se.value, se.selectedIndex, fm[1] === te, te.value], [[2, true, true, '2', 2, 'typed'], true, '1', 0, true, 'typed']); fm.remove();
+  const li = el('div', '<i></i>'), cn = li.childNodes, ch = li.children; b.append(li); li.append(el('b'), 't'); const n1 = [cn.length, ch.length, cn[0] === li.firstChild]; document.body.append(li); li.append('u'); ok('live lists', [n1, cn.length, ch.length], [[3, 2, true], 4, 2]); li.remove();
+  const cv = el('canvas'); cv.width = cv.height = 4; const cx = cv.getContext('2d'); cx.fillStyle = '#ff0000'; cx.fillRect(0, 0, 4, 4); b.append(cv); const px = c => [...c.getImageData(1, 1, 1, 1).data].join(), p1 = px(cx); cx.fillStyle = '#00ff00'; cx.fillRect(0, 0, 2, 2); document.body.append(cv); ok('a canvas', [p1, px(cx), cv.getContext('2d') === cx, cx.fillStyle], ['255,0,0,255', '0,255,0,255', true, '#00ff00']); cv.remove();
+  const m = el('div'), seen = [], ob = new MutationObserver(l => seen.push(...l)), sizes = [], ro = new ResizeObserver(l => sizes.push(...l)), shown = [], io = new IntersectionObserver(l => shown.push(...l)); ob.observe(m, { childList: true, attributes: true }); m.style.width = '50px'; ob.takeRecords(); b.prepend(m); m.title = 'x'; const kid = el('i'); m.append(kid); ro.observe(m); io.observe(m);
+  await new Promise(r => setTimeout(r, 150)); ok('observers', [seen.map(r => [r.type, r.target === m, r instanceof MutationRecord]), seen[1].addedNodes[0] === kid, sizes.length, sizes[0].target === m, sizes[0].contentRect.width, shown.length, shown[0].target === m, shown[0].isIntersecting], [[['attributes', true, true], ['childList', true, true]], true, 1, true, 50, 1, true, true]);
+  ob.disconnect(); ro.disconnect(); io.unobserve(m); m.title = 'y'; m.style.width = '60px'; await new Promise(r => setTimeout(r, 80)); ok('no longer', [seen.length, sizes.length], [2, 1]);
+  const an = el('p', 'moves'); document.body.append(an); const way = an.animate({ opacity: [0, 1] }, 60); b.append(an); ok('an animation ends', await Promise.race([way.finished.then(a => a === way, () => 'not'), new Promise(r => setTimeout(r, 2000, 'late'))]), true);
+  // It stays what it is when the frame goes.
+  const last = b.lastChild; b.append(m); f.remove(); await new Promise(r => setTimeout(r, 60)); ok('without the frame', [m.title, m.firstChild === kid, document.body.appendChild(m) === m, m.ownerDocument === document, kid.parentNode === m], ['y', true, true, true, true]); m.remove();
+});
+test('nodes between frames, and who may not have them', async () => {
+  if (!near) return;
+  const f = frameOf(), g = frameOf(), a = f.contentDocument, b = g.contentDocument, x = el('div', '<i>'), i = x.firstChild; a.body.append(x); b.body.append(x);
+  ok('from one to the next', [x.ownerDocument === b, x.parentNode === b.body, x.firstChild === i, i.ownerDocument === b, a.body.childNodes.length], [true, true, true, true, 0]);
+  ok('by a script in there', f.contentWindow.eval('(o, p) => { const x = document.createElement("em"); x.mine = 1; o.body.append(x); const l = [x.ownerDocument === o, o.body.lastChild === x, x.mine, x.isConnected]; p.body.append(x); l.push(p.body.lastChild === x); document.body.append(x); return [...l, x.ownerDocument === document, document.body.lastChild === x, x instanceof HTMLElement]; }')(b, document), [true, true, 1, true, true, true, true, true]);
+  const y = el('div'), h = el('iframe'); document.body.append(y); y.append(h); ok('one around the frame', [failsWith(() => h.contentDocument.body.append(y)), y.isConnected, h.parentNode === y], ['HierarchyRequestError', true, true]); x.remove(); y.remove(); f.remove(); g.remove();
+  const says = f => new Promise(r => { const l = e => { if (e.source === f.contentWindow) { removeEventListener('message', l); r(e.data); } }; addEventListener('message', l); });
+  const box = frameOf({ sandbox: 'allow-scripts', srcdoc: '<body><script>try { document.body.append(parent.document.body); parent.postMessage("got it", "*"); } catch (e) { parent.postMessage(e.name, "*"); }<\/script>' });
+  ok('not one in a sandbox', [await says(box), box.contentDocument, failsWith(() => box.contentWindow.document.body.append(el('p')))], ['SecurityError', null, 'SecurityError']); box.remove();
+  if (location.hostname !== '127.0.0.1') return;
+  const o = await loadedFrame({ src: location.origin.replace('127.0.0.1', 'localhost') + '/frame.html' }), q = el('p');
+  ok('not one from elsewhere', [o.contentDocument, failsWith(() => o.contentWindow.document.body.append(q)), failsWith(() => o.contentWindow.document.adoptNode(q)), q.ownerDocument === document], [null, 'SecurityError', 'SecurityError', true]); o.remove();
+});
+// Not while others measure times.
+const threeWindows = async () => {
+  if (!near) return;
+  const pool = el('div'), all = [], bad = []; document.body.append(pool); let hits = 0, ended = 0;
+  for (let i = 0; i < 12; i++) { const x = el('p', '<b>' + i); x.mine = i; x.onclick = () => hits++; pool.append(x); all.push(x); }
+  window.wanted = { pool, bad, end: () => ended++ };
+  const src = '<body><script>const { pool, bad, end } = parent.wanted, D = parent.document; let n = 0; (function go() { for (let k = 0; k < 4; k++) try { const l = [pool, ...[...D.querySelectorAll("iframe.wants")].map(f => f.contentDocument.body)], x = l[Math.floor(Math.random() * 3)].querySelector("p"); if (x) document.body.append(x); } catch (e) { bad.push(String(e)); } if (++n < 40) setTimeout(go); else end(); })();<\/script>';
+  const fs = [frameOf({ class: 'wants' }), frameOf({ class: 'wants' })]; for (const f of fs) f.srcdoc = src;
+  for (let i = 0; i < 400 && ended < 2; i++) { try { const x = all[i % 12]; (i % 3 ? pool : fs[i % 2].contentDocument.body).append(x); } catch (e) { bad.push(String(e)); } await new Promise(r => setTimeout(r, i < 100 ? 0 : 10)); }
+  for (const x of all) { pool.append(x); x.click(); }
+  ok('none is lost', [bad, ended, hits, all.every((x, i) => x.parentNode === pool && x.ownerDocument === document && x.mine === i && x.textContent === String(i)), pool.childNodes.length], [[], 2, 12, true, 12]); pool.remove(); fs.forEach(f => f.remove()); delete window.wanted;
+};
 test('the rest of WebGL 2', async () => {
   const c = document.createElement('canvas'); c.width = c.height = 4; const g = c.getContext('webgl2'); if (!g) return; const no = f => { try { f(); return 'none'; } catch (e) { return e.name; } };
   const make = (vs, fs, before) => { const p = g.createProgram(); for (const [t, x] of [[g.VERTEX_SHADER, vs], [g.FRAGMENT_SHADER, fs]]) { const s = g.createShader(t); g.shaderSource(s, '#version 300 es\n' + x); g.compileShader(s); g.attachShader(p, s); } before && before(p); g.linkProgram(p); return p; };
@@ -2039,7 +2132,7 @@ test('pictures of text from right to left', () => {
   const d = put('<svg width=200 height=80><text x=100 y=20>אבג</text><text x=100 y=40 direction=rtl>אבג</text><text x=100 y=60 style="direction:rtl;text-anchor:end">אבג</text></svg>'); ok('svg', [...d.querySelectorAll('text')].map(t => { const b = t.getBBox(); return b.x > 98 ? 'r' : b.x + b.width < 102 ? 'l' : '?'; }), ['r', 'l', 'r']); d.remove();
 });
 window.addEventListener('load', async e => {
-  test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
+  test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');
 });
 </script></body></html>
