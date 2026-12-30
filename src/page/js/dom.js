@@ -3358,7 +3358,7 @@ function bridgeEntry(req, from) {
       if (p && p.__fn !== undefined && !p.home) p.near = brNear(obj, req.k);
       return { ok: true, v: p };
     }
-    if (req.op === 'set') { brSet(obj, req.k, brUnpack(req.v)); return { ok: true, v: true }; }
+    if (req.op === 'set') return { ok: true, v: brSet(obj, req.k, brUnpack(req.v)) };
     if (req.op === 'has') return { ok: true, v: req.k in obj };
     if (req.op === 'tag') { const t = obj[Symbol.toStringTag], own = brApply(Object.prototype.toString, obj, []).slice(8, -1); return { ok: true, v: typeof t === 'string' ? t : own === 'Object' || own === 'Array' ? undefined : own }; }
     if (req.op === 'call') return { ok: true, v: brPack(brApply(brGet(obj, req.k), obj, brEach(req.args || [], brUnpack)), true) };
@@ -3400,7 +3400,8 @@ function winDocState(win) {
 }
 // Windows of frames and of pages around this one, which run elsewhere. Each has a number, and one
 // object that stands for it here. Cross-origin ones follow cross-origin Window rules; same-origin
-// child frames also give their document and window properties through the bridge.
+// ones also give their window properties through the bridge, and take what a script sets, wherever
+// they are in the tree. Child frames and pages around this one give their document as well.
 const winds = brMap(Map), denied = () => new DOMException(`Blocked a frame with origin "${N.origin()}" from accessing a cross-origin frame.`, 'SecurityError');
 // Documents and functions retain their window. The identity caches themselves must not
 // keep an unused frame's thread alive, or discard a new proxy in an old finalizer.
@@ -3422,8 +3423,11 @@ function windowOf(id) {
   const go = u => N.winGo(id, goal(u)), away = f => new Proxy({}, { get: (t, k) => typeof k === 'symbol' || k === 'then' ? undefined : f(k), getPrototypeOf: () => null, getOwnPropertyDescriptor: () => undefined, ownKeys() { throw denied(); }, defineProperty() { throw denied(); }, deleteProperty() { throw denied(); }, setPrototypeOf: () => false, has: (t, k) => { if (typeof k === 'symbol' || k === 'then') return false; throw denied(); }, set(t, k, v) { if (k !== 'href' && k !== 'location') throw denied(); go(v); return true; } });
   const loc = away(k => { if (k === 'replace' || k === 'assign') return go; throw denied(); }), i = N.above.indexOf(id);
   const own = { postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { if (!N.kidWin(id)) return 0; const st = winDocState(id); return st && st.doc ? brGetProp(st, 'win', 'length') || 0 : 0; } };
-  const kidGet = (k) => {
-    const r = N.frameBridge(id, { op: 'get', t: 'win', k });
+  // Asks the window itself. It only answers one of its own origin, which native code decides over there. The origins of the
+  // pages around this one are known and stay the same, so what is meant for one of another origin does not even leave here.
+  const askWin = (op, k, v) => i >= 0 && N.ancestors[i] !== N.origin() ? null : brAsk(id, { op, t: 'win', k, v: brPack(v, id) });
+  const winGet = (k) => {
+    const r = askWin('get', k);
     if (r && r.ok) return { v: brUnpack(r.v) };
     if (r && r.name) throw brError(r.name, r.message);
     return null;
@@ -3431,10 +3435,11 @@ function windowOf(id) {
   const wSet = (t, k, v) => {
     if (k === 'href' || k === 'location') { go(v); return true; }
     // Same-origin windows take property writes; cross-origin WindowProxy ignores expando writes.
-    if (N.kidWin(id) && typeof k === 'string') {
-      try { const r = N.frameBridge(id, { op: 'set', t: 'win', k, v: brPack(v, id) }); if (r && r.ok) return true; } catch { return true; }
-    }
-    return true;
+    if (typeof k !== 'string') return true;
+    const r = askWin('set', k, v);
+    if (r && r.name) throw brError(r.name, r.message);
+    // False for what cannot be written, which is an error in strict mode.
+    return !r || r.ok !== true || r.v;
   };
   const w = new Proxy({}, {
     get(t, k) {
@@ -3442,9 +3447,9 @@ function windowOf(id) {
       if (brOwns(own, k)) return own[k]; if (k === 'window' || k === 'self' || k === 'frames') return w; if (k === 'closed') return !N.winAlive(id);
       if (k === 'frameElement') { const n = N.frameNode(id); if (n && !mayOpenDoc(wrap(n))) throw denied(); return n ? wrap(n) : null; }
       if (k === 'document') { const st = winDocState(id); if (st) return st.doc; if (st === false) throw denied(); return null; }
-      if (k === 'location') { if (N.kidWin(id) || N.above.indexOf(id) >= 0) { const l = kidGet('location'); if (l && l.v !== undefined) return l.v; } return loc; }
+      if (k === 'location') { if (N.kidWin(id) || N.above.indexOf(id) >= 0) { const l = winGet('location'); if (l && l.v !== undefined) return l.v; } return loc; }
       if (k === 'top') return N.above.length ? windowOf(N.above[N.above.length - 1]) : G; if (k === 'parent') return i < 0 ? G : windowOf(N.above[Math.min(i + 1, N.above.length - 1)]);
-      if ((N.kidWin(id) || N.above.indexOf(id) >= 0) && typeof k === 'string') { const l = kidGet(k); if (l) return l.v; }
+      const l = winGet(k); if (l) return l.v;
       if (/^\d+$/.test(k)) return undefined;
       throw denied();
     },
@@ -3452,9 +3457,8 @@ function windowOf(id) {
     defineProperty(t, k, d) { if (d && 'value' in d && typeof k === 'string') wSet(t, k, d.value); return true; },
     has(t, k) {
       if (typeof k !== 'string') return false;
-      if (!N.kidWin(id)) return XWIN.includes(k) || /^\d+$/.test(k);
-      try { const r = N.frameBridge(id, { op: 'has', t: 'win', k }); if (r && r.ok) return !!r.v; } catch { }
-      return XWIN.includes(k);
+      try { const r = askWin('has', k); if (r && r.ok) return !!r.v; } catch { }
+      return XWIN.includes(k) || !N.kidWin(id) && /^\d+$/.test(k);
     },
     ownKeys() { return XWIN.slice(); },
     getOwnPropertyDescriptor(t, k) { if (XWIN.includes(k)) return { configurable: true, enumerable: false, writable: true, value: undefined }; return undefined; },
