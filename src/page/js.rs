@@ -1524,7 +1524,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             // What is in there can come into the page as it is.
             let mut l = std::mem::take(&mut d.d.fresh);
             l.iter().for_each(|&n| d.judge_style(n, false));
-            // The parser makes copies of some elements, which it does not tell of.
+            // What can be code is looked for in all of it.
             let mut on = d.d.handlers(r);
             l.extend(on.iter().map(|x| x.0));
             l.into_iter().for_each(|n| d.judge_handlers(n, !h.allowed(|a| a.scripts)));

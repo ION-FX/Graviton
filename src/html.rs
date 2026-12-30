@@ -2,6 +2,8 @@
 //! insertion modes. It can pause at `</script>` so scripts run at the right time.
 use crate::dom::*;
 use crate::html_entities::ENTITIES;
+use crate::util::HashMap;
+use std::rc::Rc;
 
 #[derive(Debug)]
 enum Tok {
@@ -49,6 +51,8 @@ pub struct Parser {
     stack: Vec<NodeId>,
     /// Active formatting elements; 0 is a marker.
     fmt: Vec<NodeId>,
+    /// The attributes that they were written with, for those that scripts may have changed since.
+    written_with: HashMap<NodeId, Vec<(Atom, Rc<str>)>>,
     mode: Mode,
     /// How to go on within each open `<template>`.
     inner: Vec<Mode>,
@@ -510,6 +514,10 @@ fn holds_html(e: &Element) -> bool {
         Ns::Html | Ns::Other => false,
     }
 }
+/// Whether an attribute of a new element is something for the page to look at, see `Dom::fresh`.
+fn looked_at(k: &str) -> bool {
+    k.starts_with("on") || matches!(k, "style" | "nonce")
+}
 const FORMATTING: &[&str] = &["a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u"];
 const CLOSES_P: &[&str] = &[
     "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div", "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup", "main", "menu", "nav", "ol", "p", "search", "section", "summary", "ul",
@@ -580,7 +588,7 @@ fn among(dom: &Dom, n: NodeId, l: &[&str]) -> bool {
 impl Parser {
     pub fn new(src: String) -> Parser {
         let mut cr = false;
-        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, shades: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false, plain: false }
+        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], written_with: HashMap::default(), mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, shades: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false, plain: false }
     }
 
     /// How far it has got in the text that came from the server, or a bit less. After `<plaintext>`
@@ -675,13 +683,14 @@ impl Parser {
     pub fn run_written(&mut self, dom: &mut Dom) -> Step {
         let rest = self.src.split_off(self.ins);
         let open = std::mem::replace(&mut self.open, true);
-        let r = self.run(dom);
+        let r = self.go_on(dom);
         // Text is only held back if there may be something else at the end of it.
         if matches!(r, Step::More) && !self.src[self.pos..].contains(['<', '&']) {
             let t = self.src[self.pos..].to_string();
             self.pos = self.src.len();
             self.text(dom, t);
         }
+        self.pause(dom);
         self.src += &rest;
         (self.open, self.seen) = (open, 0);
         r
@@ -860,7 +869,7 @@ impl Parser {
             };
             e.give(k, v);
         }
-        if matches!(tag, "img" | "video" | "audio" | "iframe" | "object" | "embed" | "input" | "source" | "style" | "link" | "base" | "meta") || tag.contains('-') || attrs.iter().any(|a| a.0.starts_with("on") || matches!(a.0.as_str(), "style" | "nonce")) {
+        if matches!(tag, "img" | "video" | "audio" | "iframe" | "object" | "embed" | "input" | "source" | "style" | "link" | "base" | "meta") || tag.contains('-') || attrs.iter().any(|a| looked_at(&a.0)) {
             dom.fresh.push(el);
         }
         if attrs.iter().any(|a| a.0 == TWICE) {
@@ -935,6 +944,30 @@ impl Parser {
         }
     }
 
+    /// Another one of a formatting element, for what still belongs into it after the element around it has ended. It is
+    /// made from what was written, whatever scripts have done to the first one, and looked at like any other new element.
+    fn again(&self, dom: &mut Dom, n: NodeId) -> NodeId {
+        let c = match self.written_with.get(&n) {
+            None => dom.clone_node(n, false),
+            Some(l) => {
+                let c = dom.element(dom.el(n).unwrap().tag.as_str(), Ns::Html);
+                let e = dom.el_mut(c).unwrap();
+                l.iter().for_each(|(k, v)| e.give(k.as_str(), v));
+                c
+            }
+        };
+        if dom.el(c).unwrap().attrs.iter().any(|a| looked_at(a.0.as_str())) {
+            dom.fresh.push(c);
+        }
+        c
+    }
+
+    /// From here on scripts may run, and change what is there.
+    fn pause(&mut self, dom: &Dom) {
+        let mut l = std::mem::take(&mut self.written_with);
+        self.written_with = self.fmt.iter().filter(|n| **n != 0).map(|n| (*n, l.remove(n).unwrap_or_else(|| dom.el(*n).unwrap().attrs.clone()))).collect();
+    }
+
     fn reconstruct(&mut self, dom: &mut Dom, foster: bool) {
         let open = |p: &Self, n: NodeId| n == 0 || p.stack.contains(&n);
         if self.fmt.last().map_or(true, |&n| open(self, n)) {
@@ -945,7 +978,7 @@ impl Parser {
             i -= 1;
         }
         while i < self.fmt.len() {
-            let c = dom.clone_node(self.fmt[i], false);
+            let c = self.again(dom, self.fmt[i]);
             let (p, b) = self.place(dom, foster);
             dom.insert(p, c, b);
             self.stack.push(c);
@@ -1010,7 +1043,7 @@ impl Parser {
                     self.stack.remove(idx);
                     continue;
                 };
-                let c = dom.clone_node(node, false);
+                let c = self.again(dom, node);
                 self.fmt[fp] = c;
                 self.stack[idx] = c;
                 node = c;
@@ -1029,7 +1062,7 @@ impl Parser {
                 let p = dom.el(common).map_or(common, |e| if e.content != 0 { e.content } else { common });
                 dom.append(p, last);
             }
-            let c = dom.clone_node(fe, false);
+            let c = self.again(dom, fe);
             let kids: Vec<_> = dom.children(furthest).collect();
             for k in kids {
                 dom.append(c, k);
@@ -1070,6 +1103,11 @@ impl Parser {
     }
 
     pub fn run(&mut self, dom: &mut Dom) -> Step {
+        let r = self.go_on(dom);
+        self.pause(dom);
+        r
+    }
+    fn go_on(&mut self, dom: &mut Dom) -> Step {
         loop {
             if self.root && !self.stack.is_empty() {
                 self.root = false;
@@ -2087,6 +2125,34 @@ mod tests {
         assert_eq!(body("<b>1<p>2</b>3</p>"), "<b>1</b><p><b>2</b>3</p>");
         assert_eq!(body("<a>1<div>2</a>3</div>"), "<a>1</a><div><a>2</a>3</div>");
         assert_eq!(body("<ul><li>a<li>b</ul>c"), "<ul><li>a</li><li>b</li></ul>c");
+    }
+    #[test]
+    fn what_goes_on_in_another_element() {
+        let of = |d: &Dom, tag: &str| (1..d.nodes.len() as u32).filter(|&n| d.is_html(n, tag)).collect::<Vec<_>>();
+        // All of them are looked at, and each once.
+        for html in ["<p><b style=x>1<p>2</b>3", "<b onclick=x><i nonce=x><u>1<p>2</b>3</i>4", "<table><b style=x>1<tr><td>2</table>3"] {
+            let d = parse_document(html.into());
+            let (mut l, mut fresh) = ([of(&d, "b"), of(&d, "i")].concat(), d.fresh.clone());
+            l.sort_unstable();
+            fresh.sort_unstable();
+            assert!(l.len() > 1 && l == fresh, "{html}: {l:?} {fresh:?}");
+        }
+        // Scripts change the first one, but not what was written, also where they write themselves.
+        let (mut d, mut p) = (Dom::new(), Parser::new("<p><b class=k>1<script></script><p>2<p>3".into()));
+        assert!(matches!(p.run(&mut d), Step::Script(_)));
+        let b = of(&d, "b")[0];
+        d.set_attr(b, "class", "z");
+        d.set_attr(b, "onclick", "x");
+        p.script_starts();
+        p.write("<p>4");
+        assert!(matches!(p.run_written(&mut d), Step::More));
+        d.set_attr(of(&d, "b")[1], "style", "x");
+        assert!(matches!(p.run(&mut d), Step::Done));
+        let l = of(&d, "b");
+        assert!(l.len() == 4 && d.fresh.is_empty());
+        for n in l.into_iter().skip(1) {
+            assert!(d.attr(n, "class") == Some("k") && d.attr(n, "onclick").is_none());
+        }
     }
     #[test]
     fn tables() {
