@@ -51,7 +51,7 @@ pub struct Worlds {
 }
 
 /// Entry points that only the page's own world has a use for: what they are about is only known there.
-const MAIN: [&str; 15] = ["handlers", "upgrade", "named", "unfold", "closeDialog", "popBy", "popOut", "popEsc", "mediaDo", "mediaLoad", "mediaEvent", "fullDone", "fullLost", "popstate", "hashchange"];
+const MAIN: [&str; 16] = ["handlers", "handlersIn", "upgrade", "named", "unfold", "closeDialog", "popBy", "popOut", "popEsc", "mediaDo", "mediaLoad", "mediaEvent", "fullDone", "fullLost", "popstate", "hashchange"];
 /// What a world may ask another one for: the page about the document, the others about events.
 const TO_MAIN: [&str; 2] = ["change", "use"];
 const TO_ALL: [&str; 5] = ["hears", "open", "step", "shut", "settled"];

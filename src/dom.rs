@@ -206,6 +206,14 @@ pub enum Odd {
     /// An element with a prefix or a namespace that is none of `Ns`, or empty.
     Name { space: Box<str>, prefix: Box<str> },
 }
+/// Why an attribute such as `onclick` is no code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mute {
+    /// The policy of the page does not allow it, or there are no scripts in its window. That goes for copies too.
+    Stopped,
+    /// A script has put something else in its place, or nothing.
+    Replaced,
+}
 /// Documents besides that of the page.
 pub struct Doc {
     /// As in `Document.contentType`.
@@ -304,9 +312,8 @@ pub struct Dom {
     /// Those that were written with an attribute twice. Something may have been slipped in there, so a nonce that they
     /// have is not theirs.
     pub twice: HashMap<NodeId, ()>,
-    /// Attributes such as `onclick` that are not code: the policy of the page does not allow it, or a script has put
-    /// something else in their place. In another window that must not come to life again.
-    pub mute: HashMap<NodeId, Vec<Atom>>,
+    /// Attributes such as `onclick` that are not code, and why. In another window that must not come to life again.
+    pub mute: HashMap<NodeId, Vec<(Atom, Mute)>>,
     pub hover: Vec<NodeId>,
     pub active: Vec<NodeId>,
     pub ids: HashMap<Atom, Vec<NodeId>>,
@@ -1048,6 +1055,10 @@ impl Dom {
     }
 
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
+        self.clone_with(id, deep, &mut vec![])
+    }
+    /// The same, and adds what `handlers` finds in the copy to `on`.
+    pub fn clone_with(&mut self, id: NodeId, deep: bool, on: &mut Vec<(NodeId, &'static str)>) -> NodeId {
         let mut data = self.n(id).data.clone();
         let (mut content, mut shadow) = (0, 0);
         if let Data::Element(e) = &mut data {
@@ -1069,17 +1080,20 @@ impl Dom {
                 l.insert(copy, ());
             }
         }
-        if let Some(l) = self.mute.get(&id).cloned() {
-            self.mute.insert(copy, l);
+        // What a script has done to the handlers of the old one is not in the attributes, and those are what is copied.
+        let stopped: Vec<_> = self.mute.get(&id).map_or(vec![], |l| l.iter().filter(|m| m.1 == Mute::Stopped).copied().collect());
+        if !stopped.is_empty() {
+            self.mute.insert(copy, stopped);
         }
+        self.handlers_of(copy, on);
         if content != 0 {
-            let c = if deep { self.clone_node(content, true) } else { self.alloc(Data::Fragment) };
+            let c = if deep { self.clone_with(content, true, on) } else { self.alloc(Data::Fragment) };
             self.el_mut(copy).unwrap().content = c;
         }
         if deep {
             let mut k = self.n(id).first;
             while k != 0 {
-                let c = self.clone_node(k, true);
+                let c = self.clone_with(k, true, on);
                 self.append(copy, c);
                 k = self.n(k).next;
             }
@@ -1090,12 +1104,36 @@ impl Dom {
             self.new_shades.push(to);
             let mut k = self.n(shadow).first;
             while k != 0 {
-                let c = self.clone_node(k, true);
+                let c = self.clone_with(k, true, on);
                 self.append(to, c);
                 k = self.n(k).next;
             }
         }
         copy
+    }
+
+    /// The attributes such as `onclick` of `n` and of all that is in it that can be code, also in shadow trees and templates.
+    pub fn handlers(&self, n: NodeId) -> Vec<(NodeId, &'static str)> {
+        let (mut out, mut trees) = (vec![], vec![n]);
+        while let Some(root) = trees.pop() {
+            let mut n = root;
+            while n != 0 {
+                self.handlers_of(n, &mut out);
+                trees.extend(self.el(n).into_iter().flat_map(|e| [e.shadow, e.content]).filter(|t| *t != 0));
+                n = self.next_in(n, root);
+            }
+        }
+        out
+    }
+    /// Those of `n` itself.
+    fn handlers_of(&self, n: NodeId, out: &mut Vec<(NodeId, &'static str)>) {
+        // In XML, `only` and `one` are as good as any other name.
+        let Some(e) = self.el(n).filter(|e| e.ns != Ns::Other) else { return };
+        for k in e.attrs.iter().map(|a| a.0).filter(|k| k.as_str().starts_with("on")) {
+            if !self.mute.get(&n).is_some_and(|l| l.iter().any(|m| m.0 == k)) {
+                out.push((n, k.as_str()));
+            }
+        }
     }
 
     /// Releases a detached subtree back to the arena.

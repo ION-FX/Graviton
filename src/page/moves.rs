@@ -80,7 +80,10 @@ fn write(d: &Dom, root: NodeId, much: Much, started: impl Fn(NodeId) -> bool) ->
                 o.0.push(started(n) as u8 | (d.barred.contains_key(&n) as u8) << 1 | (d.twice.contains_key(&n) as u8) << 2 | (nonce.is_some() as u8) << 3);
                 nonce.into_iter().for_each(|t| o.text(t));
                 o.num(mute.len() as u32);
-                mute.iter().for_each(|k| o.text(k.as_str()));
+                for (k, why) in mute {
+                    o.text(k.as_str());
+                    o.0.push(*why as u8);
+                }
                 o.0.push(e.checked.map_or(2, |c| c as u8));
                 match d.odd.get(&n) {
                     Some(Odd::Name { space, prefix }) => {
@@ -225,7 +228,7 @@ fn element(d: &mut Dom, i: &mut In, c: &mut Came) -> Option<NodeId> {
     let nonce = if marks & 8 != 0 { Some(i.text()?) } else { None };
     let mut mute = vec![];
     for _ in 0..i.num()? {
-        mute.push(Atom::new(i.text()?));
+        mute.push((Atom::new(i.text()?), *[Mute::Stopped, Mute::Replaced].get(i.byte()? as usize)?));
     }
     let checked = [Some(false), Some(true), None].get(i.byte()? as usize).copied()?;
     let name = if i.byte()? != 0 { Some((i.text()?, i.text()?)) } else { None };
@@ -244,7 +247,7 @@ fn element(d: &mut Dom, i: &mut In, c: &mut Came) -> Option<NodeId> {
     if marks & 1 != 0 {
         c.started.push(n);
     }
-    c.on.extend(attrs.iter().filter(|a| a.0.starts_with("on") && !mute.iter().any(|m| m.as_str() == a.0)).map(|a| (n, a.0.to_string())));
+    c.on.extend(attrs.iter().filter(|a| a.0.starts_with("on") && !mute.iter().any(|m| m.0.as_str() == a.0)).map(|a| (n, a.0.to_string())));
     for (bit, l) in [(2, &mut d.barred), (4, &mut d.twice)] {
         if marks & bit != 0 {
             l.insert(n, ());
@@ -374,11 +377,12 @@ mod tests {
     #[test]
     fn what_a_policy_has_said() {
         let (mut a, mut b) = (Dom::new(), Dom::new());
-        let f = parsed(&mut a, "<p onclick=\"x()\" onkeyup=\"y()\" style=\"color: red\"></p><b onclick=\"z()\"></b>");
+        let f = parsed(&mut a, "<p onclick=\"x()\" onkeyup=\"y()\" onkeydown=\"y()\" style=\"color: red\"></p><b onclick=\"z()\"></b>");
         let (p, q) = (a.n(f).first, a.n(f).last);
         a.barred.insert(p, ());
         a.nonces.insert(p, "ö".into());
-        a.mute.insert(p, vec![Atom::new("onclick")]);
+        let mute = vec![(Atom::new("onclick"), Mute::Stopped), (Atom::new("onkeydown"), Mute::Replaced)];
+        a.mute.insert(p, mute.clone());
         a.twice.insert(q, ());
         let bytes = write(&a, f, Much::All, |_| false).0;
         let c = read(&mut b, &bytes).unwrap();
@@ -386,7 +390,10 @@ mod tests {
         assert_eq!(c.on, [(p, "onkeyup".to_string()), (q, "onclick".into())]);
         assert_eq!((b.barred.contains_key(&p), b.barred.contains_key(&q), b.twice.contains_key(&p), b.twice.contains_key(&q)), (true, false, false, true));
         assert_eq!((b.nonces.get(&p).map(|t| &t[..]), b.nonces.get(&q).is_some()), (Some("ö"), false));
-        assert_eq!((b.mute.get(&p), b.mute.get(&q)), (Some(&vec![Atom::new("onclick")]), None));
+        assert_eq!((b.mute.get(&p), b.mute.get(&q)), (Some(&mute), None));
+        // A copy has the attributes, so it has the handler that a script has replaced as well.
+        let r = b.clone_node(p, true);
+        assert_eq!((b.mute.get(&r), b.handlers(r)), (Some(&mute[..1].to_vec()), vec![(r, "onkeyup"), (r, "onkeydown")]));
         for n in 0..bytes.len() {
             assert!(read(&mut b, &bytes[..n]).is_none(), "{n}");
         }
