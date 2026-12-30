@@ -2017,6 +2017,12 @@ test('fields by number', () => {
 test('proxies keep their word', () => {
   const e = f => { try { f(); return 'yes'; } catch (x) { return x.name; } }, p = new Proxy({}, { defineProperty: () => true }), no = new Proxy({}, { defineProperty: () => false });
   ok('what they define', [e(() => Object.defineProperty(p, 'a', { value: 1, configurable: true })), e(() => Object.defineProperty(p, 'a', { value: 1, configurable: false })), e(() => Object.defineProperty(no, 'a', { value: 1 })), Reflect.defineProperty(no, 'a', { value: 1 })], ['yes', 'TypeError', 'TypeError', false]);
+  const g = () => 1, s = v => { }, say = (d, t = {}) => { try { const r = Object.getOwnPropertyDescriptor(new Proxy(t, { getOwnPropertyDescriptor: () => d }), 'x'); return Object.keys(r).map(k => k + ' ' + (r[k] === g ? 'g' : r[k] === s ? 's' : r[k])).join(); } catch (x) { return x.name; } };
+  const has = d => Object.defineProperty({}, 'x', d), px = new Proxy({}, { getOwnPropertyDescriptor: () => ({ get: g, set: s, configurable: true }) });
+  ok('getters they tell of', [say({ get: g, configurable: true }), say({ set: s, enumerable: true, configurable: true }), say({ get: g, set: s }, has({ get: g, set: s })), px.__lookupGetter__('x') === g, px.__lookupSetter__('x') === s, Reflect.getOwnPropertyDescriptor(new Proxy(px, {}), 'x').get === g],
+    ['get g,set undefined,enumerable false,configurable true', 'get undefined,set s,enumerable true,configurable true', 'get g,set s,enumerable false,configurable false', true, true, true]);
+  ok('what they must not tell', [say({ get: g }), say({ get: 1, configurable: true }), say({ get: g, value: 1, configurable: true }), say({ get: g, configurable: true }, Object.freeze({})), say({ get: g }, has({ get: g, set: s })), say({ get: s, set: s }, has({ get: g, set: s })), say({ get: g }, has({ value: 1 })), say({ value: 2 }, has({ value: 1 })), say({ value: 1 }, has({ value: 1 }))],
+    [...Array(8).fill('TypeError'), 'value 1,writable false,enumerable false,configurable false']);
   const v = new SecurityPolicyViolationEvent('x', { blockedURI: 'a', statusCode: 3 }); ok('a broken rule', [v.type, v.blockedURI, v.statusCode, v.disposition, v instanceof Event], ['x', 'a', 3, 'enforce', true]);
 });
 const put = (html, css = '') => { const d = document.createElement('div'); d.style.cssText = 'position:absolute;left:0;top:0;width:200px;font:16px/20px sans-serif;' + css; d.innerHTML = html; document.body.append(d); return d; };

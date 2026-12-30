@@ -110,6 +110,8 @@ Changes to the C code are marked with `graviton:`:
 - A `FinalizationRegistry` does not keep an object alive that is registered as its own token.
 - `Object.defineProperty` on a `Proxy` accepts what the target took if the description says `writable: true` or
   nothing about it, and on a proxy of the browser itself (`js_is_own_proxy`) whatever that took.
+- A getter or setter that the `getOwnPropertyDescriptor` of a `Proxy` tells of is one for whoever asks; it was a
+  property with the value `undefined`. What it says of a property of the target that can no longer change has to be true.
 
 `tests/props.js` checks that none of these shortcuts can be noticed.
 

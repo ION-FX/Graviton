@@ -56942,10 +56942,9 @@ static int js_proxy_get_own_property(JSContext *ctx, JSPropertyDescriptor *pdesc
         JS_FreeValue(ctx, trap_result_obj);
         return -1;
     }
-    if (target_desc_ret)
-        js_free_desc(ctx, &target_desc);
     if (JS_IsUndefined(trap_result_obj)) {
         if (target_desc_ret) {
+            js_free_desc(ctx, &target_desc);
             if (!(target_desc.flags & JS_PROP_CONFIGURABLE))
                 goto fail;
             /* must go through IsExtensible(): the target can be a proxy
@@ -56959,15 +56958,22 @@ static int js_proxy_get_own_property(JSContext *ctx, JSPropertyDescriptor *pdesc
         ret = false;
     } else {
         int flags1, extensible_target;
+        bool same;
         extensible_target = JS_IsExtensible(ctx, s->target);
-        if (extensible_target < 0) {
-            JS_FreeValue(ctx, trap_result_obj);
+        if (extensible_target < 0)
+            res = -1;
+        else
+            res = js_obj_to_desc(ctx, &result_desc, trap_result_obj);
+        JS_FreeValue(ctx, trap_result_obj);
+        if (res < 0) {
+            if (target_desc_ret)
+                js_free_desc(ctx, &target_desc);
             return -1;
         }
-        res = js_obj_to_desc(ctx, &result_desc, trap_result_obj);
-        JS_FreeValue(ctx, trap_result_obj);
-        if (res < 0)
-            return -1;
+        /* graviton: js_obj_to_desc() only says which fields there were, but whoever asks for the
+           property looks at this to tell an accessor from a value */
+        if (result_desc.flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET))
+            result_desc.flags |= JS_PROP_GETSET;
 
         if (target_desc_ret) {
             /* convert result_desc.flags to defineProperty flags */
@@ -56976,9 +56982,18 @@ static int js_proxy_get_own_property(JSContext *ctx, JSPropertyDescriptor *pdesc
                 flags1 |= JS_PROP_HAS_GET | JS_PROP_HAS_SET;
             else
                 flags1 |= JS_PROP_HAS_VALUE | JS_PROP_HAS_WRITABLE;
-            /* XXX: not complete check: need to compare value &
-               getter/setter as in defineproperty */
-            if (!check_define_prop_flags(target_desc.flags, flags1))
+            same = check_define_prop_flags(target_desc.flags, flags1);
+            /* graviton: what can no longer change has to be what the target has, as in
+               JS_DefineProperty() */
+            if (same && !(target_desc.flags & JS_PROP_CONFIGURABLE)) {
+                if (target_desc.flags & JS_PROP_GETSET)
+                    same = js_same_value(ctx, result_desc.getter, target_desc.getter) &&
+                        js_same_value(ctx, result_desc.setter, target_desc.setter);
+                else if (!(target_desc.flags & JS_PROP_WRITABLE))
+                    same = js_same_value(ctx, result_desc.value, target_desc.value);
+            }
+            js_free_desc(ctx, &target_desc);
+            if (!same)
                 goto fail1;
         } else {
             if (!extensible_target)
