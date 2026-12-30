@@ -683,7 +683,7 @@ pub fn hit(r: &Rect, x: f32, y: f32, audio: bool) -> Option<Hit> {
 }
 
 fn text(c: &mut Canvas, fonts: &mut Fonts, size: f32, s: &str, x: f32, base: f32, color: Rgba) -> f32 {
-    let set = fonts.set(&sans(), 400, false);
+    let set = fonts.set(&sans(), 400, false, &Default::default(), false);
     let g = fonts.shape(&set, size, s);
     let (mut p, mut at) = (Path::new(), x);
     for q in g.iter() {
@@ -777,7 +777,7 @@ pub fn paint_message(c: &mut Canvas, fonts: &mut Fonts, r: &Rect, msg: &str) {
     c.clip_rect(r);
     c.fill_rect(r, &Paint::color(Rgba::u8(24, 24, 28, 1.)));
     let size = if r.w < 320. { 12. } else { 14. };
-    let set = fonts.set(&sans(), 400, false);
+    let set = fonts.set(&sans(), 400, false, &Default::default(), false);
     let mut lines = vec![(String::new(), 0f32)];
     for w in msg.split(' ') {
         let l = lines.last_mut().unwrap();

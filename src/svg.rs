@@ -284,7 +284,7 @@ impl Pen<'_> {
         self.from = self.out.len();
     }
     fn write(&mut self, of: NodeId, s: &Rc<Style>, t: &str) {
-        let set = self.fonts.set(&s.font_family, s.font_weight, s.italic);
+        let set = self.fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
         let g = self.fonts.shape(&set, s.font_size, &crate::layout::transform(&t.into(), s));
         let m = self.fonts.metrics(&set, s.font_size);
         let down = [0., m.x_height / 2., (m.asc - m.desc) / 2., m.asc * 0.8, m.asc, -m.desc][s.ink.baseline.min(5) as usize];
@@ -461,7 +461,7 @@ impl Ruler<'_> {
                 let st = &mut *self.st;
                 let v = runs(d, self.fonts, of, &s, &mut |k, _| st.style_of(d, k), vw, vh);
                 v.iter().filter(|q| d.contains(n, q.of)).map(|q| {
-                    let set = self.fonts.set(&q.s.font_family, q.s.font_weight, q.s.italic);
+                    let set = self.fonts.set(&q.s.font_family, q.s.font_weight, q.s.italic, &q.s.ink.forms, q.s.letter_spacing != 0.);
                     let m = self.fonts.metrics(&set, q.s.font_size);
                     Rect::new(q.x, q.y - m.asc, q.w, m.asc + m.desc)
                 }).reduce(join)
@@ -1003,7 +1003,7 @@ impl Ctx<'_, '_> {
             }
             let mut p = outline(self.fonts, &q);
             if q.s.deco_line != 0 {
-                let set = self.fonts.set(&q.s.font_family, q.s.font_weight, q.s.italic);
+                let set = self.fonts.set(&q.s.font_family, q.s.font_weight, q.s.italic, &q.s.ink.forms, q.s.letter_spacing != 0.);
                 let m = self.fonts.metrics(&set, q.s.font_size);
                 let h = m.underline.1.max(1.);
                 for (kind, y) in [(UNDERLINE, -m.underline.0), (OVERLINE, -m.asc), (LINE_THROUGH, -m.x_height / 2.)] {
@@ -1346,7 +1346,7 @@ impl SvgImage {
         while n != 0 {
             if d.tag(n) == "style" {
                 let r = parse_sheet(&d.text_content(n), &mut st.layers, None);
-                st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![] });
+                st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![], at: 0 });
             }
             n = d.next_in(n, d.root);
         }

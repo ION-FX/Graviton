@@ -21,6 +21,7 @@ y</textarea><button name=b value=9>Go</button></form>
 <script>document.write('<i id="written">w</i>'); window.seen = !!document.getElementById('written'); order.push('inline-body'); window.parsedThen = parsed.slice();</script>
 <table hidden><form id=ft><tr><td><input name=q></td></tr></form></table>
 <template id="tpl"><p class="tp">hi <span></span></p></template>
+<div id=shaded style="position:absolute"><template shadowrootmode=open shadowrootclonable><style>b { color: rgb(1, 2, 3); }</style><b>in<slot></slot></b><script>shadedRan = document.currentScript === null;</script></template><i>light</i></div>
 <script>
 const $ = s => document.querySelector(s);
 test('tree', () => {
@@ -378,7 +379,7 @@ test('selection', async () => {
   s.removeAllRanges(); ok('none', [s.rangeCount, s.type, s.anchorNode], [0, 'None', null]); s.setBaseAndExtent(q.lastChild, 1, a, 3); ok('backwards', [s.direction, s.type, s.focusOffset, s.getRangeAt(0).startContainer === a, s.toString()], ['backward', 'Range', 3, true, 'b cd\nefg']);
   await new Promise(f => setTimeout(f, 50)); ok('told', n > 0, true); s.collapse(a, 2); const at = () => [s.focusNode === a ? 'a' : s.focusNode.data || s.focusNode.tagName, s.focusOffset]; const go = (...l) => { s.modify('move', ...l); return at(); };
   ok('steps', [go('forward', 'character'), go('forward', 'character'), go('forward', 'character')], [['a', 3], ['a', 4], ['a', 7]]); ok('line', [go('forward', 'lineboundary'), go('forward', 'character')], [['a', 9], ['ef', 0]]);
-  ok('around a picture', [go('forward', 'word'), go('forward', 'character')], [['ef', 2], ['gh', 0]]); s.modify('extend', 'forward', 'character'); ok('longer', [s.toString(), s.isCollapsed], ['g', false]); s.collapse(a, 3); a.data = 'x'; ok('shorter text', at(), ['a', 1]);
+  ok('around a picture', [go('forward', 'word'), go('forward', 'character')], [['ef', 2], ['gh', 0]]); s.modify('extend', 'forward', 'character'); ok('longer', [s.toString(), s.isCollapsed], ['g', false]); s.collapse(a, 3); a.data = 'x'; ok('shorter text', at(), ['a', 0]);
   s.collapse(a, 1); p.remove(); ok('taken away', [s.focusNode === d, s.focusOffset], [true, 0]); const r = document.caretRangeFromPoint(...(b => [b.x + 1, b.y + 5])(q.getBoundingClientRect())); ok('from a point', [r.startContainer.data, r.startOffset], ['ef', 0]); document.removeEventListener('selectionchange', count); d.remove();
 });
 test('highlights', () => {
@@ -492,7 +493,7 @@ test('nodes from the inside', () => {
   ok('attributes', [i.id, i.className, i.getAttribute('iD'), i.hasAttribute('ID'), i.getAttribute('none'), (i.setAttribute('DATA-Q', null), i.getAttribute('data-q')), (i.id = undefined, i.id), (i.className = 7, i.getAttribute('class')), b.id, d.contains(i), d.contains(null), d.contains(d), i.contains(d), i.hasChildNodes(), d.hasChildNodes()], ['X', 'p  q p', 'X', true, null, 'null', 'undefined', '7', '', true, false, true, false, false, true]);
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'linearGradient'); s.setAttribute('viewBox', '1'); ok('large letters in SVG', [s.tagName, s.localName, s.getAttribute('viewBox'), s.getAttribute('viewbox')], ['linearGradient', 'linearGradient', '1', null]);
   i.setAttribute('t', 'a\ud800b\u00e9\u20ac\u{1f600}'); ok('odd text', i.getAttribute('t').replace(/\ufffd+/, '\ufffd'), 'a\ufffdb\u00e9\u20ac\u{1f600}'); ok('nul', (i.setAttribute('t', 'a\0b'), i.getAttribute('t').length), 3);
-  const l = d.querySelectorAll('*'); ok('list', [l.length, l[0] === i, l[2], l.item(1) === b, l.item(5), Array.isArray(l), l instanceof NodeList, Object.keys(l), JSON.stringify(l), [...l].length, [].map.call(l, x => x.tagName), String(l), Object.getOwnPropertyNames(l), 'length' in l, 1 in l, 2 in l, [...l.entries()].length], [2, true, undefined, true, null, false, true, ['0', '1'], '{"0":{},"1":{}}', 2, ['I', 'B'], '[object NodeList]', ['0', '1', 'length'], true, true, false, 2]);
+  const l = d.querySelectorAll('*'); ok('list', [l.length, l[0] === i, l[2], l.item(1) === b, l.item(5), Array.isArray(l), l instanceof NodeList, Object.keys(l), JSON.stringify(l), [...l].length, [].map.call(l, x => x.tagName), String(l), Object.getOwnPropertyNames(l), 'length' in l, 1 in l, 2 in l, [...l.entries()].length], [2, true, undefined, true, null, false, true, ['0', '1'], '{"0":{},"1":{}}', 2, ['I', 'B'], '[object NodeList]', ['0', '1'], true, true, false, 2]);
   let n = 0; l.forEach((x, k, m) => { n += k + (m === l); }); ok('list forEach', n, 3); ok('empty list', [d.querySelectorAll('u').length, [...d.querySelectorAll('u')], d.querySelector('u')], [0, [], null]);
   ok('by id', [d.querySelector('#undefined') === i, document.getElementById('box').id, document.getElementById(''), document.getElementById('nothing')], [true, 'box', null, null]); const f = document.createDocumentFragment(); f.append(i); ok('by id in a fragment', [f.getElementById('undefined') === i, f.getElementById('z')], [true, null]);
   const o = new DOMParser().parseFromString('<p id=q>1', 'text/html'); ok('other documents', [o.querySelector('p').ownerDocument === o, o.getElementById('q').textContent, i.ownerDocument === document, o.ownerDocument], [true, '1', true, null]);
@@ -507,16 +508,28 @@ test('the way of events', () => {
   const a = document.createElement('div'); a.innerHTML = '<p><b></b></p>'; document.body.append(a); const p = a.firstChild, b = p.firstChild, l = []; const at = (n, k, c, f) => n.addEventListener('q', e => { l.push(k + e.eventPhase + (e.target === b) + (e.currentTarget === n)); f && f(e); }, c);
   at(window, 'w', true); at(document, 'd', true); at(a, 'a', true, () => at(p, 'late', true)); at(b, 'b', false); at(b, 'c', true); at(p, 'p', false); at(a, 'z', { once: true }); at(window, 'v', false);
   const e = new Event('q', { bubbles: true }); let way; b.addEventListener('q', e => { way = e.composedPath(); });
-  ok('dispatch', [b.dispatchEvent(e), l.map(x => x.replace(/true/g, '+'))], [true, ['w1++', 'd1++', 'a1++', 'late1++', 'b2++', 'c2++', 'p3++', 'z3++', 'v3++']]);
+  ok('dispatch', [b.dispatchEvent(e), l.map(x => x.replace(/true/g, '+'))], [true, ['w1++', 'd1++', 'a1++', 'late1++', 'c2++', 'b2++', 'p3++', 'z3++', 'v3++']]);
   ok('the way', [way.length, way[0] === b, way[1] === p, way.at(-1) === window, way.at(-2) === document, e.composedPath(), e.eventPhase, e.currentTarget, e.target === b], [7, true, true, true, true, [], 0, null, true]);
-  l.length = 0; b.dispatchEvent(new Event('q')); ok('without bubbles', l.map(x => x[0]).join(''), 'wdallbc'); l.length = 0;
+  l.length = 0; b.dispatchEvent(new Event('q')); ok('without bubbles', l.map(x => x[0]).join(''), 'wdallcb'); l.length = 0;
   p.addEventListener('q', e => { e.stopPropagation(); e.preventDefault(); l.push('s'); }, true); ok('stopped', [b.dispatchEvent(new Event('q', { bubbles: true, cancelable: true })), l.map(x => x[0]).join('')], [false, 'wdallsl']);
   const t = new EventTarget(), m = []; const f = { handleEvent(e) { m.push(this === f, e.target === t, window.event === e, e.composedPath()[0] === t); } }; t.addEventListener('q', f); t.addEventListener('q', f); t.addEventListener('q', f, true); t.dispatchEvent(new Event('q')); ok('other targets', [m, window.event], [Array(8).fill(true), undefined]);
   t.removeEventListener('q', f); t.removeEventListener('q', f, true); m.length = 0; t.dispatchEvent(new Event('q')); ok('nobody left', m, []); const n = new CustomEvent('nobody', { detail: 5 }); ok('nobody ever', [b.dispatchEvent(n), n.target === b, n.detail, n.eventPhase, n.currentTarget], [true, true, 5, 0, null]);
   let k = 0; const once = () => { k++; b.dispatchEvent(new Event('o')); }; b.addEventListener('o', once, { once: true }); b.dispatchEvent(new Event('o')); ok('once', k, 1); const r = []; const y = () => r.push('y'); b.addEventListener('g', () => { r.push('x'); b.removeEventListener('g', y); }); b.addEventListener('g', y); b.dispatchEvent(new Event('g')); ok('removed meanwhile', r, ['x']);
   const h = document.createElement('div'); a.append(h); const s = h.attachShadow({ mode: 'open' }); s.innerHTML = '<u><slot></slot></u>'; h.innerHTML = '<i></i>'; const seen = []; for (const [n, v] of [[h, 'h'], [s, 's'], [s.firstChild, 'u'], [document, 'd']]) n.addEventListener('t', e => seen.push(v + (e.target === h ? 'H' : e.target === h.firstChild ? 'I' : e.target === s.firstChild ? 'U' : '?')));
   const w = new Event('t', { bubbles: true, composed: true }); s.firstChild.dispatchEvent(w); ok('out of a shadow', [seen, w.target === h], [['uU', 'sU', 'hH', 'dH'], true]); seen.length = 0; s.firstChild.dispatchEvent(new Event('t', { bubbles: true })); ok('stays inside', seen, ['uU', 'sU']); seen.length = 0; h.firstChild.dispatchEvent(new Event('t', { bubbles: true })); ok('through a slot', seen, ['uI', 'sI', 'hI', 'dI']);
-  const v = new MouseEvent('click', { clientX: 4, ctrlKey: true, relatedTarget: b }); ok('fields', [v.clientX, v.ctrlKey, v.button, v.relatedTarget === b, v.detail, v.view, v.isTrusted, Object.keys(v), v instanceof UIEvent, String(v), 'clientX' in v], [4, true, 0, true, 0, null, false, [], true, '[object MouseEvent]', true]); a.remove();
+  const v = new MouseEvent('click', { clientX: 4, ctrlKey: true, relatedTarget: b }); ok('fields', [v.clientX, v.ctrlKey, v.button, v.relatedTarget === b, v.detail, v.view, v.isTrusted, Object.keys(v), v instanceof UIEvent, String(v), 'clientX' in v], [4, true, 0, true, 0, null, false, ['isTrusted'], true, '[object MouseEvent]', true]); a.remove();
+  // Every event has `isTrusted` itself, and it cannot be changed.
+  const d = Object.getOwnPropertyDescriptor(v, 'isTrusted'); let no = ''; try { Object.defineProperty(v, 'isTrusted', { value: true }); } catch (e) { no = e.name; }
+  ok('no other trust', ['isTrusted' in Event.prototype, typeof d.get, d.set, d.enumerable, d.configurable, no, d.get === Object.getOwnPropertyDescriptor(new Event('x'), 'isTrusted').get, v.isTrusted], [false, 'function', undefined, true, false, 'TypeError', true, false]);
+  const z = new PointerEvent('pointermove'); ok('a pen that stands upright', [z.altitudeAngle, z.azimuthAngle, z.persistentDeviceId, z.width], [Math.PI / 2, 0, 0, 1]);
+});
+test('where a pointer comes from', () => {
+  const d = document.createElement('div'), n = document.createElement('p'); d.innerHTML = '<span></span>'; document.body.append(d, n); const h = d.firstChild, r = h.attachShadow({ mode: 'closed' }); r.innerHTML = '<i></i><u></u>'; const [i, u] = r.children, l = [], name = x => x === d ? 'd' : x === h ? 'h' : x === r ? 'r' : x === i ? 'i' : x === u ? 'u' : x === n ? 'n' : x === document ? 'doc' : x === window ? 'win' : String(x);
+  for (const x of [i, u, r, h, d, n, window]) x.addEventListener('mouseover', e => l.push(name(x) + ':' + name(e.target) + ':' + name(e.relatedTarget)));
+  const go = (to, from) => { l.length = 0; const e = new MouseEvent('mouseover', { bubbles: true, composed: true, relatedTarget: from }); to.dispatchEvent(e); return [l.join(' '), name(e.target), name(e.relatedTarget)]; };
+  ok('inside of one tree', go(i, u), ['i:i:u r:i:u', 'null', 'null']); ok('from what has the tree', go(i, h), ['i:i:h r:i:h', 'null', 'null']); ok('out to what has it', go(h, i)[0], '');
+  ok('from beside', go(i, n), ['i:i:n r:i:n h:h:n d:h:n win:h:n', 'h', 'n']); ok('in there from outside', go(n, i), ['n:n:h win:n:h', 'n', 'h']); ok('from nowhere', go(n, null)[0], 'n:n:null win:n:null');
+  let t = 0; i.addEventListener('own', e => t = e); i.dispatchEvent(new Event('own')); ok('nothing is left', [t.target, t.composedPath().length], [null, 0]); d.remove(); n.remove();
 });
 test('before itself', () => {
   const p = document.createElement('p'), q = document.createElement('p'), n = document.createElement('b'), tries = [p, q].map(x => { x.append('t'); return () => { try { return x.insertBefore(n, n) === n; } catch (e) { return e.name; } }; });
@@ -574,9 +587,9 @@ test('what observers get', async () => {
   const m1 = mo(a, { childList: true, subtree: true }), m2 = mo(a, { attributes: true, attributeFilter: ['class', 'style'], attributeOldValue: true }), m3 = mo(a, { subtree: true, characterDataOldValue: true }), m4 = mo(a, { attributes: true, subtree: true });
   a.append('t', document.createElement('b')); const f = document.createDocumentFragment(); f.append(document.createElement('i'), document.createElement('u')); a.insertBefore(f, a.lastChild); a.className = 'x'; a.classList.add('y'); a.id = 'k'; a.style.color = 'red'; a.firstChild.data = 'v'; a.children[1].setAttribute('q', 1); a.children[1].removeAttribute('q'); a.children[0].remove(); a.append(a.firstChild); a.textContent = 'w';
   m4.disconnect(); a.title = 'z'; await 0; await 0;
-  ok('children', got[0], ['childList a #text,B  - - - -', 'childList a I,U  #text B - -', 'childList a  I #text U - -', 'childList a  #text - U - -', 'childList a #text  B - - -', 'childList a  U,B,#text - - - -', 'childList a #text  - - - -', true]);
+  ok('children', got[0], ['childList a #text,B  - - - -', 'childList a I,U  #text B - -', 'childList a  I #text U - -', 'childList a  #text - U - -', 'childList a #text  B - - -', 'childList a #text U,B,#text - - - -', true]);
   ok('attributes', got[1], ['attributes a   - - class -', 'attributes a   - - class x', 'attributes a   - - style -', true]); ok('texts', got[2], ['characterData #text   - - - t', true]); ok('told no more', got[3], []);
-  const m5 = mo(a, { attributes: true }); a.lang = 'x'; const q = m5.takeRecords(); ok('taken', [q.length, q[0].addedNodes.length, q[0].addedNodes instanceof NodeList, q[0].oldValue, q[0] instanceof MutationRecord, Object.keys(q[0])], [1, 0, true, null, true, ['type', 'target', 'addedNodes', 'removedNodes', 'previousSibling', 'nextSibling', 'attributeName', 'attributeNamespace', 'oldValue']]); m5.observe(a, { characterData: true }); a.lang = 'y'; ok('options replaced', m5.takeRecords().length, 0); for (const m of [m1, m2, m3, m5]) m.disconnect(); a.lang = 'w'; a.append('n'); ok('all gone', m1.takeRecords().length + m2.takeRecords().length, 0);
+  const m5 = mo(a, { attributes: true }); a.lang = 'x'; const q = m5.takeRecords(); ok('taken', [q.length, q[0].addedNodes.length, q[0].addedNodes instanceof NodeList, q[0].oldValue, q[0] instanceof MutationRecord, Object.keys(q[0])], [1, 0, true, null, true, []]); m5.observe(a, { characterData: true }); a.lang = 'y'; ok('options replaced', m5.takeRecords().length, 0); for (const m of [m1, m2, m3, m5]) m.disconnect(); a.lang = 'w'; a.append('n'); ok('all gone', m1.takeRecords().length + m2.takeRecords().length, 0);
   const t = document.createElement('div'); t.innerHTML = '<p><b></b></p>'; const p = t.firstChild, b = p.firstChild, m6 = new MutationObserver(() => {}), m7 = new MutationObserver(() => {}); m6.observe(p, { attributes: true, subtree: true }); m6.observe(t, { attributes: true, attributeOldValue: true, subtree: true }); m6.observe(b, { childList: true }); m7.observe(t, { childList: true, attributes: true });
   b.id = 'i'; b.id = 'j'; b.append('x'); p.append('y'); p.title = 'z'; ok('one record for each observer', [m6.takeRecords().map(r => [r.type, r.target.localName, r.oldValue]), m7.takeRecords().length], [[['attributes', 'b', null], ['attributes', 'b', 'i'], ['childList', 'b', null], ['attributes', 'p', null]], 0]);
   const g = document.createDocumentFragment(), m8 = new MutationObserver(() => {}); m8.observe(g, { childList: true }); g.append('1', '2'); t.append(g); ok('fragments', [m8.takeRecords().map(r => [r.addedNodes.length, r.removedNodes.length]), m7.takeRecords().map(r => [r.addedNodes.length, r.previousSibling === p])], [[[2, 0], [0, 2]], [[2, true]]]); t.prepend(b); ok('taken out and put in', [m6.takeRecords().length, m7.takeRecords().map(r => r.nextSibling === p)], [0, [true]]);
@@ -609,7 +622,7 @@ test('what style sheets say', () => {
   const top = () => getComputedStyle(t).top, n = new CSSStyleSheet(), l = []; e.textContent = '.a1{top:1px}'; l.push(top()); e.append('.a1{top:2px}'); l.push(top()); e.sheet.insertRule('.a1{top:3px}', 2); l.push(top()); e.sheet.disabled = true; l.push(top()); e.textContent = '.a1{top:4px}'; l.push(top(), e.sheet.cssRules.length);
   n.replaceSync('.a1{top:5px}'); document.adoptedStyleSheets.push(n); l.push(top()); document.adoptedStyleSheets = []; l.push(top()); ok('sheets that change', l, ['1px', '2px', '3px', 'auto', '4px', 1, '5px', '4px']); e.remove();
   const s = t.style; s.marginLeft = '5px'; s.margin = '1px'; s.marginLeft = '5px'; s.margin = '2px'; s.colorScheme = 'dark'; s.webkitTransform = 'scale(2)'; ok('order and names', [s.marginLeft, s.transform, t.getAttribute('style')], ['2px', 'scale(2)', 'margin: 2px; color-scheme: dark; transform: scale(2);']);
-  s.cssText = 'padding:1px;color:#fff;top:0'; const was = [s.color, s.top]; s.paddingTop = ''; s.top = undefined; ok('values and parts', [...was, t.getAttribute('style')], ['rgb(255, 255, 255)', '0px', 'padding-bottom: 1px; padding-left: 1px; padding-right: 1px; color: #fff; top: 0;']);
+  s.cssText = 'padding:1px;color:#fff;top:0'; const was = [s.color, s.top]; s.paddingTop = ''; s.top = undefined; ok('values and parts', [...was, t.getAttribute('style')], ['rgb(255, 255, 255)', '0px', 'padding-bottom: 1px; padding-left: 1px; padding-right: 1px; color: rgb(255, 255, 255); top: 0px;']);
   ok('supports', [CSS.supports('display:grid'), CSS.supports('(display:grid)'), CSS.supports('display:bogus'), CSS.supports('font', '-apple-system-body')], [true, true, false, false]); w.remove();
 });
 test('streams', async () => {
@@ -656,7 +669,7 @@ test('parts of shorthands', () => {
   s.cssText = 'background: #fff'; ok('background', [s.backgroundColor, s.backgroundImage, [...s].includes('background'), s.background], ['rgb(255, 255, 255)', 'none', false, 'rgb(255, 255, 255)']);
   s.cssText = 'border: 1px solid'; ok('no color', [s.borderTopColor, s.borderTopStyle, s.length], ['currentcolor', 'solid', 12]);
   // Nothing gets lost of what depends on something else.
-  ok('whole', [all('outline: 1em solid red'), all('background: var(--x)'), all('font: 12px/1.5 serif')], ['outline: 1em solid red', 'background: var(--x)', 'font: 12px/1.5 serif']);
+  ok('whole', [all('outline: 1em solid red'), all('background: var(--x)'), all('font: 12px/1.5 serif')], ['outline: 1em solid red', 'background: var(--x)', 'font: 12px / 1.5 serif']);
 });
 test('linked sheets', async () => {
   const d = document.createElement('div'), here = new URL('linked.css', location.href).href; d.id = 'linked'; document.body.append(d);
@@ -677,7 +690,7 @@ test('linked sheets', async () => {
 test('styles', () => {
   const d = document.createElement('div'), s = d.style; document.body.append(d); s.backgroundColor = 'red'; s.cssFloat = 'left'; s.setProperty('--x', ' 1'); s.setProperty('width', '5px', 'important'); s.WebkitTransform = 'none'; s.nonsense = 3; s.height = null; s['margin-top'] = '2px'; s.color = 'bogus(';
   ok('set', [s.length, [...s], s[0], s.item(1), s.item(99), s.background === undefined, s.float, s.backgroundColor, s['background-color'], s.getPropertyValue('--x').trim(), s.getPropertyPriority('width'), s.getPropertyPriority('float'), s.nonsense, s.height, s.color, s.other, 'color' in s, 'colour' in s, 'cssText' in s, s.parentRule, s instanceof CSSStyleDeclaration, d.style === s, Object.keys(s).includes('nonsense')], [6, ['background-color', 'float', '--x', 'width', 'transform', 'margin-top'], 'background-color', 'float', '', false, 'left', 'red', 'red', '1', 'important', '', 3, '', '', undefined, true, false, true, null, true, true, true]);
-  ok('removed', [s.removeProperty('float'), s.cssFloat, (s.cssText = 'color: blue', d.getAttribute('style')), s.length, (s.color = '', d.getAttribute('style'))], ['left', '', 'color: blue', 1, '']);
+  ok('removed', [s.removeProperty('float'), s.cssFloat, (s.cssText = 'color: blue', d.getAttribute('style')), s.length, (s.color = '', d.getAttribute('style'))], ['left', '', 'color: blue;', 1, '']);
   d.className = 'x'; s.cssText = 'width:7px;color:rgb(1,2,3)'; const c = getComputedStyle(d); ok('computed', [c.width, c.color, c.getPropertyValue('width'), c.length > 50, c instanceof CSSStyleDeclaration, (c.width = '9px', c.width), (s.width = '8px', c.width), c.cssText.length >= 0, getComputedStyle(d, '::before').content], ['7px', 'rgb(1, 2, 3)', '7px', true, true, '7px', '8px', true, 'none']); d.remove();
   const e = document.createElement('style'); e.textContent = 'a { color: red } @media print { b { width: 1px } }'; document.head.append(e); const [r, m] = e.sheet.cssRules; r.style.color = 'green'; m.cssRules[0].style.width = '2px'; ok('of rules', [e.sheet.cssRules[0].style.color, e.sheet.cssRules[0].style.parentRule !== null, e.sheet.cssRules[1].cssRules[0].style.width], ['green', true, '2px']); e.remove();
 });
@@ -891,6 +904,11 @@ test('srcdoc blank document and bridge identity', async () => {
   ok('handlers through bridge', [hits, b.id, typeof b.click, b.getAttribute('id')], [[['on', 'b2', true], ['add', 'go'], ['on', 'b2', true]], 'b2', 'function', 'b2']);
   const box = d.createElement('div'); box.id = 'made'; box.textContent = 'made text'; d.body.appendChild(box);
   ok('remote nodes', [d.getElementById('made').textContent, box.textContent, [...d.querySelectorAll('div,button')].map(e => e.id).join(',')], ['made text', 'made text', 'b2,made']);
+  // A page asks its frame thousands of times when it looks at everything in there, so nobody may sleep until the answer
+  // is there. The best of some rounds: what else the computer does must not count.
+  w.zz = 5; w.back = new w.Function('cb', 'return cb() + 1');
+  const best = f => { let t = Infinity, n; for (let i = 0; i < 8; i++) { const at = performance.now(); n = 0; for (let j = 0; j < 100; j++) n += f(); t = Math.min(t, performance.now() - at); } return [n, t < 40 || `${t} ms`]; };
+  ok('a frame answers at once', [best(() => w.zz), best(() => w.back(() => w.zz))], [[500, true], [600, true]]);
   f.remove();
   ok('removed empty frame', [f.contentDocument, f.contentWindow, w.closed, d.URL], [null, null, true, 'about:blank']);
   document.cookie = 'blankck=; max-age=0; path=/';
@@ -1164,7 +1182,7 @@ test('pointer lock api and activation', async () => {
   d.remove();
   try { await d.requestPointerLock(); } catch (e) { detachedName = e.name; }
   document.body.append(d);
-  try { Element.prototype.requestPointerLock.call({}); } catch (e) { brandName = e.name; }
+  try { await Element.prototype.requestPointerLock.call({}); } catch (e) { brandName = e.name; }
   ok('pointer lock detached and brand errors', [detachedName, brandName], ['SecurityError', 'TypeError']);
   let errs = 0; const onErr = e => { errs++; if (e.target !== document || e.bubbles) errs += 100; };
   document.addEventListener('pointerlockerror', onErr);
@@ -1620,6 +1638,358 @@ test('web audio decodeAudioData', async () => {
   ok('wa decode error callback', errCb, 'EncodingError');
   ok('wa decode type error', await ctx.decodeAudioData('nope').then(() => 'resolved', e => e instanceof TypeError), true);
   await ctx.close();
+});
+test('the shape of what a window has', () => {
+  const d = (o, k) => { const x = Object.getOwnPropertyDescriptor(o, k); return x && (x.get ? 'get' + (x.set ? ' set' : '') : typeof x.value) + (x.enumerable ? ' e' : '') + (x.configurable ? ' c' : '') + (x.writable ? ' w' : ''); };
+  ok('classes', ['Event', 'HTMLElement', 'WebSocket', 'DOMMatrix'].map(k => d(window, k)), Array(4).fill('function c w'));
+  ok('functions', ['fetch', 'setTimeout', 'getComputedStyle', 'queueMicrotask', 'atob', 'createImageBitmap'].map(k => d(window, k)), Array(6).fill('function e c w'));
+  ok('members', [d(Node.prototype, 'appendChild'), d(Node.prototype, 'parentNode'), d(Node.prototype, 'constructor'), d(Node, 'TEXT_NODE'), d(Node.prototype, 'TEXT_NODE'), d(Event.prototype, 'type'), d(XMLHttpRequest.prototype, 'send'), d(HTMLMediaElement.prototype, 'volume'), d(CanvasRenderingContext2D.prototype, 'canvas'), d(WebSocket.prototype, 'binaryType'), d(DOMException, 'ABORT_ERR')],
+    ['function e c w', 'get e c', 'function c w', 'number e', 'number e', 'get e c', 'function e c w', 'get set e c', 'get e c', 'get set e c', 'number e']);
+  ok('the window', [d(window, 'document'), d(window, 'window'), d(window, 'top'), d(window, 'navigator'), d(window, 'self'), d(window, 'onclick'), d(window, 'innerWidth')], ['get e', 'get e', 'get e', 'get e c', 'get set e c', 'get set e c', 'get set e c']);
+  ok('nothing of ours', [Object.keys(window), Object.keys(Node.prototype), Object.keys(HTMLElement.prototype)].map(l => l.filter(k => k[0] === '_')), [[], [], []]);
+  ok('one of a kind', [navigator, screen, performance, screen.orientation, navigator.clipboard, navigator.permissions].map(o => Object.getOwnPropertyNames(o).length), [0, 0, 0, 0, 0, 0]);
+  let e; try { Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get.call({}); } catch (x) { e = x.name; }
+  ok('of another', [e, screen instanceof EventTarget, d(Navigator.prototype, 'userAgent'), crypto.subtle === crypto.subtle, d(Crypto.prototype, 'subtle')], ['TypeError', true, 'get e c', true, 'get e c']);
+  let n = 0; const all = {}; for (const k in document.createElement('div')) all[k] = ++n; ok('for in', ['id', 'onclick', 'nodeType', 'appendChild', 'constructor', 'length'].map(k => k in all && all[k] > 0), [true, true, true, true, false, false]);
+  const was = Object.getOwnPropertyDescriptor(window, 'origin'); window.origin = 7; ok('put in place', [window.origin, d(window, 'origin')], [7, 'number e c w']); Object.defineProperty(window, 'origin', was);
+  document.window = 1; delete document.window; ok('for good', [Reflect.set(window, 'top', 1), delete Object.assign({}, window).x, window.top === window.window.top, Reflect.deleteProperty(window, 'window')], [false, true, true, false]);
+  let seen = 'no'; const b = document.createElement('b'); b.onclick = () => { seen = window.event && window.event.type; }; b.click(); ok('window.event', [seen, window.event], ['click', undefined]);
+  ok('sheets', [Object.getPrototypeOf(CSSStyleSheet) === StyleSheet, d(StyleSheet.prototype, 'disabled'), d(CSSStyleSheet.prototype, 'disabled')], [true, 'get set e c', undefined]);
+  ok('around it', [outerWidth >= innerWidth, outerHeight >= innerHeight, screen.width >= outerWidth, screen.availHeight >= outerHeight], [true, true, true, true]);
+});
+test('points and matrices', () => {
+  const near = l => l.map(v => Math.round(v * 1e4) / 1e4), six = m => near([m.a, m.b, m.c, m.d, m.e, m.f]), thrown = f => { try { f(); return 'nothing'; } catch (e) { return e.name; } };
+  ok('text', [six(new DOMMatrix('translate(10px, 5px) scale(2)')), six(new DOMMatrix('rotate(90deg)')), new DOMMatrix('none').isIdentity, new DOMMatrix('translateZ(4px)').is2D, String(new DOMMatrix('matrix(1, 2, 3, 4, 5, 6)'))], [[2, 0, 0, 2, 10, 5], [0, 1, -1, 0, 0, 0], true, false, 'matrix(1, 2, 3, 4, 5, 6)']);
+  ok('wrong', [thrown(() => new DOMMatrix('turn(1)')), thrown(() => new DOMMatrix('translate(10)')), thrown(() => new DOMMatrix([1, 2])), thrown(() => DOMMatrix.fromMatrix({ a: 1, m11: 2 }))], ['SyntaxError', 'SyntaxError', 'TypeError', 'TypeError']);
+  const m = new DOMMatrix([2, 0, 0, 2, 10, 5]); ok('there and back', [six(m.inverse()), m.multiply(m.inverse()).isIdentity, six(m)], [[.5, 0, 0, .5, -5, -2.5], true, [2, 0, 0, 2, 10, 5]]);
+  const none = new DOMMatrix([0, 0, 0, 0, 0, 0]).inverse(); ok('no way back', [Number.isNaN(none.a), none.is2D], [true, false]);
+  ok('order', [six(new DOMMatrix().translate(3, 4).rotate(90)), six(new DOMMatrix().scale(2, 3, 1, 5, 5)), six(new DOMMatrix().skewX(45))], [[0, 1, -1, 0, 3, 4], [2, 0, 0, 3, -5, -10], [1, 0, 1, 1, 0, 0]]);
+  const s = new DOMMatrix(); s.translateSelf(1, 2, 3); ok('deep', [s.is2D, s.m43, s.toFloat32Array().length, String(s)], [false, 3, 16, 'matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1)']); const r = new DOMMatrixReadOnly(); r.a = 9; ok('read only', [r.a, r instanceof DOMMatrix, new DOMMatrix() instanceof DOMMatrixReadOnly], [1, false, true]);
+  const p = new DOMPoint(1, 2).matrixTransform(m); ok('point', [p.x, p.y, p.z, p.w, p.toJSON()], [12, 9, 0, 1, { x: 12, y: 9, z: 0, w: 1 }]);
+  const q = DOMQuad.fromRect({ x: 1, y: 2, width: 3, height: 4 }), b = q.getBounds(); q.p1.x = -1; ok('quad', [q.p3.x, q.p3.y, b.x, b.width, q.getBounds().x], [4, 6, 1, 3, -1]);
+});
+test('drawings in script', () => {
+  const box = document.createElement('div'); box.style.cssText = 'position:absolute;left:0;top:0;width:200px;height:100px'; document.body.append(box); const thrown = f => { try { f(); return 'nothing'; } catch (e) { return e.name; } };
+  box.innerHTML = '<svg viewBox="0 0 10 10" width="50%" height="50"><g transform="translate(3,4) scale(2)"><rect x="1" y="2" width="30%" height="1em" style="font-size:20px"/><polygon points="0,0 1,1 2,0"/></g></svg>';
+  const [s] = box.children, [g] = s.children, [r, p] = g.children, len = r.width.baseVal;
+  ok('lengths', [r.x.baseVal.value, len.value, len.unitType, len.valueInSpecifiedUnits, len.valueAsString, r.height.baseVal.value, r.width instanceof SVGAnimatedLength, s.height.baseVal.value], [1, 3, SVGLength.SVG_LENGTHTYPE_PERCENTAGE, 30, '30%', 20, true, 50]);
+  ok('a share of what is around', Math.round(s.width.baseVal.value), 100); len.value = 5; ok('in its unit', r.getAttribute('width'), '50%'); len.convertToSpecifiedUnits(5); ok('in another', r.getAttribute('width'), '5px'); r.x.baseVal.valueAsString = '2mm'; ok('as text', [r.getAttribute('x'), Math.round(r.x.baseVal.value * 100)], ['2mm', 756]);
+  const l = g.transform.baseVal, t = l.getItem(1); ok('transforms', [l.numberOfItems, l.length, l.getItem(0).type, t.type, t.matrix.a, l === g.transform.baseVal, thrown(() => l.getItem(2))], [2, 2, SVGTransform.SVG_TRANSFORM_TRANSLATE, SVGTransform.SVG_TRANSFORM_SCALE, 2, true, 'IndexSizeError']);
+  t.setRotate(90, 0, 0); ok('a part changes', g.getAttribute('transform'), 'translate(3 4) rotate(90 0 0)'); g.setAttribute('transform', 'scale(3)'); t.setScale(7, 7); ok('a part of what was', [g.getAttribute('transform'), l.length], ['scale(3)', 1]);
+  const n = s.createSVGTransform(); n.setTranslate(1, 2); l.insertItemBefore(n, 0); ok('put in', g.getAttribute('transform'), 'translate(1 2) scale(3)'); const one = l.consolidate(); ok('all in one', [l.length, one.type, one.matrix.a, one.matrix.e, g.getAttribute('transform')], [1, 1, 3, 1, 'matrix(3 0 0 3 1 2)']); l.clear(); ok('none', [g.getAttribute('transform'), l.consolidate()], ['', null]);
+  const q = p.points; ok('points', [q.length, q.getItem(1).x, q instanceof SVGPointList], [3, 1, true]); q.getItem(1).x = 5; ok('a point moves', p.getAttribute('points'), '0,0 5,1 2,0'); const a = s.createSVGPoint(); a.x = 8; a.y = 9; q.appendItem(a); ok('one more', p.getAttribute('points'), '0,0 5,1 2,0 8,9'); a.y = 7; q.appendItem(a); ok('twice', [p.getAttribute('points'), q.getItem(3) === a, q.getItem(4) === a], ['0,0 5,1 2,0 8,7 8,7', true, false]);
+  const o = q.removeItem(0); o.x = 99; ok('gone', p.getAttribute('points'), '5,1 2,0 8,7 8,7'); ok('no point', thrown(() => q.appendItem({ x: 1, y: 2 })), 'TypeError'); ok('kinds', [document.createElementNS('http://www.w3.org/2000/svg', 'text') instanceof SVGTextPositioningElement, SVGSymbolElement.prototype instanceof SVGGraphicsElement], [true, true]); box.remove();
+});
+test('forms and tables of old and new', () => {
+  const f = document.createElement('form'); f.innerHTML = '<label for=o>L</label><output id=o for="a b">x</output><fieldset name=s></fieldset><progress id=p></progress><select><option>a<option>b</select><table align=right><tr><td nowrap></table>'; document.body.append(f);
+  const o = f.querySelector('output'), s = f.querySelector('select'), t = f.querySelector('table'), c = f.querySelector('td');
+  ok('output', [o.type, o.htmlFor.length, o.value, o.defaultValue, o.labels.length, o.willValidate, o.checkValidity()], ['output', 2, 'x', 'x', 1, false, true]); o.value = 'y'; ok('its value', [o.textContent, o.defaultValue], ['y', 'x']); f.reset(); ok('as before', o.value, 'x');
+  s.options[2] = new Option('c'); s.options[0] = null; ok('options', [...s.options].map(x => x.text), ['b', 'c']); s.options.length = 1; ok('fewer', s.length, 1);
+  c.noWrap = false; t.bgColor = 'red'; ok('old ones', [t.align, c.hasAttribute('nowrap'), t.getAttribute('bgcolor')], ['right', false, 'red']); f.remove();
+});
+test('what an animation plays', async () => {
+  const d = document.createElement('div'); document.body.append(d); const turns = async n => { while (n--) await null; };
+  const e = new KeyframeEffect(d, { opacity: [0, 1] }, { duration: 1000, fill: 'both' }), a = new Animation(e); ok('not yet', [a.playState, a.effect === e, a.timeline === document.timeline, document.timeline instanceof DocumentTimeline, e.target === d, d.getAnimations().length], ['idle', true, true, true, true, 0]);
+  const { duration, fill, iterations, direction } = e.getTiming(), [k, z] = e.getKeyframes(); ok('its time', [duration, fill, iterations, direction, k.computedOffset, z.computedOffset, z.opacity], [1000, 'both', 1, 'normal', 0, 1, 1]);
+  const l = []; a.addEventListener('finish', x => l.push('finish', x.currentTime, x instanceof AnimationPlaybackEvent)); a.oncancel = x => l.push(x.type, x.currentTime); a.play(); ok('it runs', [a.playState, d.getAnimations()[0] === a, document.getAnimations().includes(a)], ['running', true, true]);
+  a.finish(); await turns(3); ok('it is over', l, ['finish', 1000, true]); a.play(); a.finished.catch(() => 0); a.cancel(); await turns(3); ok('it is cancelled', [l.slice(3), a.playState], [['cancel', null], 'idle']);
+  const s = d.attachShadow({ mode: 'closed' }); s.innerHTML = '<i></i>'; const w = s.firstChild.animate({ opacity: [0, 1] }, 1000); ok('in a tree of its own', [document.getAnimations().includes(w), s.getAnimations()[0] === w], [false, true]); w.finished.catch(() => 0); w.cancel();
+  let n; try { new AnimationEffect(); } catch (x) { n = x.name; } const u = d.animate([{ opacity: 0 }], { id: 'me', duration: 50 }); ok('by its name', [n, u.id, new Animation().effect], ['TypeError', 'me', null]); u.finished.catch(() => 0); u.cancel(); d.remove();
+});
+test('how the page came', async () => {
+  await new Promise(f => window.addEventListener('load', f)); const t = performance.timing, [n] = performance.getEntriesByType('navigation'); ok('the way here', [n instanceof PerformanceNavigationTiming, n.type, n.startTime, n.entryType, n.domInteractive > 0, n.loadEventStart >= n.domComplete && n.domComplete >= n.domContentLoadedEventStart && n.domContentLoadedEventStart >= n.domInteractive, t.navigationStart > 1e12, t.domLoading >= t.navigationStart, t.responseEnd >= t.requestStart], [true, 'navigate', 0, 'navigation', true, true, true, true, true]);
+  const c = new VTTCue(0, 1, 'x'); ok('a cue', [c.line, c.align, c.position, c.size, c.snapToLines, c.vertical], ['auto', 'center', 'auto', 100, true, '']); const x = new CSSStyleSheet(); x.replaceSync('@page { margin: 0 }'); ok('a page', [x.cssRules[0] instanceof CSSPageRule, x.cssRules[0].cssRules.length], [true, 0]);
+});
+test('attributes by the rules of HTML', () => {
+  const at = (tag, k, a, l) => l.map(v => { const e = document.createElement(tag); if (v !== null) e.setAttribute(a, v); return e[k]; }), put = (tag, k, v) => { const e = document.createElement(tag); try { e[k] = v; } catch (x) { return x.name; } return [e[k], ...e.attributes[0] ? [e.attributes[0].value] : []]; };
+  ok('numbers', at('ol', 'start', 'start', [null, ' \n-7x', '\v7', '\xa07', '+3', '-0', '2147483648', '.5', 'a']), [1, -7, 1, 1, 3, 0, 1, 1, 1]);
+  ok('not below 0', at('img', 'hspace', 'hspace', ['-1', '4', '4294967295']), [0, 4, 0]); ok('more than 0', [at('input', 'size', 'size', ['0', '-5', '7']), put('input', 'size', 0), put('textarea', 'rows', 0)], [[20, 20, 7], 'IndexSizeError', [2, '2']]);
+  ok('or -1', [at('input', 'maxLength', 'maxlength', [null, '-3', '3']), put('input', 'maxLength', -1)], [[-1, -1, 3], 'IndexSizeError']); ok('from and to', [at('td', 'colSpan', 'colspan', ['0', '5000', '-1']), at('td', 'rowSpan', 'rowspan', ['0', '99999'])], [[1, 1000, 1], [0, 65534]]);
+  ok('any number', [at('progress', 'max', 'max', ['0', '-1', '2.5']), at('progress', 'position', 'value', [null, '.5'])], [[1, 1, 2.5], [-1, .5]]); ok('focus', at('div', 'tabIndex', 'tabindex', [null, '-0', '-2147483648']), [-1, 0, -2147483648]);
+  ok('words', [at('a', 'referrerPolicy', 'referrerpolicy', ['ORIGIN', 'ori\u0130gin', 'x', null]), at('img', 'crossOrigin', 'crossorigin', [null, '', 'x', 'USE-CREDENTIALS']), at('track', 'kind', 'kind', [null, 'x', 'Captions'])], [['origin', '', '', ''], [null, 'anonymous', 'anonymous', 'use-credentials'], ['subtitles', 'metadata', 'captions']]);
+  ok('of forms', [at('button', 'formMethod', 'formmethod', [null, 'x', 'POST']), at('form', 'enctype', 'enctype', [null, 'x', 'TEXT/plain']), at('form', 'autocomplete', 'autocomplete', [null, 'OFF'])], [['', 'get', 'post'], ['application/x-www-form-urlencoded', 'application/x-www-form-urlencoded', 'text/plain'], ['on', 'off']]);
+  ok('null is nothing', [put('body', 'bgColor', null), put('font', 'color', null), put('table', 'align', null)], [['', ''], ['', ''], ['null', 'null']]);
+  ok('old elements', [document.createElement('marquee').scrollDelay, document.createElement('dir') instanceof HTMLDirectoryElement, document.createElement('frameset') instanceof HTMLFrameSetElement, document.createElement('xmp') instanceof HTMLPreElement], [85, true, true, true]);
+  const n = document.createElement('i'); n.setAttribute('nonce', 'a'); n.nonce = 'b'; ok('nonce', [n.nonce, n.getAttribute('nonce')], ['b', 'a']); n.setAttribute('nonce', 'c'); ok('nonce again', n.nonce, 'c');
+});
+test('what the browser has made', async () => {
+  const thrown = f => { try { return typeof f(); } catch (e) { return e.name + ': ' + e.message.split(':').pop().trim(); } }, get = (C, k) => Object.getOwnPropertyDescriptor(C.prototype, k).get;
+  ok('nothing inside', [new Response(''), new XMLHttpRequest(), new FileReader(), new AbortController(), new TextDecoder(), new DOMRect(), new MessageChannel()].map(o => Object.getOwnPropertyNames(o).length + Object.getOwnPropertySymbols(o).length), [0, 0, 0, 0, 0, 0, 0]);
+  const x = new XMLHttpRequest(); x.readyState = 7; ok('only to read', [x.readyState, thrown(() => { 'use strict'; x.status = 1; })], [0, 'TypeError: no setter for property']);
+  ok('not to make', [CSSRule, Node, CharacterData, CSSStyleSheet.prototype.constructor === CSSStyleSheet ? NodeList : null].map(C => thrown(() => new C())), Array(4).fill('TypeError: Illegal constructor')); ok('with new', [thrown(() => Image()), thrown(() => new Image())], ['TypeError: ' + (() => { try { Image(); } catch (e) { return e.message.split(':').pop().trim(); } })(), 'object']);
+  ok('of another', [thrown(() => get(Response, 'status').call({})), thrown(() => addEventListener.call({}, 'x', null)), thrown(() => setTimeout.call(undefined, () => { })), thrown(() => { const f = document.createElement; f('a'); })], ['TypeError: Illegal invocation', 'TypeError: Illegal invocation', 'number', 'TypeError: Illegal invocation']);
+  const seen = [], spy = o => new Proxy(o, { get(t, k) { seen.push(String(k)); return Reflect.get(t, k); } });
+  ok('not through a page\'s proxy', [thrown(() => Node.prototype.cloneNode.call(spy(document.body))), thrown(() => get(Element, 'id').call(spy(document.body))), thrown(() => get(Response, 'status').call(spy(new Response('')))), thrown(() => NodeList.prototype.item.call(spy(document.childNodes), 0)), seen], [...Array(4).fill('TypeError: Illegal invocation'), []]);
+  ok('but through ours', [thrown(() => DOMStringMap.prototype.toString.call(document.body.dataset)), thrown(() => localStorage.getItem('x')), thrown(() => document.createElement('select').options.item(0)), thrown(() => getComputedStyle(document.body).getPropertyValue('color'))], ['string', 'object', 'object', 'string']);
+  const p = HTMLMediaElement.prototype.play.call({}); ok('a promise says no', [p instanceof Promise, await p.catch(e => e.name)], [true, 'TypeError']);
+  ok('names', [get(URL, 'host').name, get(Element, 'id').name, get(HTMLInputElement, 'size').name, Object.getOwnPropertyDescriptor(window, 'innerWidth').get.name, Object.getOwnPropertyDescriptor(location, 'href').set.name], ['get host', 'get id', 'get size', 'get innerWidth', 'set href']);
+  ok('counts', [Element.prototype.getHTML.length, addEventListener.length, Element.prototype.toggleAttribute.length, document.createElementNS.length], [0, 2, 1, 2]);
+  ok('kinds', [document.createElement('track').track, document.createElement('video').buffered, console, new VTTCue(0, 1, '')].map(String), ['[object TextTrack]', '[object TimeRanges]', '[object console]', '[object VTTCue]']);
+  ok('the address stays', [Reflect.defineProperty(location, 'href', { value: 'x' }), delete { ...location }.href, Reflect.set(location, 'assign', 1)], [false, true, false]);
+  ok('left out', Object.keys(Element.prototype[Symbol.unscopables]).join(), 'after,append,before,prepend,remove,replaceChildren,replaceWith,slot');
+});
+test('a page with an Object.assign of its own', async () => {
+  const d = Object.defineProperty, was = Object.assign; ok('as the language has it', Object.assign({ b: 1 }, Object.assign(d({}, 'a', { enumerable: true, get() { d(this, 'b', { value: 3, enumerable: false }); } }), { b: 2 })).b, 1);
+  Object.assign = function (t, ...l) { for (const o of l) for (const k of Object.keys(Object(o))) t[k] = o[k]; return t; };
+  try {
+    const b = document.createElement('div'), r = new Response('x', { status: 201 }); b.style.cssText = 'width:7px;height:7px'; document.body.append(b);
+    const [w, i] = await Promise.all([new Promise(f => new ResizeObserver(l => f(l[0].contentRect.width)).observe(b)), new Promise(f => new IntersectionObserver(l => f(l[0].target === b)).observe(b))]); b.remove(); ok('nothing of ours needs it', [w, i, r.status, r.headers instanceof Headers], [7, true, 201, true]);
+  } finally { Object.assign = was; }
+  const all = async (...l) => { const o = []; for (const f of l) try { await f(); o.push('fine'); } catch (e) { o.push(e.message); } return o; };
+  ok('streams end without a reason', await all(() => new ReadableStream().cancel(), () => new ReadableStream().getReader().cancel(), () => new Response('a').body.cancel(), () => new WritableStream().abort(), () => new WritableStream().getWriter().abort(), () => new WritableStream().getWriter().write(), () => new Response('1').json()), Array(7).fill('fine'));
+  ok('how much they want', [Response.prototype.json.length, Response.json.length, ReadableStreamDefaultReader.prototype.cancel.length, WritableStreamDefaultWriter.prototype.write.length], [0, 1, 0, 0]);
+});
+test('lists of elements', () => {
+  const d = document.createElement('div'); d.innerHTML = '<table><tfoot><tr id=c></tfoot><tr id=a><thead><tr id=z></thead></table><i id=x name=y></i>'; const t = d.firstChild, l = d.getElementsByTagName('i');
+  ok('rows', [[...t.rows].map(r => r.id).join(), t.rows === t.rows, t.rows instanceof HTMLCollection], ['z,a,c', true, true]); l.mine = 1;
+  ok('names in it', [Object.getOwnPropertyNames(l), Object.keys(l), 'x' in l, l.y === l[0], l.mine, Reflect.set(l, 'x', 1), Reflect.set(l, 5, 1), Reflect.deleteProperty(l, 'x')], [['0', 'x', 'y', 'mine'], ['0', 'mine'], true, true, 1, false, false, false]);
+  ok('as arrays do', [NodeList.prototype.forEach === Array.prototype.forEach, URLSearchParams.prototype.entries === URLSearchParams.prototype[Symbol.iterator], Object.hasOwn(d.childNodes, 'length'), d.childNodes.length], [true, true, false, 2]);
+});
+test('addresses', () => {
+  const at = u => { try { return new URL(u).href; } catch (e) { return e.name; } }, set = (u, k, v) => { const x = new URL(u); x[k] = v; return x.href; };
+  ok('read', ['mailto:\xe9 a', 'http://u@/', 'sc://:80', 'http://a:+8/', 'data:,a%20b c'].map(at), ['mailto:%C3%A9 a', 'TypeError', 'TypeError', 'TypeError', 'data:,a%20b c']);
+  ok('set', [set('https://a.b:8000/', 'port', '9\n0'), set('https://a.b/', 'host', '\tx.y'), set('foo:1', 'protocol', 'bar'), set('https://a.b/', 'protocol', 'foo'), set('file:///x', 'username', 'u'), set('https://a.b/', 'search', '\ud800')], ['https://a.b:90/', 'https://x.y/', 'bar:1', 'https://a.b/', 'file:///x', 'https://a.b/?%EF%BF%BD']);
+  const e = f => { try { f(); return 'nothing'; } catch (x) { return x.name; } }; ok('wrong', [e(() => { location.href = 'http://a b/'; }), e(() => navigator.sendBeacon('ftp://x/')), e(() => navigator.registerProtocolHandler('https', '/%s')), e(() => navigator.registerProtocolHandler('mailto', '/'))], ['SyntaxError', 'TypeError', 'SecurityError', 'SyntaxError']);
+});
+test('strict selectors', () => {
+  const d = document.createElement('div'); d.innerHTML = '<p class="a b" align=left data-x=1></p>'; const q = s => { try { return d.querySelectorAll(s).length; } catch (e) { return e.name; } }, bad = Array(9).fill('SyntaxError');
+  ok('wrong', ['.a*', '[data-x]p', 'div ~~ p', "[class='a b' j]", '[data-x=1]', ':nth-child(+ n)', ':nth-child(n+ -1)', ':nth-child(3 n)', '[class=a|]'].map(q), bad); ok('right', ['p.a', '[align=LEFT]', '[align=LEFT s]', "[class='A b' i]", ':nth-child(+n + 1)', ':nth-child(2n- 1)', ':nth-child(-n)', '*|p', 'p:nth-child(99999999999)'].map(q), [1, 1, 0, 1, 1, 1, 0, 1, 0]);
+});
+test('shadow trees as text', () => {
+  const h = document.createElement('div'), w = document.createElement('p'), s = h.attachShadow({ mode: 'closed', serializable: true }); s.innerHTML = '<b>1</b>'; h.innerHTML = '<i>2</i>&amp;'; w.append(h, 'z<');
+  const t = '<template shadowrootmode="closed" shadowrootserializable=""><b>1</b></template>', all = t => `<div>${t}<i>2</i>&amp;</div>z&lt;`; ok('only if asked', [w.getHTML(), w.getHTML({ serializableShadowRoots: true }), w.getHTML({ shadowRoots: [s] }), w.innerHTML], [all(''), all(t), all(t), all('')]);
+});
+test('a selection by the rules', () => {
+  const s = getSelection(), d = document.createElement('div'), e = f => { try { f(); return s.rangeCount; } catch (x) { return x.name; } }; d.textContent = 'abc'; document.body.append(d); s.removeAllRanges();
+  ok('wrong places', [e(() => s.collapse(document.doctype, 0)), e(() => s.collapse(d, 5)), e(() => s.collapse(d, -1)), e(() => s.extend(d, 0)), e(() => s.collapse(document.createElement('i'), 0)), e(() => s.collapse(null))], ['InvalidNodeTypeError', 'IndexSizeError', 'IndexSizeError', 'InvalidStateError', 0, 0]);
+  s.selectAllChildren(d.firstChild); ok('a text has no children', [s.anchorNode === d.firstChild, s.focusOffset], [true, 0]); s.removeAllRanges(); d.remove();
+});
+test('what is asked in the wrong way', () => {
+  const e = f => { try { f(); return 'nothing'; } catch (x) { return x.name; } }, m = new MutationObserver(() => { });
+  ok('times', [e(() => performance.mark('loadEventStart')), e(() => performance.mark('a', { startTime: -1 })), e(() => performance.measure('a', { detail: 1 })), performance.measure('a', { start: 1, end: 5 }).duration], ['SyntaxError', 'TypeError', 'TypeError', 4]); performance.clearMeasures('a');
+  ok('observers', [e(() => m.observe(document, { attributeOldValue: false })), e(() => m.observe(document, { childList: true, attributes: false, attributeOldValue: true }))], ['nothing', 'TypeError']); m.disconnect();
+  ok('codes', [DOMException.DOMSTRING_SIZE_ERR, DOMException.prototype.VALIDATION_ERR, DOMException.DATA_CLONE_ERR], [2, 16, 25]);
+});
+test('what other documents have', () => {
+  const D = document.implementation.createHTMLDocument('t'), X = document.implementation.createDocument(null, 'x', null), was = window.onresize, f = () => 1; window.onresize = f;
+  const r = D.createRange(); ok('a range', [r.startContainer === D, X.createRange().endContainer === X], [true, true]);
+  const H = document.documentElement.namespaceURI, W = document.implementation.createDocument(H, 'html', document.implementation.createDocumentType('html', '', '')); W.documentElement.append(W.createElement('head'), W.createElement('body')); ok('the same', [W.isEqualNode(document.implementation.createHTMLDocument()), W.isEqualNode(D)], [true, false]);
+  const z = X.createElement('other-space'), v = document.createElementNS(null, 'other-space'); customElements.define('other-space', class extends HTMLElement { }); document.body.append(z, v); ok('only of HTML', [z, v].map(e => Object.getPrototypeOf(e) === Element.prototype && e.matches(':defined')), [true, true]); z.remove(); v.remove();
+  X.documentElement.append(X.createElementNS(X.documentElement.namespaceURI, 'title')); X.title = 'no'; ok('no title', [X.title, X.documentElement.textContent], ['', '']);
+  const b = ['body', 'frameset'].map(n => D.createElement(n)); for (const e of b) e.onresize = () => 2; b[1].setAttribute('onload', '1'); ok('no window', [b.map(e => e.onresize), window.onresize === f, document.createElement('frameset').onresize === f], [[null, null], true, true]); window.onresize = was;
+});
+test('whole names', () => {
+  const d = document.createElement('div'), e = document.createElementNS('test', 'te:st'), n = d.getElementsByTagName('st'); d.append(e); ok('with a prefix', [n.length, d.getElementsByTagName('te:st')[0] === e, d.querySelector('st') === e], [0, true, true]);
+  const a = document.createElement('a'); a.setAttributeNS('http://www.w3.org/XML/1998/namespace', 'lang', 'A'); d.append(a); ok('case', [d.querySelector("[*|lang='a']"), d.querySelector("[*|lang='a' i]") === a], [null, true]);
+  const b = document.createElement('b'); b.lang = 'B'; d.append(b); ok('of HTML', d.querySelector('[lang=b]') === b, true);
+});
+test('in its own place', () => {
+  const d = document.createElement('div'), m = new MutationObserver(() => { }); d.innerHTML = '<i></i><b></b><u></u>'; const [i, b, u] = d.childNodes, l = () => m.takeRecords().map(r => [r.removedNodes.length, r.addedNodes.length, r.previousSibling === i, r.nextSibling === u]); m.observe(d, { childList: true });
+  ok('replaced', [d.replaceChild(b, b) === b, l(), d.children[1] === b], [true, [[1, 0, true, true], [0, 1, true, true]], true]); b.replaceWith(b); ok('the other way', [l().length, d.children.length], [2, 3]);
+  d.replaceChildren(b); ok('all', [l(), d.innerHTML], [[[3, 1, false, false]], '<b></b>']); m.disconnect();
+});
+test('another range', () => {
+  const s = getSelection(), d = document.createElement('div'); d.textContent = 'abc'; document.body.append(d); s.selectAllChildren(d); const r = s.getRangeAt(0), same = s.getRangeAt(0) === r; s.extend(d, 1); ok('at the same place', [same, s.getRangeAt(0) === r, r.startContainer === d], [true, false, true]); s.removeAllRanges(); d.remove();
+});
+test('shadow trees in the text', () => {
+  const h = document.getElementById('shaded'), r = h.shadowRoot, e = f => { try { f(); return 'nothing'; } catch (x) { return x.name; } };
+  ok('of the page', [r.mode, r.innerHTML, h.innerHTML, r.delegatesFocus, r.clonable, r.serializable, window.shadedRan], ['open', '<style>b { color: rgb(1, 2, 3); }</style><b>in<slot></slot></b><script>shadedRan = document.currentScript === null;<\/script>', '<i>light</i>', false, true, false, true]);
+  ok('shown', [getComputedStyle(r.querySelector('b')).color, h.firstChild.assignedSlot === r.querySelector('slot'), h.offsetWidth > 0], ['rgb(1, 2, 3)', true, true]);
+  const c = h.cloneNode(false).shadowRoot; ok('copied', [c.querySelector('b').textContent, c !== r, c.clonable], ['in', true, true]);
+  ok('asked for later', [e(() => h.attachShadow({ mode: 'closed' })), h.attachShadow({ mode: 'open' }) === r, r.childNodes.length, e(() => h.attachShadow({ mode: 'open' }))], ['NotSupportedError', true, 0, 'NotSupportedError']); h.remove();
+  const d = document.createElement('div'), T = '<p><template shadowrootmode=CLOSED shadowrootserializable><a>1</a></template>2</p>', n = '<p><template shadowrootmode="CLOSED" shadowrootserializable=""><a>1</a></template>2</p>';
+  d.innerHTML = T; ok('not in others', [d.innerHTML, d.querySelector('template').shadowRootMode, new DOMParser().parseFromString(T, 'text/html').body.innerHTML], [n, 'closed', n]);
+  d.setHTMLUnsafe(T); ok('if it is trusted', [d.innerHTML, d.firstChild.shadowRoot, d.getHTML({ serializableShadowRoots: true })], ['<p>2</p>', null, '<p><template shadowrootmode="closed" shadowrootserializable=""><a>1</a></template>2</p>']);
+  const D = Document.parseHTMLUnsafe('<div id=q><template shadowrootmode=open shadowrootdelegatesfocus>3'); ok('a document', [D.getElementById('q').shadowRoot.textContent, D.getElementById('q').shadowRoot.delegatesFocus, D.URL], ['3', true, 'about:blank']);
+  d.setHTMLUnsafe('<template shadowrootmode=open>x</template><img><section><template shadowrootmode=open>1</template><template shadowrootmode=open>2</template></section><ul><template shadowrootmode=open></template></ul>'); ok('only where it can be', [d.shadowRoot, d.querySelectorAll('template').length, d.querySelector('section').shadowRoot.textContent, d.querySelector('ul').shadowRoot], [null, 3, '1', null]);
+  d.setHTMLUnsafe('<div><template shadowrootmode=open><script>window.shadedRan = 1;<\/script></template></div>'); document.body.append(d); ok('no scripts', window.shadedRan, true); d.remove();
+});
+test('titles of images', () => {
+  const S = 'http://www.w3.org/2000/svg', d = document.implementation.createDocument(S, 'svg', null), r = d.documentElement, l = []; r.append(d.createElementNS(S, 'g')); r.firstChild.append(d.createElementNS(S, 'title')); r.firstChild.firstChild.textContent = 'inner';
+  l.push(d.title); d.title = 'a'; l.push(r.firstChild.namespaceURI === S, r.firstChild.localName, d.title); d.title += ' b'; l.push(r.childNodes.length, d.title, r.lastChild.textContent); ok('its own', l, ['', true, 'title', 'a', 2, 'a b', 'inner']);
+  const x = document.implementation.createDocument('', 'x', null); x.title = 'no'; ok('nothing in others', [x.title, x.documentElement.childNodes.length], ['', 0]);
+});
+test('letters in pieces', () => {
+  const parts = (l, b) => { const t = new TextDecoder(l); return b.map(x => t.decode(new Uint8Array([x]), { stream: true })).join('') + t.decode(); };
+  ok('of several bytes', [parts('shift_jis', [0x83, 0x65, 0x83, 0x58, 0x41, 0xb1, 0x83, 0x67]), parts('gbk', [0xc4, 0xe3, 0x41, 0xba, 0xc3]), parts('euc-kr', [0xc7, 0xd1, 0xb1, 0xdb]), parts('big5', [0xa4, 0xa4, 0xa4, 0xe5]), parts('windows-1251', [0xcf, 0xf0])], ['テスAアト'.replace('Aア', 'A\uff71'), '你A好', '한글', '中文', 'Пр']);
+});
+test('offsets from inside shadow trees', () => {
+  const o = document.body.appendChild(document.createElement('div')); o.style.cssText = 'position:absolute;left:0;top:0'; const host = o.appendChild(document.createElement('div')); host.innerHTML = '<p style="margin:0">x</p>'; host.attachShadow({ mode: 'open' }).innerHTML = '<div style="position:relative;padding:45px 0 0 85px"><slot></slot><i style="display:block">y</i></div>';
+  const p = host.firstChild, i = host.shadowRoot.querySelector('i'); ok('what it knows', [p.offsetParent === o, p.offsetLeft, p.offsetTop, i.offsetParent === i.parentNode, i.offsetLeft], [true, 85, 45, true, 85]); o.remove();
+});
+test('who can have a shadow tree', () => {
+  const e = (t, o) => { try { document.createElement(t).attachShadow(o); return 'yes'; } catch (x) { return x.name; } }; customElements.define('no-shade', class extends HTMLElement { static disabledFeatures = ['shadow']; });
+  const w = document.createElement('div'); w.setHTMLUnsafe('<no-shade><template shadowrootmode=open></template></no-shade>'); ok('nor from the text', [w.firstChild.shadowRoot, w.firstChild.firstChild.localName], [null, 'template']);
+  ok('which', [e('p', { mode: 'open' }), e('img', { mode: 'open' }), e('x-y', { mode: 'closed' }), e('font-face', { mode: 'open' }), e('no-shade', { mode: 'open' }), e('div', {}), e('div', { mode: 'no' })], ['yes', 'NotSupportedError', 'yes', 'NotSupportedError', 'NotSupportedError', 'TypeError', 'TypeError']);
+});
+test('requests and answers that are extended', () => {
+  const x = new (class extends XMLHttpRequest { get readyState() { return 0; } get status() { return 7; } })(); x.open('GET', 'data:,1'); x.setRequestHeader('a', 'b'); ok('its own word for the state', [x.readyState, x.status], [0, 7]); x.abort();
+  class A extends Response { more() { return this.status + 1; } } const a = new A('b', { status: 201 }); ok('answers', [a instanceof A, a.more(), a.clone() instanceof A, a.clone().status], [true, 202, false, 201]);
+});
+test('a page cannot get between', () => {
+  const b = document.body.appendChild(document.createElement('button')); let n = 0; b.dispatchEvent = () => n -= 9; b.onclick = e => n += e.isTrusted ? 9 : 1; b.click(); ok('clicks', n, 1); b.remove();
+});
+test('fields by number', () => {
+  const d = document.createElement('div'); d.innerHTML = '<form><input name=a><select name=b><option>1<option>2</select></form>'; const f = d.firstChild, s = f[1];
+  ok('of a form', [f[0].name, 1 in f, 2 in f, f.length, f.a === f[0]], ['a', true, false, 2, true]); s[2] = new Option('3'); s[0] = null; ok('of a choice', [s.length, s[1].text, 2 in s, [...s].map(o => o.text)], [2, '3', false, ['2', '3']]);
+});
+test('proxies keep their word', () => {
+  const e = f => { try { f(); return 'yes'; } catch (x) { return x.name; } }, p = new Proxy({}, { defineProperty: () => true }), no = new Proxy({}, { defineProperty: () => false });
+  ok('what they define', [e(() => Object.defineProperty(p, 'a', { value: 1, configurable: true })), e(() => Object.defineProperty(p, 'a', { value: 1, configurable: false })), e(() => Object.defineProperty(no, 'a', { value: 1 })), Reflect.defineProperty(no, 'a', { value: 1 })], ['yes', 'TypeError', 'TypeError', false]);
+  const v = new SecurityPolicyViolationEvent('x', { blockedURI: 'a', statusCode: 3 }); ok('a broken rule', [v.type, v.blockedURI, v.statusCode, v.disposition, v instanceof Event], ['x', 'a', 3, 'enforce', true]);
+});
+const put = (html, css = '') => { const d = document.createElement('div'); d.style.cssText = 'position:absolute;left:0;top:0;width:200px;font:16px/20px sans-serif;' + css; d.innerHTML = html; document.body.append(d); return d; };
+const where = (e, o = e.closest('[style*="top: 0px"]') || document.body) => { const a = e.getBoundingClientRect(), b = o.getBoundingClientRect(); return [a.x - b.x, a.y - b.y, a.width, a.height].map(v => Math.round(v * 10) / 10); };
+const css = (e, p, of) => getComputedStyle(e, of)[p];
+test('rules for a part', () => {
+  const d = put('<style>@scope (.in) to (.out) { p { color: rgb(1, 2, 3); } :scope { background-color: rgb(4, 5, 6); } }</style><p>0</p><div class=in><p>1</p><div class=out><p>2</p></div></div>'), p = d.querySelectorAll('p');
+  ok('from and to', [css(p[0], 'color') === css(d, 'color'), css(p[1], 'color'), css(p[2], 'color') === css(d, 'color'), css(d.querySelector('.in'), 'backgroundColor')], [true, 'rgb(1, 2, 3)', true, 'rgb(4, 5, 6)']); d.remove();
+  const o = put('<div><span><b slot=x>1</b></span></div>'), h = o.querySelector('span'); h.attachShadow({ mode: 'open' }).innerHTML = '<style>.q { ::slotted(b) { color: rgb(7, 8, 9); } }</style><div class=q><slot name=x></slot></div>'; ok('slotted inside a rule', css(h.firstChild, 'color'), 'rgb(7, 8, 9)'); o.remove();
+});
+test('what is used', () => {
+  const d = put('<div style="width:100px;margin:0 auto">a</div><div style="display:table-cell;float:left">b</div><div style="display:table-row;position:absolute">c</div><button style="display:inline">d</button><span style="font-feature-settings:\'liga\' 0;font-kerning:none;font-variant:small-caps tabular-nums;font-variation-settings:\'wght\' 300">e</span>'), k = d.children;
+  ok('margins and display', [css(k[0], 'marginLeft'), css(k[0], 'marginRight'), css(k[1], 'display'), css(k[2], 'display'), css(k[3], 'display')], ['50px', '50px', 'block', 'block', 'inline-block']);
+  const f = p => css(k[4], p); ok('letters', [f('fontFeatureSettings'), f('fontKerning'), f('fontVariantCaps'), f('fontVariantNumeric'), f('fontVariationSettings')], ['"liga" 0', 'none', 'small-caps', 'tabular-nums', '"wght" 300']); d.remove();
+  const s = document.createElement('i').style; s.cssText = 'color:RED;  margin: 1px;width:3PX;foo:bar;height:x'; ok('as text', s.cssText, 'color: red; margin: 1px; width: 3px;');
+});
+test('high numbers', () => {
+  const d = put('<i style="position:absolute;width:9px;height:9px;z-index:2147483631"></i><b style="position:absolute;width:9px;height:9px;z-index:2147483630"></b>', 'z-index:2147483647'), [i, b] = d.children;
+  ok('stay apart', [css(d, 'zIndex'), css(i, 'zIndex'), css(b, 'zIndex'), document.elementFromPoint(4, 4) === i], ['2147483647', '2147483631', '2147483630', true]); i.style.zIndex = 1.5; ok('are whole', i.style.zIndex, '2147483631'); d.remove();
+});
+test('clip', () => {
+  const d = put('<div style="position:absolute;width:100px;height:60px;clip:rect(10px,80px,auto,20px)"></div>', 'z-index:2147483647;height:60px'), e = d.firstChild, at = (x, y) => document.elementFromPoint(x, y) === e;
+  ok('what is left', [css(e, 'clip'), at(10, 30), at(50, 5), at(50, 30), at(90, 30), at(50, 59)], ['rect(10px, 80px, auto, 20px)', false, false, true, false, true]); e.style.position = 'relative'; ok('only out of the flow', at(10, 30), true); d.remove();
+});
+test('signs of lists', () => {
+  const d = put('<style>.m::marker { content: "x"; color: rgb(1, 2, 3); }</style><ul style="list-style:square inside"><li>a<li style="list-style:circle">b<li style=\'list-style:"- "\'>c<li class=m>d<li style="list-style:none">e</ul>'), l = d.querySelectorAll('li'), of = (e, p) => css(e, p, '::marker');
+  ok('all of it at once', [...l].map(e => css(e, 'listStyleType') + ' ' + css(e, 'listStylePosition')), ['square inside', 'circle outside', '"- " outside', 'square inside', 'none outside']); ok('of their own', [of(l[3], 'content'), of(l[3], 'color'), of(l[0], 'content')], ['"x"', 'rgb(1, 2, 3)', 'normal']); d.remove();
+});
+test('layers', () => {
+  const on = (v, inline) => { const d = put(`<${inline ? 'span' : 'div'} style="${v}"><i style="position:absolute;top:0;left:0;width:9px;height:9px;z-index:9"></i>x</${inline ? 'span' : 'div'}><b style="position:absolute;top:0;left:0;width:9px;height:9px;z-index:5"></b>`, 'z-index:2147483647'), r = document.elementFromPoint(4, 4).localName === 'b'; d.remove(); return r; };
+  const no = ['mask:none', 'mask-image:none', '-webkit-mask-image:none', 'filter:none', 'will-change:top', 'will-change:auto', 'scale:none', 'perspective:none', 'contain:size', 'contain:style', 'container-type:size', 'z-index:1'], yes = ['mask-image:linear-gradient(#000,#000)', 'filter:blur(0)', 'will-change:opacity', 'will-change:transform', 'scale:1', 'rotate:0deg', 'translate:0', 'perspective:9px', 'transform-style:preserve-3d', 'contain:layout', 'contain:paint', 'contain:content', 'content-visibility:auto'];
+  ok('none', no.filter(v => on(v)), []); ok('of their own', yes.filter(v => !on(v)), []); ok('in a line', ['scale:1', 'contain:paint', 'perspective:9px', 'will-change:transform', 'opacity:.5', 'will-change:opacity'].map(v => on(v, true)), [false, false, false, false, true, true]);
+});
+test('what holds together', () => {
+  const d = put('<div style="padding:3px;border:1px solid"><p style="width:70px;height:40px;margin:10px 0"></p></div>'), b = d.firstChild, is = v => { b.style.cssText = 'padding:3px;border:1px solid;' + v; return where(b)[3] + ' ' + css(b, 'contain'); };
+  ok('its size', ['', 'contain:size', 'contain:strict', 'contain:size;contain-intrinsic-size:30px 50px', 'contain:size;height:25px', 'contain:style paint layout', 'contain:size size', 'content-visibility:hidden', 'container-type:size', 'contain:layout inline-size;display:inline-block', 'contain:size;display:table'].map(is),
+    ['68 none', '8 size', '8 strict', '58 size', '33 size', '68 content', '68 none', '8 none', '8 none', '68 inline-size layout', '68 size']);
+  is('contain:paint'); b.style.width = '198px'; b.firstChild.style.cssText = 'position:fixed;left:0;top:0;width:300px;height:5px;margin:0'; ok('and fixed boxes', [where(b.firstChild, b).slice(0, 2), b.firstChild.offsetParent === b, document.elementFromPoint(190, 3) === b.firstChild, document.elementFromPoint(250, 3) === b.firstChild], [[1, 1], true, true, false]); d.remove();
+});
+test('tables hold their rows', () => {
+  const d = put('<table style="height:25px" cellspacing=0><tr><td style="padding:0"><p style="width:70px;height:40px;margin:0"></table><div style="display:flex;height:10px"><div style="display:table;height:5px"><p style="width:70px;height:40px;margin:0"></div></div>');
+  ok('whatever their height', [where(d.querySelector('table'))[3], where(d.querySelector('[style*=table]'))[3]], [40, 40]); d.remove();
+});
+test('beside what floats', () => {
+  const d = put('<p style="margin:0"><i style="float:left;width:20px;height:20px"></i><b style="position:absolute;display:block">x</b>text</p><p style="margin:0;clear:both"><i style="float:left;width:20px;height:20px"></i><b style="position:absolute">x</b></p>');
+  ok('stand boxes out of the flow', [...d.querySelectorAll('b')].map(b => where(b)[0]), [0, 20]); d.remove();
+});
+test('focus that is seen', () => {
+  const d = put('<div tabindex=-1>a</div><button>b</button><a href="#">c</a>'), was = document.activeElement; ok('after scripts', [...d.children].map(e => { e.focus(); return e.matches(':focus') && e.matches(':focus-visible'); }), [true, true, true]); d.remove(); was.focus?.();
+});
+test('names of namespaces', () => {
+  const svg = '"http://www.w3.org/2000/svg"', d = put('<i>x</i><svg><g></g></svg>');
+  const is = (t, h = '') => { const s = document.createElement('style'); s.textContent = h + t; document.head.append(s); const l = [d.firstChild, d.querySelector('g')].map(e => css(e, 'color') === 'rgb(1, 2, 3)' ? 1 : 0).join('') + s.sheet.cssRules.length; s.remove(); return l; };
+  d.id = 'ns'; const to = '{color:rgb(1,2,3)}', ns = `@namespace s url(http://www.w3.org/2000/svg);`;
+  ok('have to be declared', [is('#ns :not(s|*)' + to), is('#ns :not(s|*)' + to, ns), is('#ns s|*' + to, ns), is('#ns s|i,#ns s|g' + to, ns), is('#ns *|i' + to), is('#ns |i' + to)], ['000', '102', '012', '012', '101', '001']);
+  ok('first of all', [is('#ns s|g' + to, 'x{}' + ns), is('#ns s|g' + to, '@layer a;' + ns), is('#ns s|g' + to, '@media print{}' + ns), is('#ns s|g' + to, '@foo{}' + ns)], ['001', '013', '001', '012']);
+  ok('without a name', [is('#ns *' + to, `@namespace ${svg};`), is('*|div *' + to, `@namespace ${svg};`), is('*|div>*|i' + to, `@namespace ${svg};`), is('*|div :is(i)' + to, `@namespace ${svg};`)], ['002', '012', '102', '002']);
+  const bad = s => { try { document.querySelector(s); return 0; } catch (e) { return e.name; } }; ok('for scripts', [bad('s|g'), bad('*|g'), bad('|g'), CSS.supports('selector(s|a)'), CSS.supports('selector(*|a)')], ['SyntaxError', 0, 0, false, true]); d.remove();
+});
+test('selectors that count', () => {
+  const s = document.createElement('style'); document.head.append(s);
+  const is = t => { let q = 1, r = 1; try { document.querySelector(t); } catch { q = 0; } s.textContent = t + '{color:red}'; const n = s.sheet.cssRules.length; try { s.sheet.insertRule(t + '{}', 0); } catch (e) { r = e.name === 'SyntaxError' ? 0 : 2; } return q === n && n === r ? n : [q, n, r]; };
+  ok('good', ['a::before', 'a:before', 'a::before::marker', 'a::part(x):hover', 'a::part(x)::after', '::slotted(a)::before', '::-webkit-scrollbar-thumb:vertical:hover', '::selection:window-inactive', 'a:is()', 'a:is(::before,:foo)', '.a&', '& a', ':host(a):hover', ':nth-child(2 of a,b)', '#a1', '#-a', '#\\31 a', '*|a'].filter(t => is(t) !== 1), []);
+  ok('bad', ['a::before:hover', 'a::before.x', 'a::before::after', 'a::before a', 'a:not(::before)', ':has(:has(a))', ':has(::before)', 'a:not()', 'a:not(:foo)', '#1a', '#-1', '&a', '::slotted(a b)', '::slotted(a):hover', ':host(a b)', '::foo', ':foo', ':-moz-any(a)', ':matches(a)', 'a>>b', 'a>', '>a', '', 'a,,b', 'a{}'].filter(t => is(t) !== 0 && t !== '' && t !== 'a{}'), []);
+  ok('all of it for @supports', [':is(a,:foo)', ':is(a)', '::-webkit-foo', '::-webkit-scrollbar', ':where()', 'a::before', 'a::before:hover'].map(t => CSS.supports(`selector(${t})`)), [false, true, false, true, false, true, false]);
+  const no = t => { try { s.sheet.insertRule(t, 0); return 0; } catch (e) { return e.name; } }; s.textContent = '@media all{}'; ok('one rule at a time', [no('a{}'), no('a{} b{}'), no(''), no('a'), no('a{color:red')], [0, 'SyntaxError', 'SyntaxError', 'SyntaxError', 0]);
+  const m = s.sheet.cssRules[s.sheet.cssRules.length - 1]; let e; try { m.insertRule('b::before:hover{}'); } catch (x) { e = x.name; } m.insertRule('b{}'); ok('and in others', [e, m.cssRules.length], ['SyntaxError', 1]); s.remove();
+});
+test('quotations', () => {
+  const s = document.createElement('style'); s.textContent = '#qu q{font:20px/20px monospace}#qu .o{quotes:"<" ">>" "[[" "]"}#qu .n{quotes:none}#qu .c::before{content:no-open-quote}#qu .c::after{content:no-close-quote}'; document.head.append(s);
+  const d = put('<q>a<q>b</q></q><div class=o><q>a<q>b<q>c</q></q></q></div><div class=n><q>a</q></div><div class="o c"><q>a</q></div>', 'width:900px;white-space:nowrap'); d.id = 'qu';
+  const one = (() => { const e = document.createElement('span'); e.style.cssText = 'font:20px/20px monospace'; e.textContent = 'x'; d.append(e); return e.getBoundingClientRect().width; })(), n = [...d.querySelectorAll('.o q,.n q')].map(q => Math.round(q.getBoundingClientRect().width / one));
+  ok('have the signs that were asked for', n, [12, 8, 4, 1, 4]); ok('values', [css(d, 'quotes'), css(d.querySelector('.n'), 'quotes'), css(d.querySelector('.o'), 'quotes'), css(d.firstChild, 'content', '::before'), CSS.supports('quotes', '"a"'), CSS.supports('quotes', '"a" "b"')], ['auto', 'none', '"<" ">>" "[[" "]"', 'open-quote', false, true]); d.remove(); s.remove();
+});
+test('capitals', () => {
+  const s = document.createElement('style'); s.textContent = '#ca *{text-transform:uppercase}#ca i::after{content:"il"}#ca u::after{content:"IL"}'; document.head.append(s);
+  const d = put('<i></i><u></u><br><select><option>il</select><select><option>IL</select>'); d.id = 'ca'; d.style.fontStyle = 'normal'; d.firstChild.style.fontStyle = 'normal'; const w = [...d.querySelectorAll('i,u,select')].map(e => where(e)[2]); ok('also for what is made up and in fields', [w[0] === w[1] && w[0] > 5, w[2] === w[3]], [true, true]); d.remove(); s.remove();
+});
+test('the font in one', () => {
+  const d = put('x'); ok('value', ['italic 13px/20px serif', 'small-caps bold 13px serif', '400 13px/1.5 serif', 'condensed 13px serif', '13px serif;font-variant-numeric:tabular-nums'].map(f => { d.style.cssText = 'font:' + f; return css(d, 'font'); }), ['italic 13px / 20px serif', 'small-caps 700 13px serif', '13px / 19.5px serif', 'condensed 13px serif', '']); d.remove();
+});
+test('the least size', () => {
+  const d = put('<div style="display:flex"><i></i><i style="position:absolute"></i><i style="min-width:0"></i><i style="display:contents"><i></i></i></div><div><i></i></div>'); ok('is up to the contents in some boxes', [...d.querySelectorAll('i')].filter(i => i.style.display !== 'contents').map(i => css(i, 'minWidth') + ' ' + css(i, 'minHeight')), ['auto auto', '0px 0px', '0px auto', 'auto auto', '0px 0px']); d.remove();
+});
+test('margins go through', () => {
+  const d = put('<div style="overflow:auto"><div style="height:80%"><p style="margin:24px;height:20px"></div></div>'); ok('a height that is a part of nothing', [1, 3].map(i => where(d.querySelector('div div div'))[i]), [24, 20]); d.remove();
+});
+test('focus and scrolling', () => {
+  const d = put('<div style="position:fixed;left:0;top:3000px;width:9px;height:9px" tabindex=-1></div><div style="position:absolute;top:0;width:50px;height:100px;overflow:auto"><p style="height:900px;margin:0"></p><p tabindex=-1 style="height:20px;margin:0"></p><p style="height:900px;margin:0"></p></div>'), y = scrollY;
+  d.firstChild.focus(); ok('what is fixed stays', scrollY, y); d.querySelectorAll('p')[1].focus(); ok('into the middle', d.lastChild.scrollTop, 860); d.lastChild.scrollTop = 0; d.lastChild.style.position = 'fixed'; d.querySelectorAll('p')[1].blur(); d.querySelectorAll('p')[1].focus(); ok('and in what is fixed', [d.lastChild.scrollTop, scrollY], [860, y]); d.remove();
+});
+// ---- words of other languages
+test('languages', () => {
+  const D = Date.UTC(2026, 11, 30, 14, 5, 9), z = { timeZone: 'UTC' }, nb = s => s.replace(/[\u00a0\u202f\u2009]/g, ' ');
+  ok('dates in Swedish', [new Date(D).toLocaleString('sv-SE', z), ...['full', 'long', 'medium', 'short'].map(dateStyle => new Intl.DateTimeFormat('sv', { dateStyle, ...z }).format(D))], ['2026-12-30 14:05:09', 'onsdag 30 december 2026', '30 december 2026', '30 dec. 2026', '2026-12-30']);
+  ok('dates in other languages', ['en-US', 'en-GB', 'de', 'fi', 'fr', 'ja'].map(l => new Intl.DateTimeFormat(l, { weekday: 'short', day: 'numeric', month: 'long', ...z }).format(D)), ['Wed, December 30', 'Wed 30 December', 'Mi., 30. Dezember', 'ke 30. joulukuuta', 'mer. 30 décembre', '12月30日(水)']);
+  ok('from one date to another', nb(new Intl.DateTimeFormat('en', { dateStyle: 'medium', ...z }).formatRangeToParts(0, 1e9).map(p => p.source[0] + p.value).join('')), 'sJans s1s – e12s, s1970');
+  ok('numbers and money', [(1234.5).toLocaleString('sv-SE', { style: 'currency', currency: 'SEK' }), (1234567).toLocaleString('sv', { notation: 'compact' }), (-5).toLocaleString('sv'), (1234.5).toLocaleString('de', { style: 'currency', currency: 'EUR' }), (5).toLocaleString('en', { style: 'currency', currency: 'SEK' }), (12345678).toLocaleString('en-IN')].map(nb), ['1 234,50 kr', '1,2 mn', '−5', '1.234,50 €', 'SEK 5.00', '1,23,45,678']);
+  const r = new Intl.RelativeTimeFormat('sv', { numeric: 'auto' });
+  ok('how long ago', [r.format(-1, 'day'), r.format(-3, 'days'), r.format(2, 'hour'), new Intl.RelativeTimeFormat('en').formatToParts(-3, 'day')], ['i går', 'för 3 dagar sedan', 'om 2 timmar', [{ type: 'integer', value: '3', unit: 'day' }, { type: 'literal', value: ' days ago' }]]);
+  ok('lists', [new Intl.ListFormat('sv').format(['a', 'b', 'c']), new Intl.ListFormat('en').formatToParts(['x']), new Intl.ListFormat('en', { type: 'disjunction' }).formatToParts(['a', 'b']).map(p => p.type).join()], ['a, b och c', [{ type: 'element', value: 'x' }], 'element,literal,element']);
+  ok('sorted as in Swedish', [['zebra', 'Åsa', 'ärta', 'apa', 'öl', 'Adam', '10', '9'].sort(new Intl.Collator('sv').compare).join(), ['zebra', 'Åsa', 'ärta', 'apa'].sort((a, b) => a.localeCompare(b, 'en')).join(), ['a10', 'a9'].sort(new Intl.Collator('en', { numeric: true }).compare).join(), 'a'.localeCompare('Á', 'en', { sensitivity: 'base' })], ['10,9,Adam,apa,zebra,Åsa,ärta,öl', 'apa,ärta,Åsa,zebra', 'a9,a10', 0]);
+  ok('names of places', [new Intl.DisplayNames('sv', { type: 'region' }).of('US'), new Intl.DisplayNames('en', { type: 'language' }).of('sv'), new Intl.Locale('sv').maximize().toString(), new Intl.PluralRules('pl').select(3)], ['USA', 'Swedish', 'sv-Latn-SE', 'few']);
+});
+test('pictures from a worker', async () => {
+  const w = new Worker(URL.createObjectURL(new Blob([`onmessage = e => { const c = new OffscreenCanvas(3, 2), g = c.getContext('2d'); g.fillStyle = '#0a0'; g.fillRect(0, 0, 3, 2); g.drawImage(e.data, 0, 0); const b = c.transferToImageBitmap(); postMessage({ b }, [b]); postMessage(b.width); }`])));
+  const c = document.createElement('canvas'), g = c.getContext('2d'), look = b => { c.width = 3; c.height = 2; g.drawImage(b, 0, 0); return [[...g.getImageData(0, 0, 1, 1).data], [...g.getImageData(2, 1, 1, 1).data]]; };
+  c.width = c.height = 1; g.fillStyle = '#f00'; g.fillRect(0, 0, 1, 1); const red = await createImageBitmap(c), got = []; const all = new Promise(r => { w.onmessage = e => { if (got.push(e.data) === 2) r(); }; });
+  const twin = structuredClone(red); ok('a copy of a picture', [twin instanceof ImageBitmap, twin.width, red.width, look(twin)[0]], [true, 1, 1, [255, 0, 0, 255]]);
+  w.postMessage(red, [red]); ok('a picture that is given away', [red.width, red.height], [0, 0]); let e1; try { structuredClone(red); } catch (e) { e1 = e.name; } ok('and then it is gone', e1, 'DataCloneError');
+  await all; const [{ b }, left] = got; ok('a picture from a worker', [b instanceof ImageBitmap, b.width, b.height, left, look(b)], [true, 3, 2, 0, [[255, 0, 0, 255], [0, 170, 0, 255]]]); w.terminate();
+});
+test('a float after text', () => {
+  const d = put('<style>.fa{float:left;clear:left;width:auto}.fa div{float:right;width:100px;height:20px}</style><div style="width:500px;font:16px/20px Arial"><div class=fa>two words <div></div></div><div class=fa><i>two words </i> <div></div></div><div class=fa style="white-space:pre;width:160px"><b style="display:inline-block;width:60px"></b> <div></div></div></div>');
+  ok('beside it', [...d.querySelectorAll('.fa')].map(e => e.offsetHeight), [20, 20, 40]); d.remove();
+});
+test('a ratio and the limits', () => {
+  const d = put('<style>#rt{width:400px;height:200px;position:relative}#rt i{position:absolute;aspect-ratio:3/2;height:100%;max-height:90px}#rt b{float:left;aspect-ratio:3/2;min-height:60px}</style><div id=rt><i></i><b></b></div>'), q = d.querySelector('#rt');
+  ok('a ratio after the limits', [...q.children].map(e => [e.offsetWidth, e.offsetHeight]), [[135, 90], [90, 60]]); ok('a ratio as it was written', getComputedStyle(q.firstChild).aspectRatio, '3 / 2'); d.remove();
+});
+test('properties of a kind', () => {
+  const d = put("<style>@property --pl{syntax:'<length>';inherits:true;initial-value:3px}@property --pa{syntax:'<angle>';inherits:false;initial-value:0deg}@property --px{syntax:'<length>';inherits:true}#pk{font-size:20px;--pl:calc(1em / 2);--pa:0.5turn;--px:1em}#pk i{font-size:0}#pk b{font-size:calc(2 * var(--pl))}#pk u{--pl:red;--pa:7}</style><div id=pk><i><b></b></i><u></u></div>"), c = (s, p) => getComputedStyle(d.querySelector(s)).getPropertyValue(p), fails = f => { try { f(); return ''; } catch (e) { return e.name; } };
+  ok('computed where they are set', [c('b', '--pl'), c('b', 'font-size'), c('#pk', '--pa'), c('b', '--pa'), c('b', '--px')], ['10px', '20px', '180deg', '0deg', '1em']); ok('not of the kind', [c('u', '--pl'), c('u', '--pa')], ['10px', '0deg']);
+  const r = (name, syntax, initialValue) => fails(() => CSS.registerProperty({ name, syntax, initialValue, inherits: false }));
+  ok('by a script', [r('--pjs', '<length>', '7px'), c('b', '--pjs'), r('--pjs', '*'), r('--pjt', '<length>', '1em'), r('--pjt', '<length>'), r('--pjt', '<size>', '1px'), r('pjt', '*'), fails(() => CSS.registerProperty({ name: '--pjt' }))], ['', '7px', 'InvalidModificationError', 'SyntaxError', 'SyntaxError', 'SyntaxError', 'SyntaxError', 'TypeError']); d.remove();
+});
+test('plain text in order', () => {
+  // The first takes the short way, the other one does not since a digit counts as a number there.
+  const l = [...Array(128).keys()].flatMap(i => [String.fromCharCode(i), 'x' + String.fromCharCode(i) + 'y']), c = new Intl.Collator('en', { numeric: true }).compare, wrong = []; let n = 0;
+  for (const a of l) for (const b of l) { const x = a.localeCompare(b, 'en'), y = c(a, b); n++; if (x !== y) wrong.push([a, b, x, y]); }
+  ok('the same both ways', [n, wrong.slice(0, 3)], [65536, []]); ok('letters', ['b', 'A', 'a', 'B', 'é', 'e', 'f', '_', '1'].sort((a, b) => a.localeCompare(b, 'en')).join(''), '_1aAbBeéf'); ok('others', ['a'.localeCompare('a\u0301', 'en'), 'z'.localeCompare('å', 'sv'), 'ch'.localeCompare('d', 'cs'), 'a'.localeCompare('A', 'da')], [-1, -1, 1, 1]);
+});
+test('boxes from right to left', () => {
+  const d = put('<style>.rl{direction:rtl;width:200px;margin:0 0 0 50px;position:relative}.rl *{box-sizing:border-box;width:40px;height:10px}.rl .wide{width:260px}.rl table{border-spacing:0;width:80px}.rl td{padding:0}</style><div class=rl><p class=wide style="margin:0"></p></div><div class=rl><p class=wide style="margin:0 auto"></p></div><div class=rl style="display:grid;grid-template-columns:80px 50px"><p style="margin:0"></p><p style="margin:0;justify-self:end"></p></div><div class=rl><table><tr><td><td></table></div><div class=rl><p style="position:absolute;margin:0 3px 0 0"></p></div><div class=rl style="overflow:auto;height:10px"><p class=wide style="margin:0"></p></div>'), x = e => e.getBoundingClientRect().x, q = [...d.querySelectorAll('.rl')];
+  ok('places', q.map(e => [...e.querySelectorAll('p,td')].map(x).join()), ['-10', '-10', '210,120', '210,170', '207', '-10']);
+  const s = q[5], at = v => { s.scrollLeft = v; return [s.scrollLeft, x(s.firstChild)]; }; ok('scrolling', [s.scrollWidth, at(-20), at(-999), at(30)], [260, [-20, 10], [-60, 50], [0, -10]]); d.remove();
+});
+test('order of nodes', () => {
+  const d = put('<p>a</p><p>b<i>c</i></p>'), [p, q] = d.children, o = (a, b) => a.compareDocumentPosition(b), r = document.createRange();
+  r.setStart(p.firstChild, 0); r.setEnd(p.firstChild, 1);
+  ok('siblings', [o(p, q), o(q, p), o(p.firstChild, q.lastChild), o(q, q.lastChild), o(q.lastChild, q), o(p, p)], [4, 2, 4, 20, 10, 0]);
+  ok('points', [r.comparePoint(q.firstChild, 0), r.comparePoint(d, 0), r.comparePoint(p.firstChild, 1)], [1, -1, 0]); d.remove();
+});
+test('rules changed by scripts', () => {
+  const d = put('<style>@namespace svg url(http://www.w3.org/2000/svg);svg|a.ns0{color:rgb(1,2,3)}</style><svg><a class=ns1></a></svg><a class=ns1></a>'), s = d.querySelector('style').sheet, c = () => [...d.querySelectorAll('.ns1')].map(e => getComputedStyle(e).color === 'rgb(1, 2, 3)'), was = c();
+  s.cssRules[1].selectorText = 'svg|a.ns1'; ok('namespaces stay', [was, c()], [[false, false], [true, false]]); d.remove();
+  const e = document.createElement('i'); e.style = '--a\\;b:1;--c\\\\:2'; e.style = e.style.cssText; ok('odd names', [...e.style], ['--a;b', '--c\\']);
+  const h = put('<style>.pd::part(x):dir(rtl){color:rgb(1,2,3)}</style><div class=pd></div>'), q = h.lastChild.attachShadow({ mode: 'open' }); q.innerHTML = '<b part=x>b</b>';
+  const k = () => getComputedStyle(q.firstChild).color, a = k(); q.firstChild.dir = 'rtl'; ok('part and dir', [a === 'rgb(1, 2, 3)', k()], [false, 'rgb(1, 2, 3)']); h.remove();
+});
+test('changing a style while going through it', () => {
+  const d = put('<style>.gt{background:red;border:0;cursor:pointer;flex:1;margin:8px 0;position:relative}</style><i class=gt></i>'), s = d.querySelector('style').sheet.cssRules[0].style, was = [...s].join();
+  for (let i = 0; i < s.length; i++) s.setProperty(s[i], s.getPropertyValue(s[i]), 'important');
+  ok('all of them', [[...s].join() === was, [...s].filter(n => s.getPropertyPriority(n) !== 'important'), getComputedStyle(d.lastChild).position], [true, [], 'relative']); d.remove();
 });
 window.addEventListener('load', async e => {
   test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);

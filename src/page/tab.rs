@@ -37,6 +37,8 @@ pub struct Config {
     pub look: Look,
     pub visible: bool,
     pub screen: (f32, f32),
+    /// The size of the whole window.
+    pub outer: (f32, f32),
     /// Browser chrome: transparent background and access to the `graviton` bridge.
     pub privileged: bool,
     pub headless: bool,
@@ -1111,6 +1113,7 @@ impl Tab {
             js::checkpoint(cx, h);
         }
         input::auto_focus(cx, h);
+        input::fix_focus(cx, h);
         // Content that moved under a still pointer gets hover updates.
         if moved || h.ui.borrow().look_in().is_some_and(|t| t.is_zero()) {
             let (x, y) = h.ui.borrow().at;
@@ -1346,7 +1349,11 @@ impl Tab {
                 self.closing = true;
                 return;
             }
-            Cmd::Resize { w, h, scale } => {
+            Cmd::Resize { w, h, scale, outer } => {
+                if outer != self.cfg.outer {
+                    self.cfg.outer = outer;
+                    self.page.iter().for_each(|p| frames::resized(&p.host, outer));
+                }
                 if (self.cfg.w, self.cfg.h, self.cfg.scale) == (w, h, scale) {
                     return;
                 }
@@ -1481,21 +1488,10 @@ impl Tab {
                 call::<_, ()>(&cx, h, "fullDone", (on,));
             }
             Cmd::Focus(on) => {
-                if !on {
-                    input::unlock_pointer(&cx, h);
+                // A frame that was clicked on has taken it already.
+                if h.within.is_none() || on != h.doc.borrow().focused {
+                    input::window_focus(&cx, h, on);
                 }
-                frames::focused(h, Cmd::Focus(on));
-                {
-                    let mut d = h.doc.borrow_mut();
-                    d.focused = on;
-                    d.need_paint = true;
-                    if h.within.is_some() {
-                        let n = d.d.focus;
-                        d.d.touch_focus(n);
-                        d.d.aside = !on;
-                    }
-                }
-                fire(&cx, h, -1, "FocusEvent", if on { "focus" } else { "blur" }, false, false, None);
             }
             Cmd::Mouse(m) => input::mouse(&cx, h, m),
             Cmd::Wheel { x, y, dx, dy, mods, smooth } => input::wheel(&cx, h, x, y, dx, dy, mods, smooth),
@@ -1788,6 +1784,7 @@ impl Tab {
             }
         };
         let mut host = Host::new(d, None, out, self.sessions.clone(), self.cfg.privileged, self.cfg.headless, self.cfg.screen, self.stop.clone());
+        host.outer.set(self.cfg.outer);
         (host.win, host.within, host.asks.away, host.far) = (self.win, self.cfg.within.clone(), self.away.clone(), self.far.clone());
         host.bridge_rx = self.bridge_rx.clone();
         host.bridge_tx = self.bridge_tx.clone();
@@ -2142,6 +2139,9 @@ impl Tab {
         if !known {
             early.read(&src, &d.base);
         }
+        if html && !known {
+            d.charset = crate::net::page_charset(&r.body, r.header("content-type"));
+        }
         d.early = Some(early.clone());
         d.stop = l.stop.clone();
         (d.visible, d.focused, d.transparent) = (self.cfg.visible, self.focused, self.cfg.privileged || within.is_some());
@@ -2187,7 +2187,7 @@ impl Tab {
         host.doc.borrow_mut().t0 = host.start;
         host.allow.set(allow);
         {
-            let (mut s, mut parser) = (host.s.borrow_mut(), Parser::new(src));
+            let (mut s, mut parser) = (host.s.borrow_mut(), Parser::new(src).with_shades());
             if ext.early() {
                 parser = parser.root_first();
             }

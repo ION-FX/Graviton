@@ -289,15 +289,15 @@ impl Url {
                 Some((a, f)) => (a, Some(f.to_string())),
                 None => (rest, None),
             };
-            u.fragment = frag;
+            u.fragment = frag.map(|f| Self::enc_fragment(&f));
             if u.scheme != "data" && u.scheme != "javascript" {
                 if let Some((p, q)) = rest.split_once('?') {
-                    u.path = p.into();
+                    u.path = Self::enc_opaque(p);
                     u.query = Some(Self::enc_query(q));
                     return Some(u);
                 }
             }
-            u.path = rest.into();
+            u.path = Self::enc_opaque(rest);
             return Some(u);
         }
         Self::relative(s, base?)
@@ -309,6 +309,8 @@ impl Url {
         let (auth, tail) = rest.split_at(end);
         let mut u = Url { scheme, ..Default::default() };
         let hostport = match auth.rfind('@') {
+            // Whoever signs in does so somewhere.
+            Some(i) if auth[i + 1..].is_empty() || auth[i + 1..].starts_with(':') => return None,
             Some(i) => {
                 let (user, pass) = auth[..i].split_once(':').unwrap_or((&auth[..i], ""));
                 u.set_user(user);
@@ -318,12 +320,13 @@ impl Url {
             None => auth,
         };
         let (h, p) = match hostport.rfind(':') {
+            Some(0) => return None,
             Some(i) if !hostport[i..].contains(']') => (&hostport[..i], &hostport[i + 1..]),
             _ => (hostport, ""),
         };
         u.host = parse_host(h, special)?;
         if !p.is_empty() {
-            let port: u16 = p.parse().ok()?;
+            let port: u16 = p.parse().ok().filter(|_| !p.starts_with('+'))?;
             if default_port(&u.scheme) != Some(port) {
                 u.port = Some(port);
             }
@@ -346,6 +349,13 @@ impl Url {
         self.fragment = frag.map(Self::enc_fragment);
     }
 
+    /// What has no parts keeps all that can be written.
+    fn enc_opaque(s: &str) -> String {
+        if s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+            return s.into();
+        }
+        s.split(' ').map(|p| encode(p, |_| true)).collect::<Vec<_>>().join(" ")
+    }
     fn enc_fragment(f: &str) -> String {
         encode(f, |b| !b"\"<>`".contains(&b))
     }
@@ -363,7 +373,9 @@ impl Url {
     }
     pub fn set_scheme(&mut self, s: &str) {
         let s = s.split(':').next().unwrap_or("").to_ascii_lowercase();
-        if is_special(&s) && is_special(&self.scheme) && s != "file" && self.scheme != "file" {
+        let name = s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+        // One of the web stays one, and what has no server gets none.
+        if name && is_special(&s) == is_special(&self.scheme) && s != "file" && self.scheme != "file" {
             self.port = self.port.filter(|p| default_port(&s) != Some(*p));
             self.scheme = s;
         }
@@ -414,7 +426,7 @@ impl Url {
         if b.opaque {
             if let Some(f) = s.strip_prefix('#') {
                 let mut u = b.clone();
-                u.fragment = Some(f.into());
+                u.fragment = Some(Self::enc_fragment(f));
                 return Some(u);
             }
             if !b.path.starts_with('/') {
@@ -623,6 +635,16 @@ mod tests {
         assert!(Url::parse("mailto:a@b.c").unwrap().join("d").is_none());
         assert!(Url::parse("not a url").is_none());
         assert!(Url::parse("https://").is_none());
+    }
+    #[test]
+    fn wrong_and_opaque_ones() {
+        for s in ["http://u@/", "http://u:p@:80/", "http://a:+8/", "http://a:99999/", "sc://:80", "sc://u@/x"] {
+            assert!(Url::parse(s).is_none(), "{s}");
+        }
+        let s = |s: &str| Url::parse(s).unwrap().to_string();
+        assert_eq!(s("mailto:\u{e9} a"), "mailto:%C3%A9 a");
+        assert_eq!(s("data:,a%20b#\u{e9} \"x"), "data:,a%20b#%C3%A9%20%22x");
+        assert_eq!(s("http://a.b:80/"), "http://a.b/");
     }
     #[test]
     fn hosts() {

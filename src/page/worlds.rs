@@ -650,11 +650,19 @@ pub mod tests {
     fn everybody_gets_their_own_answers() {
         page("<body>", |js, _| {
             // One end of a channel, the other one has gone to another document.
-            let port = "var got = [], c = new MessageChannel(); c.port1.onmessage = e => got.push(e.data); c.port2._leave()";
+            let port = "var got = [], c = new MessageChannel(); c.port1.onmessage = e => got.push(e.data)";
+            // What gives it away has a name that no page can say.
+            let leave = |cx: &Ctx| -> f64 {
+                let port: Object = cx.eval("c.port2").unwrap();
+                // SAFETY: all of it is of this context.
+                let name = unsafe { Value::from_raw(cx.clone(), qjs::JS_InnerName(cx.as_raw().as_ptr(), rquickjs::String::from_str(cx.clone(), "leave").unwrap().as_raw())) };
+                port.get::<_, rquickjs::Function>(name).unwrap().call((rquickjs::function::This(port.clone()),)).unwrap()
+            };
             let cast = |n: &str| format!("var heard = [], b = new BroadcastChannel('news'); b.onmessage = e => heard.push(e.data + (e.data instanceof Object)); b.name + '{n}'");
             delivers(js, || {
                 for w in ["a", "", "b"] {
-                    let ticket: f64 = eval(js, w, port).parse().unwrap();
+                    eval(js, w, port);
+                    let ticket = if w.is_empty() { js.cx.with(|cx| leave(&cx)) } else { world(js, w).unwrap().with(leave) };
                     js.cx.with(|cx| {
                         let id = ports::claim(&cx, &js.host, ticket);
                         ports::post(&js.host, id ^ 1, &cx.eval(format!("['for {w}', [], []]")).unwrap(), false).unwrap();

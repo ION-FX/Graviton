@@ -460,8 +460,7 @@ pub fn pick(d: &Dom, n: NodeId, env: &Env) -> Option<(String, f32)> {
             if d.tag(s) != "source" || !d.attr(s, "media").is_none_or(|m| media_matches(&tokenize(m), env)) {
                 continue;
             }
-            let ok = |t: &str| matches!(t.trim().to_ascii_lowercase().as_str(), "" | "image/webp" | "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/svg+xml" | "image/bmp" | "image/x-icon");
-            if !d.attr(s, "type").is_none_or(ok) {
+            if !d.attr(s, "type").is_none_or(crate::css::values::shows) {
                 continue;
             }
             if let Some((u, k)) = from_set(d, s, d.attr(n, "sizes"), None, env) {

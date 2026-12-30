@@ -315,7 +315,7 @@ fn unit(n: f32, u: &str, cx: &Cx) -> Option<Val> {
 /// Evaluates a single numeric token, including math functions.
 pub fn val(t: &Tok, cx: &Cx) -> Option<Val> {
     match t {
-        Tok::Num(n) => Some(Val::n(*n)),
+        Tok::Num(n) => Some(Val::n(*n as f32)),
         Tok::Pct(p) => Some(Val { kind: Kind::Len, c: Calc::Lin(0., p / 100.) }),
         Tok::Dim(n, u) => unit(*n, u, cx),
         Tok::Paren(a) => sum(a, cx),
@@ -532,7 +532,7 @@ pub fn length_px(t: &Tok, cx: &Cx) -> Option<f32> {
 }
 /// Whether it is a plain number below zero. What `calc()` gives is limited instead of refused.
 pub fn negative(t: &Tok) -> bool {
-    matches!(t, Tok::Num(n) | Tok::Pct(n) | Tok::Dim(n, _) if *n < 0.)
+    matches!(t, Tok::Pct(n) | Tok::Dim(n, _) if *n < 0.) || matches!(t, Tok::Num(n) if *n < 0.)
 }
 /// Sizing keywords on top of `length`.
 pub fn size(t: &Tok, cx: &Cx) -> Option<Len> {
@@ -676,9 +676,15 @@ pub fn parse_hex(h: &str) -> Option<Rgba> {
     })
 }
 
+/// What buttons are made of.
+const FACE: u8 = if cfg!(windows) { 240 } else { 239 };
+/// Whether fields and buttons have this colour behind them by themselves.
+pub fn of_fields(c: Rgba) -> bool {
+    [(255, 1.), (43, 1.), (FACE, 1.), (76, 1.), (239, 0.3), (59, 0.3)].iter().any(|v| c == Rgba::u8(v.0, v.0, v.0, v.1)) || c == Rgba::u8(19, 1, 1, 0.3)
+}
 pub fn color(t: &Tok, cx: &Cx) -> Option<Rgba> {
     match t {
-        Tok::Hash(h) => parse_hex(h),
+        Tok::Hash(h) | Tok::HashNo(h) => parse_hex(h),
         Tok::Ident(i) => {
             let i = i.to_ascii_lowercase();
             match i.as_str() {
@@ -689,7 +695,7 @@ pub fn color(t: &Tok, cx: &Cx) -> Option<Rgba> {
                 "field" => Some(if cx.dark { Rgba::u8(43, 43, 43, 1.) } else { Rgba::WHITE }),
                 "canvastext" | "fieldtext" | "buttontext" | "buttonborder" | "windowtext" | "windowframe" | "menutext" | "infotext" | "captiontext" | "activeborder" | "inactiveborder" | "threedshadow" | "threeddarkshadow" | "threedlightshadow"
                 | "threedhighlight" => Some(if cx.dark { Rgba::WHITE } else { Rgba::BLACK }),
-                "buttonface" | "threedface" | "buttonhighlight" | "buttonshadow" => Some(if cx.dark { Rgba::u8(76, 76, 76, 1.) } else { Rgba::u8(239, 239, 239, 1.) }),
+                "buttonface" | "threedface" | "buttonhighlight" | "buttonshadow" => Some(if cx.dark { Rgba::u8(76, 76, 76, 1.) } else { Rgba::u8(FACE, FACE, FACE, 1.) }),
                 "graytext" | "inactivecaptiontext" => Some(Rgba::u8(128, 128, 128, 1.)),
                 "highlight" => Some(Rgba::u8(0, 120, 215, 1.)),
                 "highlighttext" => Some(Rgba::WHITE),
@@ -987,6 +993,11 @@ pub fn position(t: &[Tok], cx: &Cx) -> Option<(Len, Len)> {
     }
 }
 
+/// Whether pictures of a type can be shown.
+pub fn shows(mime: &str) -> bool {
+    matches!(mime.trim().to_ascii_lowercase().as_str(), "" | "image/webp" | "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/svg+xml" | "image/bmp" | "image/x-icon")
+}
+
 pub fn image(t: &Tok, cx: &Cx) -> Option<Image> {
     match t {
         Tok::Url(u) => Some(Image::Url(u.clone())),
@@ -997,7 +1008,9 @@ pub fn image(t: &Tok, cx: &Cx) -> Option<Image> {
                 return first_gradient(a, cx).map(|g| Image::Gradient(Rc::new(g)));
             }
             if n == "image-set" {
-                return split_comma(a).first()?.iter().find_map(|t| match t {
+                // The first of a kind that can be shown.
+                let known = |t: &Tok| !matches!(t, Tok::Func(n, a) if &**n == "type" && !matches!(trim(a), [Tok::Str(s)] if shows(s)));
+                return split_comma(a).into_iter().find(|o| o.iter().all(known))?.iter().find_map(|t| match t {
                     Tok::Str(s) => Some(Image::Url(s.clone())),
                     t => image(t, cx),
                 });

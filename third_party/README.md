@@ -26,7 +26,23 @@ Changes to the C code are marked with `graviton:`:
 - Debugging output needs `JS_ENABLE_DUMPS`; it used to cost 16 bytes in every string.
 - `Date.parse` takes a minus after a time for an offset from UTC instead of skipping it.
 - `JS_SetImportFunction` lets the host answer `import()`.
-- `JS_NewListFrom` makes lists like `NodeList` that are as fast as arrays.
+- `JS_ListProperties` makes what classes of the browser have enumerable, and their constants constant.
+- `JS_READ_OBJ_INNER_NAMES` makes private symbols of the names in a script that begin with `_`, so that
+  pages do not see what the browser keeps in its objects. `JS_DefineKept` gives a class an attribute that is
+  kept like that.
+- `JS_GuardProperties` makes calls of the browser's own functions a `TypeError` if there are too few
+  arguments or `this` is nothing that they are for, unless the call comes from their own script.
+  `JS_SetFunctionLength` says how many arguments they want, `JS_SetBrands` how nodes are known and
+  `JS_SetFunctionCalls` which ones only the browser constructs or answer with a rejected promise. Accessors
+  are called `get x` and `set x`, whatever they were made of.
+- `JS_NewPlainOrder` makes the function that sorts plain text by the places that the browser gives its characters.
+- `JS_IsOwnProxy` tells proxies of the browser's own scripts from those of a page, which are no nodes.
+- `Object.assign` and `{...x}` look at each property only when it is its turn whether it is enumerable, as
+  a getter may change that for the rest.
+- What is only made when it is first used, like most built-in functions, is made the next time if there was
+  no memory for it. It was `undefined` from then on.
+- `JS_NewListFrom` makes lists like `NodeList` that are as fast as arrays. Their own `length` is not listed
+  among their properties.
 - Values take 8 bytes on 64-bit systems too (NaN boxing), and so do properties: accessors and
   properties made on demand are in a block of their own. `src/bindings.rs` and
   `src/inlines/ptr_64.rs` follow.
@@ -87,6 +103,8 @@ Changes to the C code are marked with `graviton:`:
 - Functions of another context of the same runtime are not in the `stack`: the scripts of a page must not get at
   those of an extension that way (`js_frame_elsewhere`).
 - A `FinalizationRegistry` does not keep an object alive that is registered as its own token.
+- `Object.defineProperty` on a `Proxy` accepts what the target took if the description says `writable: true` or
+  nothing about it, and on a proxy of the browser itself (`js_is_own_proxy`) whatever that took.
 
 `tests/props.js` checks that none of these shortcuts can be noticed.
 

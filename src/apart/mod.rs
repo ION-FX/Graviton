@@ -97,6 +97,7 @@ pub struct Start {
     pub look: Look,
     pub visible: bool,
     pub screen: (f32, f32),
+    pub outer: (f32, f32),
     pub headless: bool,
     /// How many places there are in the history before those of this process, and after them.
     pub around: (usize, usize),
@@ -208,7 +209,7 @@ pub enum Down {
 
 records! {
     Settings { blocks, hides, spared, avoid_av1, exts }
-    Start { size, look, visible, screen, headless, around, home }
+    Start { size, look, visible, screen, outer, headless, around, home }
     Part { at, size, no }
     Kit { build, fonts, code }
 }

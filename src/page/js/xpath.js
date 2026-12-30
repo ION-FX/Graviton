@@ -1,6 +1,5 @@
 // XPath 1.0 for `document.evaluate()`. An expression becomes a function of the node, its place among
 // its neighbours and their number; sets of nodes are arrays in the order of the document.
-const HTML_NS = 'http://www.w3.org/1999/xhtml';
 const xpSyntax = s => new DOMException(`The string '${s}' is not a valid XPath expression.`, 'SyntaxError');
 function xpTokens(src) {
   const re = /\s*(?:(\d+(?:\.\d*)?|\.\d+)|"([^"]*)"|'([^']*)'|(::|\/\/|\.\.|!=|<=|>=|[()[\]@,|+\-=<>*\/$.])|([\p{L}_][\p{L}\p{N}_.\-]*(?::(?!:)(?:\*|[\p{L}_][\p{L}\p{N}_.\-]*))?))/uy, out = [];
@@ -107,7 +106,7 @@ function xpCompile(src, resolver) {
   const root = c => [(c.n.ownerElement || c.n).getRootNode()];
   const path = () => {
     if (eat('//')) return walk(root, steps([all]));
-    if (eat('/')) return i < t.length && (t[i].k === 'name' || /^(\*n|@|\.|\.\.)$/.test(t[i].v)) ? walk(root, steps([])) : Object.assign(c => root(c), { set: true });
+    if (eat('/')) return i < t.length && (t[i].k === 'name' || /^(\*n|@|\.|\.\.)$/.test(t[i].v)) ? walk(root, steps([])) : assignTo(c => root(c), { set: true });
     const x = t[i], call = x && x.k === 'name' && t[i + 1]?.k === 'op' && t[i + 1].v === '(' && !/^(node|text|comment|processing-instruction)$/.test(x.v);
     let f;
     if (!x) throw xpSyntax(src);

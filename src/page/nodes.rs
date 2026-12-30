@@ -63,7 +63,8 @@ impl Home {
                 return None;
             }
             let i = qjs::JS_GetProperty(self.c(), v, w.id);
-            int(i).map(|i| i as NodeId).or_else(|| {
+            // What a page has put around a node is none.
+            int(i).filter(|_| !qjs::JS_IsProxy(v) || qjs::JS_IsOwnProxy(self.c(), v)).map(|i| i as NodeId).or_else(|| {
                 qjs::JS_FreeValue(self.c(), i);
                 None
             })
@@ -139,8 +140,8 @@ impl Home {
     fn tag(&self, n: NodeId) -> Result<Js> {
         let d = self.h.doc.borrow();
         match d.d.el(n) {
-            Some(e) if e.ns == Ns::Html => bind::js(&self.cx, e.tag.as_str().to_uppercase()),
-            _ => bind::js(&self.cx, d.d.tag(n)),
+            Some(e) if e.ns == Ns::Html && !d.d.in_xml(n) => bind::js(&self.cx, d.d.full_name(n).to_ascii_uppercase()),
+            _ => bind::js(&self.cx, &*d.d.full_name(n)),
         }
     }
     fn set(&self, this: Raw, k: Raw, v: Raw) -> Result<()> {
@@ -153,9 +154,9 @@ impl Home {
         let w = self.web()?;
         let custom = || {
             let d = &self.h.doc.borrow().d;
-            !d.defined.is_empty() && d.el(n).is_some_and(|e| d.defined.contains(&e.tag))
+            !d.defined.is_empty() && d.el(n).is_some_and(|e| d.is_custom(e))
         };
-        if self.world != 0 || self.h.worlds.ask(ATTRS) || self.h.askers(n, ATTRS).is_some() || k.starts_with("on") || k == "open" || !named_well(k) || custom() || matches!(k, "width" | "height") && self.h.s.borrow().canvases.contains_key(&n) {
+        if self.world != 0 || self.h.worlds.ask(ATTRS) || self.h.askers(n, ATTRS).is_some() || k.starts_with("on") || matches!(k, "open" | "nonce") || !named_well(k) || custom() || matches!(k, "width" | "height") && self.h.s.borrow().canvases.contains_key(&n) {
             let (k, v) = (k.ret(&self.cx)?, v.ret(&self.cx)?);
             // SAFETY: the texts are ours, and `this` belongs to the caller.
             unsafe {
@@ -198,9 +199,26 @@ impl Home {
 pub const KIDS: u32 = 0;
 pub const ATTRS: u32 = 1;
 
-/// The way of an event from `n` up: pairs of a node and the target as seen from there.
-pub fn path(d: &Dom, n: NodeId, composed: bool) -> Vec<NodeId> {
+/// A node as seen from `from`: what has the shadow tree that it is in, if `from` is outside of that.
+pub fn seen_from(d: &Dom, mut n: NodeId, from: NodeId) -> NodeId {
+    let up = |r: NodeId| if let Data::Shadow { host } = d.n(r).data { Some(d.root_of(host, false)) } else { None };
+    loop {
+        let root = d.root_of(n, false);
+        let Data::Shadow { host } = d.n(root).data else { return n };
+        if std::iter::successors(Some(d.root_of(from, false)), |&r| up(r)).any(|r| r == root) {
+            return n;
+        }
+        n = host;
+    }
+}
+/// The way of an event from `n` up: pairs of a node and the target as seen from there. `rel` is what else it is about,
+/// like where the pointer comes from, or 0. Where both are the same nothing has happened, and the way ends.
+pub fn path(d: &Dom, n: NodeId, composed: bool, rel: NodeId) -> Vec<NodeId> {
     let (first, mut n, mut seen) = (n, n, n);
+    let same = |n: NodeId| rel != 0 && seen_from(d, rel, n) == n;
+    if n != rel && same(n) {
+        return vec![];
+    }
     let mut v = vec![n, seen];
     loop {
         let p = d.n(n).parent;
@@ -213,6 +231,9 @@ pub fn path(d: &Dom, n: NodeId, composed: bool) -> Vec<NodeId> {
                 return v;
             }
             if d.root_of(seen, false) == n {
+                if same(host) {
+                    return v;
+                }
                 seen = host;
             }
             n = host;
@@ -228,6 +249,45 @@ pub fn slot_of(d: &Dom, n: NodeId) -> NodeId {
     }
     let f = d.flat_parent(n);
     if d.tag(f) == "slot" { f } else { 0 }
+}
+
+/// Which of two places, as nodes with offsets, comes first in the tree that both are in: -1, 0 or 1.
+pub fn places(d: &Dom, a: (NodeId, u32), b: (NodeId, u32)) -> i32 {
+    // Where in `p` the node `n` is that is somewhere below.
+    let within = |p: NodeId, mut n: NodeId| {
+        while d.n(n).parent != p {
+            n = d.n(n).parent;
+        }
+        super::caret::index(d, n)
+    };
+    if a.0 == b.0 {
+        a.1.cmp(&b.1) as i32
+    } else if d.contains(a.0, b.0) {
+        if within(a.0, b.0) < a.1 { 1 } else { -1 }
+    } else if d.contains(b.0, a.0) {
+        if within(b.0, a.0) < b.1 { -1 } else { 1 }
+    } else {
+        d.order(a.0, b.0) as i32
+    }
+}
+/// The elements below `n` with a name: in the namespace `space`, empty for none, or with a prefix as it was written. `*`
+/// is any.
+pub fn by_names(d: &Dom, n: NodeId, space: Option<&str>, name: &str) -> Vec<NodeId> {
+    let (mut l, mut c, xml) = (vec![], d.next_in(n, n), d.in_xml(n));
+    let low = if xml { name.to_string() } else { name.to_ascii_lowercase() };
+    while c != 0 {
+        if let Some(e) = d.el(c) {
+            let fits = match space {
+                Some(s) => (s == "*" || s == d.space(c)) && (name == "*" || name == e.tag.as_str()),
+                None => name == "*" || *d.full_name(c) == *if e.ns == Ns::Html { &low[..] } else { name },
+            };
+            if fits {
+                l.push(c);
+            }
+        }
+        c = d.next_in(c, n);
+    }
+    l
 }
 
 /// The words of an attribute like `class`, each once.
@@ -257,7 +317,7 @@ pub fn words(old: Option<&str>, words: &str, add: bool) -> Option<String> {
 
 /// Attributes of HTML elements have small letters.
 fn key<'a>(d: &Dom, n: NodeId, k: &'a str) -> Cow<'a, str> {
-    if d.el(n).is_none_or(|e| e.ns == Ns::Html) && k.bytes().any(|b| b.is_ascii_uppercase() || b >= 128) { k.to_lowercase().into() } else { k.into() }
+    if k.bytes().any(|b| b.is_ascii_uppercase()) && d.el(n).is_none_or(|e| e.ns == Ns::Html) && !d.in_xml(n) { k.to_ascii_lowercase().into() } else { k.into() }
 }
 fn named_well(k: &str) -> bool {
     !k.is_empty() && !k.contains(|c: char| c.is_whitespace() || matches!(c, '>' | '=' | '/' | '\u{feff}'))
@@ -266,7 +326,9 @@ fn named_well(k: &str) -> bool {
 pub fn kind(d: &Dom, n: NodeId) -> u32 {
     match d.n(n).data {
         Data::Element(_) => 1,
+        Data::Text(_) if matches!(d.odd.get(&n), Some(Odd::Cdata)) => 4,
         Data::Text(_) => 3,
+        Data::Comment(_) if matches!(d.odd.get(&n), Some(Odd::Pi(_))) => 7,
         Data::Comment(_) => 8,
         Data::Document => 9,
         Data::Doctype(_) => 10,
@@ -291,10 +353,14 @@ macro_rules! natives {
         }
         bind::setter(concat!("set ", $name, "\0"), c)
     }};
+    (@ none, $name:literal, |$x:ident, $n:ident, $a:ident| $body:expr) => { natives!(@@ 0, $name, |$x, $n, $a| $body) };
     (@ one, $name:literal, |$x:ident, $n:ident, $a:ident| $body:expr) => { natives!(@@ 1, $name, |$x, $n, $a| $body) };
     (@ two, $name:literal, |$x:ident, $n:ident, $a:ident| $body:expr) => { natives!(@@ 2, $name, |$x, $n, $a| $body) };
     (@@ $len:literal, $name:literal, |$x:ident, $n:ident, $a:ident| $body:expr) => {{
         unsafe extern "C" fn c(cx: *mut qjs::JSContext, this: Raw, n: c_int, v: *mut Raw) -> Raw {
+            if n < $len {
+                return qjs::JS_ThrowTypeError(cx, concat!($len, " argument(s) required for '", $name, "'.\0").as_ptr().cast());
+            }
             bind::run(cx, this, n, v, |$x, $a| { let $n = $x.this($a.this)?; Ret::ret($body, &$x.cx) })
         }
         bind::fun(concat!($name, "\0"), $len, c)
@@ -315,7 +381,7 @@ unsafe extern "C" fn hide(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw
     qjs::JS_FreeAtom(cx, k);
     if r < 0 { qjs::JS_EXCEPTION } else { qjs::JS_DupValue(cx, o) }
 }
-/// `def(o, props)`: gives `o` all properties of `props`, unlisted.
+/// `def(o, props)`: gives `o` all properties of `props`, unlisted; `def(o, props, true)` only the inner ones.
 unsafe extern "C" fn def(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
     use qjs::*;
     if n < 2 {
@@ -323,7 +389,8 @@ unsafe extern "C" fn def(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw)
     }
     let (o, from) = (*v, *v.add(1));
     let (mut tab, mut len) = (std::ptr::null_mut(), 0);
-    if JS_GetOwnPropertyNames(cx, &mut tab, &mut len, from, (JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK) as c_int) < 0 {
+    let which = if n > 2 && JS_ToBool(cx, *v.add(2)) == 1 { JS_GPN_PRIVATE_MASK } else { JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_PRIVATE_MASK };
+    if JS_GetOwnPropertyNames(cx, &mut tab, &mut len, from, which as c_int) < 0 {
         return JS_EXCEPTION;
     }
     let mut ok = true;
@@ -345,6 +412,18 @@ unsafe extern "C" fn def(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw)
     JS_FreePropertyEnum(cx, tab, len);
     if ok { JS_UNDEFINED } else { JS_EXCEPTION }
 }
+/// `kept(proto, k, set)`: gives a class an attribute that its instances keep in `_k`. Without `set` only our script can
+/// change it, with an assignment.
+unsafe extern "C" fn kept(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
+    if n < 3 {
+        return qjs::JS_ThrowTypeError(cx, c"kept".as_ptr());
+    }
+    if qjs::JS_DefineKept(cx, *v, *v.add(1), *v.add(2)) < 0 { qjs::JS_EXCEPTION } else { qjs::JS_UNDEFINED }
+}
+/// `inner(k)`: the key that `_k` is in our script.
+unsafe extern "C" fn inner(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
+    if n < 1 { qjs::JS_UNDEFINED } else { qjs::JS_InnerName(cx, *v) }
+}
 /// `prop(o, k, get, set)`: gives `o` a listed property.
 unsafe extern "C" fn prop(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
     use qjs::*;
@@ -360,19 +439,188 @@ unsafe extern "C" fn prop(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw
     JS_FreeAtom(cx, k);
     if r < 0 { JS_EXCEPTION } else { JS_UNDEFINED }
 }
-pub const HIDE: &[Entry] = &[bind::fun("hide\0", 0, hide), bind::fun("def\0", 0, def), bind::fun("prop\0", 0, prop)];
+/// How many arguments functions want, where that is not what our script has for them: a line for each class, with
+/// `:number` for the class itself, then its methods, those of the class itself with a dot; or for a function of the window.
+const ARGS: &str = include_str!("js/args.txt");
+/// Gives functions the `length` that `ARGS` has for them. After it is `!` for a class that only the browser makes
+/// something of, and `~` for a function that gives a promise even if it is called in the wrong way.
+unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw) -> bool {
+    use qjs::*;
+    let own = |o: Raw, name: &str| {
+        let k = JS_NewAtomLen(cx, name.as_ptr().cast(), name.len() as _);
+        let mut d: JSPropertyDescriptor = std::mem::zeroed();
+        let r = JS_GetOwnProperty(cx, &mut d, o, k);
+        JS_FreeAtom(cx, k);
+        if r <= 0 {
+            return JS_UNDEFINED;
+        }
+        JS_FreeValue(cx, d.getter);
+        JS_FreeValue(cx, d.setter);
+        d.value
+    };
+    let mut ok = true;
+    for l in ARGS.lines() {
+        let mut w = l.split(' ').map(|w| w.split_once(':').unwrap_or((w, "")));
+        let number = |n: &str| n.trim_end_matches(['!', '~']).parse::<c_int>().ok();
+        let Some((name, n)) = w.next() else { continue };
+        let c = own(g, name);
+        if JS_IsFunction(cx, c) {
+            if let Some(n) = number(n) {
+                ok &= JS_SetFunctionLength(cx, c, n) >= 0;
+            }
+            if n.ends_with('!') {
+                JS_SetFunctionCalls(c, JS_CALLS_NONE);
+            }
+            let proto = if w.clone().next().is_some() { JS_GetPropertyStr(cx, c, c"prototype".as_ptr()) } else { JS_UNDEFINED };
+            for (k, n) in w {
+                let of_class = k.strip_prefix('.');
+                let k = of_class.unwrap_or(k);
+                let mut f = if JS_IsObject(proto) && of_class.is_none() { own(proto, k) } else { JS_UNDEFINED };
+                if !JS_IsFunction(cx, f) {
+                    JS_FreeValue(cx, f);
+                    f = own(c, k);
+                }
+                if JS_IsFunction(cx, f) {
+                    if let Some(n) = number(n) {
+                        ok &= JS_SetFunctionLength(cx, f, n) >= 0;
+                    }
+                    if n.ends_with('~') {
+                        JS_SetFunctionCalls(f, JS_CALLS_REJECT);
+                    }
+                }
+                JS_FreeValue(cx, f);
+            }
+            JS_FreeValue(cx, proto);
+        }
+        JS_FreeValue(cx, c);
+    }
+    ok
+}
+/// `listed(window, names, Node, EventTarget)`: gives all that the browser has put on the window, so all that is not one
+/// of `names`, the attributes that Web IDL wants. Functions can be listed, and so can what classes and their prototypes
+/// have; constants cannot be changed. What is made when somebody asks for it stays as it is. And calls with too few
+/// arguments or on the wrong thing fail from now on.
+unsafe extern "C" fn listed(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
+    use qjs::*;
+    if n < 4 {
+        return JS_ThrowTypeError(cx, c"listed".as_ptr());
+    }
+    let (g, names) = (*v, *v.add(1));
+    let of = |k: usize| { let p = JS_GetPropertyStr(cx, *v.add(k), c"prototype".as_ptr()); JS_FreeValue(cx, p); p };
+    // The classes keep both.
+    let (node, target) = (of(2), of(3));
+    let is = |a: Raw, b: Raw| JS_IsObject(a) && JS_VALUE_GET_PTR(a) == JS_VALUE_GET_PTR(b);
+    // What calls of the functions of a prototype need.
+    let guard = |proto: Raw| {
+        if is(proto, target) {
+            return JS_GUARD_GLOBAL;
+        }
+        let mut p = JS_DupValue(cx, proto);
+        while JS_IsObject(p) && !is(p, node) {
+            let q = JS_GetPrototype(cx, p);
+            JS_FreeValue(cx, p);
+            p = q;
+        }
+        let found = JS_IsObject(p);
+        JS_FreeValue(cx, p);
+        if found { JS_GUARD_BRAND } else { JS_GUARD_THIS }
+    };
+    let mut first = std::collections::HashSet::new();
+    for i in 0.. {
+        let k = JS_GetPropertyUint32(cx, names, i);
+        if !JS_IsString(k) {
+            JS_FreeValue(cx, k);
+            break;
+        }
+        first.insert(JS_ValueToAtom(cx, k));
+        JS_FreeValue(cx, k);
+    }
+    let (mut tab, mut len, mut ok) = (std::ptr::null_mut(), 0, lengths(cx, g));
+    if JS_GetOwnPropertyNames(cx, &mut tab, &mut len, g, JS_GPN_STRING_MASK as c_int) < 0 {
+        (len, ok) = (0, false);
+    }
+    for k in (0..len as usize).map(|k| (*tab.add(k)).atom).filter(|k| !first.contains(k)) {
+        let mut d: JSPropertyDescriptor = std::mem::zeroed();
+        if JS_GetOwnProperty(cx, &mut d, g, k) <= 0 {
+            continue;
+        }
+        if JS_IsFunction(cx, d.value) {
+            let name = JS_AtomToCStringLen(cx, std::ptr::null_mut(), k);
+            // The old names of some classes begin with `webkit`.
+            let class = !name.is_null() && { let b = std::ffi::CStr::from_ptr(name).to_bytes(); b.first().is_some_and(u8::is_ascii_uppercase) || b.starts_with(b"webkit") };
+            JS_FreeCString(cx, name);
+            if class {
+                ok &= JS_GuardProperties(cx, d.value, JS_GUARD_ARGS) == 0;
+                let proto = JS_GetPropertyStr(cx, d.value, c"prototype".as_ptr());
+                ok &= JS_ListProperties(cx, d.value, true) == 0 && JS_ListProperties(cx, proto, false) == 0;
+                if JS_IsObject(proto) {
+                    ok &= JS_GuardProperties(cx, proto, guard(proto)) == 0;
+                }
+                JS_FreeValue(cx, proto);
+            } else {
+                ok &= JS_DefineProperty(cx, g, k, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, (JS_PROP_HAS_ENUMERABLE | JS_PROP_ENUMERABLE) as c_int) >= 0;
+            }
+        }
+        [d.value, d.getter, d.setter].into_iter().for_each(|v| JS_FreeValue(cx, v));
+    }
+    ok &= JS_GuardProperties(cx, g, JS_GUARD_GLOBAL) == 0;
+    JS_FreePropertyEnum(cx, tab, len);
+    first.into_iter().for_each(|k| JS_FreeAtom(cx, k));
+    if ok { JS_UNDEFINED } else { JS_ThrowOutOfMemory(cx) }
+}
+/// `shaped(class)`: what `listed` does, for a class that comes after it.
+unsafe extern "C" fn shaped(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
+    use qjs::*;
+    if n > 0 {
+        let proto = JS_GetPropertyStr(cx, *v, c"prototype".as_ptr());
+        if JS_ListProperties(cx, *v, true) != 0 || JS_ListProperties(cx, proto, false) != 0 || JS_GuardProperties(cx, proto, JS_GUARD_THIS) != 0 {
+            JS_FreeValue(cx, proto);
+            return JS_ThrowOutOfMemory(cx);
+        }
+        JS_FreeValue(cx, proto);
+    }
+    JS_UNDEFINED
+}
+/// `brands(a, b)`: nodes have one of these two private symbols.
+unsafe extern "C" fn brands(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
+    if n == 2 {
+        qjs::JS_SetBrands(cx, *v, *v.add(1));
+    }
+    qjs::JS_UNDEFINED
+}
+pub const HIDE: &[Entry] = &[bind::fun("brands\0", 0, brands), bind::fun("listed\0", 0, listed), bind::fun("shaped\0", 0, shaped), bind::fun("hide\0", 0, hide), bind::fun("def\0", 0, def), bind::fun("prop\0", 0, prop), bind::fun("kept\0", 0, kept), bind::fun("inner\0", 0, inner)];
 
-/// Whether `n` can be a child of `p`, in the place of `old` if that is not 0. No node can be in
-/// itself, not even by way of a shadow tree.
-pub fn fits(d: &Dom, p: NodeId, n: NodeId, old: NodeId) -> bool {
-    let taken = || d.children(p).any(|c| c != n && c != old && d.el(c).is_some());
-    let kind = match (&d.n(p).data, &d.n(n).data) {
-        (Data::Text(_) | Data::Comment(_) | Data::Doctype(_), _) | (_, Data::Document | Data::Shadow { .. }) | (Data::Document, Data::Text(_)) => false,
-        (Data::Document, Data::Element(_)) => !taken(),
-        (x, Data::Doctype(_)) => matches!(x, Data::Document),
+/// What is wrong with `n` as a child of `p`, before `b` or in the place of `old` if they are not 0: 0 for nothing, 1 if
+/// it cannot be there, 2 if `b` or `old` is no child of `p`. No node can be in itself, not even by way of a shadow tree.
+pub fn wrong(d: &Dom, p: NodeId, n: NodeId, b: NodeId, old: NodeId) -> u32 {
+    let doctype = |n: NodeId| matches!(d.n(n).data, Data::Doctype(_));
+    if matches!(d.n(p).data, Data::Text(_) | Data::Comment(_) | Data::Doctype(_)) || around(d, n, p) {
+        return 1;
+    }
+    if [b, old].iter().any(|&c| c != 0 && d.n(c).parent != p) {
+        return 2;
+    }
+    let top = matches!(d.n(p).data, Data::Document);
+    // An element in a document: only one, and after the doctype.
+    let element = || {
+        let from = if old != 0 { d.n(old).next } else { b };
+        d.children(p).any(|c| c != n && c != old && d.el(c).is_some()) || std::iter::successors(Some(from), |&c| Some(d.n(c).next)).take_while(|&c| c != 0).any(|c| c != n && doctype(c))
+    };
+    let ok = match &d.n(n).data {
+        Data::Document | Data::Shadow { .. } | Data::Free => false,
+        Data::Text(_) => !top,
+        Data::Doctype(_) => {
+            let to = if old != 0 { old } else { b };
+            top && !d.children(p).any(|c| c != n && c != old && doctype(c)) && !d.children(p).take_while(|&c| c != to).any(|c| d.el(c).is_some())
+        }
+        Data::Element(_) => !top || !element(),
+        Data::Fragment if top => {
+            let l = d.children(n).filter(|&c| d.el(c).is_some()).count();
+            l < 2 && !d.children(n).any(|c| matches!(d.n(c).data, Data::Text(_))) && (l == 0 || !element())
+        }
         _ => true,
     };
-    kind && !around(d, n, p)
+    !ok as u32
 }
 /// Whether `p` is `n` or in it, shadow trees included.
 fn around(d: &Dom, n: NodeId, mut p: NodeId) -> bool {
@@ -404,7 +652,7 @@ pub fn put(h: &Host, p: NodeId, n: NodeId, b: NodeId) -> std::result::Result<Vec
     let l: Vec<NodeId> = {
         let d = &h.doc.borrow().d;
         let frag = kind(d, n) == 11;
-        if !fits(d, p, n, 0) || b != 0 && d.n(b).parent != p || h.askers(p, KIDS).is_some() || h.askers(if frag { n } else { d.n(n).parent }, KIDS).is_some() {
+        if wrong(d, p, n, b, 0) != 0 || h.askers(p, KIDS).is_some() || h.askers(if frag { n } else { d.n(n).parent }, KIDS).is_some() {
             return Err(-1);
         }
         if frag {
@@ -444,7 +692,7 @@ pub fn customs(d: &Dom, n: NodeId, below: bool) -> Vec<NodeId> {
     let mut skip = below;
     while let Some(n) = st.pop() {
         if let Some(e) = d.el(n).filter(|_| !skip) {
-            if e.tag.as_str().contains('-') && d.defined.contains(&e.tag) {
+            if d.is_custom(e) {
                 out.push(n);
             }
             if e.shadow != 0 {
@@ -479,8 +727,7 @@ pub const LIST: &[Entry] = natives! {
     get "ownerDocument" |x, n| {
         let r = {
             let d = &x.h.doc.borrow().d;
-            let r = if x.web()?.others.get() { d.root_of(n, true) } else { d.root };
-            if matches!(d.n(n).data, Data::Document) { 0 } else if matches!(d.n(r).data, Data::Document) { r } else { d.root }
+            if matches!(d.n(n).data, Data::Document) { 0 } else if x.web()?.others.get() { d.doc_of(n) } else { d.root }
         };
         x.wrap(r)
     };
@@ -491,16 +738,14 @@ pub const LIST: &[Entry] = natives! {
     get "nodeValue" |x, n| bind::js(&x.cx, Nul(x.h.doc.borrow().d.text_of(n)));
     get "data" |x, n| bind::js(&x.cx, x.h.doc.borrow().d.text_of(n).unwrap_or(""));
     get "tagName" |x, n| x.tag(n);
-    get "localName" |x, n| {
-        let b = x.h.doc.borrow();
-        let (d, t) = (&b.d, b.d.tag(n));
-        bind::js(&x.cx, if d.el(n).is_some_and(|e| e.ns == Ns::Other) { t.rsplit(':').next().unwrap_or(t) } else { t })
-    };
+    get "localName" |x, n| bind::js(&x.cx, x.h.doc.borrow().d.tag(n));
+    get "namespaceURI" |x, n| bind::js(&x.cx, Nul(Some(x.h.doc.borrow().d.space(n)).filter(|s| !s.is_empty())));
+    get "prefix" |x, n| bind::js(&x.cx, Nul(Some(x.h.doc.borrow().d.prefix(n)).filter(|s| !s.is_empty())));
     get "id" |x, n| bind::js(&x.cx, x.h.doc.borrow().d.attr(n, "id").unwrap_or(""));
     get "className" |x, n| bind::js(&x.cx, x.h.doc.borrow().d.attr(n, "class").unwrap_or(""));
     set "id" |x, n, a| x.set_as(a.this, n, "id", string(&x.cx, a.at(0))?.0);
     set "className" |x, n, a| x.set_as(a.this, n, "class", string(&x.cx, a.at(0))?.0);
-    one "hasChildNodes" |x, n, _a| x.h.doc.borrow().d.n(n).first != 0;
+    none "hasChildNodes" |x, n, _a| x.h.doc.borrow().d.n(n).first != 0;
     one "contains" |x, n, a| {
         let v = a.at(0);
         // SAFETY: only looks at the tag.
@@ -582,12 +827,20 @@ mod tests {
         let s = d.alloc(Data::Shadow { host: a });
         d.el_mut(a).unwrap().shadow = s;
         d.append(s, b);
-        let l = [(a, t), (a, b), (s, t), (doc, a), (t, a), (a, two), (doc, t), (b, a), (s, a), (a, a), (a, s)].map(|(p, n)| fits(&d, p, n, 0));
+        let l = [(a, t), (a, b), (s, t), (doc, a), (t, a), (a, two), (doc, t), (b, a), (s, a), (a, a), (a, s)].map(|(p, n)| wrong(&d, p, n, 0, 0) == 0);
         assert_eq!(l, [true, true, true, true, false, false, false, false, false, false, false]);
         d.append(doc, a);
-        assert!(!fits(&d, doc, b, 0) && fits(&d, doc, b, a) && fits(&d, doc, a, 0));
+        assert_eq!((wrong(&d, doc, b, 0, 0), wrong(&d, doc, b, 0, a), wrong(&d, doc, a, 0, 0), wrong(&d, a, t, b, 0)), (1, 0, 0, 2));
+        // The doctype comes first, and there is one.
+        let (x, y, f) = (d.alloc(Data::Doctype("x".into())), d.alloc(Data::Doctype("y".into())), d.alloc(Data::Fragment));
+        assert_eq!((wrong(&d, doc, x, 0, 0), wrong(&d, doc, x, a, 0), wrong(&d, a, x, 0, 0)), (1, 0, 1));
+        d.insert(doc, x, a);
+        assert_eq!((wrong(&d, doc, y, x, 0), wrong(&d, doc, y, 0, x), wrong(&d, doc, b, 0, a), wrong(&d, doc, f, 0, 0)), (1, 0, 0, 0));
+        let u = d.text("u");
+        d.append(f, u);
+        assert_eq!((wrong(&d, doc, f, 0, 0), wrong(&d, a, f, 0, 0)), (1, 0));
         let t = d.element("template", Ns::Html);
         let c = d.el(t).unwrap().content;
-        assert!(c != 0 && fits(&d, c, b, 0) && !fits(&d, c, t, 0));
+        assert!(c != 0 && wrong(&d, c, b, 0, 0) == 0 && wrong(&d, c, t, 0, 0) == 1);
     }
 }

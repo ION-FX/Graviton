@@ -2,8 +2,10 @@
 pub mod canvas;
 pub mod colr;
 pub mod damage;
+pub mod emoji;
 pub mod filter;
 pub mod font;
+pub mod forms;
 pub mod image;
 pub mod list;
 pub mod moving;

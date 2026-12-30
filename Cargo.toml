@@ -12,7 +12,8 @@ miniz_oxide = "0.9.1"
 ring = "0.17.14"
 rquickjs = { version = "0.15.0", default-features = false, features = ["std", "loader"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
-ttf-parser = "0.25.1"
+# Fonts with several axes have more than 32 variations of a glyph, which only fit with `gvar-alloc`.
+ttf-parser = { version = "0.25.1", features = ["gvar-alloc"] }
 webpki-roots = "1.0.12"
 zune-jpeg = "0.5.17"
 

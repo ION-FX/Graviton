@@ -230,12 +230,19 @@ pub fn settled(zone: String) {
     let _ = ZONE.set(zone);
 }
 
-/// Name of the system time zone.
+/// Name of the system time zone. Pages ask for it again and again, and the system takes its time.
 pub fn local_zone() -> String {
     #[cfg(windows)]
     if let Some(z) = ZONE.get() {
         return z.clone();
     }
+    thread_local!(static LAST: std::cell::RefCell<Option<(std::time::Instant, String)>> = Default::default());
+    LAST.with_borrow_mut(|l| match l {
+        Some((t, z)) if t.elapsed().as_secs() < 1 => z.clone(),
+        _ => l.insert((std::time::Instant::now(), zone_now())).1.clone(),
+    })
+}
+fn zone_now() -> String {
     if let Ok(z) = std::env::var("TZ") {
         let z = z.trim_start_matches(':').to_string();
         if !z.is_empty() && zone_offset(&z, 0.).is_some() {

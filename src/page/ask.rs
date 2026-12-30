@@ -36,7 +36,7 @@ pub struct Asks {
 enum News {
     Answer { ok: bool, text: String, hush: bool },
     Show(bool),
-    Size(f32, f32, f32),
+    Size(f32, f32, f32, (f32, f32)),
     /// Nobody is going to answer.
     End,
 }
@@ -64,7 +64,7 @@ pub fn hear(tab: &Arc<AtomicBool>, c: &Cmd) -> bool {
             return true;
         }
         Cmd::Show(on) => tell(tab, News::Show(*on)),
-        Cmd::Resize { w, h, scale } => tell(tab, News::Size(*w, *h, *scale)),
+        Cmd::Resize { w, h, scale, outer } => tell(tab, News::Size(*w, *h, *scale, *outer)),
         Cmd::Navigate(_) | Cmd::Reload(_) | Cmd::Go(_) | Cmd::Stop | Cmd::Close => end(tab),
         _ => {}
     }
@@ -119,7 +119,8 @@ pub fn ask(h: &Host, kind: Kind, text: &str, default: &str) -> Option<(bool, Str
                 h.doc.borrow_mut().visible = on;
                 show(h, true);
             }
-            Ok(News::Size(w, ht, k)) => {
+            Ok(News::Size(w, ht, k, outer)) => {
+                super::frames::resized(h, outer);
                 let mut d = h.doc.borrow_mut();
                 if k != d.scale {
                     d.imgs.drop_pixels();

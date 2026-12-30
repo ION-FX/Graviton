@@ -2,17 +2,13 @@
 use super::*;
 use crate::gfx::Mat;
 
-fn holds_fixed(s: &Style) -> bool {
-    s.has_transform() || !s.filter.is_empty() || !s.backdrop.is_empty() || s.contain_paint || s.will_hold
-}
-
 pub(super) fn in_flex(l: &[LBox], b: BoxId) -> bool {
     matches!(l[l[b as usize].parent as usize].kind, Kind::Flex | Kind::Grid)
 }
 
 pub(super) fn is_ctx(l: &[LBox], b: BoxId) -> bool {
     let x = &l[b as usize];
-    !matches!(x.kind, Kind::Text(_) | Kind::Br) && (x.style.stacking() || (x.style.z.is_some() && in_flex(l, b)))
+    !matches!(x.kind, Kind::Text(_) | Kind::Br) && (if x.kind == Kind::Inline { x.style.stacking_inline() } else { x.style.stacking() } || (x.style.z.is_some() && in_flex(l, b)))
 }
 
 impl Lx<'_> {
@@ -56,7 +52,7 @@ impl Lx<'_> {
         let own: Rc<[TOp]> = if (a, b0, c, d) == (1., 0., 0., 1.) { Rc::new([]) } else { Rc::new([TOp::Matrix([a, b0, c, d, 0., 0.])]) };
         if s.transform != own || s.has_transform() == own.is_empty() {
             let mut s = (**s).clone();
-            (s.transform, s.translate, s.rotate, s.scale, s.origin) = (own, None, 0., (1., 1.), (Len::ZERO, Len::ZERO));
+            (s.transform, s.translate, s.rotate, s.scale, s.origin) = (own, None, None, None, (Len::ZERO, Len::ZERO));
             self.b[b as usize].style = Rc::new(s);
         }
         self.edges(b, r.w);
@@ -78,13 +74,14 @@ impl Lx<'_> {
         while matches!(self.b[p as usize].kind, Kind::Inline) {
             p = self.b[p as usize].parent;
         }
+        let p0 = p;
         while cb != 0 {
             let p = &self.b[cb as usize];
             if s.top {
                 cb = 0;
                 break;
             }
-            if holds_fixed(&p.style) || (!fixed && p.style.position != Position::Static && !matches!(p.kind, Kind::Text(_))) {
+            if p.style.holds(fixed, p.kind == Kind::Inline) || (!fixed && p.style.position != Position::Static && !matches!(p.kind, Kind::Text(_))) {
                 break;
             }
             cb = p.parent;
@@ -114,12 +111,18 @@ impl Lx<'_> {
         let rep = matches!(self.b[b as usize].kind, Kind::Rep(_));
         let table = self.b[b as usize].kind == Kind::Table;
         let w = match (l, r) {
-            (Some(l), Some(r)) if s.width.is_auto() && !rep && !table && !(s.aspect.is_some() && (!s.height.is_auto() || t.is_some() && bt.is_some())) => self.clamp_w(b, cw - l - r - m[1] - m[3], Some(cw)),
+            (Some(l), Some(r)) if s.width.is_auto() && !rep && !table && !(s.aspect.is_some() && (!s.height.is_auto() || t.is_some() && bt.is_some())) => {
+                let w = self.ratio_limits(b, cw - l - r - m[1] - m[3], Some(ch));
+                self.clamp_w(b, w, Some(cw))
+            }
             _ => {
                 let avail = cw - m[1] - m[3] - l.or(r).unwrap_or(if l.is_none() && r.is_none() { (sx - cx).max(0.).min(cw) } else { 0. });
                 match (s.aspect, t, bt) {
                     // Height from both insets drives the width through the ratio.
-                    (Some(a), Some(t), Some(bt)) if s.width.is_auto() && s.height.is_auto() && !rep => self.clamp_w(b, (ch - t - bt - m[0] - m[2]).max(0.) * a, Some(cw)),
+                    (Some(_), Some(t), Some(bt)) if s.width.is_auto() && s.height.is_auto() && !rep => {
+                        let w = self.ratio_w(b, self.clamp_h(b, ch - t - bt - m[0] - m[2], Some(ch))).unwrap_or(0.);
+                        self.clamp_w(b, w, Some(cw))
+                    }
                     _ => self.fit_w(b, cw, avail, Some(ch)),
                 }
             }
@@ -130,7 +133,9 @@ impl Lx<'_> {
         };
         self.layout(b, w, h, Some(ch), None);
         let h = self.b[b as usize].h;
-        let axis = |a: Option<f32>, z: Option<f32>, size: f32, cs: f32, ma: f32, mz: f32, aa: bool, az: bool, stat: f32, off: f32| match (a, z) {
+        let axis = |a: Option<f32>, z: Option<f32>, size: f32, cs: f32, ma: f32, mz: f32, aa: bool, az: bool, stat: f32, off: f32, rtl: bool| match (a, z) {
+            // What is said of the left counts less there.
+            (Some(a), Some(z)) if rtl && (aa == az) && (!aa || cs - a - z - size - ma - mz < 0.) => off + cs - z - mz - size,
             (Some(a), Some(z)) if aa || az => {
                 let free = cs - a - z - size - ma - mz;
                 off + a + ma + if aa && az { free.max(0.) / 2. } else if aa { free } else { 0. }
@@ -139,21 +144,30 @@ impl Lx<'_> {
             (None, Some(z)) => off + cs - z - mz - size,
             _ => stat + ma,
         };
-        let mut x = axis(l, r, w, cw, m[3], m[1], s.margin[3].is_auto(), s.margin[1].is_auto(), sx, cx);
-        let mut y = axis(t, bt, h, ch, m[0], m[2], s.margin[0].is_auto(), s.margin[2].is_auto(), sy, cy);
+        let mut x = axis(l, r, w, cw, m[3], m[1], s.margin[3].is_auto(), s.margin[1].is_auto(), sx, cx, if cb == 0 { self.view_rtl } else { self.b[cb as usize].style.rtl });
+        let mut y = axis(t, bt, h, ch, m[0], m[2], s.margin[0].is_auto(), s.margin[2].is_auto(), sy, cy, false);
         // Static position inside flex and grid containers follows their alignment.
         let par = self.b[b as usize].parent;
         let pk = self.b[par as usize].kind.clone();
+        let far = l.is_none() && r.is_none() && self.b[p0 as usize].style.rtl;
+        if far && matches!(self.b[p0 as usize].kind, Kind::Block | Kind::Cell { .. } | Kind::Caption) && self.b[p0 as usize].inl.as_ref().map_or(true, |i| i.lines.is_empty()) {
+            // Without a line around it, it starts on the right.
+            let had = if s.was_inline { 0. } else { self.b[p0 as usize].w - self.pbw(p0) };
+            x += had - w - m[1] - m[3];
+        }
         if matches!(pk, Kind::Flex | Kind::Grid) {
             let ps = self.b[par as usize].style.clone();
             let (pw, ph) = (self.b[par as usize].w - self.pbw(par), self.b[par as usize].h - self.pbh(par));
             let flex = pk == Kind::Flex && ps.display != Display::WebkitBox;
             let row = pk == Kind::Flex && !matches!(ps.flex_dir, FlexDir::Col | FlexDir::ColRev) || pk == Kind::Grid;
             // Whether the start of the main and of the cross axis is at the far end.
-            let rev = flex && (matches!(ps.flex_dir, FlexDir::RowRev | FlexDir::ColRev) != (row && ps.rtl));
+            let rev = if flex { matches!(ps.flex_dir, FlexDir::RowRev | FlexDir::ColRev) != (row && ps.rtl) } else { pk == Kind::Grid && ps.rtl };
             let crev = flex && (ps.flex_wrap == Wrap::Rev) != (!row && ps.rtl);
             let al = |a: Align, free: f32, rev: bool| match a {
                 Align::Center | Align::Around | Align::Evenly => free / 2.,
+                // Those two go by the way that lines run in.
+                Align::Start if !flex && rev => free,
+                Align::End | Align::FlexEnd if !flex && rev => 0.,
                 Align::End => free,
                 Align::FlexEnd if !rev => free,
                 Align::Normal | Align::Stretch | Align::FlexStart | Align::Between if rev => free,
@@ -246,6 +260,7 @@ impl Lx<'_> {
         let (mut vis, mut sc) = (Rect::default(), Rect::default());
         // Where the contents in the flow end with their margins. After them, what scrolls shows its padding.
         let mut end = (0f32, 0f32);
+        let mut start = f32::MAX;
         let mut add = |k: BoxId| {
             let k = &self.b[k as usize];
             if !matches!(k.kind, Kind::Text(_) | Kind::Br | Kind::Col { .. } | Kind::Inline) {
@@ -262,13 +277,15 @@ impl Lx<'_> {
             }
             let x = &mut self.b[0];
             (x.w, x.h) = (self.vw, self.vh);
-            (x.sw, x.sh) = (sc.right().max(self.vw), sc.bottom().max(self.vh));
+            let far = if self.view_rtl { self.vw - sc.x } else { sc.right() };
+            (x.sw, x.sh) = (far.max(self.vw), sc.bottom().max(self.vh));
             return false;
         }
         if !matches!(x.kind, Kind::Inline) {
             x.kids.iter().copied().filter(|&k| !self.is_abs(k)).for_each(&mut add);
             if x.inl.is_none() {
                 for k in x.kids.iter().filter(|&&k| !self.is_abs(k)).map(|&k| &self.b[k as usize]).filter(|k| k.w > 0. || k.h > 0.) {
+                    start = start.min(k.fx - k.m[3]);
                     end = (end.0.max(k.fx + k.w + k.m[1]), end.1.max(k.fy + k.h + Mg { pos: k.m[2].max(k.trail.pos), neg: k.m[2].min(k.trail.neg) }.sum()));
                 }
             }
@@ -283,13 +300,17 @@ impl Lx<'_> {
             }
             let (all, drawn) = self.line_rects(b);
             (vis, sc, end) = (vis.union(&drawn), sc.union(&all), (all.right(), all.bottom()));
+            start = if all.w > 0. { all.x } else { start };
         }
         let x = &mut self.b[b as usize];
         let s = &*x.style;
         let own = Rect::new(0., 0., x.w, x.h);
         let pad = Rect::new(x.bw[3], x.bw[0], x.w - x.bw[1] - x.bw[3], x.h - x.bw[0] - x.bw[2]);
         let end = if s.scrolls() { (end.0 + x.pad[1], end.1 + x.pad[2]) } else { (0., 0.) };
-        x.sw = (sc.right().max(end.0) - pad.x).max(pad.w);
+        // To the left with lines that run that way, where the room at the end is on the left as well.
+        let first = if sc.w > 0. || sc.h > 0. { sc.x } else { pad.x };
+        let wide = if s.rtl { pad.right() - if s.scrolls() { first.min(start - x.pad[3]) } else { first } } else { sc.right().max(end.0) - pad.x };
+        x.sw = wide.max(pad.w);
         x.sh = (sc.bottom().max(end.1) - pad.y).max(pad.h);
         if s.clips() {
             vis = Rect::default();
@@ -303,7 +324,9 @@ impl Lx<'_> {
             v = v.union(&own.inflate(s.outline_w + s.outline_off.max(0.)));
         }
         if x.marker.is_some() {
-            v = v.union(&Rect::new(-60., 0., 60., x.h));
+            let (fs, n) = (s.font_size, x.marker.as_ref().map_or(0, |m| m.chars().count().min(100)));
+            let k = (fs * (n + 2) as f32).max(60.);
+            v = v.union(&Rect::new(-k, -fs, x.w + 2. * k, x.h + 2. * fs));
         }
         for f in s.filter.iter() {
             match f {
@@ -359,11 +382,11 @@ pub fn own_matrix(s: &Style, w: f32, h: f32) -> Mat {
     if let Some((x, y)) = &s.translate {
         m = m.mul(&Mat::translate(x.px(w), y.px(h)));
     }
-    if s.rotate != 0. {
-        m = m.mul(&Mat::rotate(s.rotate));
+    if let Some((on, a)) = s.rotate {
+        m = m.mul(&ops_matrix(&[if on == 0 { TOp::Rotate(a) } else { TOp::Turn(on == 2, a) }], w, h));
     }
-    if s.scale != (1., 1.) {
-        m = m.mul(&Mat::scale(s.scale.0, s.scale.1));
+    if let Some((x, y)) = s.scale {
+        m = m.mul(&Mat::scale(x, y));
     }
     m.mul(&ops_matrix(&s.transform, w, h)).mul(&Mat::translate(-ox, -oy))
 }
@@ -401,13 +424,35 @@ impl Layout {
             return false;
         }
         loop {
-            away ^= s.transform.iter().filter(|t| matches!(t, TOp::Turn(_, a) if a.to_radians().cos() < 0.)).count() % 2 == 1;
+            let turned = |a: f32| a.to_radians().cos() < 0.;
+            away ^= s.rotate.is_some_and(|r| r.0 != 0 && turned(r.1)) != (s.transform.iter().filter(|t| matches!(t, TOp::Turn(_, a) if turned(*a))).count() % 2 == 1);
             b = self.b[b as usize].parent;
             s = &self.b[b as usize].style;
             if b == 0 || !s.deep || s.clips() {
                 return away;
             }
         }
+    }
+
+    /// The margins of a box for scripts: an automatic one is the room that it takes up.
+    pub fn margins(&self, b: BoxId) -> [f32; 4] {
+        let e = &self.b[b as usize];
+        let (s, p, mut m) = (&e.style, &self.b[e.parent as usize], e.m);
+        let line = match p.style.display {
+            Display::Flex | Display::InlineFlex => p.kids.len() > 1 && matches!(p.style.flex_dir, FlexDir::Row | FlexDir::RowRev),
+            d => matches!(d, Display::Grid | Display::InlineGrid),
+        };
+        if e.parent == 0 || line || e.abs || s.float != Float::None || !matches!(s.display, Display::Block | Display::FlowRoot | Display::Flex | Display::Grid | Display::Table | Display::ListItem) {
+            return m;
+        }
+        let x = e.fx - p.bw[3] - p.pad[3];
+        if s.margin[3].is_auto() {
+            m[3] = x;
+        }
+        if s.margin[1].is_auto() {
+            m[1] = p.w - p.bw[1] - p.bw[3] - p.pad[1] - p.pad[3] - x - e.w;
+        }
+        m
     }
 
     pub fn box_of(&self, n: NodeId) -> BoxId {
@@ -427,7 +472,15 @@ impl Layout {
             return e.scroll;
         }
         let (mx, my) = self.max_scroll(b);
-        (e.scroll.0.clamp(0., mx), e.scroll.1.clamp(0., my))
+        (self.within(b, e.scroll.0, mx), e.scroll.1.clamp(0., my))
+    }
+    /// The closest position to `x` that one can scroll to: from 0 to the left if lines run that way.
+    pub fn within(&self, b: BoxId, x: f32, mx: f32) -> f32 {
+        if self.rtl(b) { x.clamp(-mx, 0.) } else { x.clamp(0., mx) }
+    }
+    /// Whether what `b` holds starts on the right.
+    pub fn rtl(&self, b: BoxId) -> bool {
+        if b == 0 { self.view_rtl } else { self.b[b as usize].style.rtl }
     }
     pub fn max_scroll(&self, b: BoxId) -> (f32, f32) {
         let x = &self.b[b as usize];

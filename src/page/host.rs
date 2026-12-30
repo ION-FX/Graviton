@@ -210,6 +210,11 @@ pub struct Host {
     pub privileged: bool,
     pub headless: bool,
     pub screen: (f32, f32),
+    /// The size of the whole window.
+    pub outer: Cell<(f32, f32)>,
+    /// When the page could be used, `DOMContentLoaded` began and ended, it was complete, and `load` began and ended:
+    /// milliseconds after the start, 0 for what has not been yet.
+    pub stages: Cell<[f64; 6]>,
     pub start: Instant,
     /// Script called into native code that dispatches events.
     pub nested: Cell<bool>,
@@ -226,6 +231,8 @@ pub struct Host {
     pub asks: super::ask::Asks,
     /// The selection that scripts were last told about.
     chosen: Cell<(super::caret::Place, super::caret::Place)>,
+    /// Those who were told have selected something else, which is news for after the next timer.
+    chosen_again: Cell<bool>,
 }
 
 /// How a script file is asked for by a page at `site`.
@@ -326,6 +333,8 @@ impl Host {
             privileged,
             headless,
             screen,
+            outer: Cell::new(screen),
+            stages: Default::default(),
             start: Instant::now(),
             shown: Cell::new(false),
             popped: Cell::new((None, false)),
@@ -348,6 +357,7 @@ impl Host {
             limit: Cell::new(Duration::from_secs(60)),
             asks: Default::default(),
             chosen: Default::default(),
+            chosen_again: Default::default(),
         }
     }
 
@@ -515,6 +525,10 @@ impl Host {
                 (id, world)
             };
             self.arm();
+            // What one timer has selected is told before the next one runs, as it is a task of its own.
+            if !self.chosen_again.take() {
+                self.tell_chosen(cx);
+            }
             call::<_, ()>(&self.worlds.at(cx, world), self, "timer", (id,));
             js::checkpoint(cx, self);
             self.s.borrow_mut().nest = 0;
@@ -689,12 +703,16 @@ impl Host {
     pub fn mark_started(&self, root: NodeId) {
         let d = self.doc.borrow();
         let mut s = self.s.borrow_mut();
-        let mut n = root;
-        while n != 0 {
-            if d.d.tag(n) == "script" {
-                s.started.insert(n);
+        let mut trees = vec![root];
+        while let Some(root) = trees.pop() {
+            let mut n = root;
+            while n != 0 {
+                if d.d.tag(n) == "script" {
+                    s.started.insert(n);
+                }
+                trees.extend(d.d.el(n).map(|e| e.shadow).filter(|s| *s != 0));
+                n = d.d.next_in(n, root);
             }
-            n = d.d.next_in(n, root);
         }
     }
     pub fn is_started(&self, n: NodeId) -> bool {
@@ -706,12 +724,17 @@ impl Host {
         if s.started.is_empty() {
             return;
         }
-        let (mut a, mut b) = (from, to);
-        while a != 0 && b != 0 {
-            if s.started.contains(&a) {
-                s.started.insert(b);
+        let mut trees = vec![(from, to)];
+        while let Some((from, to)) = trees.pop() {
+            let (mut a, mut b) = (from, to);
+            while a != 0 && b != 0 {
+                if s.started.contains(&a) {
+                    s.started.insert(b);
+                }
+                let tree = |n| d.d.el(n).map_or(0, |e| e.shadow);
+                trees.extend(Some((tree(a), tree(b))).filter(|t| t.0 != 0 && t.1 != 0));
+                (a, b) = (d.d.next_in(a, from), d.d.next_in(b, to));
             }
-            (a, b) = (d.d.next_in(a, from), d.d.next_in(b, to));
         }
     }
     pub fn dyn_script(&self, n: NodeId) -> bool {
@@ -973,7 +996,7 @@ impl Host {
         self.doc.borrow_mut().early = None;
         let mut s = self.s.borrow_mut();
         s.jobs.retain(|j| matches!(j.what, What::Import(..)));
-        (s.parser, s.ready, s.written) = (Some(Parser::new(String::new()).open()), 0, true);
+        (s.parser, s.ready, s.written) = (Some(Parser::new(String::new()).with_shades().open()), 0, true);
         true
     }
     /// `document.close()`: nothing more is going to be written.
@@ -1187,6 +1210,7 @@ impl Host {
                     if done {
                         self.s.borrow_mut().epoch += 1;
                         self.s.borrow_mut().ready = 1;
+                        self.stage(0);
                         fire(cx, self, self.root(), "Event", "readystatechange", false, false, None);
                     }
                     continue;
@@ -1206,17 +1230,22 @@ impl Host {
                 self.arm();
                 self.go_to_fragment();
                 self.mark("DOMContentLoaded");
+                self.stage(1);
                 fire(cx, self, self.root(), "Event", "DOMContentLoaded", true, false, None);
+                self.stage(2);
                 self.ext.borrow_mut().reach(At::End);
                 continue;
             }
             if ready == 2 && !self.doc.borrow().busy() && !self.has_job(Order::Async) && !self.has_job(Order::Ordered) && !super::frames::busy(self) {
                 self.s.borrow_mut().ready = 3;
                 self.mark("load");
+                self.stage(3);
                 self.doc.borrow().early.iter().for_each(|e| e.end());
                 self.arm();
                 fire(cx, self, self.root(), "Event", "readystatechange", false, false, None);
+                self.stage(4);
                 fire(cx, self, -1, "Event", "load", false, false, None);
+                self.stage(5);
                 if let Ok(o) = Object::new(cx.clone()) {
                     let _ = o.set("persisted", false);
                     fire(cx, self, -1, "PageTransitionEvent", "pageshow", false, false, Some(o));
@@ -1235,6 +1264,11 @@ impl Host {
             }
             return false;
         }
+    }
+    fn stage(&self, k: usize) {
+        let mut l = self.stages.get();
+        l[k] = self.now();
+        self.stages.set(l);
     }
     fn mark(&self, what: &str) {
         if self.within.is_none() && !self.privileged {
@@ -1265,8 +1299,21 @@ impl Host {
         }
     }
 
+    /// Takes note of the shadow trees that no script has made, if there are new ones.
+    pub fn shaded(&self) -> bool {
+        let mut d = self.doc.borrow_mut();
+        let l = std::mem::take(&mut d.d.new_shades);
+        for s in &l {
+            self.worlds.close(*s, d.d.shades.get(s).is_some_and(|h| h & crate::dom::shade::CLOSED != 0));
+        }
+        d.sheets_dirty |= !l.is_empty();
+        !l.is_empty()
+    }
     /// Resources, inline handlers and custom elements among freshly parsed nodes.
     pub fn adopt(&self, cx: &Ctx, fresh: Vec<NodeId>) {
+        if self.shaded() {
+            call::<_, ()>(cx, self, "shadowed", ());
+        }
         let (mut on, mut up, mut pre) = (vec![], vec![], vec![]);
         {
             let mut d = self.doc.borrow_mut();
@@ -1277,7 +1324,7 @@ impl Host {
                     on.push(n);
                 }
                 let tag = e.tag;
-                if tag.as_str().contains('-') && d.d.defined.contains(&tag) {
+                if d.d.is_custom(e) {
                     up.push(n);
                 }
                 if tag.as_str() == "link" && d.d.attr(n, "rel").is_some_and(|r| r.eq_ignore_ascii_case("modulepreload")) {
@@ -1301,11 +1348,18 @@ impl Host {
         }
     }
 
-    /// Image and stylesheet load events, animation and scroll events collected by the document.
     /// Whether scripts have not heard yet that something else is selected.
     pub fn chose(&self) -> bool {
         self.chosen.get() != self.doc.borrow().d.sel
     }
+    fn tell_chosen(&self, cx: &Ctx) {
+        let sel = self.doc.borrow().d.sel;
+        if self.chosen.replace(sel) != sel {
+            fire(cx, self, self.root(), "Event", "selectionchange", false, false, None);
+            self.chosen_again.set(self.chose());
+        }
+    }
+    /// Image and stylesheet load events, animation and scroll events collected by the document.
     pub fn deliver(&self, cx: &Ctx) {
         let (i, s, m) = {
             let mut d = self.doc.borrow_mut();
@@ -1315,10 +1369,7 @@ impl Host {
             call::<_, ()>(cx, self, "mediaLoad", (m,));
             js::checkpoint(cx, self);
         }
-        let sel = self.doc.borrow().d.sel;
-        if self.chosen.replace(sel) != sel {
-            fire(cx, self, self.root(), "Event", "selectionchange", false, false, None);
-        }
+        self.tell_chosen(cx);
         for (n, ok) in i.into_iter().chain(s) {
             if self.doc.borrow().d.el(n).is_some() {
                 fire(cx, self, n as i64, "Event", if ok { "load" } else { "error" }, false, false, None);
@@ -1357,8 +1408,12 @@ impl Host {
         {
             let d = self.doc.borrow();
             let s = self.s.borrow();
-            l.retain(|&n| d.d.n(n).parent == 0 && n != d.d.root && matches!(d.d.n(n).data, Data::Element(_) | Data::Text(_) | Data::Comment(_) | Data::Fragment | Data::Document) && !s.jobs.iter().any(|j| j.node != 0 && d.d.root_of(j.node, true) == n));
+            l.retain(|&n| d.d.n(n).parent == 0 && n != d.d.root && matches!(d.d.n(n).data, Data::Element(_) | Data::Text(_) | Data::Comment(_) | Data::Doctype(_) | Data::Fragment | Data::Document) && !s.jobs.iter().any(|j| j.node != 0 && d.d.root_of(j.node, true) == n));
         }
+        // A document of a script stays as long as there are nodes that belong to it.
+        let homes: HashSet<u32> = self.doc.borrow().d.homes.values().copied().collect();
+        let held = l.extract_if(.., |n| homes.contains(n)).collect::<Vec<_>>();
+        self.s.borrow_mut().orphans.extend(held);
         if l.is_empty() {
             return false;
         }

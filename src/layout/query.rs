@@ -90,6 +90,12 @@ impl Layout {
                 return 0;
             }
         }
+        if let Some(r) = e.style.clip_rect(e.w, e.h) {
+            let Some((x, y)) = self.to_view(d, b).invert().map(|m| m.apply(x, y)) else { return 0 };
+            if !r.contains(x, y) {
+                return 0;
+            }
+        }
         let ctx = self.is_ctx(b);
         let empty = vec![];
         let st = if ctx { self.stacks.get(&b).unwrap_or(&empty) } else { &empty };
@@ -135,10 +141,11 @@ impl Layout {
         let mut p = self.b[b as usize].cp;
         while p != 0 {
             let e = &self.b[p as usize];
-            if e.style.clips() {
+            let cut = e.style.clip_rect(e.w, e.h);
+            if e.style.clips() || cut.is_some() {
                 let Some(m) = self.to_view(d, p).invert() else { return false };
                 let (lx, ly) = m.apply(x, y);
-                if !Rect::new(0., 0., e.w, e.h).inset(e.bw).contains(lx, ly) {
+                if e.style.clips() && !Rect::new(0., 0., e.w, e.h).inset(e.bw).contains(lx, ly) || cut.is_some_and(|r| !r.contains(lx, ly)) {
                     return false;
                 }
             }

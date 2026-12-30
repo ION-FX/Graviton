@@ -541,7 +541,7 @@ impl Browser {
         net().cache.open(o.dir.join("cache"));
         let (w, h) = (o.size.0 as f32 / o.scale, o.size.1 as f32 / o.scale);
         let t = tx.clone();
-        let cfg = Config { w, h, scale: o.scale, look: Look { dark: true, ..Default::default() }, visible: true, screen: (o.screen.0 as f32 / o.scale, o.screen.1 as f32 / o.scale), privileged: true, headless: o.headless, within: None, around: (0, 0), sessions: Default::default() };
+        let cfg = Config { w, h, scale: o.scale, look: Look { dark: true, ..Default::default() }, visible: true, screen: (o.screen.0 as f32 / o.scale, o.screen.1 as f32 / o.scale), outer: (w, h), privileged: true, headless: o.headless, within: None, around: (0, 0), sessions: Default::default() };
         let ui = spawn(cfg, Arc::new(move |x| {
             let _ = t.send(Ev::Page(UI, x));
         }));
@@ -1485,17 +1485,17 @@ impl Browser {
     fn start(&mut self, id: u32, visible: bool, home: bool, sessions: Option<HashMap<String, Map>>) -> Option<(u32, Page)> {
         let (_, _, w, h) = self.hole();
         let k = self.scale * self.get(id)?.zoom;
-        let r = self.start_sized((w as f32 / k, h as f32 / k, k), visible, home, sessions);
+        let r = self.start_sized((w as f32 / k, h as f32 / k, k), self.outer(), visible, home, sessions);
         r.iter().for_each(|p| crate::ext::traffic::seat(p.0, id));
         r
     }
-    fn start_sized(&mut self, size: (f32, f32, f32), visible: bool, home: bool, sessions: Option<HashMap<String, Map>>) -> Option<(u32, Page)> {
+    fn start_sized(&mut self, size: (f32, f32, f32), outer: (f32, f32), visible: bool, home: bool, sessions: Option<HashMap<String, Map>>) -> Option<(u32, Page)> {
         let inst = self.next;
         self.next += 1;
         let (screen, headless, look, tx) = ((self.screen.0 as f32 / self.scale, self.screen.1 as f32 / self.scale), self.headless, self.look(), self.tx.clone());
         let out: Sink = Arc::new(move |x| drop(tx.send(Ev::Page(inst, x))));
         if !self.apart {
-            let cfg = Config { w: size.0, h: size.1, scale: size.2, look, visible, screen, privileged: false, headless, within: None, around: (0, 0), sessions: Default::default() };
+            let cfg = Config { w: size.0, h: size.1, scale: size.2, look, visible, screen, outer, privileged: false, headless, within: None, around: (0, 0), sessions: Default::default() };
             // Its thread takes that over.
             crate::ext::traffic::be(inst);
             let h = spawn(cfg, out);
@@ -1503,7 +1503,7 @@ impl Browser {
             return Some((inst, Page::Thread(h)));
         }
         let home = home.then(|| crate::page::NEW_TAB.lock().unwrap().clone());
-        let p = outside::spawn(crate::apart::Start { size, look, visible, screen, headless, around: (0, 0), home }, sessions, inst, out);
+        let p = outside::spawn(crate::apart::Start { size, look, visible, screen, outer, headless, around: (0, 0), home }, sessions, inst, out);
         p.inspect_err(|e| eprintln!("graviton: cannot start a process for a tab: {e}")).ok().map(|p| (inst, Page::Process(p)))
     }
 
@@ -1740,7 +1740,7 @@ impl Browser {
         if self.over == Side::Page && self.grab.is_none() {
             // This tab has not heard where the pointer went in the meantime.
             let (x, y) = self.local(Side::Page, self.pointer.0, self.pointer.1);
-            self.send(Cmd::Mouse(Mouse { kind: MouseKind::Move, x, y, button: 0, mods: Mods::default() }));
+            self.send(Cmd::Mouse(Mouse { kind: MouseKind::Move, x, y, on: self.local(Side::Ui, self.pointer.0, self.pointer.1), button: 0, mods: Mods::default() }));
         }
         self.changed();
     }
@@ -2008,15 +2008,20 @@ impl Browser {
         self.scr.ui.0 == 0 || near(self.scr.ui.0, self.size.0) && near(self.scr.ui.1, self.size.1)
     }
 
+    /// The size of the window, as pages know it.
+    fn outer(&self) -> (f32, f32) {
+        (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale)
+    }
+
     /// Tells the active page its size.
     fn place(&mut self) {
         if !self.full.bare && !self.fits() {
             return;
         }
-        let (_, _, w, h) = self.hole();
+        let ((_, _, w, h), outer) = (self.hole(), self.outer());
         if let Some(t) = self.tab() {
             let k = self.scale * t.zoom;
-            t.tell(Cmd::Resize { w: w as f32 / k, h: h as f32 / k, scale: k });
+            t.tell(Cmd::Resize { w: w as f32 / k, h: h as f32 / k, scale: k, outer });
         }
         self.pop_place();
     }
@@ -2539,7 +2544,8 @@ impl Browser {
             WinEv::Size(w, h) => {
                 if (w, h) != self.size {
                     self.size = (w, h);
-                    self.ui.send(Cmd::Resize { w: w as f32 / self.scale, h: h as f32 / self.scale, scale: self.scale });
+                    let (w, h) = self.outer();
+                    self.ui.send(Cmd::Resize { w, h, scale: self.scale, outer: (w, h) });
                     self.damage_all();
                     // On the way out the interface comes first.
                     if self.full.bare && self.full.asked {
@@ -2550,7 +2556,8 @@ impl Browser {
             WinEv::Scale(k) => {
                 if k != self.scale {
                     self.scale = k;
-                    self.ui.send(Cmd::Resize { w: self.size.0 as f32 / k, h: self.size.1 as f32 / k, scale: k });
+                    let (w, h) = self.outer();
+                    self.ui.send(Cmd::Resize { w, h, scale: k, outer: (w, h) });
                     self.damage_all();
                     self.place();
                 }
@@ -2636,13 +2643,13 @@ impl Browser {
                 return;
             }
             let (lx, ly) = self.local(Side::Page, x, y);
-            self.to(Side::Page, Cmd::Mouse(Mouse { kind, x: lx, y: ly, button, mods }));
+            self.to(Side::Page, Cmd::Mouse(Mouse { kind, x: lx, y: ly, on: self.local(Side::Ui, x, y), button, mods }));
             return;
         }
         if kind == MouseKind::Leave {
             self.edge = None;
             for s in [Side::Ui, Side::Page, Side::Pop] {
-                self.to(s, Cmd::Mouse(Mouse { kind, x: -1., y: -1., button: 0, mods }));
+                self.to(s, Cmd::Mouse(Mouse { kind, x: -1., y: -1., on: (-1., -1.), button: 0, mods }));
             }
             return;
         }
@@ -2670,7 +2677,7 @@ impl Browser {
         if side != self.over {
             let left = self.over;
             self.over = side;
-            self.to(left, Cmd::Mouse(Mouse { kind: MouseKind::Leave, x: -1., y: -1., button: 0, mods }));
+            self.to(left, Cmd::Mouse(Mouse { kind: MouseKind::Leave, x: -1., y: -1., on: (-1., -1.), button: 0, mods }));
             self.show_cursor();
         }
         match kind {
@@ -2684,8 +2691,10 @@ impl Browser {
             MouseKind::Up => self.grab = None,
             _ => {}
         }
+        // The interface fills the window, so its coordinates are those of the window.
+        let on = self.local(Side::Ui, x, y);
         let (x, y) = self.local(side, x, y);
-        self.to(side, Cmd::Mouse(Mouse { kind, x, y, button, mods }));
+        self.to(side, Cmd::Mouse(Mouse { kind, x, y, on, button, mods }));
     }
 
     /// Keys the browser handles itself. Pages never see them, and extensions cannot have them: see `TAKEN` in `ext/more.rs`.

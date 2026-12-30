@@ -73,7 +73,7 @@ pub struct Inval {
 
 fn could(rest: &[Simple], d: &Dom, n: NodeId) -> bool {
     rest.iter().all(|s| match s {
-        Simple::Tag(_) | Simple::Id(_) | Simple::Class(_) | Simple::Attr(..) => s.matches(d, n, Ctx::default()),
+        Simple::Tag(_) | Simple::Space(_) | Simple::Id(_) | Simple::Class(_) | Simple::Attr(..) => s.matches(d, n, Ctx::default()),
         Simple::Is(l) | Simple::Where(l) => l.iter().any(|s| could(s.last(), d, n)),
         _ => true,
     })
@@ -142,6 +142,14 @@ impl Inval {
             self.ends.push((l.clone(), i));
         }
         self.scan(s, SELF, &[], false, end);
+    }
+
+    /// Selectors that decide which rules are for an element and everything in it.
+    pub fn around(&mut self, l: &Sels) {
+        for s in l.iter() {
+            self.scan(s, SELF, &[], false, ALL);
+            self.scan(s, DEEP, &[], false, ALL);
+        }
     }
 
     fn scan(&mut self, s: &Selector, base: u8, outer: &[Simple], in_has: bool, end: u32) {

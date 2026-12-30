@@ -148,8 +148,8 @@ impl Popup {
         c.fill_rrect(&self.rect, r, &Paint::color(bg));
         c.save();
         c.clip_rect(&self.rect.inset([4., 4., 4., 4.]));
-        let set = fonts.set(&self.style.font_family, self.style.font_weight, false);
-        let bold = fonts.set(&self.style.font_family, 700, false);
+        let set = fonts.set(&self.style.font_family, self.style.font_weight, false, &Default::default(), false);
+        let bold = fonts.set(&self.style.font_family, 700, false, &Default::default(), false);
         let size = self.style.font_size;
         let m = fonts.metrics(&set, size);
         for (i, it) in self.items.iter().enumerate() {

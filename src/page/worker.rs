@@ -40,6 +40,7 @@ pub struct Inside {
     pub name: String,
     /// The script has run, so messages find somebody to listen.
     pub ready: Cell<bool>,
+    pub module: bool,
 }
 impl Inside {
     pub fn say(&self, ev: Ev) {
@@ -114,7 +115,7 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
         return Err(bad());
     }
     let d = h.doc.borrow();
-    let inside = Inside { tx: d.tx.clone(), gen: d.gen, id, site: site.clone(), name, ready: Cell::new(false) };
+    let inside = Inside { tx: d.tx.clone(), gen: d.gen, id, site: site.clone(), name, ready: Cell::new(false), module };
     let mut l = h.workers.borrow_mut();
     if l.len() >= MAX {
         inside.say(Ev::Missing("The page has too many workers".into()));

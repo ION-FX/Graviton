@@ -7,12 +7,13 @@ class TimeRanges {
   constructor(l) { hide(this, '_l', l); } get length() { return this._l.length / 2; }
   _at(i, k) { i >>>= 0; if (i >= this.length) throw new DOMException('The index is not in the allowed range.', 'IndexSizeError'); return this._l[2 * i + k]; } start(i) { return this._at(i, 0); } end(i) { return this._at(i, 1); }
 }
-class TextTrackCue extends EventTarget { constructor(a, b, t) { super(); this.startTime = a; this.endTime = b; hide(this, '_t', t); this.id = ''; this.pauseOnExit = false; } }
-class VTTCue extends TextTrackCue { constructor(a, b, t) { super(a, b, t); this.text = String(t); } }
-class TextTrack extends EventTarget { constructor(k, l, g) { super(); hide(this, '_c', []); Object.assign(this, { kind: k, label: l, language: g, id: '', mode: 'hidden' }); } get cues() { return this.mode === 'disabled' ? null : this._c; } get activeCues() { return this.mode === 'disabled' ? null : []; } addCue(c) { this._c.push(c); } removeCue(c) { const i = this._c.indexOf(c); if (i < 0) throw new DOMException('The cue is not in this track.', 'NotFoundError'); this._c.splice(i, 1); } }
+class TextTrackCue extends EventTarget { get track() { return null; } constructor(a, b, t) { super(); this._startTime = a; this._endTime = b; hide(this, '_t', t); this._id = ''; this._pauseOnExit = false; } }
+class VTTCue extends TextTrackCue { constructor(a, b, t) { super(a, b, t); assignTo(this, { text: String(t), vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', region: null }); } }
+class TextTrack extends EventTarget { constructor(k, l, g) { super(); hide(this, '_c', []); assignTo(this, { kind: k, label: l, language: g, id: '' }); hide(this, '_md', 'hidden'); } get mode() { return this._md; } set mode(v) { if (v === 'disabled' || v === 'hidden' || v === 'showing') this._md = v; } get cues() { return this.mode === 'disabled' ? null : this._c; } get activeCues() { return this.mode === 'disabled' ? null : []; } addCue(c) { this._c.push(c); } removeCue(c) { const i = this._c.indexOf(c); if (i < 0) throw new DOMException('The cue is not in this track.', 'NotFoundError'); this._c.splice(i, 1); } }
 // A list with numbered members that tells when one comes or goes.
 const mList = C => { const add = (l, x) => { l._l.push(x); l[l._l.length - 1] = x; }, cut = (l, x) => { const i = l._l.indexOf(x); if (i < 0) return false; delete l[l._l.length - 1]; l._l.splice(i, 1); l._l.forEach((y, k) => { l[k] = y; }); return true; }; def(C.prototype, { get length() { return this._l.length; }, [Symbol.iterator]() { return this._l[Symbol.iterator](); } }); return [add, cut]; };
 class TextTrackList extends EventTarget { constructor() { super(); hide(this, '_l', []); } getTrackById(i) { return this._l.find(t => t.id === i) || null; } }
+addHandlers(TextTrack.prototype, ['cuechange']); addHandlers(TextTrackCue.prototype, ['enter', 'exit']);
 class SourceBufferList extends EventTarget { constructor() { super(); hide(this, '_l', []); } }
 const [addTrack, cutTrack] = mList(TextTrackList), [addBuf, cutBuf] = mList(SourceBufferList);
 addHandlers(TextTrackList.prototype, ['addtrack', 'change', 'removetrack']); addHandlers(SourceBufferList.prototype, ['addsourcebuffer', 'removesourcebuffer']);
@@ -76,7 +77,7 @@ const mLoad = el => {
   if (was === 1 || was === 2) tell(el, 'abort');
   mClose(el);
   if (was) { tell(el, 'emptied'); m.ready = 0; m.paused = true; m.seeking = false; m.ended = false; m.dur = NaN; m.played = []; m.mark = null; }
-  Object.assign(m, { rate: m.defRate, err: null, auto: true, net: 3, wait: null, now: false, first: false, attr: el.getAttribute('src') });
+  assignTo(m, { rate: m.defRate, err: null, auto: true, net: 3, wait: null, now: false, first: false, attr: el.getAttribute('src') });
   mHold(el);
   const g = m.gen;
   queueMicrotask(() => { if (m.gen === g) mSelect(el); });
@@ -225,7 +226,7 @@ const mNews = {
 // Default actions of the control bar.
 const mActs = { toggle(el, m) { if (m.paused) el.play().catch(() => { }); else el.pause(); }, mute(el, m) { el.muted = !m.muted; }, seek(el, m, k) { if (m.dur > 0 && isFinite(m.dur)) el.currentTime = k * m.dur; }, full(el) { (document.fullscreenElement === el ? fsLeave() : fsEnter(el, '')).catch(() => { }); } };
 
-const HTMLMediaElement = html('HTMLMediaElement', '', { autoplay: 'b', loop: 'b', controls: 'b', defaultMuted: ['b', 'muted'], preload: 's', crossOrigin: ['n', 'crossorigin'] }, {
+const HTMLMediaElement = html('HTMLMediaElement', '', { autoplay: 'b', loop: 'b', controls: 'b', defaultMuted: ['b', 'muted'], preload: ['e', 'preload', 'metadata', 'none metadata auto'] }, {
   get src() { const v = this.getAttribute('src'); return v === null ? '' : N.resolve(v) ?? v; }, set src(v) { this.setAttribute('src', v); mLoad(this); },
   get srcObject() { return med(this).obj; }, set srcObject(v) { if (v !== null && !(v instanceof MediaSource)) throw new TypeError('The provided value is not of a supported type'); med(this).obj = v; mLoad(this); },
   get paused() { return med(this).paused; }, get ended() { return med(this).ended; }, get duration() { return med(this).dur; }, get readyState() { return med(this).ready; }, get networkState() { return med(this).net; }, get error() { return med(this).err; }, get currentSrc() { return med(this).src; }, get seeking() { return med(this).seeking; },
@@ -257,15 +258,14 @@ for (const C of [HTMLMediaElement, HTMLMediaElement.prototype]) for (const [k, v
 // The attributes may have changed behind the back of this file.
 const mSync = el => { const m = med(el), a = el.getAttribute('src'); if (a !== null ? a !== m.attr : !m.net && [...el.children].some(c => c.localName === 'source')) { m.none = false; mLoad(el); } };
 addHandlers(HTMLMediaElement.prototype, ['abort', 'canplay', 'canplaythrough', 'durationchange', 'emptied', 'ended', 'error', 'loadeddata', 'loadedmetadata', 'loadstart', 'pause', 'play', 'playing', 'progress', 'ratechange', 'seeked', 'seeking', 'stalled', 'suspend', 'timeupdate', 'volumechange', 'waiting']);
-html('HTMLVideoElement', 'video', { poster: 'u', playsInline: 'b', disablePictureInPicture: 'b' }, {
+html('HTMLVideoElement', 'video', { poster: 'u', width: 'w', height: 'w', playsInline: 'b', disablePictureInPicture: 'b' }, {
   get videoWidth() { const m = med(this); return m.ready ? N.mState(this[I])[2] : 0; }, get videoHeight() { const m = med(this); return m.ready ? N.mState(this[I])[3] : 0; },
-  get width() { return parseInt(this.getAttribute('width')) || 0; }, set width(v) { this.setAttribute('width', v); }, get height() { return parseInt(this.getAttribute('height')) || 0; }, set height(v) { this.setAttribute('height', v); },
-  getVideoPlaybackQuality() { const s = med(this).open ? N.mState(this[I]) : []; return { creationTime: N.now(), totalVideoFrames: s[4] || 0, droppedVideoFrames: s[5] || 0, corruptedVideoFrames: 0 }; },
+    getVideoPlaybackQuality() { const s = med(this).open ? N.mState(this[I]) : []; return { creationTime: N.now(), totalVideoFrames: s[4] || 0, droppedVideoFrames: s[5] || 0, corruptedVideoFrames: 0 }; },
   requestVideoFrameCallback(f) { const m = med(this); m.rvfc.push([++m.no, f]); if (m.open) N.mDo(this[I], 5, 1); return m.no; }, cancelVideoFrameCallback(i) { const m = med(this); m.rvfc = m.rvfc.filter(x => x[0] !== i); },
 }, HTMLMediaElement);
-html('HTMLAudioElement', 'audio', null, null, HTMLMediaElement); html('HTMLTrackElement', 'track', { src: 'u', kind: 's', srclang: 's', label: 's', default: 'b' }, {
+html('HTMLAudioElement', 'audio', null, null, HTMLMediaElement); html('HTMLTrackElement', 'track', { src: 'u', kind: ['e', 'kind', 'subtitles', 'subtitles captions descriptions chapters metadata', 'metadata'], srclang: 's', label: 's', default: 'b' }, {
   // Subtitles in files are not loaded: the track is there, switched off and without cues.
-  get track() { if (!this._track) { hide(this, '_track', Object.assign(new TextTrack(this.getAttribute('kind') || 'subtitles', this.label, this.srclang), { mode: 'disabled' })); hide(this._track, '_own', true); } return this._track; }, get readyState() { return 0; },
+  get track() { if (!this._track) { hide(this, '_track', assignTo(new TextTrack(this.kind, this.label, this.srclang), { mode: 'disabled' })); hide(this._track, '_own', true); } return this._track; }, get readyState() { return 0; },
 });
 
 // ---------------------------------------------------------------- media sources
@@ -282,19 +282,19 @@ const msEnd = (s, why) => {
 // A page that takes a format that it was told to avoid still gets it.
 const msCan = t => /^(video|audio)\/(mp4|webm)/i.test(t.trim()) && mCan(t) > (/codecs/i.test(t) ? 1 : 0);
 class MediaSource extends EventTarget {
-  constructor() { super(); hide(this, '_state', 'closed'); hide(this, '_dur', NaN); hide(this, '_el', null); hide(this, '_live', null); hide(this, 'sourceBuffers', new SourceBufferList()); hide(this, 'activeSourceBuffers', new SourceBufferList()); }
+  constructor() { super(); hide(this, '_state', 'closed'); hide(this, '_dur', NaN); hide(this, '_el', null); hide(this, '_live', null); this._sourceBuffers = new SourceBufferList(); this._activeSourceBuffers = new SourceBufferList(); }
   get readyState() { return this._state; } get duration() { return this._state === 'closed' ? NaN : this._dur; }
-  set duration(v) { v = +v; if (!(v >= 0)) throw new TypeError('The duration is not valid.'); msState(this._state === 'open' && !this.sourceBuffers._l.some(b => b._busy), 'The media source is not open or a buffer is updating.'); msDuration(this, v); }
+  set duration(v) { v = +v; if (!(v >= 0)) throw new TypeError('The duration is not valid.'); msState(this._state === 'open' && !this._sourceBuffers._l.some(b => b._busy), 'The media source is not open or a buffer is updating.'); msDuration(this, v); }
   addSourceBuffer(t) {
     t = String(t); if (!t) throw new TypeError('The type is empty.');
     if (!msCan(t)) throw new DOMException(`The type '${t}' is not supported.`, 'NotSupportedError');
     msState(this._state === 'open', 'The media source is not open.');
     const b = mk(SourceBuffer, this, ++sbNo);
     if (!N.msAdd(this._el[I], b._id, t)) throw new DOMException('No more buffers of this kind can be added.', 'QuotaExceededError');
-    addBuf(this.sourceBuffers, b); addBuf(this.activeSourceBuffers, b); mTask(() => mFire(this.sourceBuffers, 'addsourcebuffer')); return b;
+    addBuf(this._sourceBuffers, b); addBuf(this._activeSourceBuffers, b); mTask(() => mFire(this._sourceBuffers, 'addsourcebuffer')); return b;
   }
-  removeSourceBuffer(b) { if (!cutBuf(this.sourceBuffers, b)) throw new DOMException('The buffer is not in this media source.', 'NotFoundError'); cutBuf(this.activeSourceBuffers, b); if (b._busy) sbStop(b); b._gone = true; if (this._el) N.msDrop(this._el[I], b._id); mTask(() => mFire(this.sourceBuffers, 'removesourcebuffer')); }
-  endOfStream(why) { msState(this._state === 'open' && !this.sourceBuffers._l.some(b => b._busy), 'The media source is not open or a buffer is updating.'); msEnd(this, why); }
+  removeSourceBuffer(b) { if (!cutBuf(this._sourceBuffers, b)) throw new DOMException('The buffer is not in this media source.', 'NotFoundError'); cutBuf(this._activeSourceBuffers, b); if (b._busy) sbStop(b); b._gone = true; if (this._el) N.msDrop(this._el[I], b._id); mTask(() => mFire(this._sourceBuffers, 'removesourcebuffer')); }
+  endOfStream(why) { msState(this._state === 'open' && !this._sourceBuffers._l.some(b => b._busy), 'The media source is not open or a buffer is updating.'); msEnd(this, why); }
   setLiveSeekableRange(a, b) { msState(this._state === 'open', 'The media source is not open.'); if (!(a >= 0 && a <= b)) throw new TypeError('The range is not valid.'); this._live = [+a, +b]; } clearLiveSeekableRange() { msState(this._state === 'open', 'The media source is not open.'); this._live = null; }
   static isTypeSupported(t) { t = String(t); return msCan(t) && !N.mAvoid(t); }
 }
@@ -308,7 +308,7 @@ const sbWork = (b, f) => {
   mTask(() => { if (b._turn !== turn) return; b._busy = false; mFire(b, e ? 'error' : 'update'); mFire(b, 'updateend'); if (e) { N.log('warn', 'SourceBuffer: ' + e); if (s._state === 'open') msEnd(s, 'decode'); } });
 };
 class SourceBuffer extends EventTarget {
-  constructor(s, i) { if (!mk.ok) throw new TypeError('Illegal constructor'); super(); for (const [k, v] of Object.entries({ _ms: s, _id: i, _busy: false, _gone: false, _turn: 0, _off: 0, _a: 0, _z: Infinity, _mode: 'segments' })) hide(this, k, v); }
+  constructor(s, i) { if (!mk.ok) throw new TypeError('Illegal constructor'); super(); def(this, { _ms: s, _id: i, _busy: false, _gone: false, _turn: 0, _off: 0, _a: 0, _z: Infinity, _mode: 'segments' }); }
   _ok() { msState(!this._gone && !this._busy, this._gone ? 'The buffer has been removed.' : 'The buffer is still updating.'); return this._ms._el[I]; }
   get updating() { return this._busy; } get buffered() { msState(!this._gone, 'The buffer has been removed.'); return new TimeRanges(this._ms._el ? N.msRanges(this._ms._el[I], this._id) : []); }
   get mode() { return this._mode; } set mode(v) { if (v !== 'segments' && v !== 'sequence') return; const n = this._ok(); msReopen(this._ms); if (v !== this._mode) N.msReset(n, this._id, NaN); this._mode = v; }

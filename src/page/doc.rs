@@ -5,7 +5,7 @@ use super::images::{self, Images};
 use super::stage::{Drawn, Stage};
 use super::{Msg, Open, Part};
 use crate::css::cascade::{media_matches, Env, Sheet, Stylist};
-use crate::css::parse::{forget_sheets, linked_sheet, parse_sheet_at, tokenize, Import, Rule, Tok};
+use crate::css::parse::{forget_sheets, linked_sheet, parse_sheet_at, tokenize, valid_rules, Import, Rule, Tok};
 use crate::css::style::*;
 use crate::css::values::{Image, Len, Rgba};
 use crate::dom::*;
@@ -109,6 +109,8 @@ pub struct Doc {
     pub referrer: String,
     /// How it has been opened, as `performance.navigation` numbers it: a link, again, by going back.
     pub opened: u8,
+    /// The encoding that the page is in.
+    pub charset: &'static str,
     pub vw: f32,
     pub vh: f32,
     /// Device pixels per CSS pixel, zoom included.
@@ -264,6 +266,7 @@ impl Doc {
             url,
             referrer: String::new(),
             opened: 0,
+            charset: "UTF-8",
             vw,
             vh,
             scale,
@@ -335,7 +338,7 @@ impl Doc {
         self.url = Url { around: self.url.around.clone(), ..u };
     }
     pub fn resolve(&self, u: &str) -> Option<Url> {
-        self.base.join(u.trim())
+        self.base.join(u)
     }
 
     /// What is behind a `blob:` address, and its type.
@@ -441,7 +444,7 @@ impl Doc {
             (0..self.fonts.web.len()).collect()
         } else {
             let s = super::canvas2d::text_style(font, "", "");
-            let set = self.fonts.set(&s.font_family, s.font_weight, s.italic);
+            let set = self.fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
             self.fonts.needed(&set, text, ask)
         };
         self.load_fonts();
@@ -806,9 +809,9 @@ impl Doc {
             return e;
         }
         if self.d.tag(n) == "style" {
-            return split_rules(&self.d.text_content(n));
+            return valid_rules(split_rules(&self.d.text_content(n)), false);
         }
-        self.sources.get(&n).and_then(|s| s.css.as_ref()).map_or(vec![], |c| split_rules(&c.0))
+        self.sources.get(&n).and_then(|s| s.css.as_ref()).map_or(vec![], |c| valid_rules(split_rules(&c.0), false))
     }
     /// Whether scripts may neither read nor change a sheet.
     pub fn sheet_shut(&self, n: NodeId) -> bool {
@@ -862,7 +865,7 @@ impl Doc {
         }
         for r in self.adopted.get(&scope).cloned().unwrap_or_default().into_iter().flat_map(|a| a.1) {
             r.iter().for_each(|r| self.st.name_layers(r));
-            out.push(Sheet { scope, rules: r, media: vec![] });
+            out.push(Sheet { scope, rules: r, media: vec![], at: 0 });
         }
     }
     /// Parses CSS from script. Components bring the same text along again and again.
@@ -917,16 +920,22 @@ impl Doc {
                 s.rules = None;
             }
             let base = s.css.as_ref().map_or_else(|| self.base.clone(), |c| c.1.clone());
-            let parts: Vec<_> = l.iter().map(|t| self.parse_shared(t, Some(&base))).collect();
+            // Each is read by itself, but goes by the namespaces of the sheet.
+            let space = |t: &&String| t.get(..10).is_some_and(|n| n.eq_ignore_ascii_case("@namespace"));
+            let spaces: String = l.iter().filter(space).cloned().collect();
+            let parts: Vec<_> = match spaces.is_empty() {
+                true => l.iter().map(|t| self.parse_shared(t, Some(&base))).collect(),
+                false => l.iter().filter(|t| !space(t)).map(|t| self.parse_shared(&format!("{spaces}{t}"), Some(&base))).collect(),
+            };
             parts.iter().for_each(|r| self.find_imports(r));
             self.sources.get_mut(&n).unwrap().parts = parts;
         }
         let parts = self.sources[&n].parts.clone();
         for rules in whole.into_iter().chain(parts) {
-            self.push(scope, rules, media.clone(), out, 0);
+            self.push(scope, rules, media.clone(), out, 0, self.d.n(n).parent);
         }
     }
-    fn push(&mut self, scope: NodeId, rules: Rc<Vec<Rule>>, media: Vec<Tok>, out: &mut Vec<Sheet>, depth: u32) {
+    fn push(&mut self, scope: NodeId, rules: Rc<Vec<Rule>>, media: Vec<Tok>, out: &mut Vec<Sheet>, depth: u32, at: NodeId) {
         if depth < 8 {
             let on = media_matches(&media, &self.st.env);
             for r in rules.iter() {
@@ -936,12 +945,13 @@ impl Doc {
                 if let Rule::Import(i) = r {
                     let Import { url, media: m, .. } = &**i;
                     if let Some(Some(sub)) = self.resolve(url).and_then(|u| self.imports.get(&u.to_string()).cloned()) {
-                        self.push(scope, sub, if m.is_empty() { media.clone() } else { m.to_vec() }, out, depth + 1);
+                        self.push(scope, sub, if m.is_empty() { media.clone() } else { m.to_vec() }, out, depth + 1, at);
                     }
                 }
             }
         }
-        out.push(Sheet { scope, rules, media });
+        let at = if rules.iter().any(Rule::is_about_place) { at } else { 0 };
+        out.push(Sheet { scope, rules, media, at });
     }
 
     fn rebuild(&mut self) {
@@ -953,14 +963,14 @@ impl Doc {
         let Some(faces) = self.st.rebuild(&mut self.d) else { return };
         let mut old = std::mem::take(&mut self.fonts.web);
         for f in faces {
-            let (state, tried) = match old.iter().position(|o| o.family == f.family && o.weight == f.weight && o.italic == f.italic && o.srcs == f.srcs) {
+            let (state, tried) = match old.iter().position(|o| o.family == f.family && o.weight == f.weight && o.italic == f.italic && o.wide == f.wide && o.srcs == f.srcs) {
                 Some(i) => {
                     let o = old.swap_remove(i);
                     (o.state, o.tried)
                 }
                 None => (WebState::Idle, 0),
             };
-            self.fonts.web.push(WebFont { family: f.family, weight: f.weight, italic: f.italic, ranges: f.ranges, srcs: f.srcs, tried, state });
+            self.fonts.web.push(WebFont { family: f.family, weight: f.weight, italic: f.italic, wide: f.wide, ranges: f.ranges, srcs: f.srcs, tried, state });
         }
         self.fonts.wanted.clear();
         self.fonts.invalidate();
@@ -1015,7 +1025,7 @@ impl Doc {
         let again = std::mem::take(&mut self.new_fonts);
         let fonts = &mut self.fonts;
         if self.st.measure(again, |(f, w, i)| {
-            let s = fonts.set(f, *w, *i);
+            let s = fonts.set(f, *w, *i, &Default::default(), false);
             fonts.shape(&s, 100., "0").iter().map(|g| g.adv).sum::<f32>() / 100.
         }) {
             self.d.full_restyle = true;
@@ -1415,7 +1425,7 @@ impl Doc {
         let n = if b == 0 { self.d.html() } else { n };
         let (mx, my) = self.l.max_scroll(b);
         let k = self.scale;
-        let v = ((x.clamp(0., mx) * k).round() / k, (y.clamp(0., my) * k).round() / k);
+        let v = ((self.l.within(b, x, mx) * k).round() / k, (y.clamp(0., my) * k).round() / k);
         let old = self.l.scroll_of(&self.d, b);
         let Some(e) = self.d.el_mut(n) else { return false };
         e.scroll = v;
@@ -1436,7 +1446,7 @@ impl Doc {
         if smooth && self.visible && !self.st.env.reduced_motion {
             if let Some(b) = self.scroll_box(n) {
                 let (mx, my) = self.l.max_scroll(b);
-                self.glides.insert(n, (from, (to.0.clamp(0., mx), to.1.clamp(0., my)), self.st.now));
+                self.glides.insert(n, (from, (self.l.within(b, to.0, mx), to.1.clamp(0., my)), self.st.now));
             }
         } else {
             self.set_scroll(n, to.0, to.1);
@@ -1453,7 +1463,12 @@ impl Doc {
     /// Scrolls whatever is around the box `b` so that `what` can be seen.
     pub(super) fn bring(&mut self, mut b: BoxId, what: impl Fn(&Self) -> Rect, block: &str, inline: &str, smooth: bool) {
         loop {
+            let fixed = self.l.b[b as usize].style.position == Position::Fixed;
             b = self.l.b[b as usize].cp;
+            if b == 0 && fixed {
+                // It does not move with the page.
+                return;
+            }
             if b != 0 && !self.l.b[b as usize].style.scrolls() {
                 continue;
             }
@@ -1465,6 +1480,7 @@ impl Doc {
                 "start" => p - vp,
                 "end" => p + s - vp - vs,
                 "center" => p + s / 2. - vp - vs / 2.,
+                "needed" if p + s <= vp || p >= vp + vs => p + s / 2. - vp - vs / 2.,
                 _ if p < vp => p - vp,
                 _ if p + s > vp + vs => (p + s - vp - vs).min(p - vp),
                 _ => 0.,

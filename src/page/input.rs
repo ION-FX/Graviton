@@ -15,7 +15,7 @@ use crate::css::style::*;
 use crate::dom::*;
 use crate::gfx::Rect;
 use crate::layout::{BoxId, Kind as BoxKind};
-use rquickjs::{Ctx, Function, Object};
+use rquickjs::{Ctx, Object};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -37,6 +37,9 @@ pub struct Mouse {
     pub kind: MouseKind,
     pub x: f32,
     pub y: f32,
+    /// Where that is on the screen, for `screenX` and `screenY`. Pages are told that the window begins at 0, 0, so it is
+    /// counted from there, and a frame gets the same numbers as the page around it.
+    pub on: (f32, f32),
     /// DOM numbering: 0 left, 1 middle, 2 right, 3 back, 4 forward.
     pub button: u8,
     pub mods: Mods,
@@ -64,6 +67,8 @@ enum Drag {
 #[derive(Default)]
 pub struct Ui {
     pub at: (f32, f32),
+    /// The same place on the screen, see `Mouse`.
+    on: (f32, f32),
     over: NodeId,
     down: NodeId,
     buttons: u32,
@@ -344,6 +349,22 @@ pub fn auto_focus(cx: &Ctx, h: &Host) {
     }
 }
 
+/// What is not shown any more does not keep the focus.
+pub fn fix_focus(cx: &Ctx, h: &Host) {
+    let gone = {
+        let mut d = h.doc.borrow_mut();
+        let d = &mut *d;
+        let n = d.d.focus;
+        n != 0 && {
+            d.flush();
+            d.l.box_of(n) == 0 && d.st.style_of(&d.d, n).display != Display::Contents && !ancestors(&d.d, n).into_iter().any(|n| d.d.tag(n) == "canvas")
+        }
+    };
+    if gone {
+        focus(cx, h, 0, false, false);
+    }
+}
+
 pub fn focus(cx: &Ctx, h: &Host, n: NodeId, scroll: bool, key: bool) {
     let old = {
         let mut d = h.doc.borrow_mut();
@@ -370,7 +391,7 @@ pub fn focus(cx: &Ctx, h: &Host, n: NodeId, scroll: bool, key: bool) {
         for x in [old, target] {
             d.d.touch_focus(x);
         }
-        (d.d.focus, d.d.key_focus) = (target, key || target != 0 && is_text_input(&d.d, target));
+        (d.d.focus, d.d.key_focus) = (target, key || !d.d.by_mouse || target != 0 && is_text_input(&d.d, target));
         d.need_paint = true;
         d.caret_on = true;
         if target != 0 && is_text_input(&d.d, target) {
@@ -404,9 +425,28 @@ pub fn focus(cx: &Ctx, h: &Host, n: NodeId, scroll: bool, key: bool) {
         ev(target, "focus", false, old);
         ev(target, "focusin", true, old);
         if scroll && target != 0 {
-            h.doc.borrow_mut().scroll_into_view(target, "nearest", "nearest", false);
+            h.doc.borrow_mut().scroll_into_view(target, "needed", "needed", false);
         }
     }
+}
+
+/// The window of this page gets or loses the keyboard.
+pub fn window_focus(cx: &Ctx, h: &Host, on: bool) {
+    if !on {
+        unlock_pointer(cx, h);
+    }
+    frames::focused(h, Cmd::Focus(on));
+    {
+        let mut d = h.doc.borrow_mut();
+        d.focused = on;
+        d.need_paint = true;
+        if h.within.is_some() {
+            let n = d.d.focus;
+            d.d.touch_focus(n);
+            d.d.aside = !on;
+        }
+    }
+    fire(cx, h, -1, "FocusEvent", if on { "focus" } else { "blur" }, false, false, None);
 }
 
 /// Moves the focus to the next or the previous element that takes it.
@@ -486,8 +526,8 @@ pub fn props<'js>(cx: &Ctx<'js>, h: &Host, button: u8, mods: Mods, detail: u32) 
     let k = h.doc.borrow().scale;
     let _ = o.set("clientX", (u.at.0 * k).round() / k);
     let _ = o.set("clientY", (u.at.1 * k).round() / k);
-    let _ = o.set("screenX", u.at.0.round());
-    let _ = o.set("screenY", u.at.1.round());
+    let _ = o.set("screenX", u.on.0.round());
+    let _ = o.set("screenY", u.on.1.round());
     let _ = o.set("movementX", (u.by.0 * k).round() / k);
     let _ = o.set("movementY", (u.by.1 * k).round() / k);
     let _ = o.set("pressure", if u.buttons != 0 { 0.5 } else { 0. });
@@ -571,7 +611,7 @@ pub fn click(cx: &Ctx, h: &Host, n: NodeId, at: Option<(Mods, u32, u8)>) {
     if let Some(old) = undo {
         if old[0].1 != is_checked(&h.doc.borrow().d, n) {
             tried(h, n);
-            fire(cx, h, n as i64, "InputEvent", "input", true, false, None);
+            fire(cx, h, n as i64, "Event", "input", true, false, None);
             fire(cx, h, n as i64, "Event", "change", true, false, None);
         }
         return;
@@ -792,6 +832,7 @@ fn thumb(d: &Doc, b: BoxId, vertical: bool) -> Option<(Rect, Rect)> {
         (Rect::new(p.right() - 12., p.y, 12., p.h), Rect::new(p.right() - 12., p.y + (p.h - len) * sy / my, 12., len))
     } else {
         let len = (p.w * p.w / (p.w + mx)).max(24.).min(p.w);
+        let sx = if d.l.rtl(b) { sx + mx } else { sx };
         (Rect::new(p.x, p.bottom() - 12., p.w, 12.), Rect::new(p.x + (p.w - len) * sx / mx, p.bottom() - 12., len, 12.))
     })
 }
@@ -865,23 +906,29 @@ pub fn hover(cx: &Ctx, h: &Host, t: NodeId) {
             d.need_paint |= !d.imgs.film.is_empty() && a.iter().chain(&b).any(|n| d.d.tag(*n) == "video");
             (a, b)
         };
-        let ev = |n: NodeId, name: &str, bubbles: bool, rel: NodeId| {
-            for (cls, pre) in [("PointerEvent", "pointer"), ("MouseEvent", "mouse")] {
+        // First the pointer has come, and then the mouse.
+        for (cls, pre) in [("PointerEvent", "pointer"), ("MouseEvent", "mouse")] {
+            let ev = |n: NodeId, name: &str, bubbles: bool, rel: NodeId| {
                 let ty = format!("{pre}{name}");
                 if n != 0 && listens(h, &ty) {
                     let p = props(cx, h, 0, Mods::default(), 0);
                     let _ = p.set("relatedTarget", rel);
+                    // Nothing was pressed for it, and only `mousemove` says how far the pointer went.
+                    let _ = (p.set("movementX", 0), p.set("movementY", 0));
+                    if pre == "pointer" {
+                        let _ = p.set("button", -1);
+                    }
                     fire(cx, h, n as i64, cls, &ty, bubbles, bubbles, Some(p));
                 }
+            };
+            ev(old, "out", true, t);
+            for &n in a.iter().filter(|n| !b.contains(n)) {
+                ev(n, "leave", false, t);
             }
-        };
-        ev(old, "out", true, t);
-        for &n in a.iter().filter(|n| !b.contains(n)) {
-            ev(n, "leave", false, t);
-        }
-        ev(t, "over", true, old);
-        for &n in b.iter().rev().filter(|n| !a.contains(n)) {
-            ev(n, "enter", false, old);
+            ev(t, "over", true, old);
+            for &n in b.iter().rev().filter(|n| !a.contains(n)) {
+                ev(n, "enter", false, old);
+            }
         }
     }
     let (cur, status) = {
@@ -954,12 +1001,7 @@ pub fn unlock_pointer(cx: &Ctx, h: &Host) {
         return;
     }
     plock_signal(h, 0, false);
-    let g = cx.globals();
-    if let Ok(d) = g.get::<_, Object>("document") {
-        if let Ok(f) = d.get::<_, Function>("_plSync") {
-            let _ = f.call::<_, ()>((0u32,));
-        }
-    }
+    call::<_, ()>(cx, h, "unlocked", ());
     checkpoint(cx, h);
     let (x, y) = h.ui.borrow().at;
     let t = target_at(h, x, y);
@@ -1023,6 +1065,9 @@ fn mouse_locked(cx: &Ctx, h: &Host, m: Mouse, n: NodeId) {
 
 pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) {
     h.arm();
+    if m.kind == MouseKind::Down {
+        h.doc.borrow_mut().d.by_mouse = true;
+    }
     if h.ui.borrow().locked != 0 {
         let n = h.ui.borrow().locked;
         if !h.doc.borrow().d.connected(n) || h.doc.borrow().d.el(n).is_none() {
@@ -1044,7 +1089,7 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) {
     {
         let mut u = h.ui.borrow_mut();
         u.by = if m.kind == MouseKind::Move && u.at.0 >= 0. { (m.x - u.at.0, m.y - u.at.1) } else { (0., 0.) };
-        u.at = (m.x, m.y);
+        (u.at, u.on) = ((m.x, m.y), m.on);
         let bit = button_bit(m.button);
         match m.kind {
             MouseKind::Down => u.buttons |= bit,
@@ -1094,7 +1139,8 @@ fn mouse_move(cx: &Ctx, h: &Host, m: Mouse) {
                 if v {
                     d.set_scroll(n, sx, (m.y - grab - track.y) / (track.h - t.h).max(1.) * my);
                 } else {
-                    d.set_scroll(n, (m.x - grab - track.x) / (track.w - t.w).max(1.) * mx, sy);
+                    let from = if d.l.rtl(b) { mx } else { 0. };
+                    d.set_scroll(n, (m.x - grab - track.x) / (track.w - t.w).max(1.) * mx - from, sy);
                 }
             }
         }
@@ -1247,7 +1293,7 @@ fn range_to(cx: &Ctx, h: &Host, n: NodeId, x: f32) {
     };
     if old != new {
         set_value(&mut h.doc.borrow_mut(), n, &new);
-        fire(cx, h, n as i64, "InputEvent", "input", true, false, None);
+        fire(cx, h, n as i64, "Event", "input", true, false, None);
     }
 }
 
@@ -1258,7 +1304,7 @@ fn step_to(cx: &Ctx, h: &Host, n: NodeId, new: String) {
     }
     set_value(&mut h.doc.borrow_mut(), n, &new);
     h.ui.borrow_mut().start_value = new;
-    fire(cx, h, n as i64, "InputEvent", "input", true, false, None);
+    fire(cx, h, n as i64, "Event", "input", true, false, None);
     fire(cx, h, n as i64, "Event", "change", true, false, None);
 }
 
@@ -1313,6 +1359,10 @@ fn mouse_down(cx: &Ctx, h: &Host, m: Mouse) {
         // A label moves focus to its control on click, not here.
         l.iter().copied().find(|&n| focusable(&d, n)).filter(|_| !l.iter().any(|&n| is_disabled(&d.d, n)))
     };
+    // The page around tells a frame that it has the focus too, but only after this click.
+    if h.within.is_some() && !h.doc.borrow().focused {
+        window_focus(cx, h, true);
+    }
     // The right button selects what the menu is about but otherwise leaves the page as it is.
     if m.button != 2 || f.is_some() {
         focus(cx, h, f.unwrap_or(0), false, false);
@@ -1563,7 +1613,7 @@ pub fn roll(h: &Host, d: &mut Doc, mut b: BoxId, dx: f32, dy: f32, smooth: bool)
         let (mx, my) = d.l.max_scroll(b);
         // Continue from where a running glide is heading.
         let (sx, sy) = d.glides.get(&n).map_or(d.l.scroll_of(&d.d, b), |g| g.1);
-        let nx = if ax { (sx + dx).clamp(0., mx) } else { sx };
+        let nx = if ax { d.l.within(b, sx + dx, mx) } else { sx };
         let ny = if ay { (sy + dy).clamp(0., my) } else { sy };
         if (nx - sx).abs() > 0.01 || (ny - sy).abs() > 0.01 {
             return d.scroll_to(n, nx, ny, smooth);
@@ -1633,7 +1683,7 @@ fn pick(cx: &Ctx, h: &Host, sel: NodeId, opt: NodeId) {
 fn picked(cx: &Ctx, h: &Host, sel: NodeId) {
     tried(h, sel);
     h.s.borrow_mut().epoch += 1;
-    fire(cx, h, sel as i64, "InputEvent", "input", true, false, None);
+    fire(cx, h, sel as i64, "Event", "input", true, false, None);
     fire(cx, h, sel as i64, "Event", "change", true, false, None);
 }
 /// Returns whether the event was for the list and not for the page.
@@ -2075,6 +2125,9 @@ fn along_text(h: &Host, host: NodeId, k: &Key) -> bool {
 
 pub fn key(cx: &Ctx, h: &Host, k: Key) {
     h.arm();
+    if k.down {
+        h.doc.borrow_mut().d.by_mouse = false;
+    }
     if k.key == "Escape" {
         if k.down && h.ui.borrow().locked != 0 {
             unlock_pointer(cx, h);

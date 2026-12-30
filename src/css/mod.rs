@@ -4,6 +4,7 @@ pub mod parse;
 pub mod props;
 pub mod select;
 pub mod style;
+pub mod syntax;
 pub mod values;
 pub mod computed;
 pub mod inval;

@@ -502,7 +502,7 @@ impl Env for Browser {
         }
     }
     fn wake(&mut self, url: &str) -> Option<u32> {
-        let (inst, page) = self.start_sized((800., 600., 1.), false, false, Some(HashMap::new()))?;
+        let (inst, page) = self.start_sized((800., 600., 1.), (800., 600.), false, false, Some(HashMap::new()))?;
         page.send(Cmd::Navigate(url.into()));
         self.exts.backs.push((inst, page));
         Some(inst)

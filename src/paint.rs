@@ -258,7 +258,8 @@ impl<'a> Painter<'a> {
             }
             let (sx, sy) = self.l.scroll_of(self.d, 0);
             let (dw, dh) = (self.l.b[0].sw, self.l.b[0].sh);
-            let area = if s.bg_fixed { view } else { Rect::new(-sx, -sy, dw, dh) };
+            let far = if self.l.rtl(0) { view.w - dw } else { 0. };
+            let area = if s.bg_fixed { view } else { Rect::new(far - sx, -sy, dw, dh) };
             self.bg_images(&s, &area, &area, &[(0., 0.); 4], &view, false);
         }
         if root == 0 {
@@ -321,7 +322,7 @@ impl<'a> Painter<'a> {
             let e = &l.b[k as usize];
             let fixed = e.style.position == Position::Fixed && e.cp == 0;
             if !fixed {
-                if e.cp != 0 && l.b[e.cp as usize].style.clips() {
+                if e.cp != 0 && (l.b[e.cp as usize].style.clips() || l.b[e.cp as usize].style.clip.is_some()) {
                     clips.push((e.cp, x, y));
                 }
                 let (sx, sy) = l.scroll_of(self.d, e.cp);
@@ -353,7 +354,7 @@ impl<'a> Painter<'a> {
         // `ink` includes the box's own transform, so test it in the outer space.
         let ink = if s.has_transform() { Rect::new(-1e5, -1e5, 2e5, 2e5) } else { e.ink.shift(x, y) };
         let vis = wide || self.c.visible(&ink) || (inline && !self.c.clip.r.is_empty());
-        if vis && s.opacity > 0. && !s.clip_empty {
+        if vis && s.opacity > 0. && s.clip_rect(e.w, e.h).is_none_or(|r| r.w > 0. && r.h > 0.) {
             self.effects(b, x, y, &s, |p| p.layer_content(b, x, y));
         }
         (self.troot, self.torg, self.base) = old;
@@ -380,6 +381,10 @@ impl<'a> Painter<'a> {
         let bx = Rect::new(x, y, w, h);
         let k = self.c.m.mean_scale();
         let outer = self.base.clone();
+        if let Some(q) = s.clip_rect(w, h) {
+            self.c.clip_rrect(&q.shift(x, y), [(0., 0.); 4]);
+            self.base = self.c.clip.clone();
+        }
         if s.clip_path != ClipPath::None {
             self.clip_shape(&s.clip_path, &bx);
             // Layers inside start from here.
@@ -583,19 +588,28 @@ impl<'a> Painter<'a> {
         let e = &self.l.b[b as usize];
         let r = Rect::new(x, y, e.w, e.h);
         let s = &e.style;
+        if let Some(q) = s.clip_rect(e.w, e.h) {
+            self.c.clip_rrect(&q.shift(x, y), [(0., 0.); 4]);
+        }
+        if !s.clips() {
+            return;
+        }
         let mut i = e.bw;
         if matches!(e.kind, Kind::Rep(_)) {
             i = std::array::from_fn(|k| e.bw[k] + e.pad[k]);
         } else if self.d.is_field(e.node) || self.d.tag(e.node) == "select" {
             (i[1], i[3]) = (e.bw[1] + e.pad[1], e.bw[3] + e.pad[3]);
+            if s.appearance && self.d.is_html(e.node, "select") {
+                i[if s.rtl { 3 } else { 1 }] += 16.;
+            }
         }
         let rad = inner_radii(&radii(s, e.w, e.h), i);
         let mut q = r.inset(i);
         // An axis that stays visible is not clipped.
-        if s.overflow_x == Overflow::Visible && !s.contain_paint {
+        if s.overflow_x == Overflow::Visible && s.held() & hold::PAINT == 0 {
             (q.x, q.w) = (q.x - 1e5, q.w + 2e5);
         }
-        if s.overflow_y == Overflow::Visible && !s.contain_paint {
+        if s.overflow_y == Overflow::Visible && s.held() & hold::PAINT == 0 {
             (q.y, q.h) = (q.y - 1e5, q.h + 2e5);
         }
         self.c.clip_rrect(&q, rad);
@@ -617,7 +631,7 @@ impl<'a> Painter<'a> {
             return;
         }
         if let (false, Some(m), Some(b0)) = (back, &e.marker, e.base) {
-            self.marker(b, m, x, y + b0);
+            self.marker(b, m, x, if e.node == 0 { y } else { y + b0 });
         }
         if let Some(i) = &e.inl {
             if !back {
@@ -717,31 +731,54 @@ impl<'a> Painter<'a> {
     }
 
     fn marker(&mut self, b: BoxId, m: &str, x: f32, base: f32) {
-        let s = self.l.b[b as usize].style.clone();
-        let c = self.l.b[b as usize].node;
-        let (color, fs) = self.st.pseudos.get(&(c, Pseudo::Marker)).map_or((s.color, s.font_size), |p| (p.color, p.font_size));
-        let r = fs * 0.17;
-        let right = if s.rtl { self.l.b[b as usize].w } else { 0. };
-        let (cx, cy) = (if s.rtl { x + right + fs * 0.75 } else { x - fs * 0.75 }, base - fs * 0.32);
+        let e = &self.l.b[b as usize];
+        let (inside, right) = (e.node == 0, e.w);
+        let s = self.st.pseudos.get(&(e.node, Pseudo::Marker)).filter(|_| !inside).unwrap_or(&e.style).clone();
+        let (rtl, fs, color) = (e.style.rtl, s.font_size, s.color);
+        let set = self.fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
+        if !sign(m) {
+            // `3. ` is the other way round there.
+            let t = match m.strip_suffix(". ") {
+                Some(n) if rtl => format!(" .{n}"),
+                _ => m.to_string(),
+            };
+            let g = self.fonts.shape(&set, fs, &t);
+            let w: f32 = g.iter().map(|g| g.adv).sum();
+            return self.glyphs(&g, if rtl { x + right } else { x - w }, base, fs, &self.ink(color));
+        }
+        let asc = self.fonts.metrics(&set, fs).asc;
+        let ((all, w), third) = (sign_size(m, asc, fs), (asc * 2. / 3.).floor());
+        let arrow = m >= "\u{4}";
+        let (gap, own, top) = if arrow { (fs * 0.4, 0., base - w) } else { (third + 7., if inside { 1. } else if rtl { 2. } else { 0. }, (base - asc + (3. * (asc - third) / 2.).floor()).round()) };
+        let left = match (inside, rtl) {
+            (true, _) => x,
+            (_, true) => x + right + gap - if arrow { 0. } else { all },
+            _ => x - gap - if arrow { all } else { 0. },
+        } + own;
+        let left = if arrow { left } else { left.round() };
+        let r = Rect::new(left, top, w, w);
         let mut p = Path::new();
         match m {
-            "•" | "◦" => {
-                p.ellipse(cx, cy, r, r);
-                if m == "•" {
-                    self.c.fill_path(&p, false, &self.ink(color));
-                } else {
-                    let q = stroke(&p, &Stroke::new(1.), &self.c.m);
-                    self.c.fill_polys(q, false, &self.ink(color));
-                }
+            "\u{1}" => p.ellipse(r.x + w / 2., r.y + w / 2., w / 2., w / 2.),
+            "\u{2}" => {
+                p.ellipse(r.x + w / 2., r.y + w / 2., w / 2., w / 2.);
+                let q = stroke(&p, &Stroke::new(1.), &self.c.m);
+                return self.c.fill_polys(q, false, &self.ink(color));
             }
-            "▪" => self.c.fill_rect(&Rect::new(cx - r, cy - r, r * 2., r * 2.), &self.ink(color)),
+            "\u{3}" => return self.c.fill_rect(&r, &self.ink(color)),
             _ => {
-                let set = self.fonts.set(&s.font_family, s.font_weight, s.italic);
-                let g = self.fonts.shape(&set, fs, m);
-                let w: f32 = g.iter().map(|g| g.adv).sum();
-                self.glyphs(&g, if s.rtl { x + right + fs * 0.4 } else { x - w - fs * 0.4 }, base, fs, &self.ink(color));
+                let of = match (m, rtl) {
+                    ("\u{5}", _) => [(0., 0.07), (1., 0.07), (0.5, 0.93)],
+                    (_, true) => [(1., 0.), (0.14, 0.5), (1., 1.)],
+                    _ => [(0., 0.), (0.86, 0.5), (0., 1.)],
+                };
+                p.move_to(r.x + of[0].0 * w, r.y + of[0].1 * w);
+                p.line_to(r.x + of[1].0 * w, r.y + of[1].1 * w);
+                p.line_to(r.x + of[2].0 * w, r.y + of[2].1 * w);
+                p.close();
             }
         }
+        self.c.fill_path(&p, false, &self.ink(color));
     }
 
     // ---------------------------------------------------------------- text
@@ -835,7 +872,7 @@ impl<'a> Painter<'a> {
         // Text alone does not need them.
         let marks = if self.marks.is_empty() { vec![] } else { self.marks.get(&f.b).cloned().unwrap_or_default() };
         let m = if deco.is_empty() && sel.is_none() && marks.is_empty() { Metrics::default() } else {
-            let set = self.fonts.set(&s.font_family, s.font_weight, s.italic);
+            let set = self.fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
             self.fonts.metrics(&set, s.font_size)
         };
         let line = |me: &mut Self, st: &Style, y: f32, th: f32| {
@@ -985,9 +1022,48 @@ impl<'a> Painter<'a> {
             return;
         }
         self.decor_at(b, &s, &r, e.bw, (true, true));
+        if e.node != 0 && e.pseudo.is_none() && s.appearance && self.d.is_html(e.node, "select") {
+            let (cx, cy) = (if s.rtl { x + 9. } else { x + e.w - 9. }, y + e.h / 2. - 1.);
+            let mut p = Path::new();
+            p.move_to(cx - 4., cy - 1.5);
+            p.line_to(cx, cy + 2.5);
+            p.line_to(cx + 4., cy - 1.5);
+            let polys = stroke(&p, &Stroke::new(1.5), &self.c.m);
+            self.c.fill_polys(polys, false, &self.ink(s.color));
+        }
+    }
+
+    /// A field or button that a page has given neither a border nor a background looks like the ones of the system.
+    fn look(&self, b: BoxId, s: &Rc<Style>) -> Option<Rc<Style>> {
+        let e = &self.l.b[b as usize];
+        let tag = if e.pseudo == Some(Pseudo::FileButton) { "button" } else { self.d.tag(e.node) };
+        if e.node == 0 || !s.appearance || !matches!(tag, "input" | "button" | "select" | "textarea") || e.pseudo.is_some() && tag != "button" || !self.d.is_html(e.node, self.d.tag(e.node)) {
+            return None;
+        }
+        let gray = |a: f32| Rgba::u8(118, 118, 118, a);
+        let c = s.border_c[0].unwrap_or(s.color);
+        let plain = match s.border_s[0] {
+            BorderStyle::Outset => s.border_w == [2.; 4] && [Rgba::BLACK, Rgba::WHITE, gray(0.3)].contains(&c),
+            BorderStyle::Inset => s.border_w == [2.; 4] && [gray(1.), gray(0.3)].contains(&c),
+            BorderStyle::Solid => s.border_w == [1.; 4] && (matches!(tag, "select" | "textarea") && [gray(1.), gray(0.3)].contains(&c) || matches!(e.kind, Kind::Rep(Rep::Control)) && [Rgba::BLACK, Rgba::WHITE, gray(0.3)].contains(&c)),
+            _ => false,
+        };
+        let even = (1..4).all(|i| s.border_s[i] == s.border_s[0] && s.border_c[i] == s.border_c[0]);
+        let round = radii(s, e.w, e.h).iter().any(|q| q.0 > 0.);
+        if !plain || !even || round || !crate::css::values::of_fields(s.bg_color) || s.bg_image.iter().any(|i| i.is_some()) {
+            return None;
+        }
+        let r = Len::Px(if tag == "button" || s.border_s[0] == BorderStyle::Outset || tag == "select" || matches!(e.kind, Kind::Rep(_)) { 3. } else { 2. });
+        let c = Some(gray(if c.a < 1. { 0.3 } else { 1. }));
+        let mut n = Style { border_w: [1.; 4], border_s: [BorderStyle::Solid; 4], ..(**s).clone() };
+        n.border_c = [c; 4];
+        n.radius = std::array::from_fn(|_| (r.clone(), r.clone()));
+        Some(Rc::new(n))
     }
 
     fn decor_at(&mut self, b: BoxId, s: &Rc<Style>, r: &Rect, bw: [f32; 4], ends: (bool, bool)) {
+        let own = self.look(b, s);
+        let (s, bw) = own.as_ref().map_or((s, bw), |s| (s, s.border_w));
         // Also a line without height can throw a shadow.
         let flat = r.w <= 0. || r.h <= 0.;
         if flat && s.shadow.is_empty() {
@@ -1571,9 +1647,10 @@ impl<'a> Painter<'a> {
             ("input", "radio") => {
                 let k = (r.w / 2., r.h / 2.);
                 self.c.fill_rrect(r, [k; 4], &Paint::color(if on { accent } else { gray }));
-                self.c.fill_rrect(&r.inflate(-1.5), [(k.0 - 1.5, k.1 - 1.5); 4], &blank);
+                self.c.fill_rrect(&r.inflate(-1.), [(k.0 - 1., k.1 - 1.); 4], &blank);
                 if on {
-                    self.c.fill_rrect(&r.inflate(-r.w * 0.25), [(k.0, k.1); 4], &Paint::color(accent));
+                    let d = (r.w * 0.16).round();
+                    self.c.fill_rrect(&r.inflate(-d), [((k.0 - d).max(0.), (k.1 - d).max(0.)); 4], &Paint::color(accent));
                 }
             }
             ("input", "range") => {
@@ -1588,7 +1665,9 @@ impl<'a> Painter<'a> {
             }
             ("input", "color") => {
                 let c = parse_hex(crate::css::select::control_value(self.d, n).trim_start_matches('#')).unwrap_or(Rgba::BLACK);
-                self.c.fill_rrect(r, [(3., 3.); 4], &Paint::color(c));
+                let r = r.inset([4., 2., 4., 2.]);
+                self.c.fill_rect(&r, &Paint::color(gray));
+                self.c.fill_rect(&r.inflate(-1.), &Paint::color(c));
             }
             _ => {
                 let mx = num("max", 1.);
@@ -1598,19 +1677,10 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Thin overlay scrollbars for scrollable boxes, and the arrow of a select.
+    /// Thin overlay scrollbars for scrollable boxes.
     fn scrollbars(&mut self, b: BoxId, x: f32, y: f32) {
         let e = &self.l.b[b as usize];
         let s = &e.style;
-        if e.node != 0 && self.d.is_html(e.node, "select") && s.appearance {
-            let (cx, cy) = (x + e.w - 13., y + e.h / 2. - 1.);
-            let mut p = Path::new();
-            p.move_to(cx - 4., cy - 1.5);
-            p.line_to(cx, cy + 2.5);
-            p.line_to(cx + 4., cy - 1.5);
-            let polys = stroke(&p, &Stroke::new(1.5), &self.c.m);
-            return self.c.fill_polys(polys, false, &self.ink(s.color));
-        }
         let root = b == 0;
         let (ax, ay) = if root { self.l.root_scrolls(self.d) } else { (matches!(s.overflow_x, Overflow::Auto | Overflow::Scroll), matches!(s.overflow_y, Overflow::Auto | Overflow::Scroll)) };
         if (!ax && !ay) || s.scrollbar_none {
@@ -1638,6 +1708,7 @@ impl<'a> Painter<'a> {
         }
         if ax && mx > 0.5 {
             let len = (p.w * p.w / (p.w + mx)).max(24.).min(p.w);
+            let sx = if self.l.rtl(b) { sx + mx } else { sx };
             let at = p.x + (p.w - len) * sx / mx;
             self.c.fill_rrect(&Rect::new(at + 1., p.bottom() - t - 1., len - 2., t), [(t / 2., t / 2.); 4], &color);
         }

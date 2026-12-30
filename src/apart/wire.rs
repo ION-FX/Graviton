@@ -271,7 +271,7 @@ records! {
     IRect { x0, y0, x1, y1 }
     Look { dark, force, except }
     Mods { ctrl, shift, alt, meta }
-    Mouse { kind, x, y, button, mods }
+    Mouse { kind, x, y, on, button, mods }
     Key { down, key, code, mods, repeat }
     Nav { url, replace, post, target }
     Picked { name, path, date, body }
@@ -289,7 +289,7 @@ choices!(Say { 1 Open { url, frame, kind }, 2 Say(a), 3 Log(a, b), 4 Shut });
 choices!(At { 1 Blank, 2 Foreign, 3 Here(a), 4 Gone });
 choices!(Do { 1 Go { nav, from }, 2 Write(a, b), 3 Close, 4 Focus, 5 Reload, 6 Disown });
 choices!(Cmd {
-    1 Navigate(a), 2 Sleep(a), 3 Trim, 4 Restore(a), 5 Open(a), 6 Seen(a), 7 TabIn(a), 8 Reload(a), 9 Stop, 10 Go(a), 11 Resize { w, h, scale }, 12 Show(a), 13 Look(a), 14 Focus(a),
+    1 Navigate(a), 2 Sleep(a), 3 Trim, 4 Restore(a), 5 Open(a), 6 Seen(a), 7 TabIn(a), 8 Reload(a), 9 Stop, 10 Go(a), 11 Resize { w, h, scale, outer }, 12 Show(a), 13 Look(a), 14 Focus(a),
     15 Fullscreen(a), 16 Mouse(a), 17 Wheel { x, y, dx, dy, mods, smooth }, 18 Key(a), 19 Paste(a), 20 Copy, 21 Cut, 22 SelectAll, 23 Find { text, step }, 24 Eval(a), 25 Emit { chan, args },
     26 Reply { id, ok, json }, 27 AskLogins, 28 Logins { ticket, head, rows }, 29 Fill(a), 30 Report, 31 Mem, 32 Bare(a), 33 Verify, 34 Close, 35 Around(a, b),
     75 Answer { ticket, ok, text, hush }, 76 Leaving, 77 Redraw,
@@ -364,8 +364,8 @@ mod tests {
         for c in [
             Cmd::Open(Box::new(Open { nav: Nav { url: "x".into(), replace: true, post: None, target: "_top".into() }, from: u.clone(), text: Some(("t".into(), u.clone())) })),
             Cmd::Restore(Box::new(rest)),
-            Cmd::Resize { w: 1.5, h: 2., scale: 1.25 },
-            Cmd::Mouse(Mouse { kind: MouseKind::Up, x: 1., y: -1., button: 2, mods: Mods { ctrl: true, ..Default::default() } }),
+            Cmd::Resize { w: 1.5, h: 2., scale: 1.25, outer: (3., 4.5) },
+            Cmd::Mouse(Mouse { kind: MouseKind::Up, x: 1., y: -1., on: (3., 4.5), button: 2, mods: Mods { ctrl: true, ..Default::default() } }),
             Cmd::Look(Look { dark: true, force: false, except: Arc::new(vec!["a.b".into()]) }),
             Cmd::Logins { ticket: 9, head: "h".into(), rows: vec![("a".into(), "b".into())] },
             Cmd::Close,

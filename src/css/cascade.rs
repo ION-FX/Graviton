@@ -4,6 +4,7 @@ use super::parse::*;
 use super::props as P;
 use super::select::*;
 use super::style::*;
+use super::syntax::Syntax;
 use super::values::*;
 use crate::dom::*;
 use crate::util::{HashMap, HashSet};
@@ -23,12 +24,33 @@ pub struct Sheet {
     pub scope: NodeId,
     pub rules: Rc<Vec<Rule>>,
     pub media: Vec<Tok>,
+    /// The element around the sheet if an `@scope` in it is about that, or 0.
+    pub at: NodeId,
 }
 
 /// Families, weight, and whether it is italic.
 pub type Digit = (Rc<[Rc<str>]>, u16, bool);
 
-type Cond = Option<Rc<(Option<Atom>, Rc<[Tok]>)>>;
+/// What a rule asks of the surroundings of an element, from the inside out.
+type Cond = Option<Rc<Around>>;
+struct Around {
+    up: Cond,
+    what: Where,
+    /// Whether it or one around it is an `@scope`.
+    scoped: bool,
+}
+enum Where {
+    /// `@container`: the name and the condition.
+    Container(Option<Atom>, Rc<[Tok]>),
+    /// `@scope`: where it begins and ends.
+    Scope(Option<Sels>, Sels),
+}
+fn each(c: &Cond) -> impl Iterator<Item = &Rc<Around>> {
+    std::iter::successors(c.as_ref(), |c| c.up.as_ref())
+}
+fn is_scoped(c: &Cond) -> bool {
+    c.as_ref().is_some_and(|c| c.scoped)
+}
 
 /// A rule for one of its selectors.
 struct Flat {
@@ -56,6 +78,8 @@ struct Entry {
 /// A style sheet whose rules are in the index.
 struct Loaded {
     src: Rc<Vec<Rule>>,
+    /// See `Sheet`.
+    at: NodeId,
     scope: NodeId,
     /// Position among the sheets.
     pos: u32,
@@ -206,6 +230,7 @@ pub struct Vars {
 #[derive(Clone, PartialEq)]
 struct Registered {
     inherits: bool,
+    syntax: Option<Syntax>,
     initial: Option<Rc<[Tok]>>,
 }
 
@@ -289,21 +314,26 @@ pub struct FontFace {
     pub family: String,
     pub weight: (u16, u16),
     pub italic: bool,
+    /// The least and the most of `font-stretch`, as in `Forms::wide`.
+    pub wide: (i16, i16),
     pub srcs: Vec<(String, Option<String>)>,
     pub ranges: Vec<(u32, u32)>,
 }
 
 type Key = (NodeId, Option<Pseudo>);
+type Starts = Rc<[(NodeId, u32)]>;
 
 /// A rule that applies to an element, in the order of the cascade.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Matched {
     pseudo: u8,
     origin: u8,
-    /// Rules of the shadow tree itself, of the element's own tree, and for `::part`.
+    /// Rules of its shadow tree, of the trees that it is in a slot of, of its `OWN` and for `::part`.
     tree: u8,
     layer: u32,
     spec: u32,
+    /// The closer the start of its `@scope` is, the more; 0 if it is not in one.
+    near: u32,
     sheet: u32,
     nth: u32,
     /// Index into `Stylist::rules`, or one of the two below.
@@ -312,6 +342,7 @@ struct Matched {
 /// Declarations from presentational attributes and from the `style` attribute.
 const HINTS: u32 = u32::MAX - 1;
 const INLINE: u32 = u32::MAX;
+const OWN: u8 = 8;
 
 fn code(p: Option<Pseudo>) -> u8 {
     p.map_or(0, |p| p as u8 + 1)
@@ -391,6 +422,8 @@ pub struct Stylist {
     /// How many of the rules in `inval` are gone.
     old_rules: usize,
     registered: HashMap<Atom, Registered>,
+    /// Those of `CSS.registerProperty`, which count more than the rules.
+    scripted: HashMap<Atom, Registered>,
     keyframes: HashMap<Atom, Rc<Vec<Keyframe>>>,
     inval: Rc<Inval>,
     bloom: Option<Bloom>,
@@ -647,6 +680,7 @@ impl Stylist {
             ranks: vec![],
             old_rules: 0,
             registered: HashMap::default(),
+            scripted: HashMap::default(),
             keyframes: HashMap::default(),
             inval: Default::default(),
             bloom: None,
@@ -748,32 +782,32 @@ impl Stylist {
             self.old_rules = 0;
             self.inval = Default::default();
             let ua = self.ua.clone();
-            self.load(ua, 0, true, 0);
+            self.load(ua, 0, 0, true, 0);
             d.full_restyle = true;
         }
-        let mut want: Vec<(NodeId, Rc<Vec<Rule>>)> = self.user.iter().chain(self.more.iter().map(|m| &m.1)).map(|u| (0, u.clone())).collect();
-        want.extend(self.sheets.iter().filter(|s| media_matches(&s.media, &self.env)).map(|s| (s.scope, s.rules.clone())));
+        let mut want: Vec<(NodeId, NodeId, Rc<Vec<Rule>>)> = self.user.iter().chain(self.more.iter().map(|m| &m.1)).map(|u| (0, 0, u.clone())).collect();
+        want.extend(self.sheets.iter().filter(|s| media_matches(&s.media, &self.env)).map(|s| (s.scope, s.at, s.rules.clone())));
         // Sheets that stay in the same order keep their rules.
-        let mut have: HashMap<(NodeId, *const Vec<Rule>), Vec<u32>> = HashMap::default();
+        let mut have: HashMap<(NodeId, NodeId, *const Vec<Rule>), Vec<u32>> = HashMap::default();
         let mut old: Vec<(u32, u32)> = self.loaded.iter().enumerate().skip(1).filter_map(|(i, l)| Some((l.as_ref()?.pos, i as u32))).collect();
         old.sort_unstable();
         for &(_, i) in old.iter().rev() {
             let l = self.loaded[i as usize].as_ref().unwrap();
-            have.entry((l.scope, Rc::as_ptr(&l.src))).or_default().push(i);
+            have.entry((l.scope, l.at, Rc::as_ptr(&l.src))).or_default().push(i);
         }
         let had_faces: Vec<FontFace> = self.faces();
         let old_layers = std::mem::replace(&mut self.ranks, self.layers.rank());
         let (mut added, mut kept, mut last) = (vec![], HashSet::default(), 0);
-        for (i, (scope, src)) in want.into_iter().enumerate() {
+        for (i, (scope, around, src)) in want.into_iter().enumerate() {
             let at = i as u32 + 1;
-            let same = have.get_mut(&(scope, Rc::as_ptr(&src))).and_then(|l| l.pop()).filter(|&i| self.loaded[i as usize].as_ref().is_some_and(|l| l.pos > last));
+            let same = have.get_mut(&(scope, around, Rc::as_ptr(&src))).and_then(|l| l.pop()).filter(|&i| self.loaded[i as usize].as_ref().is_some_and(|l| l.pos > last));
             match same {
                 Some(i) => {
                     let l = self.loaded[i as usize].as_mut().unwrap();
                     last = std::mem::replace(&mut l.pos, at);
                     kept.insert(i);
                 }
-                None => added.push((src, scope, at)),
+                None => added.push((src, scope, around, at)),
             }
         }
         let gone: HashSet<u32> = old.into_iter().map(|o| o.1).filter(|i| !kept.contains(i)).collect();
@@ -784,12 +818,20 @@ impl Stylist {
             self.inval = Default::default();
             self.old_rules = 0;
             d.has_seen.clear();
-            let inv = Rc::get_mut(&mut self.inval).unwrap();
-            self.rules.iter().filter(|f| f.sheet != GONE && !gone.contains(&f.sheet)).for_each(|f| inv.add(&f.sels, f.idx));
+            let (inv, mut known) = (Rc::get_mut(&mut self.inval).unwrap(), HashSet::default());
+            self.rules.iter().filter(|f| f.sheet != GONE && !gone.contains(&f.sheet)).for_each(|f| {
+                inv.add(&f.sels, f.idx);
+                for c in each(&f.cont).filter(|_| is_scoped(&f.cont)) {
+                    if let (Where::Scope(a, b), true) = (&c.what, known.insert(Rc::as_ptr(c))) {
+                        a.iter().for_each(|a| inv.around(a));
+                        inv.around(b);
+                    }
+                }
+            });
         }
         let mut new: Vec<u32> = vec![];
-        for (src, scope, at) in added {
-            let i = self.load(src, scope, false, at);
+        for (src, scope, around, at) in added {
+            let i = self.load(src, scope, around, false, at);
             new.extend(&self.loaded[i].as_ref().unwrap().rules);
         }
         // Layers may only come in between.
@@ -832,7 +874,7 @@ impl Stylist {
                 self.index.remove(&s);
             }
         }
-        self.has_cont = self.rules.iter().any(|f| f.cont.is_some());
+        self.has_cont = self.rules.iter().any(|f| each(&f.cont).any(|c| matches!(c.what, Where::Container(..))));
         // Numbers of rules in the keys may mean others from now on.
         self.unshare();
         d.inval = self.inval.clone();
@@ -853,7 +895,24 @@ impl Stylist {
     fn names(&self, gone: &HashSet<u32>) -> (HashMap<Atom, Rc<Vec<Keyframe>>>, HashMap<Atom, Registered>) {
         let mut l: Vec<&Loaded> = self.loaded.iter().enumerate().filter(|(i, _)| !gone.contains(&(*i as u32))).filter_map(|(_, l)| l.as_ref()).collect();
         l.sort_by_key(|l| l.pos);
-        (l.iter().flat_map(|l| l.keyframes.iter().cloned()).collect(), l.iter().flat_map(|l| l.registered.iter().cloned()).collect())
+        (l.iter().flat_map(|l| l.keyframes.iter().cloned()).collect(), l.iter().flat_map(|l| l.registered.iter().cloned()).chain(self.scripted.clone()).collect())
+    }
+    /// `CSS.registerProperty`. The code is 1 for a wrong value and 2 for a name that is taken.
+    pub fn register(&mut self, d: &mut Dom, name: &str, syntax: &str, inherits: bool, value: Option<&str>) -> u8 {
+        let n = Atom::new(name);
+        if self.scripted.contains_key(&n) {
+            return 2;
+        }
+        let Some(syntax) = Syntax::parse(syntax) else { return 1 };
+        let Some(initial) = super::syntax::initial(&syntax, value.map(|v| trim(&tokenize(v)).into())) else { return 1 };
+        let r = Registered { inherits, syntax, initial };
+        self.scripted.insert(n, r.clone());
+        if self.registered.get(&n) != Some(&r) {
+            self.registered.insert(n, r);
+            self.unshare();
+            d.full_restyle = true;
+        }
+        0
     }
 
     /// Marks the elements that some of those rules may match.
@@ -880,7 +939,7 @@ impl Stylist {
             if self.styles.get(n as usize).is_some_and(|s| s.is_some()) && d.nodes[n as usize].dirty == 0 {
                 let hit = |r: u32| {
                     let f = &self.rules[r as usize];
-                    f.sels[f.idx as usize].matches(d, n, Ctx::default())
+                    self.fits(d, n, f, Ctx::default(), &mut vec![]).is_some()
                 };
                 if find.any(d.el(n).unwrap(), hit) {
                     l.push(n);
@@ -900,13 +959,13 @@ impl Stylist {
     }
 
     /// Adds a sheet to the index.
-    fn load(&mut self, src: Rc<Vec<Rule>>, scope: NodeId, ua: bool, pos: u32) -> usize {
+    fn load(&mut self, src: Rc<Vec<Rule>>, scope: NodeId, at: NodeId, ua: bool, pos: u32) -> usize {
         let i = self.spare.pop().map_or(self.loaded.len(), |i| i as usize);
         if i == self.loaded.len() {
             self.loaded.push(None);
         }
         let sheet = i as u32;
-        let mut l = Loaded { src: src.clone(), scope, pos, ua: ua || pos as usize <= self.user.len(), rules: vec![], keyframes: vec![], registered: vec![], faces: vec![] };
+        let mut l = Loaded { src: src.clone(), at, scope, pos, ua: ua || pos as usize <= self.user.len(), rules: vec![], keyframes: vec![], registered: vec![], faces: vec![] };
         let mut ix = if ua { std::mem::take(&mut self.base) } else { self.index.remove(&scope).unwrap_or_default() };
         self.flatten(&src, &None, sheet, &mut l, &mut ix);
         if ua {
@@ -921,11 +980,12 @@ impl Stylist {
 
     /// Layers rank by where the page first names them, whichever sheet came first over the net.
     pub fn name_layers(&mut self, r: &Rule) {
-        let some = |l: &[Rule]| l.iter().any(|r| matches!(r, Rule::Layer(_) | Rule::Media(_) | Rule::Container(_)));
+        let some = |l: &[Rule]| l.iter().any(|r| matches!(r, Rule::Layer(_) | Rule::Media(_) | Rule::Container(_) | Rule::Scope(_)));
         match r {
             Rule::Layer(n) if !self.layers.order.contains(n) => self.layers.order.push(*n),
             Rule::Media(m) if some(&m.1) && media_matches(&m.0, &self.env) => m.1.iter().for_each(|r| self.name_layers(r)),
             Rule::Container(c) if some(&c.2) => c.2.iter().for_each(|r| self.name_layers(r)),
+            Rule::Scope(c) if some(&c.2) => c.2.iter().for_each(|r| self.name_layers(r)),
             _ => {}
         }
     }
@@ -977,9 +1037,18 @@ impl Stylist {
                         self.flatten(&m.1, cont, sheet, to, ix);
                     }
                 }
-                Rule::Container(c) => self.flatten(&c.2, &Some(Rc::new((c.0, c.1.clone()))), sheet, to, ix),
+                Rule::Container(c) => {
+                    let what = Where::Container(c.0, c.1.clone());
+                    self.flatten(&c.2, &Some(Rc::new(Around { up: cont.clone(), what, scoped: is_scoped(cont) })), sheet, to, ix)
+                }
+                Rule::Scope(c) => {
+                    let inv = Rc::get_mut(&mut self.inval).unwrap();
+                    c.0.iter().for_each(|l| inv.around(l));
+                    inv.around(&c.1);
+                    self.flatten(&c.2, &Some(Rc::new(Around { up: cont.clone(), what: Where::Scope(c.0.clone(), c.1.clone()), scoped: true })), sheet, to, ix)
+                }
                 Rule::Keyframes(n, k) => to.keyframes.push((*n, k.clone())),
-                Rule::Property(p) => to.registered.push((p.name, Registered { inherits: p.inherits, initial: p.initial.clone() })),
+                Rule::Property(p) => to.registered.push((p.name, Registered { inherits: p.inherits, syntax: p.syntax.clone(), initial: p.initial.clone() })),
                 Rule::FontFace(d) => to.faces.extend(font_face(d)),
                 Rule::Import(_) | Rule::Layer(_) => {}
             }
@@ -987,20 +1056,74 @@ impl Stylist {
     }
 
     fn container_ok(&self, d: &Dom, id: NodeId, c: &Cond) -> bool {
-        let Some(c) = c else { return true };
+        each(c).all(|c| match &c.what {
+            Where::Container(name, cond) => self.contained(d, id, name, cond),
+            Where::Scope(..) => true,
+        })
+    }
+    fn contained(&self, d: &Dom, id: NodeId, name: &Option<Atom>, cond: &[Tok]) -> bool {
         let mut p = d.flat_parent(id);
         while p != 0 {
             if let Some(Some(s)) = self.styles.get(p as usize) {
-                if s.container && (c.0.is_none() || c.0 == s.container_name) {
+                if s.container && (name.is_none() || *name == s.container_name) {
                     let (w, h) = self.cont_w.get(&p).copied().unwrap_or((self.env.vw, self.env.vh));
                     let cx = cx_for(s, 16., self.env.vw, self.env.vh, self.env.dark);
-                    let toks: Vec<&Tok> = c.1.iter().filter(|t| **t != Tok::Ws).collect();
+                    let toks: Vec<&Tok> = cond.iter().filter(|t| **t != Tok::Ws).collect();
                     return condition(&toks, &|t| size_feature(t, w, h, None, &cx)) == Some(true);
                 }
             }
             p = d.flat_parent(p);
         }
         false
+    }
+
+    /// What `:scope` can be for `id` in the rules within `c`, each with how far up that is, the closest first.
+    /// `at` is the element around the sheet.
+    fn starts(d: &Dom, id: NodeId, c: &Cond, at: NodeId, cx: Ctx) -> Starts {
+        let Some((c, start, end)) = each(c).find_map(|c| match &c.what {
+            Where::Scope(a, b) => Some((c, a, b)),
+            _ => None,
+        }) else {
+            return [(cx.scope, u32::MAX)].into();
+        };
+        let up = |&n: &NodeId| {
+            let p = d.n(n).parent;
+            match d.n(p).data {
+                _ if n == cx.host => None,
+                Data::Shadow { host } if host == cx.host => Some(host),
+                _ => d.el(p).map(|_| p),
+            }
+        };
+        let way: Vec<NodeId> = std::iter::successors(Some(id), up).collect();
+        let around = if d.el(at).is_some() { at } else if cx.host != 0 { cx.host } else { d.html() };
+        let mut out: Vec<(NodeId, u32)> = vec![];
+        for &(o, _) in Self::starts(d, id, &c.up, at, cx).iter() {
+            for (i, &a) in way.iter().enumerate() {
+                let begins = start.as_ref().map_or(a == around, |l| matches_any(l, d, a, Ctx { scope: o, ..cx }));
+                let ends = |&n: &NodeId| matches_any(end, d, n, Ctx { scope: a, ..cx });
+                if begins && !out.contains(&(a, i as u32)) && !way[..=i].iter().any(ends) {
+                    out.push((a, i as u32));
+                }
+                if a == o {
+                    break;
+                }
+            }
+        }
+        out.sort_unstable_by_key(|o| o.1);
+        out.into()
+    }
+
+    /// Whether the selector of a rule is about `id`, and what that makes of `Matched::near`. `seen` keeps the `starts`.
+    fn fits(&self, d: &Dom, id: NodeId, f: &Flat, cx: Ctx, seen: &mut Vec<(*const Around, NodeId, Starts)>) -> Option<u32> {
+        let s = &f.sels[f.idx as usize];
+        let Some(c) = f.cont.as_ref().filter(|c| c.scoped) else { return s.matches(d, id, cx).then_some(0) };
+        let k = Rc::as_ptr(c);
+        let i = seen.iter().position(|x| (x.0, x.1) == (k, id)).unwrap_or_else(|| {
+            let at = self.loaded[f.sheet as usize].as_ref().map_or(0, |l| l.at);
+            seen.push((k, id, Self::starts(d, id, &f.cont, at, cx)));
+            seen.len() - 1
+        });
+        seen[i].2.iter().find(|o| s.matches(d, id, Ctx { scope: o.0, ..cx })).map(|o| u32::MAX - o.1)
     }
 
     /// What `cqw` counts from: the closest container, `id` among them for its pseudo-elements.
@@ -1027,21 +1150,21 @@ impl Stylist {
     /// Finds the rules for an element and its pseudo-elements, in cascade order.
     fn collect(&self, d: &Dom, id: NodeId, (scope, host): Tree) -> Vec<Matched> {
         let e = d.el(id).unwrap();
-        let mut out = vec![];
+        let (mut out, mut seen) = (vec![], vec![]);
         let mut push = |rule: u32, tree: u8, on: NodeId, cx: Ctx| {
             let f = &self.rules[rule as usize];
             let s = &f.sels[f.idx as usize];
-            if s.matches(d, on, cx) && self.container_ok(d, id, &f.cont) {
+            if let Some(near) = self.fits(d, on, f, cx, &mut seen).filter(|_| self.container_ok(d, id, &f.cont)) {
                 let l = self.loaded[f.sheet as usize].as_ref().unwrap();
                 let layer = if f.layer == u32::MAX { u32::MAX } else { self.ranks[f.layer as usize] + 1 };
-                out.push(Matched { pseudo: code(s.pseudo), origin: !l.ua as u8, tree, layer, spec: s.spec, sheet: l.pos, nth: f.nth, rule });
+                out.push(Matched { pseudo: code(s.pseudo), origin: !l.ua as u8, tree, layer, spec: s.spec, near, sheet: l.pos, nth: f.nth, rule });
             }
         };
         let cx = Ctx { scope: 0, host };
         for ix in [Some(&self.base), self.index.get(&scope)].into_iter().flatten() {
             ix.main.any(e, |r| {
                 if self.bloom.as_ref().is_none_or(|b| b.0[r.need[0] as usize] != 0 && b.0[r.need[1] as usize] != 0) {
-                    push(r.rule, 1, id, cx);
+                    push(r.rule, OWN, id, cx);
                 }
                 false
             });
@@ -1051,16 +1174,24 @@ impl Stylist {
                 ix.host.iter().for_each(|&n| push(n, 0, id, Ctx { scope: 0, host: id }));
             }
         }
-        let p = d.n(id).parent;
-        if let Some(ix) = d.el(p).map(|e| e.shadow).filter(|&s| s != 0).and_then(|s| self.index.get(&s)) {
+        // A slot can be in a slot itself. The further in a tree is, the less its rules count.
+        let (mut p, mut n, mut tree) = (d.n(id).parent, id, OWN);
+        while let Some(sh) = d.el(p).map(|e| e.shadow).filter(|&s| s != 0) {
+            tree = (tree - 1).max(1);
             // What is written before `::slotted()` is about the slot.
-            let slot = if ix.slotted.is_empty() { p } else { d.flat_parent(id) };
-            let fits = |f: &Flat| f.sels[f.idx as usize].last().iter().all(|s| !matches!(s, Simple::Slotted(l) if !matches_any(l, d, id, Ctx::default())));
-            ix.slotted.iter().filter(|&&n| slot != p && fits(&self.rules[n as usize])).for_each(|&n| push(n, 0, slot, Ctx { scope: 0, host: p }));
+            let slot = d.flat_parent(n);
+            if slot == p || d.el(slot).is_none() {
+                break;
+            }
+            if let Some(ix) = self.index.get(&sh) {
+                let fits = |f: &Flat| f.sels[f.idx as usize].last().iter().all(|s| !matches!(s, Simple::Slotted(l) if !matches_any(l, d, id, Ctx::default())));
+                ix.slotted.iter().filter(|&&n| fits(&self.rules[n as usize])).for_each(|&n| push(n, tree, slot, Ctx { scope: 0, host: p }));
+            }
+            (n, p) = (slot, d.n(slot).parent);
         }
         if host != 0 && d.attr(id, "part").is_some() {
             if let Some(ix) = self.index.get(&Self::tree_of(d, host).0) {
-                ix.part.iter().for_each(|&n| push(n, 2, id, Ctx::default()));
+                ix.part.iter().for_each(|&n| push(n, OWN + 1, id, Ctx::default()));
             }
         }
         // A rule filed under several names may have been found twice.
@@ -1109,7 +1240,7 @@ impl Stylist {
         let mut m = found.to_vec();
         if pseudo.is_none() {
             hints = self.hint_decls(d, id);
-            let extra = Matched { pseudo: 0, origin: 1, tree: 0, layer: 0, spec: 0, sheet: 0, nth: 0, rule: HINTS };
+            let extra = Matched { pseudo: 0, origin: 1, tree: 0, layer: 0, spec: 0, near: 0, sheet: 0, nth: 0, rule: HINTS };
             if hints.is_some() {
                 m.insert(m.partition_point(|x| *x < extra), extra);
             }
@@ -1159,7 +1290,7 @@ impl Stylist {
         };
         let mut imp: Vec<&Matched> = m.iter().filter(|m| block(m).iter().any(|d| d.important)).collect();
         // Importance inverts the order of origins, trees and layers.
-        imp.sort_by_key(|m| (3 - m.origin.min(1), if m.rule == INLINE { 1 } else { 2 - m.tree }, u32::MAX - m.layer, m.origin, m.spec, m.sheet, m.nth));
+        imp.sort_by_key(|m| (3 - m.origin.min(1), if m.rule == INLINE { 1 } else { OWN + 1 - m.tree }, u32::MAX - m.layer, m.origin, m.spec, m.near, m.sheet, m.nth));
         let mut seq: Vec<&Decl> = m.iter().flat_map(|m| block(m).iter().filter(|d| !d.important)).chain(imp.iter().flat_map(|m| block(m).iter().filter(|d| d.important))).collect();
         let def;
         let par = match parent {
@@ -1192,8 +1323,23 @@ impl Stylist {
                 base = Some(Style { takes: true, ..par.clone() });
             }
         }
-        let mut vars = self.compute_vars(&seq, pvars);
+        let mut vars = self.compute_vars(&seq, pvars, None);
+        if !self.registered.is_empty() && seq.iter().any(|d| d.prop.is_custom() && self.registered.get(&d.prop).is_some_and(|r| r.syntax.is_some())) {
+            // `1em` in those is about the font of this element.
+            let size: Vec<&Decl> = seq.iter().copied().filter(|d| matches!(d.prop.raw(), P::zoom | P::font_size | P::font | P::font_family | P::line_height | P::color_scheme | P::color)).collect();
+            let s = self.build(&size, par, &vars, is_root, base.as_ref(), &below);
+            let cx = cx_for(&s, self.root_font(), self.env.vw, self.env.vh, s.dark);
+            let z = if cx.zoom > 0. { cx.zoom } else { 1. };
+            let ch = self.digit(&s).unwrap_or(cx.ch);
+            vars = self.compute_vars(&seq, pvars, Some(&Cx { em: cx.em / z, rem: cx.rem / z, lh: cx.lh / z, vw: cx.vw / z, vh: cx.vh / z, cqw: self.cqw.get() / z, zoom: 1., ch, ..cx }));
+        }
         let mut style = self.build(&seq, par, &vars, is_root, base.as_ref(), &below);
+        // These have rules of their own in `ua.css`, so none of them shares its style with another element.
+        let tag = d.tag(id);
+        if pseudo.is_none() && matches!(tag, "input" | "select" | "textarea" | "button" | "meter" | "progress") && d.is_html(id, tag) {
+            let look = style.appearance;
+            style.as_control(tag, look);
+        }
         style.finish(is_root, parent.map_or(Display::Block, |p| p.outer));
         style.top = top && matches!(style.position, Position::Fixed | Position::Absolute);
         style.settle();
@@ -1229,7 +1375,8 @@ impl Stylist {
         v.own.as_ref().and_then(|o| o.get(&n)).or_else(|| v.inh.get(&n)).cloned().or_else(|| self.registered.get(&n)?.initial.clone())
     }
 
-    fn compute_vars(&self, seq: &[&Decl], pv: &Vars) -> Vars {
+    /// With `cx`, registered properties get values of their kind.
+    fn compute_vars(&self, seq: &[&Decl], pv: &Vars, cx: Option<&Cx>) -> Vars {
         let custom = || seq.iter().filter(|d| d.prop.is_custom());
         let n = custom().count();
         if n == 0 {
@@ -1238,7 +1385,7 @@ impl Stylist {
         let mut set: HashMap<Atom, &Decl> = HashMap::with_capacity_and_hasher(n, Default::default());
         set.extend(custom().map(|d| (d.prop, *d)));
         // Resolve references among this element's own properties, detecting cycles.
-        fn go(st: &Stylist, n: Atom, set: &HashMap<Atom, &Decl>, pv: &Vars, done: &mut HashMap<Atom, Option<Rc<[Tok]>>>, busy: &mut Vec<(Atom, bool)>) -> Option<Rc<[Tok]>> {
+        fn go(st: &Stylist, n: Atom, set: &HashMap<Atom, &Decl>, pv: &Vars, cx: Option<&Cx>, done: &mut HashMap<Atom, Option<Rc<[Tok]>>>, busy: &mut Vec<(Atom, bool)>) -> Option<Rc<[Tok]>> {
             if let Some(v) = done.get(&n) {
                 return v.clone();
             }
@@ -1267,19 +1414,26 @@ impl Stylist {
                     st.lookup(pv, n)
                 }
                 [t] if t.is_ident("unset") || t.is_ident("revert") || t.is_ident("revert-layer") => fallback(),
-                _ if d.var => subst(&d.value, &mut |a| go(st, a, set, pv, done, busy), 0).map(Into::into),
+                _ if d.var => subst(&d.value, &mut |a| go(st, a, set, pv, cx, done, busy), 0).map(Into::into),
                 _ => Some(d.value.clone()),
             };
             let v = v.filter(|_| !busy.last().unwrap().1);
             busy.pop();
-            let v = if v.is_none() && d.var && st.registered.contains_key(&n) { fallback() } else { v };
+            let reg = st.registered.get(&n);
+            let kind = reg.and_then(|r| r.syntax.as_ref());
+            // One that is inherited or the first one is of the kind already.
+            let v = match (kind, cx, v) {
+                (Some(k), Some(cx), Some(v)) => k.compute(&v, cx).or_else(fallback),
+                (_, _, v) => v,
+            };
+            let v = if v.is_none() && d.var && reg.is_some() { fallback() } else { v };
             done.insert(n, v.clone());
             v
         }
         let mut done = HashMap::with_capacity_and_hasher(n, Default::default());
         let mut busy = vec![];
         for n in set.keys() {
-            go(self, *n, &set, pv, &mut done, &mut busy);
+            go(self, *n, &set, pv, cx, &mut done, &mut busy);
         }
         let mut inh: Option<HashMap<Atom, Option<Rc<[Tok]>>>> = None;
         let mut own: Option<VarMap> = None;
@@ -1681,7 +1835,7 @@ impl Stylist {
                     (Some(a), Some(b)) => Some(Rc::new(a.iter().chain(&*b).copied().collect())),
                     _ => None,
                 };
-                if !gen || (s.content.is_some() && s.display != Display::None) {
+                if !gen || (s.content.as_ref().is_some_and(|c| !c.is_empty()) && s.display != Display::None) {
                     new = Some(self.animate(d, (id, Some(p)), m, old.as_ref(), s, &v, Some(st)));
                 }
             }
@@ -1957,7 +2111,7 @@ impl Stylist {
 /// What a change of a pseudo-element's style means for the element that has it.
 fn pseudo_change(p: Pseudo, bits: u8) -> u8 {
     match p {
-        Pseudo::Before | Pseudo::After | Pseudo::Placeholder | Pseudo::FileButton if bits & (BUILD | SIZE | MOVE) != 0 => KIDS,
+        Pseudo::Before | Pseudo::After | Pseudo::Placeholder | Pseudo::FileButton | Pseudo::Marker if bits & (BUILD | SIZE | MOVE) != 0 => KIDS,
         _ if bits != 0 => PAINT,
         _ => 0,
     }
@@ -2072,6 +2226,7 @@ fn font_face(d: &[Decl]) -> Option<FontFace> {
             })
             .collect()
     });
+    let wide: Vec<i16> = get("font-stretch").map_or(vec![], |v| v.iter().filter_map(stretch).collect());
     let mut srcs = vec![];
     for s in split_comma(get("src")?) {
         let url = s.iter().find_map(|t| if let Tok::Url(u) = t { Some(u.to_string()) } else { None });
@@ -2096,6 +2251,7 @@ fn font_face(d: &[Decl]) -> Option<FontFace> {
     Some(FontFace {
         family,
         weight: (w.first().copied().unwrap_or(400), w.last().copied().unwrap_or(400)),
+        wide: (wide.first().copied().unwrap_or(0), wide.last().copied().unwrap_or(0)),
         italic: get("font-style").and_then(|v| v.first()).is_some_and(|t| t.is_ident("italic") || t.is_ident("oblique")),
         srcs,
         ranges,
@@ -2214,7 +2370,6 @@ fn presentational(d: &Dom, id: NodeId) -> Hints {
                 ("frameborder", "iframe") if &**v == "0" || v.eq_ignore_ascii_case("no") => add("border-width", "0"),
                 ("cellspacing", "table") => add("border-spacing", &format!("{}px", v.parse::<u32>().unwrap_or(2))),
                 ("dir", _) if !v.eq_ignore_ascii_case("auto") => add("direction", v),
-                ("rows", "textarea") => add("height", &format!("calc({}lh + 6px)", v.parse::<u32>().unwrap_or(2))),
                 _ => {}
             }
         }
@@ -2255,7 +2410,7 @@ mod tests {
         while n != 0 {
             if d.tag(n) == "style" {
                 let r = parse_sheet(&d.text_content(n), &mut st.layers, None);
-                st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![] });
+                st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![], at: 0 });
             }
             n = d.next_in(n, d.root);
         }

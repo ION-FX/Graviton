@@ -336,7 +336,7 @@ impl Peer {
             Cmd::Navigate(u) => u.as_str(),
             Cmd::Restore(r) => r.url(),
             Cmd::Open(o) => o.nav.url.as_str(),
-            Cmd::Resize { w, h, scale } => {
+            Cmd::Resize { w, h, scale, .. } => {
                 self.0.grow((*w, *h, *scale));
                 ""
             }
@@ -1157,7 +1157,7 @@ mod tests {
             let [a, b] = super::super::pipe::tests::ends();
             let (tx, rx) = channel();
             let tx = Mutex::new(tx);
-            let start = Start { size: (100., 100., 1.), look: Default::default(), visible: true, screen: (100., 100.), headless: true, around: (0, 0), home: None };
+            let start = Start { size: (100., 100., 1.), look: Default::default(), visible: true, screen: (100., 100.), outer: (100., 100.), headless: true, around: (0, 0), home: None };
             let p = adopt(a, start, Some(HashMap::new()), 1, Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
             site.map(|s| assert!(p.0.bind(&Url::parse(s).unwrap())));
             let l = Line::new(b, true);
@@ -1567,7 +1567,7 @@ mod tests {
             let kid = std::os::windows::io::AsHandle::as_handle(&c).try_clone_to_owned().unwrap();
             let (tx, rx) = channel();
             let tx = Mutex::new(tx);
-            let start = Start { size: (100., 100., 1.), look: Default::default(), visible: true, screen: (100., 100.), headless: true, around: (0, 0), home: None };
+            let start = Start { size: (100., 100., 1.), look: Default::default(), visible: true, screen: (100., 100.), outer: (100., 100.), headless: true, around: (0, 0), home: None };
             let _p = adopt(End { pipe: a, kid: Some(kid) }, start, None, 1, Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
             drop(b);
             c.wait().unwrap();
@@ -1724,7 +1724,7 @@ mod tests {
             let Out::Frame(f) = b.3.recv().unwrap() else { panic!() };
             assert_eq!(f.full, ok, "{l:?}");
         }
-        b.2.send(Cmd::Resize { w: 150.2, h: 90., scale: 2. });
+        b.2.send(Cmd::Resize { w: 150.2, h: 90., scale: 2., outer: (160., 100.) });
         b.say(frame((300, 180), 1));
         let Out::Frame(f) = b.3.recv().unwrap() else { panic!() };
         assert_eq!(f.size, (300, 180));

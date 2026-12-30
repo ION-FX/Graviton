@@ -4,6 +4,7 @@ pub mod cache;
 pub mod cookies;
 mod h2;
 mod hpack;
+pub mod labels;
 pub mod login;
 pub mod pieces;
 mod sock;
@@ -301,7 +302,7 @@ pub fn charset(b: &[u8], content_type: Option<&str>) -> Option<String> {
         let s = s.split_once("charset")?.1.trim_start().strip_prefix('=')?.trim_start();
         let s: String = s.trim_start_matches(['"', '\'']).chars().take_while(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | ';' | '>' | '/' | ',')).collect();
         // There are servers that say `none` or worse.
-        Some(s).filter(|s| s.starts_with("utf") || old_name(s).is_some())
+        Some(s).filter(|s| s.starts_with("utf") || labels::encoding(s).is_some() || old_name(s).is_some())
     };
     if let Some(c) = content_type.and_then(|t| after(&t.to_ascii_lowercase())) {
         return Some(c);
@@ -317,21 +318,40 @@ pub fn charset(b: &[u8], content_type: Option<&str>) -> Option<String> {
         let n = rest.find(end).map_or(rest.len(), |e| e + end.len());
         if rest.starts_with("<meta") {
             if let Some(c) = after(&rest[..n]) {
-                return Some(c);
+                // Only servers can say that.
+                return Some(if c == "x-user-defined" { "windows-1252".into() } else { c });
             }
         }
         rest = &rest[n..];
     }
     None
 }
+/// The encoding of a page, by the name that its scripts see. One that says nothing is in windows-1252 unless its
+/// letters show that it is in UTF-8.
+pub fn page_charset(b: &[u8], content_type: Option<&str>) -> &'static str {
+    if b.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return "UTF-8";
+    } else if b.starts_with(&[0xfe, 0xff]) || b.starts_with(&[0xff, 0xfe]) {
+        return if b[0] == 0xfe { "UTF-16BE" } else { "UTF-16LE" };
+    }
+    match charset(b, content_type).and_then(|c| labels::encoding(&c)) {
+        // What a page says about itself can be read, so it is not in that.
+        Some(c) if c.starts_with("UTF-16") && charset(&[], content_type).is_none() => "UTF-8",
+        Some(c) => c,
+        None if unsaid(b) == Some(false) || content_type.is_some_and(|t| t.contains("xml")) => "UTF-8",
+        None => "windows-1252",
+    }
+}
 /// The name that the C library has for an encoding. `None` for UTF-8 and for what is not known.
 fn old_name(c: &str) -> Option<String> {
+    let c = labels::encoding(c).filter(|e| *e != "UTF-8").map_or(c.into(), |e| e.to_ascii_lowercase());
     let c = c.trim_start_matches("x-").replace('_', "-");
     let digits = |p: &str| c.strip_prefix(p).filter(|n| n.len() < 5 && n.bytes().all(|b| b.is_ascii_digit()));
     Some(match c.as_str() {
         "iso-8859-1" | "iso8859-1" | "latin1" | "l1" | "us-ascii" | "ascii" => "CP1252".into(),
         "iso-8859-9" | "iso8859-9" | "latin5" => "CP1254".into(),
         "iso-8859-11" | "tis-620" => "CP874".into(),
+        "iso-8859-8-i" => "ISO-8859-8".into(),
         "latin2" => "ISO-8859-2".into(),
         "gb2312" | "gbk" | "gb18030" | "chinese" | "cp936" => "GB18030".into(),
         "big5" | "big5-hkscs" | "cn-big5" => "BIG5-HKSCS".into(),
@@ -473,6 +493,35 @@ pub fn decode_as(b: &[u8], label: &str) -> Option<String> {
     }
     let n = old_name(label)?;
     if n == "CP1252" { Some(latin(b)) } else { crate::util::recode(b, &n) }
+}
+/// How many bytes at the end are only the start of a letter, in the encodings where letters have several.
+/// `label` is one from `labels`.
+pub fn unfinished(b: &[u8], label: &str) -> usize {
+    let label = label.to_ascii_lowercase();
+    let double = match label.as_str() {
+        // What bytes mean depends on all that came before.
+        "iso-2022-jp" => return b.len(),
+        "shift_jis" | "gbk" | "gb18030" | "big5" | "euc-kr" | "euc-jp" => true,
+        _ => false,
+    };
+    let mut i = if double { 0 } else { b.len() };
+    while i < b.len() {
+        let next = b.get(i + 1).copied();
+        let n = match b[i] {
+            0..=0x80 | 0xff => 1,
+            0xa0..=0xdf if label == "shift_jis" => 1,
+            0x8f if label == "euc-jp" => 3,
+            _ if label.starts_with("gb") && next.is_some_and(|c| c.is_ascii_digit()) => 4,
+            // It does not belong to the one before.
+            _ if next.is_some_and(|c| c < 0x40) => 1,
+            _ => 2,
+        };
+        if i + n > b.len() {
+            return b.len() - i;
+        }
+        i += n;
+    }
+    0
 }
 /// Text in windows-1252, which is what pages mean by ISO 8859-1.
 pub fn latin(b: &[u8]) -> String {
@@ -2314,6 +2363,26 @@ mod tests {
         rx
     }
     /// Files go out in pieces, once more if the server sends the request on, and not at all if they have changed.
+    #[test]
+    fn letters_in_pieces() {
+        for (b, label, want) in [
+            (&b"a\x83"[..], "Shift_JIS", 1),
+            (b"\x83\x83\xb1", "Shift_JIS", 0),
+            (b"\x83\x83\x83", "Shift_JIS", 1),
+            (b"\x81\x30\x81", "gb18030", 3),
+            (b"\x81\x30\x81\x30", "gb18030", 0),
+            (b"\x8f\xa2", "EUC-JP", 2),
+            (b"\xc7\xd1\xb1", "EUC-KR", 1),
+            (b"\xa4 \xa4", "Big5", 1),
+            (b"\x1b$", "ISO-2022-JP", 2),
+            (b"\xe9", "windows-1252", 0),
+            (b"", "GBK", 0),
+        ] {
+            assert_eq!(unfinished(b, label), want, "{b:?} {label}");
+        }
+        assert_eq!(charset(b"<meta charset=x-user-defined>", None).unwrap(), "windows-1252");
+        assert_eq!(charset(b"", Some("text/html;charset=x-user-defined")).unwrap(), "x-user-defined");
+    }
     #[test]
     fn a_page_without_https_is_a_stranger_to_its_site_with_it() {
         let ask = |from: &str, to: &str, kind| Request::get(Url::parse(to).unwrap(), kind, Url::parse(from)).reach();
