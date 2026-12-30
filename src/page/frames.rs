@@ -322,7 +322,7 @@ fn make(h: &Host, n: NodeId, src: Source, post: Option<(String, Body)>) -> u32 {
     let (r, z) = place(&d, n).unwrap_or((Rect::default(), 1.));
     let (win, gen, tx) = (NEXT.fetch_add(1, Ordering::Relaxed), d.gen, d.tx.clone());
     let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark: dark.into() };
-    let cfg = Config { w: r.w / z, h: r.h / z, scale: d.scale, look: fr.look.clone(), visible: d.visible, screen: h.screen, privileged: false, headless: h.headless, within: Some(Arc::new(w)), around: (0, 0), sessions: Default::default() };
+    let cfg = Config { w: r.w / z, h: r.h / z, scale: d.scale, look: fr.look.clone(), visible: d.visible, screen: h.screen, outer: h.outer.get(), privileged: false, headless: h.headless, within: Some(Arc::new(w)), around: (0, 0), sessions: Default::default() };
     let up = fr.held_up.clone();
     let handle = tab::spawn(cfg, Arc::new(move |ev| {
         if !(matches!(ev, Out::Frame(_)) && (up.load(Ordering::SeqCst) == 2 || up.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok())) {
@@ -487,7 +487,7 @@ pub fn look(h: &Host) {
         let size = if p.is_some() { (r.w / z, r.h / z, d.scale) } else { (0., 0., d.scale) };
         if size != k.size {
             k.size = size;
-            k.handle.send(Cmd::Resize { w: size.0, h: size.1, scale: size.2 });
+            k.handle.send(Cmd::Resize { w: size.0, h: size.1, scale: size.2, outer: h.outer.get() });
         }
         let b = d.l.box_of(*n);
         let seen = !fr.hidden && p.is_some() && d.l.b[b as usize].style.visible && r.x < d.vw && r.right() > 0. && r.y < d.vh && r.bottom() > 0.;
@@ -501,6 +501,13 @@ pub fn look(h: &Host) {
             k.dark = dark;
             k.handle.send(Cmd::Ground(dark));
         }
+    }
+}
+
+/// The window has another size, which frames are told as well, whether theirs changes or not.
+pub fn resized(h: &Host, outer: (f32, f32)) {
+    if h.outer.replace(outer) != outer {
+        h.frames.borrow().kids.values().for_each(|k| k.handle.send(Cmd::Resize { w: k.size.0, h: k.size.1, scale: k.size.2, outer }));
     }
 }
 
@@ -775,11 +782,12 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) -> bool {
         input::hover(cx, h, t);
     }
     let Some((r, k)) = place(&h.doc.borrow(), t) else { return true };
+    to(t, Mouse { x: (m.x - r.x) / k, y: (m.y - r.y) / k, ..m });
     if m.kind == MouseKind::Down {
+        // After the frame has heard of it, as the focus only moves after `mousedown`.
         input::focus(cx, h, t, false, false);
         h.frames.borrow_mut().held = t;
     }
-    to(t, Mouse { x: (m.x - r.x) / k, y: (m.y - r.y) / k, ..m });
     if m.kind == MouseKind::Up && h.ui.borrow().buttons() == 0 {
         h.frames.borrow_mut().held = 0;
     }

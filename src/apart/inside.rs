@@ -484,7 +484,7 @@ fn listen(me: &'static Me, mut r: Reader) {
                 if let Some(h) = s.home {
                     *crate::page::NEW_TAB.lock().unwrap() = h;
                 }
-                let cfg = Config { w: s.size.0, h: s.size.1, scale: s.size.2, look: s.look, visible: s.visible, screen: s.screen, privileged: false, headless: s.headless, within: None, around: s.around, sessions: sessions.clone() };
+                let cfg = Config { w: s.size.0, h: s.size.1, scale: s.size.2, look: s.look, visible: s.visible, screen: s.screen, outer: s.outer, privileged: false, headless: s.headless, within: None, around: s.around, sessions: sessions.clone() };
                 let end = || {
                     me.line.flush(1000);
                     exit_now()

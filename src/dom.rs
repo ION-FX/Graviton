@@ -91,7 +91,7 @@ pub enum Ns {
     Html,
     Svg,
     MathMl,
-    /// Something else in XML. The name has its prefix.
+    /// Something else in XML: `Dom::odd` has which one.
     Other,
 }
 
@@ -188,10 +188,34 @@ pub enum Data {
     Document,
     Fragment,
     Shadow { host: NodeId },
+    /// The name, and the public and the system identifier after a zero each if it has one of them.
     Doctype(Box<str>),
+    /// Also CDATA sections, see `Odd`.
     Text(Rc<str>),
+    /// Also processing instructions.
     Comment(Rc<str>),
     Element(Box<Element>),
+}
+/// What few nodes have, so that it is not in all of them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Odd {
+    /// This text is a CDATA section.
+    Cdata,
+    /// This comment is a processing instruction for somebody.
+    Pi(Box<str>),
+    /// An element with a prefix or a namespace that is none of `Ns`, or empty.
+    Name { space: Box<str>, prefix: Box<str> },
+}
+/// Documents besides that of the page.
+pub struct Doc {
+    /// As in `Document.contentType`.
+    pub kind: Box<str>,
+    pub url: Box<str>,
+}
+/// The two ends of a `Range` of a script.
+pub struct Spot {
+    pub k: u32,
+    pub ends: [(NodeId, u32); 2],
 }
 
 #[derive(Clone, Debug)]
@@ -259,6 +283,17 @@ pub struct Dom {
     /// elements with child numbers.
     pub sel: ((NodeId, u32), (NodeId, u32)),
     pub walks: Vec<Walk>,
+    /// By their numbers.
+    pub spots: Vec<Spot>,
+    pub odd: HashMap<NodeId, Odd>,
+    /// How each shadow tree was made, and those that no script has made.
+    pub shades: HashMap<NodeId, u8>,
+    pub new_shades: Vec<NodeId>,
+    /// Attributes with a namespace that does not follow from the name, by their elements.
+    pub spaces: HashMap<NodeId, Vec<(Atom, Box<str>)>>,
+    /// Those that scripts have made, and the topmost nodes that belong to one of them without being in it.
+    pub docs: HashMap<NodeId, Doc>,
+    pub homes: HashMap<NodeId, NodeId>,
     pub hover: Vec<NodeId>,
     pub active: Vec<NodeId>,
     pub ids: HashMap<Atom, Vec<NodeId>>,
@@ -266,6 +301,8 @@ pub struct Dom {
     names: HashMap<Name, Named>,
     /// Focus came from the keyboard, so `:focus-visible` applies.
     pub key_focus: bool,
+    /// The mouse was used last, not the keyboard: what script focuses then gets no ring.
+    pub by_mouse: bool,
     pub target: NodeId,
     pub modal: Vec<NodeId>,
     /// Open popovers.
@@ -278,6 +315,8 @@ pub struct Dom {
     pub no_scroll: bool,
     /// Registered custom element names.
     pub defined: Vec<Atom>,
+    /// Those of them that do not want shadow trees.
+    pub no_shade: Vec<Atom>,
     /// Elements the parser made that need a look: resources, inline handlers, custom elements.
     pub fresh: Vec<NodeId>,
     /// All that the parser has added, while somebody observes the page.
@@ -337,7 +376,7 @@ impl Default for Dom {
 impl Dom {
     pub fn new() -> Dom {
         let nil = Node { parent: 0, first: 0, last: 0, prev: 0, next: 0, data: Data::Free, dirty: 0, lay: 0 };
-        let mut d = Dom { nodes: vec![nil], free: vec![], root: 0, quirks: false, dirty: vec![], dirty_kids: vec![], moved: vec![], relayout: true, shown_attrs: vec![], full_restyle: true, focus: 0, aside: false, sel: Default::default(), walks: vec![], hover: vec![], active: vec![], ids: HashMap::default(), names: HashMap::default(), key_focus: false, target: 0, modal: vec![], pop: vec![], tried: vec![], full: vec![], no_scroll: false, defined: vec![], fresh: vec![], news: None, inval: Default::default(), has_checks: Default::default(), has_rows: Default::default(), has_seen: HashMap::default(), deep: Default::default(), new_ids: vec![], owners: HashMap::default() };
+        let mut d = Dom { nodes: vec![nil], free: vec![], root: 0, quirks: false, dirty: vec![], dirty_kids: vec![], moved: vec![], relayout: true, shown_attrs: vec![], full_restyle: true, focus: 0, aside: false, sel: Default::default(), walks: vec![], spots: vec![], odd: HashMap::default(), shades: HashMap::default(), new_shades: vec![], spaces: HashMap::default(), docs: HashMap::default(), homes: HashMap::default(), hover: vec![], active: vec![], ids: HashMap::default(), names: HashMap::default(), key_focus: false, by_mouse: false, target: 0, modal: vec![], pop: vec![], tried: vec![], full: vec![], no_scroll: false, defined: vec![], no_shade: vec![], fresh: vec![], news: None, inval: Default::default(), has_checks: Default::default(), has_rows: Default::default(), has_seen: HashMap::default(), deep: Default::default(), new_ids: vec![], owners: HashMap::default() };
         d.root = d.alloc(Data::Document);
         d
     }
@@ -461,6 +500,15 @@ impl Dom {
             }
         }
     }
+    /// Whether `to` is in the tree of `id` or in one around it, so that `id` may know of it.
+    pub fn in_sight(&self, to: NodeId, id: NodeId) -> bool {
+        let (there, mut r) = (self.root_of(to, false), self.root_of(id, false));
+        while r != there {
+            let Data::Shadow { host } = self.n(r).data else { return false };
+            r = self.root_of(host, false);
+        }
+        true
+    }
     pub fn connected(&self, id: NodeId) -> bool {
         self.root_of(id, true) == self.root
     }
@@ -569,6 +617,12 @@ impl Dom {
         if !self.walks.is_empty() {
             self.walks_move(id);
         }
+        if !self.docs.is_empty() {
+            let doc = self.doc_of(parent);
+            if doc != self.root {
+                self.homes.insert(id, doc);
+            }
+        }
         if prev != 0 {
             self.nodes[prev as usize].next = next
         } else {
@@ -584,21 +638,140 @@ impl Dom {
         self.kids_changed(parent, id, prev, next);
     }
 
-    /// Keeps the ends of the selection where they are when a child of `parent` goes away, or
+    /// Keeps the ends of the selection and of ranges where they are when a child of `parent` goes away, or
     /// one comes before it.
     fn sel_moves(&mut self, parent: NodeId, id: NodeId, comes: bool) {
-        let mut s = self.sel;
-        for p in [&mut s.0, &mut s.1] {
+        if self.sel.0 .0 == 0 && self.spots.is_empty() {
+            return;
+        }
+        let (mut s, mut l, mut at) = (self.sel, std::mem::take(&mut self.spots), None);
+        for p in [&mut s.0, &mut s.1].into_iter().chain(l.iter_mut().flat_map(|s| &mut s.ends)) {
             if p.0 == parent && p.1 > 0 {
-                let i = crate::page::caret::index(self, id);
+                let i = *at.get_or_insert_with(|| crate::page::caret::index(self, id));
                 if p.1 > i {
                     p.1 = if comes { p.1 + 1 } else { p.1 - 1 };
                 }
             } else if !comes && p.0 != 0 && self.contains(id, p.0) {
-                *p = (parent, crate::page::caret::index(self, id));
+                *p = (parent, *at.get_or_insert_with(|| crate::page::caret::index(self, id)));
             }
         }
-        self.sel = s;
+        (self.sel, self.spots) = (s, l);
+    }
+    /// Ends of the selection and of ranges that are in `n` from `lo` to `hi` go to `to`, the first of them to `at`.
+    pub fn shift(&mut self, n: NodeId, lo: u32, hi: u32, to: NodeId, at: u32) {
+        for p in [&mut self.sel.0, &mut self.sel.1].into_iter().chain(self.spots.iter_mut().flat_map(|s| &mut s.ends)) {
+            if p.0 == n && (lo..=hi).contains(&p.1) {
+                *p = (to, p.1 - lo + at);
+            }
+        }
+    }
+    /// The new text `s` of a node has `come` units at `at` in the place of `gone`.
+    pub fn splice_text(&mut self, id: NodeId, at: u32, gone: u32, come: u32, s: &str) {
+        let was = self.sel;
+        self.set_text(id, s);
+        self.sel = was;
+        for p in [&mut self.sel.0, &mut self.sel.1].into_iter().chain(self.spots.iter_mut().flat_map(|s| &mut s.ends)) {
+            if p.0 == id && p.1 > at {
+                p.1 = if p.1 - at <= gone { at } else { p.1 - gone + come };
+            }
+        }
+    }
+    /// The document that a node belongs to.
+    pub fn doc_of(&self, id: NodeId) -> NodeId {
+        let r = self.root_of(id, true);
+        if matches!(self.n(r).data, Data::Document) { r } else { self.homes.get(&r).copied().unwrap_or(self.root) }
+    }
+    /// Whether a node is in a document that is not HTML, where small and capital letters differ.
+    pub fn in_xml(&self, id: NodeId) -> bool {
+        !self.docs.is_empty() && self.docs.get(&self.doc_of(id)).is_some_and(|d| &*d.kind != "text/html")
+    }
+    /// The prefix of an element.
+    pub fn prefix(&self, id: NodeId) -> &str {
+        match self.odd.get(&id) {
+            Some(Odd::Name { prefix, .. }) => prefix,
+            _ => "",
+        }
+    }
+    /// The name of an element with its prefix.
+    pub fn full_name(&self, id: NodeId) -> std::borrow::Cow<'static, str> {
+        match self.prefix(id) {
+            "" => self.tag(id).into(),
+            p => format!("{p}:{}", self.tag(id)).into(),
+        }
+    }
+    /// The namespace of an element, empty for none.
+    pub fn space(&self, id: NodeId) -> &str {
+        match (self.el(id).map(|e| e.ns), self.odd.get(&id)) {
+            (Some(Ns::Html), _) => HTML,
+            (Some(Ns::Svg), _) => SVG,
+            (Some(Ns::MathMl), _) => MATHML,
+            (_, Some(Odd::Name { space, .. })) => space,
+            _ => "",
+        }
+    }
+    /// Whether an element can have a shadow tree.
+    pub fn can_host(&self, id: NodeId) -> bool {
+        self.el(id).is_some_and(|e| {
+            let t = e.tag.as_str();
+            let own = t.contains('-') && t.starts_with(|c: char| c.is_ascii_lowercase()) && !matches!(t, "annotation-xml" | "color-profile" | "font-face" | "font-face-src" | "font-face-uri" | "font-face-format" | "font-face-name" | "missing-glyph");
+            let known = matches!(t, "article" | "aside" | "blockquote" | "body" | "div" | "footer" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "header" | "main" | "nav" | "p" | "section" | "span");
+            e.ns == Ns::Html && (own && !self.no_shade.contains(&e.tag) || known)
+        })
+    }
+    /// Gives an element a shadow tree, with the bits from `shade`.
+    pub fn attach(&mut self, host: NodeId, how: u8) -> NodeId {
+        let s = self.alloc(Data::Shadow { host });
+        if let Some(e) = self.el_mut(host) {
+            e.shadow = s;
+        }
+        self.shades.insert(s, how);
+        self.restyle_below(host);
+        self.lay(host, BUILD);
+        s
+    }
+    /// Whether scripts have defined what such an element is. Only those of HTML can be.
+    pub fn is_custom(&self, e: &Element) -> bool {
+        e.ns == Ns::Html && e.tag.as_str().contains('-') && self.defined.contains(&e.tag)
+    }
+    /// The namespace of the attribute `k` of an element, empty for none.
+    pub fn attr_space(&self, id: NodeId, k: &str) -> &str {
+        if let Some((_, s)) = self.spaces.get(&id).and_then(|l| l.iter().find(|x| x.0.as_str() == k)) {
+            return s;
+        }
+        let html = self.el(id).is_none_or(|e| e.ns == Ns::Html);
+        match k.split_once(':').map_or(k, |k| k.0) {
+            _ if html => "",
+            "xlink" if k.len() > 5 => XLINK,
+            "xml" if k.len() > 3 => XML,
+            "xmlns" => XMLNS,
+            _ => "",
+        }
+    }
+    /// Whether two trees say the same, as in `Node.isEqualNode`.
+    pub fn same(&self, a: NodeId, b: NodeId) -> bool {
+        let (mut x, mut y) = (a, b);
+        // Step by step through both, as they can be deeper than the stack.
+        while x != 0 && y != 0 && self.alike(x, y) {
+            let (n, m) = (self.n(x), self.n(y));
+            if (n.first == 0) != (m.first == 0) || x != a && (n.next == 0) != (m.next == 0) {
+                return false;
+            }
+            (x, y) = (self.next_in(x, a), self.next_in(y, b));
+        }
+        x == 0 && y == 0
+    }
+    /// Whether two nodes say the same, without what is in them.
+    fn alike(&self, a: NodeId, b: NodeId) -> bool {
+        match (&self.n(a).data, &self.n(b).data) {
+            (Data::Element(x), Data::Element(y)) => {
+                let has = |k: &str, v: &str| y.attrs.iter().any(|(l, w)| **w == *v && bare(l.as_str()) == bare(k) && self.attr_space(a, k) == self.attr_space(b, l.as_str()));
+                x.tag == y.tag && x.ns == y.ns && self.space(a) == self.space(b) && self.prefix(a) == self.prefix(b) && x.attrs.len() == y.attrs.len() && x.attrs.iter().all(|(k, v)| has(k.as_str(), v))
+            }
+            (Data::Text(x), Data::Text(y)) | (Data::Comment(x), Data::Comment(y)) => x == y && self.odd.get(&a) == self.odd.get(&b),
+            (Data::Doctype(x), Data::Doctype(y)) => doctype(x) == doctype(y),
+            (Data::Document, Data::Document) | (Data::Fragment | Data::Shadow { .. }, Data::Fragment | Data::Shadow { .. }) => true,
+            _ => false,
+        }
     }
 
     /// `id` goes away: iterators in it step aside.
@@ -640,6 +813,9 @@ impl Dom {
             return;
         }
         self.detach(id);
+        if !self.homes.is_empty() {
+            self.homes.remove(&id);
+        }
         let prev = if before != 0 { self.n(before).prev } else { self.n(parent).last };
         if before != 0 {
             self.sel_moves(parent, before, true);
@@ -744,6 +920,10 @@ impl Dom {
         if e.attrs.len() == n {
             return;
         }
+        if let Some(l) = self.spaces.get_mut(&id) {
+            l.retain(|(k, _)| k.as_str() != name);
+        }
+        let Some(e) = self.el_mut(id) else { return };
         let key = attr_key(e, Atom::new(name));
         let mut old = None;
         let was = e.classes.clone();
@@ -847,12 +1027,18 @@ impl Dom {
 
     pub fn clone_node(&mut self, id: NodeId, deep: bool) -> NodeId {
         let mut data = self.n(id).data.clone();
-        let mut content = 0;
+        let (mut content, mut shadow) = (0, 0);
         if let Data::Element(e) = &mut data {
-            e.shadow = 0;
+            shadow = std::mem::take(&mut e.shadow);
             content = std::mem::take(&mut e.content);
         }
         let copy = self.alloc(data);
+        if let Some(o) = self.odd.get(&id).cloned() {
+            self.odd.insert(copy, o);
+        }
+        if let Some(l) = self.spaces.get(&id).cloned() {
+            self.spaces.insert(copy, l);
+        }
         if content != 0 {
             let c = if deep { self.clone_node(content, true) } else { self.alloc(Data::Fragment) };
             self.el_mut(copy).unwrap().content = c;
@@ -862,6 +1048,17 @@ impl Dom {
             while k != 0 {
                 let c = self.clone_node(k, true);
                 self.append(copy, c);
+                k = self.n(k).next;
+            }
+        }
+        // All of it, also if nothing else is copied.
+        if let Some(&how) = self.shades.get(&shadow).filter(|h| **h & shade::CLONABLE != 0) {
+            let to = self.attach(copy, how);
+            self.new_shades.push(to);
+            let mut k = self.n(shadow).first;
+            while k != 0 {
+                let c = self.clone_node(k, true);
+                self.append(to, c);
                 k = self.n(k).next;
             }
         }
@@ -885,6 +1082,11 @@ impl Dom {
             if let Data::Element(e) = &self.n(i).data {
                 stack.extend([e.shadow, e.content].iter().filter(|&&x| x != 0));
             }
+            self.odd.remove(&i);
+            self.shades.remove(&i);
+            self.spaces.remove(&i);
+            self.docs.remove(&i);
+            self.homes.remove(&i);
             let n = &mut self.nodes[i as usize];
             *n = Node { parent: 0, first: 0, last: 0, prev: 0, next: 0, data: Data::Free, dirty: 0, lay: 0 };
             self.free.push(i);
@@ -999,6 +1201,31 @@ impl Iterator for Children<'_> {
     }
 }
 
+/// How a shadow tree is.
+pub mod shade {
+    pub const CLOSED: u8 = 1;
+    pub const FOCUS: u8 = 2;
+    pub const CLONABLE: u8 = 4;
+    pub const SERIAL: u8 = 8;
+    /// It is from the text of the page, and no script has asked for it yet.
+    pub const DECLARED: u8 = 16;
+}
+pub const HTML: &str = "http://www.w3.org/1999/xhtml";
+pub const SVG: &str = "http://www.w3.org/2000/svg";
+pub const MATHML: &str = "http://www.w3.org/1998/Math/MathML";
+pub const XLINK: &str = "http://www.w3.org/1999/xlink";
+pub const XML: &str = "http://www.w3.org/XML/1998/namespace";
+pub const XMLNS: &str = "http://www.w3.org/2000/xmlns/";
+/// Name, public and system identifier of a doctype.
+pub fn doctype(s: &str) -> [&str; 3] {
+    let mut l = s.split('\0');
+    [(); 3].map(|_| l.next().unwrap_or(""))
+}
+/// A name without its prefix.
+fn bare(k: &str) -> &str {
+    k.split_once(':').map_or(k, |k| k.1)
+}
+
 pub const VOID: &[&str] = &["area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input", "keygen", "link", "meta", "param", "source", "track", "wbr"];
 
 pub fn escape(s: &str, attr: bool, out: &mut String) {
@@ -1016,7 +1243,7 @@ pub fn escape(s: &str, attr: bool, out: &mut String) {
 
 impl Dom {
     /// As XML, with the namespaces said where they change. `around` is the one outside.
-    pub fn xml(&self, id: NodeId, around: Option<Ns>, out: &mut String) {
+    pub fn xml(&self, id: NodeId, around: Option<&str>, out: &mut String) {
         let text = |s: &str, attr: bool, out: &mut String| {
             for c in s.chars() {
                 match c {
@@ -1033,25 +1260,51 @@ impl Dom {
         };
         let n = self.n(id);
         let Data::Element(e) = &n.data else {
-            return match &n.data {
-                Data::Text(s) => text(s, false, out),
-                Data::Comment(s) => *out += &format!("<!--{s}-->"),
-                Data::Doctype(s) => *out += &format!("<!DOCTYPE {s}>"),
+            return match (&n.data, self.odd.get(&id)) {
+                (Data::Text(s), Some(Odd::Cdata)) => *out += &format!("<![CDATA[{s}]]>"),
+                (Data::Comment(s), Some(Odd::Pi(t))) => *out += &format!("<?{t} {s}?>"),
+                (Data::Text(s), _) => text(s, false, out),
+                (Data::Comment(s), _) => *out += &format!("<!--{s}-->"),
+                (Data::Doctype(s), _) => {
+                    let [name, public, system] = doctype(s);
+                    *out += &format!("<!DOCTYPE {name}");
+                    match (public, system) {
+                        ("", "") => {}
+                        ("", s) => *out += &format!(" SYSTEM \"{s}\""),
+                        (p, "") => *out += &format!(" PUBLIC \"{p}\""),
+                        (p, s) => *out += &format!(" PUBLIC \"{p}\" \"{s}\""),
+                    }
+                    *out += ">";
+                }
                 _ => self.children(id).for_each(|c| self.xml(c, None, out)),
             };
         };
-        let tag = e.tag.as_str();
+        let (tag, space, prefix) = (&*self.full_name(id), self.space(id), self.prefix(id));
         *out += "<";
         *out += tag;
         let has = |k: &str| e.attrs.iter().any(|a| a.0.as_str() == k);
-        if around != Some(e.ns) && !has("xmlns") {
-            *out += match e.ns {
-                Ns::Html => " xmlns=\"http://www.w3.org/1999/xhtml\"",
-                Ns::Svg => " xmlns=\"http://www.w3.org/2000/svg\"",
-                Ns::MathMl => " xmlns=\"http://www.w3.org/1998/Math/MathML\"",
-                Ns::Other if around.is_some() => " xmlns=\"\"",
-                Ns::Other => "",
-            };
+        let mut inside = around;
+        if prefix.is_empty() {
+            if around != Some(space) && !has("xmlns") && (around.is_some() || !space.is_empty()) {
+                *out += " xmlns=\"";
+                text(space, true, out);
+                *out += "\"";
+            }
+            inside = Some(space);
+        } else {
+            // Said by this element or one around it.
+            let (k, mut c) = (format!("xmlns:{prefix}"), id);
+            while c != 0 && self.attr(c, &k) != Some(space) {
+                c = self.n(c).parent;
+            }
+            if c == 0 {
+                *out += &format!(" {k}=\"");
+                text(space, true, out);
+                *out += "\"";
+            }
+            if has("xmlns") {
+                inside = self.attr(id, "xmlns");
+            }
         }
         let mut c = id;
         let mut link = e.attrs.iter().any(|a| a.0.as_str().starts_with("xlink:"));
@@ -1072,7 +1325,7 @@ impl Dom {
             return *out += if e.ns == Ns::Html { " />" } else { "/>" };
         }
         *out += ">";
-        self.children(from).for_each(|c| self.xml(c, Some(e.ns), out));
+        self.children(from).for_each(|c| self.xml(c, inside, out));
         *out += &format!("</{tag}>");
     }
     pub fn serialize(&self, id: NodeId, outer: bool, out: &mut String) {
@@ -1087,11 +1340,15 @@ impl Dom {
                         escape(s, false, out)
                     }
                 }
-                Data::Comment(s) => *out += &format!("<!--{s}-->"),
-                Data::Doctype(s) => *out += &format!("<!DOCTYPE {s}>"),
+                Data::Comment(s) => match self.odd.get(&id) {
+                    Some(Odd::Pi(t)) => *out += &format!("<?{t} {s}>"),
+                    _ => *out += &format!("<!--{s}-->"),
+                },
+                Data::Doctype(s) => *out += &format!("<!DOCTYPE {}>", doctype(s)[0]),
                 Data::Element(e) => {
                     out.push('<');
-                    out.push_str(e.tag.as_str());
+                    let tag = if e.ns == Ns::Other { self.full_name(id) } else { e.tag.as_str().into() };
+                    out.push_str(&tag);
                     for (k, v) in &e.attrs {
                         *out += &format!(" {}=\"", k.as_str());
                         escape(v, true, out);
@@ -1102,7 +1359,7 @@ impl Dom {
                         return;
                     }
                     self.serialize(id, false, out);
-                    *out += &format!("</{}>", e.tag.as_str());
+                    *out += &format!("</{tag}>");
                 }
                 _ => self.serialize(id, false, out),
             }

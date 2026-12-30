@@ -100,6 +100,7 @@ impl Layout {
             vw,
             vh,
             view_overflow: self.view_overflow,
+            view_rtl: self.view_rtl,
             pass: self.pass,
             root: self.root,
             built: vec![],
@@ -139,7 +140,7 @@ impl Layout {
         let built = std::mem::take(&mut lx.built);
         lx.free.append(&mut lx.gone);
         (self.b, self.of, self.free, self.grids) = (lx.b, lx.of, lx.free, lx.grids);
-        (self.counts, self.gen_images, self.view_overflow, self.root) = (lx.counts, lx.gen_images, lx.view_overflow, lx.root);
+        (self.counts, self.gen_images, self.view_overflow, self.view_rtl, self.root) = (lx.counts, lx.gen_images, lx.view_overflow, lx.view_rtl, lx.root);
         if moved_boxes {
             self.fixed = self.pos.iter().copied().filter(|&b| self.b[b as usize].style.position == Position::Fixed && self.b[b as usize].cp == 0).collect();
         }
@@ -281,7 +282,7 @@ impl Lx<'_> {
                     continue;
                 }
                 self.b[b as usize].kids = kids;
-            } else {
+            } else if !self.hides(b) {
                 let mut kids = vec![];
                 self.kids_into(n, b, &st, &mut kids);
                 self.adopt(b, kids);
@@ -395,7 +396,9 @@ impl Lx<'_> {
             if !Rc::ptr_eq(&x.style, &self.b[parent as usize].style) {
                 return false;
             }
-        } else if x.style.display == Display::ListItem && !matches!(x.style.list_style, ListStyle::None | ListStyle::Disc | ListStyle::Circle | ListStyle::Square | ListStyle::Shut | ListStyle::Open) {
+        } else if x.style.display == Display::ListItem
+            && (!matches!(x.style.list_style, ListStyle::None | ListStyle::Disc | ListStyle::Circle | ListStyle::Square | ListStyle::Shut | ListStyle::Open) || self.st.pseudos.get(&(n, Pseudo::Marker)).is_some_and(|p| p.content.is_some()))
+        {
             // Its number may be another one now.
             let st = x.style.clone();
             if st.list_inside {
@@ -540,12 +543,22 @@ impl Lx<'_> {
             }
         }
         let (root, vw, vh) = (self.root, self.vw, self.vh);
+        self.view_rtl = [self.d.body(), self.d.html()].into_iter().find(|n| *n != 0).and_then(|n| self.style(n)).is_some_and(|s| s.rtl);
         self.edges(root, vw);
         let w = self.flow_w(root, vw, vw - self.mw(root), Some(vh));
         let h = self.def_h(root, w, Some(vh));
         self.layout(root, w, h, Some(vh), None);
         let m = self.b[root as usize].m;
-        self.put(root, m[3], m[0]);
+        let free = vw - w - m[1] - m[3];
+        let auto = |i: usize| self.b[root as usize].style.margin[i].is_auto();
+        let x = m[3] + match (auto(3), auto(1)) {
+            (true, true) if free > 0. => free / 2.,
+            (true, false) if free > 0. => free,
+            (false, true) if free > 0. => 0.,
+            _ if self.view_rtl => free,
+            _ => 0.,
+        };
+        self.put(root, x, m[0]);
     }
 
     /// Drops the results that a change inside `b` makes invalid, up to the next box that

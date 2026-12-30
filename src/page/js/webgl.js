@@ -384,7 +384,7 @@ class WebGLRenderingContext {
     if (st % bpe !== 0 || off % bpe !== 0) { glPutErr(this, GL_ERR.INV_OP); return; }
     const b = this._bnd[GLC.ARRAY_BUFFER];
     if (!b) { glPutErr(this, GL_ERR.INV_OP); return; }
-    Object.assign(this._attr[i], { size, type, norm: !!norm, stride: st, offset: off, buf: b, bpe });
+    assignTo(this._attr[i], { size, type, norm: !!norm, stride: st, offset: off, buf: b, bpe });
     N.wCall(this._id, 'vertexAttribPointer', [i, size, type, norm ? 1 : 0, st, off]);
   }
   vertexAttrib1f(i, x) { if ((i >>> 0) >= this._maxAttribs) { glPutErr(this, GL_ERR.INV_VALUE); return; } N.wCall(this._id, 'vertexAttrib1f', [i >>> 0, +x]); }
@@ -819,8 +819,8 @@ class WebGLRenderingContext {
       case 'webgl_lose_context': {
         const gl = this;
         return mk('WEBGL_lose_context', null, {
-          loseContext() { if (gl._lost) return; gl._lost = true; gl._lostErr = false; gl._c.dispatchEvent(new WebGLContextEvent('webglcontextlost', { cancelable: true, statusMessage: '' })); },
-          restoreContext() { if (!gl._lost) return; gl._lost = false; gl._c.dispatchEvent(new WebGLContextEvent('webglcontextrestored', { cancelable: false })); },
+          loseContext() { if (gl._lost) return; gl._lost = true; gl._lostErr = false; deliver(gl._c, new WebGLContextEvent('webglcontextlost', { cancelable: true, statusMessage: '' })); },
+          restoreContext() { if (!gl._lost) return; gl._lost = false; deliver(gl._c, new WebGLContextEvent('webglcontextrestored', { cancelable: false })); },
         });
       }
       case 'webgl_debug_shaders':
@@ -882,7 +882,7 @@ for (const [k, i] of [['rangeMin', 0], ['rangeMax', 1], ['precision', 2]]) Objec
 for (const k of Object.getOwnPropertyNames(WebGLRenderingContext.prototype)) {
   if (['constructor', 'isContextLost', 'getError', 'getContextAttributes', 'getSupportedExtensions', 'getExtension'].includes(k)) continue;
   const d = Object.getOwnPropertyDescriptor(WebGLRenderingContext.prototype, k);
-  if (d && typeof d.value === 'function' && !k.startsWith('_')) {
+  if (d && typeof d.value === 'function') {
     Object.defineProperty(WebGLRenderingContext.prototype, k, { ...d, value: function (...a) { if (this._lost) return undefined; return d.value.apply(this, a); } });
   }
 }
@@ -1037,6 +1037,7 @@ for (const k of Reflect.ownKeys(WebGLRenderingContext.prototype)) {
   const d = Object.getOwnPropertyDescriptor(WebGLRenderingContext.prototype, k);
   Object.defineProperty(WebGL2RenderingContext.prototype, k, d);
 }
+def(WebGL2RenderingContext.prototype, WebGLRenderingContext.prototype, true);
 Object.defineProperty(WebGL2RenderingContext.prototype, 'constructor', { value: WebGL2RenderingContext, writable: true, configurable: true });
 for (const [k, v] of Object.entries(GL2C)) {
   Object.defineProperty(WebGL2RenderingContext.prototype, k, glConstDesc(v));
@@ -1195,7 +1196,7 @@ const gl2Methods = {
   beginTransformFeedback(mode) { N.wCall(this._id, 'beginTransformFeedback', [mode >>> 0]); }, endTransformFeedback() { N.wCall(this._id, 'endTransformFeedback', []); },
   pauseTransformFeedback() { N.wCall(this._id, 'pauseTransformFeedback', []); }, resumeTransformFeedback() { N.wCall(this._id, 'resumeTransformFeedback', []); },
   transformFeedbackVaryings(p, names, mode) { glBrand(p, WebGLProgram); N.wNamed(this._id, 'varyings', p._h, Array.from(names, String), mode >>> 0); },
-  getTransformFeedbackVarying(p, i) { glBrand(p, WebGLProgram); const [name, size, type] = N.wNameOf(this._id, 'varying', p._h, i >>> 0); return name === undefined ? null : Object.assign(Object.create(WebGLActiveInfo.prototype), { _a: { name, size: +size, type: +type } }); },
+  getTransformFeedbackVarying(p, i) { glBrand(p, WebGLProgram); const [name, size, type] = N.wNameOf(this._id, 'varying', p._h, i >>> 0); return name === undefined ? null : hide(Object.create(WebGLActiveInfo.prototype), '_a', { name, size: +size, type: +type }); },
   getIndexedParameter(target, i) {
     const b = this._ranges.get(target === GL2C.UNIFORM_BUFFER_BINDING || target === GL2C.UNIFORM_BUFFER_START || target === GL2C.UNIFORM_BUFFER_SIZE ? 'u' + i : 't' + i);
     switch (target) {

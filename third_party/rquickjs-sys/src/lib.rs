@@ -24,6 +24,7 @@ include!("inlines/common.rs");
 pub const JS_EVAL_FLAG_NO_RESOLVE: u32 = 256;
 /// The bytecode outlives the runtime, so that it does not have to be copied.
 pub const JS_READ_OBJ_STATIC: u32 = 1 << 4;
+pub const JS_READ_OBJ_INNER_NAMES: u32 = 1 << 5;
 pub type JSSourcePackFunc = Option<unsafe extern "C" fn(from: *const u8, from_len: usize, to: *mut u8, size: usize) -> usize>;
 pub type JSSourceUnpackFunc = Option<unsafe extern "C" fn(from: *const u8, from_len: usize, to: *mut u8, len: usize) -> bool>;
 extern "C" {
@@ -45,5 +46,21 @@ extern "C" {
     pub fn JS_HostResize(p: *mut u8, size: usize) -> *mut u8;
     pub fn JS_HostTrim();
     pub fn JS_SetImportFunction(ctx: *mut JSContext, func: JSValue);
+    pub fn JS_ListProperties(ctx: *mut JSContext, obj: JSValue, ctor: bool) -> c_int;
+    pub fn JS_GuardProperties(ctx: *mut JSContext, obj: JSValue, guard: c_int) -> c_int;
+    pub fn JS_SetFunctionCalls(func: JSValue, how: c_int);
+    pub fn JS_IsOwnProxy(ctx: *mut JSContext, val: JSValue) -> bool;
+    pub fn JS_NewPlainOrder(ctx: *mut JSContext, places: *const u8) -> JSValue;
+    pub fn JS_SetBrands(ctx: *mut JSContext, a: JSValue, b: JSValue);
+    pub fn JS_InnerName(ctx: *mut JSContext, name: JSValue) -> JSValue;
+    pub fn JS_DefineKept(ctx: *mut JSContext, obj: JSValue, name: JSValue, setter: JSValue) -> c_int;
+    pub fn JS_SetFunctionLength(ctx: *mut JSContext, func: JSValue, length: c_int) -> c_int;
     pub fn JS_NewListFrom(ctx: *mut JSContext, proto: JSValue, count: c_int, values: *const JSValue) -> JSValue;
 }
+/// What `JS_GuardProperties` looks at.
+pub const JS_GUARD_ARGS: c_int = 1;
+pub const JS_GUARD_GLOBAL: c_int = 2;
+pub const JS_GUARD_THIS: c_int = 3;
+pub const JS_GUARD_BRAND: c_int = 4;
+pub const JS_CALLS_NONE: c_int = 1;
+pub const JS_CALLS_REJECT: c_int = 2;

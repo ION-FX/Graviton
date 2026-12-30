@@ -72,11 +72,11 @@ fn own(text: impl FnOnce() -> String, name: &str, keep_text: bool) -> Option<Cod
 }
 
 /// Runs bytecode and returns the script's completion value. Functions are only made when they are
-/// called for the first time; until then the engine uses `b` if it `stays`, or a copy.
-fn start<'js>(cx: &Ctx<'js>, b: &[u8], stays: bool) -> Option<rquickjs::Result<Value<'js>>> {
+/// called for the first time; until then the engine uses `b` if it stays (`JS_READ_OBJ_STATIC` in `how`), or a copy.
+fn start<'js>(cx: &Ctx<'js>, b: &[u8], how: u32) -> Option<rquickjs::Result<Value<'js>>> {
     unsafe {
         let c = cx.as_raw().as_ptr();
-        let f = qjs::JS_ReadObject(c, b.as_ptr(), b.len() as _, (qjs::JS_READ_OBJ_BYTECODE | if stays { qjs::JS_READ_OBJ_STATIC } else { 0 }) as i32);
+        let f = qjs::JS_ReadObject(c, b.as_ptr(), b.len() as _, (qjs::JS_READ_OBJ_BYTECODE | how) as i32);
         if qjs::JS_IsException(f) {
             cx.catch();
             return None;
@@ -89,7 +89,9 @@ fn start<'js>(cx: &Ctx<'js>, b: &[u8], stays: bool) -> Option<rquickjs::Result<V
 /// Runs a script of the browser itself that evaluates to a function, compiling it only once per
 /// process. Its functions have no text and present themselves as native code.
 pub fn builtin<'js>(cx: &Ctx<'js>, code: &'static OnceLock<Option<Code>>, text: impl FnOnce() -> String, name: &str) -> rquickjs::Result<Function<'js>> {
-    let v = code.get_or_init(|| own(text, name, false)).as_ref().and_then(|b| start(cx, b, true)).unwrap_or(Err(Error::Unknown))?;
+    // What these give to pages has things in it that are only for themselves: their names begin with `_`.
+    let how = qjs::JS_READ_OBJ_STATIC | if matches!(name, "graviton:dom" | "graviton:intl") { qjs::JS_READ_OBJ_INNER_NAMES } else { 0 };
+    let v = code.get_or_init(|| own(text, name, false)).as_ref().and_then(|b| start(cx, b, how)).unwrap_or(Err(Error::Unknown))?;
     v.into_function().ok_or(Error::Unknown)
 }
 
@@ -231,7 +233,7 @@ impl Scripts {
 
     /// Runs a classic script. `None` if it still has to be compiled.
     pub fn run<'js>(this: &RefCell<Scripts>, cx: &Ctx<'js>, name: &str) -> Option<rquickjs::Result<()>> {
-        start(cx, &Scripts::take(this, name, false)?, false).map(|r| r.map(|_| ()))
+        start(cx, &Scripts::take(this, name, false)?, 0).map(|r| r.map(|_| ()))
     }
 
     /// Declares a module; `None` as above.
@@ -342,7 +344,7 @@ add(Function('a','return a'), eval('(x)=>x'), Math.max, add.bind(null));
             Context::full(&rt).unwrap().with(|cx| {
                 set_packer(&cx);
                 if ahead {
-                    start(&cx, &bytecode(forms, "a.js", false, true).unwrap(), false).unwrap().unwrap();
+                    start(&cx, &bytecode(forms, "a.js", false, true).unwrap(), 0).unwrap().unwrap();
                 } else {
                     loose::<()>(&cx, forms);
                 }
@@ -382,7 +384,7 @@ wait(Promise.resolve(41)).then(v => later = v);
         Context::full(&rt).unwrap().with(|cx| {
             set_packer(&cx);
             let filler = "function no_one_calls_this() { return 'this' + 1 }\n".repeat(100);
-            start(&cx, &bytecode(&format!("{T}{filler}"), "https://h/a.js", false, true).unwrap(), false).unwrap().unwrap();
+            start(&cx, &bytecode(&format!("{T}{filler}"), "https://h/a.js", false, true).unwrap(), 0).unwrap().unwrap();
             let before = code_bytes(&cx);
             for i in 1..5 {
                 let t = loose::<Vec<String>>(&cx, "[o.get(), o.add(1), o.tag() === tag, sites()() === site && Object.isFrozen(site) && Object.isFrozen(site.raw), g.next().value[1], g1[2](), q.up(), P.c, String(q), later, never(), String(never)].map(String)");
@@ -407,7 +409,7 @@ wait(Promise.resolve(41)).then(v => later = v);
         cx.with(|cx| {
             set_packer(&cx);
             let many = format!("var f = [{}]; f.forEach(f => f())", (0..2000).map(|i| format!("() => {i} + 1")).collect::<Vec<_>>().join(","));
-            start(&cx, &bytecode(&many, "a.js", false, true).unwrap(), false).unwrap().unwrap();
+            start(&cx, &bytecode(&many, "a.js", false, true).unwrap(), 0).unwrap().unwrap();
             loose::<()>(&cx, &format!("var g = () => {{ /*{}*/ return 7 }}", "text ".repeat(300 << 10)));
         });
         for full in [true, false] {
@@ -437,7 +439,7 @@ wait(Promise.resolve(41)).then(v => later = v);
         Context::full(&rt).unwrap().with(|cx| {
             set_packer(&cx);
             const T: &str = "function tag(s) { return s } function comp() { return { deep: { render: () => tag`<b>${1}</b>` } } } function plain() { return () => 1 } var a = comp(); plain();";
-            start(&cx, &bytecode(T, "a.js", false, true).unwrap(), false).unwrap().unwrap();
+            start(&cx, &bytecode(T, "a.js", false, true).unwrap(), 0).unwrap().unwrap();
             for early in [true, false] {
                 for _ in 0..3 {
                     rest_functions(&cx);
@@ -459,7 +461,7 @@ wait(Promise.resolve(41)).then(v => later = v);
             let filler = format!("/*{}*/", (0..MIN as u32).map(|i| char::from(b'0' + (i.wrapping_mul(2654435761) >> 26) as u8)).collect::<String>());
             for i in 0..50 {
                 let b = bytecode(&format!("var last=function(){{return {i};{filler}}}"), &format!("https://h/poll?{i}"), false, true).unwrap();
-                start(&cx, &b, false).unwrap().unwrap();
+                start(&cx, &b, 0).unwrap().unwrap();
             }
             assert!(text_bytes(&cx) < 3 * MIN, "{}", text_bytes(&cx));
             assert!(loose::<String>(&cx, "String(last)").contains("return 49"));

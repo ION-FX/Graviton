@@ -18,6 +18,7 @@ class ImageData {
     this.colorSpace = 'srgb';
   }
 }
+kept(ImageData, 'width height colorSpace');
 class TextMetrics {
   constructor(m, s, t) { hide(this, '_m', [m, s, t]); }
   // Where the ink is takes longer to find out than the width, and few want to know it.
@@ -68,8 +69,8 @@ const cvOk = {
   font: v => { let f = cvFonts.get(v); if (f === undefined) { f = N.cvFont(v); if (cvFonts.size > 200) cvFonts.clear(); cvFonts.set(v, f); } return f; },
 };
 class CanvasRenderingContext2D {
-  constructor(el, at) { if (!(el instanceof HTMLCanvasElement)) throw new TypeError('Illegal constructor'); hide(this, '_e', el); hide(this, '_at', at); hide(this, 'canvas', el); hide(this, '_s', { ...cvProps, dash: [] }); hide(this, '_k', []); }
-  get _i() { return this._e[I]; }
+  constructor(el, at) { if (!(el instanceof HTMLCanvasElement)) throw new TypeError('Illegal constructor'); hide(this, '_e', el); hide(this, '_at', at); hide(this, '_s', { ...cvProps, dash: [] }); hide(this, '_k', []); }
+  get canvas() { return this._e; } get _i() { return this._e[I]; }
   _reset() { this._s = { ...cvProps, dash: [] }; this._k = []; }
   save() { this._k.push({ ...this._s }); N.cvOp(this._i, 40, []); }
   restore() { if (this._k.length) { this._s = this._k.pop(); N.cvOp(this._i, 41, []); } }
@@ -147,7 +148,7 @@ for (const k in cvProps) {
 }
 const cvDim = (v, or) => { v >>>= 0; return v > 0x7fffffff ? or : v; };
 const HTMLCanvasElement = html('HTMLCanvasElement', 'canvas', null, {
-  get width() { const v = parseInt(this.getAttribute('width')); return v >= 0 ? v : 300; }, set width(v) { this.setAttribute('width', cvDim(v, 300)); }, get height() { const v = parseInt(this.getAttribute('height')); return v >= 0 ? v : 150; }, set height(v) { this.setAttribute('height', cvDim(v, 150)); },
+  get width() { const v = wholeIn(this.getAttribute('width')); return v >= 0 && v <= 0x7fffffff ? v : 300; }, set width(v) { this.setAttribute('width', cvDim(v, 300)); }, get height() { const v = wholeIn(this.getAttribute('height')); return v >= 0 && v <= 0x7fffffff ? v : 150; }, set height(v) { this.setAttribute('height', cvDim(v, 150)); },
   _sz() { if (this._cx) { if (this._ctxKind && this._ctxKind !== '2d') { this._cx._dw = this.width; this._cx._dh = this.height; N.wResize(this._cx._id, this.width, this.height, this._cx._attrs.alpha); } else { this._cx._reset(); N.cvSize(this[I], this.width, this.height, !this._cx._at.alpha); } } },
   getContext(t, o) {
     if (t === 'webgl' || t === 'experimental-webgl' || t === 'webgl2') {
@@ -156,7 +157,7 @@ const HTMLCanvasElement = html('HTMLCanvasElement', 'canvas', null, {
       const p = o || {}, ai = { alpha: p.alpha !== false, antialias: p.antialias !== false, depth: p.depth !== false, stencil: p.stencil === true, premultipliedAlpha: p.premultipliedAlpha !== false, preserveDrawingBuffer: p.preserveDrawingBuffer === true, failIfMajorPerformanceCaveat: p.failIfMajorPerformanceCaveat === true, powerPreference: ['default', 'high-performance', 'low-power'].includes(p.powerPreference) ? p.powerPreference : 'default' };
       const w = this.width, h = this.height, is2 = t === 'webgl2';
       const id = N.wCreate(this[I], w, h, [ai.alpha ? 1 : 0, ai.depth ? 1 : 0, ai.stencil ? 1 : 0, ai.antialias ? 1 : 0, ai.premultipliedAlpha ? 1 : 0, ai.preserveDrawingBuffer ? 1 : 0], is2);
-      if (!id) { this.dispatchEvent(new Event('webglcontextcreationerror')); return null; }
+      if (!id) { deliver(this, new Event('webglcontextcreationerror')); return null; }
       hide(this, '_ctxKind', is2 ? 'webgl2' : 'webgl');
       hide(this, '_cx', is2 ? createWebGL2Context(this, id, ai, w, h) : createWebGLContext(this, id, ai, w, h));
       return this._cx;
@@ -167,7 +168,11 @@ const HTMLCanvasElement = html('HTMLCanvasElement', 'canvas', null, {
   toDataURL() { if (!this.width || !this.height) return 'data:,'; if (this._cx && this._cx._present) this._cx._present(true); const b = this._cx ? N.cvPng(this[I]) : N.blankPng(this.width, this.height); if (!b) throw new DOMException('Tainted canvases may not be exported.', 'SecurityError'); return 'data:image/png;base64,' + N.b64(b); }, toBlob(f) { const u = this.toDataURL(); setTimeout(() => f(u === 'data:,' ? null : new Blob([new Uint8Array(N.unb64(u.slice(22)))], { type: 'image/png' })), 0); }, captureStream() { throw new DOMException('Not supported', 'NotSupportedError'); }, transferControlToOffscreen() { throw new DOMException('Not supported', 'NotSupportedError'); },
 });
 class OffscreenCanvas extends EventTarget { constructor(w, h) { super(); const c = document.createElement('canvas'); c.width = w; c.height = h; hide(this, '_c', c); } get width() { return this._c.width; } set width(v) { this._c.width = v; } get height() { return this._c.height; } set height(v) { this._c.height = v; } getContext(t, o) { const x = this._c.getContext(t, o); if (x) hide(x, 'canvas', this); return x; } transferToImageBitmap() { const c = this._c, b = new ImageBitmap(cvCopy(c, 0, 0, c.width, c.height, c.width, c.height)); c._sz(); return b; }  convertToBlob() { return new Promise(r => this._c.toBlob(r)); } }
-class ImageBitmap { constructor(c) { if (!(c instanceof HTMLCanvasElement)) throw new TypeError('Illegal constructor'); hide(this, '_c', c); } get width() { return this._c.width; } get height() { return this._c.height; } close() { this._c.width = this._c.height = 0; } }
+class ImageBitmap { constructor(c) { if (!(c instanceof HTMLCanvasElement)) throw new TypeError('Illegal constructor'); hide(this, '_c', c); } get width() { return this._c.width; } get height() { return this._c.height; } close() { emptied(this); } }
+const emptied = b => { b._c.width = b._c.height = 0; };
+// The pixels of a canvas for another thread, or nothing if they are from another site; and a picture of them there.
+const cvPixels = c => { const b = N.cvGet(cvSource(c)._cx._i, 0, 0, c.width, c.height); return b ? b instanceof ArrayBuffer ? b : copyBuf(b) : null; };
+const bitmapOf = (d, w, h) => { const i = new ImageData(new Uint8ClampedArray(d), w, h), c = document.createElement('canvas'); c.width = w; c.height = h; c.getContext('2d').putImageData(i, 0, 0); return new ImageBitmap(c); };
 // A part of something as a canvas of its own.
 const cvCopy = (s, x, y, w, h, tw, th, flip) => { const c = document.createElement('canvas'); c.width = tw; c.height = th; const g = c.getContext('2d'); if (flip) g.setTransform(1, 0, 0, -1, 0, th); g.drawImage(s, x, y, w, h, 0, 0, tw, th); return c; };
 async function createImageBitmap(s, ...a) {
@@ -187,5 +192,5 @@ async function createImageBitmap(s, ...a) {
   const cw = w ?? (e.videoWidth || e.naturalWidth || e.width), ch = h ?? (e.videoHeight || e.naturalHeight || e.height), rw = o && o.resizeWidth, rh = o && o.resizeHeight;
   return new ImageBitmap(cvCopy(e, x, y, cw, ch, rw || Math.round(rh ? cw * rh / ch : Math.abs(cw)), rh || Math.round(rw ? ch * rw / cw : Math.abs(ch)), o && o.imageOrientation === 'flipY'));
 }
-for (const c of [CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, TextMetrics, Path2D, OffscreenCanvas, ImageBitmap]) hide(c.prototype, Symbol.toStringTag, c.name);
+for (const c of [CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, TextMetrics, Path2D, OffscreenCanvas, ImageBitmap]) Object.defineProperty(c.prototype, Symbol.toStringTag, { value: c.name, configurable: true });
 def(G, { ImageBitmap, createImageBitmap, CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, TextMetrics, Path2D, OffscreenCanvas });

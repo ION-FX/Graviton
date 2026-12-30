@@ -18,12 +18,21 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel, sync_channel};
 use std::sync::Mutex;
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 /// One call to another thread's document (or into a script callback in that thread), and where to reply.
 pub struct BridgeMsg {
     req: Vec<u8>,
-    reply: SyncSender<Vec<u8>>,
+    reply: Option<SyncSender<Vec<u8>>>,
+    asker: Thread,
+}
+impl Drop for BridgeMsg {
+    /// Wakes whoever waits for the answer, also if there is none: then the way back has to be gone by now.
+    fn drop(&mut self) {
+        self.reply = None;
+        self.asker.unpark();
+    }
 }
 
 /// One side of a window's bridge: the inbox of its script engine, and a way to wake its thread.
@@ -31,6 +40,8 @@ pub struct BridgeMsg {
 struct Peer {
     tx: Sender<BridgeMsg>,
     wake: Sender<Msg>,
+    /// For when it waits for an answer itself, and not for a `Msg`.
+    thread: Thread,
     /// Windows above the one owning this inbox, closest first.
     above: Vec<u32>,
 }
@@ -41,10 +52,10 @@ fn peers<R>(f: impl FnOnce(&mut HashMap<u32, Peer>) -> R) -> R {
     f(PEERS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
 }
 
-/// Gives a window's bridge inbox to the windows of this process. One per tab thread, shared by
+/// Gives a window's bridge inbox to the windows of this process; called on the thread of that window. One per tab thread, shared by
 /// every document that window has while it lives, so messages never land in a retired engine.
 pub fn register(win: u32, above: Vec<u32>, tx: &Sender<BridgeMsg>, wake: &Sender<Msg>) {
-    peers(|p| p.insert(win, Peer { tx: tx.clone(), wake: wake.clone(), above }));
+    peers(|p| p.insert(win, Peer { tx: tx.clone(), wake: wake.clone(), thread: thread::current(), above }));
 }
 
 /// Forgets a window that closed. Old engines of a page that moved on keep no inbox once dropped.
@@ -98,15 +109,18 @@ fn serve(cx: &Ctx, h: &Host, bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Runs all requests waiting in this thread's bridge inbox. Never holds the inbox borrow while
-/// script runs, since handling one request can re-enter `pump` on the same thread.
-pub fn pump(cx: &Ctx, h: &Host) {
+/// script runs, since handling one request can re-enter `pump` on the same thread. Says whether
+/// there were any.
+pub fn pump(cx: &Ctx, h: &Host) -> bool {
     let jobs: Vec<BridgeMsg> = h.bridge_rx.borrow().try_iter().collect();
+    let any = !jobs.is_empty();
     for job in jobs {
-        if let Some(b) = serve(cx, h, &job.req) {
+        if let (Some(b), Some(to)) = (serve(cx, h, &job.req), &job.reply) {
             // One reply at most, into a queue with room for one: never blocks here.
-            let _ = job.reply.send(b);
+            let _ = to.send(b);
         }
     }
+    any
 }
 
 /// Sends a request to a related window and waits for its answer, serving incoming requests of
@@ -130,15 +144,18 @@ pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquick
     while start.elapsed() < Duration::from_secs(4) && !h.stop.load(Ordering::Relaxed) {
         let peer = peers(|p| p.get(&target).cloned());
         if let Some(p) = peer {
-            if p.tx.send(BridgeMsg { req: bytes.clone(), reply: tx.clone() }).is_ok() {
+            if p.tx.send(BridgeMsg { req: bytes.clone(), reply: Some(tx.clone()), asker: thread::current() }).is_ok() {
                 let _ = p.wake.send(Msg::Bridge);
+                p.thread.unpark();
                 sent = true;
                 break;
             }
         }
         pump(cx, h);
-        std::thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(1));
     }
+    // Only the request has a way back from here on, so it shows if that goes away without an answer.
+    drop(tx);
     if !sent {
         return Ok(None);
     }
@@ -153,12 +170,16 @@ pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquick
         if Instant::now() > end || h.stop.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        pump(cx, h);
+        if pump(cx, h) {
+            // What ran there may have waited as well, and used up the call that was meant for this.
+            continue;
+        }
+        // An answer and a request both wake this thread up. The time is for `stop`, which does not.
         if spins < 32 {
             spins += 1;
-            std::thread::yield_now();
+            thread::yield_now();
         } else {
-            std::thread::sleep(Duration::from_micros(500));
+            thread::park_timeout(Duration::from_millis(20));
         }
     }
 }

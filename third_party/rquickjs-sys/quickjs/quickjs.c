@@ -315,6 +315,7 @@ typedef struct JSCode {
     uint32_t start, end;   /* where the functions are */
     JSSourceText *source;
     JSBlob *blob;
+    bool has_inner_names;  /* see JS_READ_OBJ_INNER_NAMES */
 } JSCode;
 
 #define JS_CODE_ATOM_TEXT (1U << 31)
@@ -437,6 +438,10 @@ struct JSRuntime {
         JSModuleNormalizeFunc *module_normalize_func;
         JSModuleNormalizeFunc2 *module_normalize_func2;
     } normalize_u;
+    /* graviton: names and the private symbols that stand for them, sorted, see
+       js_inner_name() */
+    struct { JSAtom name, symbol; } *inner_names;
+    int inner_name_count, inner_name_size;
     bool module_loader_has_attr;
     union {
         JSModuleLoaderFunc *module_loader_func;
@@ -680,6 +685,8 @@ struct JSContext {
     JSValue regexp_last_str;
     JSValue regexp_last_code;
     int64_t regexp_last_pos;
+    JSAtom brands[2]; /* graviton: see JS_SetBrands() */
+    JSAtom own_script; /* graviton: see JS_DefineKept(). Its functions keep the name */
 };
 
 typedef union JSFloat64Union {
@@ -965,7 +972,8 @@ typedef struct JSFunctionBytecode {
     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
     uint8_t is_loaded : 1; /* graviton: the inside is in a JSFunctionInside */
     uint8_t has_template : 1; /* graviton: or a function within has; only known for those from bytecode */
-    /* XXX: 3 bits available */
+    uint8_t guard : 3; /* graviton: JS_GUARD_x */
+    uint8_t rejects : 1; /* graviton: what the guard says is a promise */
     uint8_t ctor_props; /* graviton: how many properties the objects made by this constructor get */
     int byte_code_len;
     JSAtom func_name;
@@ -1386,6 +1394,13 @@ typedef enum OPCodeEnum {
 
 static inline JSShapeProperty *find_own_property1(JSObject *p, JSAtom atom);
 static no_inline void js_init_function_props(JSObject *p);
+static bool js_class_has_bytecode(JSClassID class_id);
+static bool js_is_own_script(JSContext *ctx, JSAtom filename);
+static JSValue js_rejected(JSContext *ctx);
+static JSValue js_kept_get(JSContext *ctx, JSValueConst this_val, int argc,
+                           JSValueConst *argv, int magic, JSValueConst *data);
+static inline bool js_is_api_list(JSObject *p);
+static inline JSShapeProperty *find_own_property(JSProperty **ppr, JSObject *p, JSAtom atom);
 static no_inline void js_free_value_rt(JSRuntime *rt, JSValue v);
 static int js_init_prop_caches(JSRuntime *rt);
 static JSValueConst js_peek_property(JSContext *ctx, JSObject *p, JSAtom prop);
@@ -3258,6 +3273,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         }
     }
     js_free_rt(rt, rt->atom_array);
+    js_free_rt(rt, rt->inner_names);
     js_free_rt(rt, rt->atom_hash);
     js_free_rt(rt, rt->shape_hash);
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
@@ -3604,6 +3620,8 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->regexp_last_str);
     JS_FreeValue(ctx, ctx->regexp_last_code);
     JS_FreeValue(ctx, ctx->import_func);
+    JS_FreeAtom(ctx, ctx->brands[0]);
+    JS_FreeAtom(ctx, ctx->brands[1]);
     JS_FreeValue(ctx, ctx->function_ctor);
     JS_FreeValue(ctx, ctx->function_proto);
 
@@ -7428,6 +7446,362 @@ exception:
     return JS_EXCEPTION;
 }
 
+/* graviton: Makes everything enumerable but 'constructor', what is only there
+   for the browser itself (its names begin with '_') and what functions have
+   anyway, and numbers in capitals constant. This changes the flags in place, as
+   thousands of properties get them for each page. */
+int JS_ListProperties(JSContext *ctx, JSValueConst obj, bool ctor)
+{
+    JSShapeProperty *prs;
+    JSAtomStruct *name;
+    JSObject *p;
+    JSShape *sh;
+    uint32_t i, j;
+    uint8_t c;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (js_shape_prepare_update(ctx, p, NULL))
+        return -1;
+    sh = p->shape;
+    for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL || __JS_AtomIsTaggedInt(prs->atom) ||
+            prs->atom == JS_ATOM_constructor || !(prs->flags & JS_PROP_CONFIGURABLE))
+            continue;
+        if (ctor && (prs->atom == JS_ATOM_prototype || prs->atom == JS_ATOM_length ||
+                     prs->atom == JS_ATOM_name))
+            continue;
+        name = ctx->rt->atom_array[prs->atom];
+        if (name->atom_type != JS_ATOM_TYPE_STRING || name->is_wide_char ||
+            name->len == 0 || str8(name)[0] == '_')
+            continue;
+        prs->flags |= JS_PROP_ENUMERABLE;
+        if ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || !JS_IsNumber(p->prop[i].u.value))
+            continue;
+        for(j = 0; j < name->len; j++) {
+            c = str8(name)[j];
+            if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+                break;
+        }
+        if (j == name->len)
+            prs->flags &= ~(JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE);
+    }
+    return 0;
+}
+
+/* graviton: the marks of the objects that JS_GUARD_BRAND is about: private
+   symbols, of which they have one. */
+void JS_SetBrands(JSContext *ctx, JSValueConst a, JSValueConst b)
+{
+    JSAtom l[2] = { JS_ValueToAtom(ctx, a), JS_ValueToAtom(ctx, b) };
+    int i;
+
+    for(i = 0; i < 2; i++) {
+        JS_FreeAtom(ctx, ctx->brands[i]);
+        ctx->brands[i] = l[i];
+    }
+}
+
+/* graviton: 'p' is the prototype of a class of the browser */
+#define JS_IS_API_PROTO(p) ((p)->is_coro)
+
+static void js_guard_function(JSObject *p, int guard)
+{
+    JSFunctionBytecode *b;
+
+    if (p && p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+        b = p->u.func.function_bytecode;
+        /* classes may share a function, which then wants what all of them can give */
+        if (b->func_kind == JS_FUNC_NORMAL && (!b->guard || guard < b->guard) &&
+            b->guard != JS_GUARD_CLASS)
+            b->guard = guard;
+    }
+}
+
+/* graviton: 'p' is called 'atom', with 'prefix' before it, if the source text
+   does not give it a name */
+static int js_name_function(JSContext *ctx, JSObject *p, const char *prefix, JSAtom atom)
+{
+    JSFunctionBytecode *b;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSValue name;
+    JSAtom own;
+
+    if (!p || p->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return 0;
+    b = p->u.func.function_bytecode;
+    /* 'get' in a descriptor and what has the name of the attribute mean the same as none */
+    if (b->func_name != JS_ATOM_NULL && b->func_name != JS_ATOM_empty_string &&
+        b->func_name != JS_ATOM_get && b->func_name != JS_ATOM_set && b->func_name != atom)
+        return 0;
+    if (p->prop) {
+        prs = find_own_property(&pr, p, JS_ATOM_name);
+        if (prs) {
+            if ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || !JS_IsString(pr->u.value))
+                return 0;
+            own = JS_ValueToAtom(ctx, pr->u.value);
+            if (own == JS_ATOM_NULL)
+                return -1;
+            JS_FreeAtom(ctx, own); /* only compared from here on */
+            if (own != JS_ATOM_empty_string && own != b->func_name)
+                return 0;
+        }
+    }
+    name = JS_AtomToString(ctx, atom);
+    if (*prefix)
+        name = JS_ConcatString3(ctx, prefix, name, "");
+    if (JS_IsException(name))
+        return -1;
+    return JS_DefinePropertyValue(ctx, JS_MKPTR(JS_TAG_OBJECT, p), JS_ATOM_name, name,
+                                  JS_PROP_CONFIGURABLE);
+}
+
+/* graviton: marks a function of the browser. JS_CALLS_NONE is for a class that
+   nobody but the browser makes something of, JS_CALLS_REJECT for a function
+   that gives a promise, also if it is called in the wrong way. */
+void JS_SetFunctionCalls(JSValueConst func, int how)
+{
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT)
+        return;
+    p = JS_VALUE_GET_OBJ(func);
+    if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return;
+    if (how == JS_CALLS_NONE)
+        p->u.func.function_bytecode->guard = JS_GUARD_CLASS;
+    else
+        p->u.func.function_bytecode->rejects = true;
+}
+
+/* graviton: the functions that 'obj' has are only called with as many arguments
+   as their 'length' says, and, if 'obj' is the prototype of a class, on what
+   that class can have made: 'guard' is one of JS_GUARD_x. Everything else is a
+   TypeError. The script that they are from may do as it likes. Those without a
+   name get that of their property. */
+int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard)
+{
+    static const char lenient[][19] = { "onreadystatechange", "onmouseenter", "onmouseleave" };
+    JSShapeProperty *prs;
+    JSAtomStruct *name;
+    JSProperty *pr;
+    JSObject *p;
+    uint32_t i, j;
+    int how;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (p->class_id == JS_CLASS_BYTECODE_FUNCTION)
+        js_guard_function(p, JS_GUARD_ARGS);
+    else if (guard != JS_GUARD_ARGS && p->class_id == JS_CLASS_OBJECT &&
+             p != JS_VALUE_GET_OBJ(ctx->global_obj))
+        JS_IS_API_PROTO(p) = true;
+    if (!p->prop)
+        return 0;
+    for(i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL || prs->atom == JS_ATOM_constructor)
+            continue;
+        pr = &p->prop[i];
+        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
+            if (JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT)
+                js_guard_function(JS_VALUE_GET_OBJ(pr->u.value), guard);
+        } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && !__JS_AtomIsTaggedInt(prs->atom)) {
+            name = ctx->rt->atom_array[prs->atom];
+            if (name->atom_type == JS_ATOM_TYPE_STRING &&
+                (js_name_function(ctx, pr->u.getset->getter, "get ", prs->atom) < 0 ||
+                 js_name_function(ctx, pr->u.getset->setter, "set ", prs->atom) < 0))
+                return -1;
+            if (guard == JS_GUARD_ARGS)
+                continue;
+            how = guard;
+            if (!name->is_wide_char && name->len > 2 && !memcmp(str8(name), "on", 2) &&
+                memcmp(str8(name), "onLine", min_int(name->len, 6))) {
+                /* these the window has as well, and three may be asked for on anything */
+                for(j = 0; j < countof(lenient); j++) {
+                    if (name->len == strlen(lenient[j]) && !memcmp(str8(name), lenient[j], name->len))
+                        break;
+                }
+                if (j < countof(lenient))
+                    continue;
+                how = JS_GUARD_GLOBAL;
+            }
+            js_guard_function(pr->u.getset->getter, how);
+            js_guard_function(pr->u.getset->setter, how);
+        }
+    }
+    return 0;
+}
+
+/* graviton: gives 'obj', the prototype of a class, the attribute 'name'. What
+   it is for an instance is in the private symbol for '_name', see
+   js_inner_name(). Without a 'setter' only the script that calls this can
+   change it, by an assignment; for pages it is read-only. */
+int JS_DefineKept(JSContext *ctx, JSValueConst obj, JSValueConst name, JSValueConst setter)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSValue symbol, getter, text;
+    JSObject *p;
+    JSAtom atom;
+    int ret;
+
+    for(; sf && JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT; sf = sf->prev_frame) {
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (js_class_has_bytecode(p->class_id)) {
+            ctx->own_script = p->u.func.function_bytecode->filename;
+            break;
+        }
+    }
+    symbol = JS_InnerName(ctx, name);
+    if (JS_IsException(symbol))
+        return -1;
+    getter = JS_NewCFunctionData(ctx, js_kept_get, 0, 0, 1, vc(&symbol));
+    JS_FreeValue(ctx, symbol);
+    if (JS_IsException(getter))
+        return -1;
+    text = JS_ConcatString3(ctx, "get ", js_dup(name), "");
+    if (JS_IsException(text) ||
+        JS_DefinePropertyValue(ctx, getter, JS_ATOM_name, text, JS_PROP_CONFIGURABLE) < 0) {
+        JS_FreeValue(ctx, getter);
+        return -1;
+    }
+    atom = JS_ValueToAtom(ctx, name);
+    ret = JS_DefineProperty(ctx, obj, atom, JS_UNDEFINED, getter, setter,
+                            JS_PROP_HAS_GET | JS_PROP_HAS_SET | JS_PROP_HAS_CONFIGURABLE |
+                            JS_PROP_CONFIGURABLE | JS_PROP_HAS_ENUMERABLE | JS_PROP_ENUMERABLE);
+    JS_FreeAtom(ctx, atom);
+    JS_FreeValue(ctx, getter);
+    return ret;
+}
+
+/* graviton: gives a function of the browser another 'length' */
+int JS_SetFunctionLength(JSContext *ctx, JSValueConst func, int length)
+{
+    JSFunctionBytecode *b;
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(func);
+    if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+        b = p->u.func.function_bytecode;
+        /* the function that it is written in has it, and this one: there are
+           no others of the same text */
+        if (js_rc(b)->ref_count <= 2) {
+            b->defined_arg_count = length;
+            if (!p->prop)
+                return 0;
+        }
+    }
+    return JS_DefinePropertyValue(ctx, func, JS_ATOM_length, js_int32(length),
+                                  JS_PROP_CONFIGURABLE);
+}
+
+/* graviton: whether 'p' is a proxy that the browser has made, not a page. All
+   that its handler can do is then from scripts of the browser. */
+static bool js_is_own_proxy(JSContext *ctx, JSObject *p)
+{
+    JSProxyData *s = p->u.proxy_data;
+    JSShapeProperty *prs;
+    JSAtomStruct *name;
+    JSObject *h, *f;
+    int i;
+
+    if (!s || JS_VALUE_GET_TAG(s->handler) != JS_TAG_OBJECT)
+        return false;
+    h = JS_VALUE_GET_OBJ(s->handler);
+    if (h->class_id != JS_CLASS_OBJECT || !h->prop || h->shape->prop_count == 0)
+        return false;
+    for(i = 0, prs = get_shape_prop(h->shape); i < h->shape->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL)
+            continue;
+        if ((prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL ||
+            JS_VALUE_GET_TAG(h->prop[i].u.value) != JS_TAG_OBJECT)
+            return false;
+        f = JS_VALUE_GET_OBJ(h->prop[i].u.value);
+        if (!js_class_has_bytecode(f->class_id) ||
+            __JS_AtomIsTaggedInt(f->u.func.function_bytecode->filename))
+            return false;
+        name = ctx->rt->atom_array[f->u.func.function_bytecode->filename];
+        if (!name || name->is_wide_char || name->len < 9 || memcmp(str8(name), "graviton:", 9))
+            return false;
+    }
+    return true;
+}
+
+bool JS_IsOwnProxy(JSContext *ctx, JSValueConst val)
+{
+    return JS_IsProxy(val) && js_is_own_proxy(ctx, JS_VALUE_GET_OBJ(val));
+}
+
+/* graviton: before a call of a function that JS_GuardProperties() has been
+   asked to look after. Returns -1 if it must not happen. */
+static no_inline int js_guard_call(JSContext *ctx, JSObject *func, JSValueConst this_obj,
+                                   int argc, int flags)
+{
+    JSFunctionBytecode *b = func->u.func.function_bytecode;
+    int guard = b->guard, count = b->defined_arg_count;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSObject *p;
+
+    if (js_is_own_script(ctx, b->filename))
+        return 0;
+    ctx = b->realm;
+    if (guard == JS_GUARD_CLASS) {
+        JS_ThrowTypeError(ctx, "Illegal constructor");
+        return -1;
+    }
+    if (guard == JS_GUARD_GLOBAL && (JS_IsUndefined(this_obj) || JS_IsNull(this_obj)))
+        guard = JS_GUARD_ARGS;
+    if (guard != JS_GUARD_ARGS && !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {
+        if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
+            goto fail;
+        p = JS_VALUE_GET_OBJ(this_obj);
+        /* some of the browser's own objects are proxies */
+        while (p->class_id == JS_CLASS_PROXY) {
+            if (!js_is_own_proxy(ctx, p) ||
+                JS_VALUE_GET_TAG(p->u.proxy_data->target) != JS_TAG_OBJECT)
+                goto fail;
+            p = JS_VALUE_GET_OBJ(p->u.proxy_data->target);
+        }
+        if (guard != JS_GUARD_THIS && (find_own_property1(p, ctx->brands[0]) ||
+                                       find_own_property1(p, ctx->brands[1]))) {
+            /* a node, whatever a page has made its prototype */
+        } else if (guard == JS_GUARD_BRAND) {
+            goto fail;
+        } else if (p == JS_VALUE_GET_OBJ(this_obj)) {
+            if (JS_IS_API_PROTO(p) && p->class_id == JS_CLASS_OBJECT)
+                goto fail;
+            do {
+                p = p->shape->proto;
+                if (!p)
+                    goto fail;
+            } while (p->class_id != JS_CLASS_OBJECT || !JS_IS_API_PROTO(p));
+        }
+    }
+    if (argc < count && func->prop) {
+        /* see JS_SetFunctionLength() */
+        prs = find_own_property(&pr, func, JS_ATOM_length);
+        if (prs && !(prs->flags & JS_PROP_TMASK) && JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_INT)
+            count = JS_VALUE_GET_INT(pr->u.value);
+    }
+    if (argc < count) {
+        char name[ATOM_GET_STR_BUF_SIZE];
+        JS_ThrowTypeError(ctx, "Failed to execute '%s': %d argument%s required, but only %d present.",
+                          b->func_name == JS_ATOM_NULL ? "function" :
+                          JS_AtomGetStr(ctx, name, sizeof(name), b->func_name), count,
+                          count == 1 ? "" : "s", argc);
+        return -1;
+    }
+    return 0;
+ fail:
+    JS_ThrowTypeError(ctx, "Illegal invocation");
+    return -1;
+}
+
 /* graviton: an object with elements like those of 'arguments' and a 'length',
    which Array.isArray() does not take for an array. Takes 'values' over. */
 JSValue JS_NewListFrom(JSContext *ctx, JSValueConst proto, int count, const JSValue *values)
@@ -10464,14 +10838,15 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
     func = js_autoinit_func_table[js_autoinit_get_id(pr)];
     /* 'func' shall not modify the object properties 'pr' */
     val = func(realm, p, prop, pr->u.init->opaque);
+    /* graviton: it stays as it is, for when there is memory again. Before, the
+       property was undefined from then on. */
+    if (JS_IsException(val))
+        return -1;
     if (js_update_property_flags(ctx, p, &prs, prs->flags & ~JS_PROP_TMASK)) {
         JS_FreeValue(ctx, val);
         return -1;
     }
     js_autoinit_free(ctx->rt, pr);
-    pr->u.value = JS_UNDEFINED;
-    if (JS_IsException(val))
-        return -1;
     pr->u.value = val;
     return 0;
 }
@@ -10917,7 +11292,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     JSAtom atom;
     uint32_t num_keys_count, str_keys_count, sym_keys_count, atom_count;
     uint32_t num_index, str_index, sym_index, exotic_count, exotic_keys_count;
-    bool is_enumerable, num_sorted;
+    bool is_enumerable, num_sorted, is_list = js_is_api_list(p);
     uint32_t num_key;
     JSAtomKindEnum kind;
 
@@ -10935,7 +11310,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     sh = p->shape;
     for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
         atom = prs->atom;
-        if (atom != JS_ATOM_NULL) {
+        if (atom != JS_ATOM_NULL && !(is_list && atom == JS_ATOM_length)) {
             is_enumerable = ((prs->flags & JS_PROP_ENUMERABLE) != 0);
             kind = JS_AtomGetKind(ctx, atom);
             if ((!(flags & JS_GPN_ENUM_ONLY) || is_enumerable) &&
@@ -11022,7 +11397,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     sh = p->shape;
     for(i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
         atom = prs->atom;
-        if (atom != JS_ATOM_NULL) {
+        if (atom != JS_ATOM_NULL && !(is_list && atom == JS_ATOM_length)) {
             is_enumerable = ((prs->flags & JS_PROP_ENUMERABLE) != 0);
             kind = JS_AtomGetKind(ctx, atom);
             if ((!(flags & JS_GPN_ENUM_ONLY) || is_enumerable) &&
@@ -11209,9 +11584,23 @@ retry:
     return false;
 }
 
+/* graviton: whether 'p' is a list of the browser, made by JS_NewListFrom(). It
+   has a 'length' because that is fast, but pages find that in its class only. */
+static inline bool js_is_api_list(JSObject *p)
+{
+    JSObject *proto;
+
+    if (p->class_id != JS_CLASS_ARGUMENTS)
+        return false;
+    proto = p->shape->proto;
+    return proto && proto->class_id == JS_CLASS_OBJECT && proto->is_coro;
+}
+
 static int JS_GetOwnPropertyInternal(JSContext *ctx, JSPropertyDescriptor *desc,
                                      JSObject *p, JSAtom prop)
 {
+    if (prop == JS_ATOM_length && js_is_api_list(p))
+        return false;
     return JS_GetOwnPropertyInternal2(ctx, desc, p, prop, NULL);
 }
 
@@ -11764,10 +12153,48 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
     return true;
 }
 
-static int call_setter(JSContext *ctx, JSObject *setter,
+/* graviton: whether the script that has made the context runs, be it by way of
+   a native function */
+static bool js_is_own_script(JSContext *ctx, JSAtom filename)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSObject *p;
+
+    for(; sf && JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT; sf = sf->prev_frame) {
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (js_class_has_bytecode(p->class_id))
+            return p->u.func.function_bytecode->filename == filename;
+    }
+    return false;
+}
+
+/* graviton: the getter of a property that JS_DefineKept() has made */
+static JSValue js_kept_get(JSContext *ctx, JSValueConst this_val, int argc,
+                           JSValueConst *argv, int magic, JSValueConst *data)
+{
+    JSProperty *pr;
+    JSShapeProperty *prs;
+
+    if (JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
+        prs = find_own_property(&pr, JS_VALUE_GET_OBJ(this_val), js_symbol_to_atom(ctx, data[0]));
+        if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL)
+            return js_dup(pr->u.value);
+    }
+    return JS_ThrowTypeError(ctx, "Illegal invocation");
+}
+
+static int call_setter(JSContext *ctx, JSGetSet *accessor,
                        JSValueConst this_obj, JSValue val, int flags)
 {
+    JSObject *setter = accessor->setter, *getter = accessor->getter;
     JSValue ret, func;
+
+    if (!setter && getter && getter->class_id == JS_CLASS_C_FUNCTION_DATA &&
+        getter->u.c_function_data_record->func == js_kept_get &&
+        JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT && js_is_own_script(ctx, ctx->own_script)) {
+        return JS_SetProperty(ctx, this_obj,
+                              js_symbol_to_atom(ctx, getter->u.c_function_data_record->data[0]), val);
+    }
     if (likely(setter)) {
         func = JS_MKPTR(JS_TAG_OBJECT, setter);
         /* Note: the field could be removed in the setter */
@@ -12044,7 +12471,7 @@ static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop
                 }
             } else if ((e->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
                 pr = &((JSObject *)e->holder)->prop[e->idx];
-                return call_setter(ctx, pr->u.getset->setter, this_obj, val, flags);
+                return call_setter(ctx, pr->u.getset, this_obj, val, flags);
             }
         }
     }
@@ -12061,7 +12488,7 @@ retry:
             assert(prop == JS_ATOM_length);
             return set_array_length(ctx, p, val, flags);
         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-            return call_setter(ctx, pr->u.getset->setter, this_obj, val, flags);
+            return call_setter(ctx, pr->u.getset, this_obj, val, flags);
         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
             /* JS_PROP_WRITABLE is always true for variable
                references, but they are write protected in module name
@@ -12153,7 +12580,7 @@ retry:
                                     setter = NULL;
                                 else
                                     setter = JS_VALUE_GET_OBJ(desc.setter);
-                                ret = call_setter(ctx, setter, this_obj, val, flags);
+                                ret = call_setter(ctx, &(JSGetSet){ .setter = setter }, this_obj, val, flags);
                                 JS_FreeValue(ctx, desc.getter);
                                 JS_FreeValue(ctx, desc.setter);
                                 return ret;
@@ -12185,7 +12612,7 @@ retry:
         prs = find_own_property(&pr, p1, prop);
         if (prs) {
             if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
-                return call_setter(ctx, pr->u.getset->setter, this_obj, val, flags);
+                return call_setter(ctx, pr->u.getset, this_obj, val, flags);
             } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
                 /* Instantiate property and retry (potentially useless) */
                 if (JS_AutoInitProperty(ctx, p1, prop, pr, prs))
@@ -19226,15 +19653,10 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
     if (ret)
         return ret < 0 ? -1 : 0;
 
-    gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK | JS_GPN_ENUM_ONLY;
-    if (p->is_exotic) {
-        const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
-        /* cannot use JS_GPN_ENUM_ONLY with e.g. proxies because it
-           introduces a visible change */
-        if (em && em->get_own_property_names) {
-            gpn_flags &= ~JS_GPN_ENUM_ONLY;
-        }
-    }
+    /* graviton: never JS_GPN_ENUM_ONLY, as a getter may change what is
+       enumerable of the rest. Pages test that, and use a slow Object.assign()
+       of their own if it is wrong. */
+    gpn_flags = JS_GPN_STRING_MASK | JS_GPN_SYMBOL_MASK;
     if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count, p,
                                        gpn_flags))
         return -1;
@@ -20021,6 +20443,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     /* graviton: its first call */
     if (unlikely(!b->byte_code_buf) && js_load_function(caller_ctx, b))
         return JS_EXCEPTION;
+    if (unlikely(b->guard) && js_guard_call(caller_ctx, p, this_obj, argc, flags))
+        return b->rejects ? js_rejected(b->realm) : JS_EXCEPTION;
 
     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
         arg_allocated_size = b->arg_count;
@@ -42245,6 +42669,7 @@ typedef struct BCReaderState {
     JSAtom *idx_to_atom; /* graviton: see JSCode.atoms */
     const uint8_t *atom_text;
     JSCode *code; /* graviton: 'idx_to_atom' belongs to it */
+    bool has_inner_names;
     int error_state;
     bool allow_sab;
     bool allow_bytecode;
@@ -42406,6 +42831,77 @@ static int bc_get_buf(BCReaderState *s, void *buf, uint32_t buf_len)
     return 0;
 }
 
+/* graviton: puts the private symbol for a name of our own in the place of the
+   name: one that begins with a single '_', but for what HTML calls windows and
+   the ends of names of constants. Pages can then not tell that there is such a
+   thing. */
+static no_inline int js_inner_name(JSContext *ctx, JSAtom *patom)
+{
+    static const char plain[][8] = { "_blank", "_self", "_top", "_parent", "_RULE", "_ERR", "_KHR" };
+    JSRuntime *rt = ctx->rt;
+    JSAtom name = *patom, symbol;
+    JSAtomStruct *p;
+    int a = 0, b = rt->inner_name_count, i;
+    JSValue val;
+
+    if (__JS_AtomIsTaggedInt(name))
+        return 0;
+    p = rt->atom_array[name];
+    if (p->atom_type != JS_ATOM_TYPE_STRING || p->is_wide_char || p->len < 2 ||
+        str8(p)[0] != '_' || str8(p)[1] == '_')
+        return 0;
+    for(i = 0; i < countof(plain); i++) {
+        if (p->len == strlen(plain[i]) && !memcmp(str8(p), plain[i], p->len))
+            return 0;
+    }
+    while (a < b) {
+        i = (a + b) / 2;
+        if (rt->inner_names[i].name < name)
+            a = i + 1;
+        else
+            b = i;
+    }
+    if (a == rt->inner_name_count || rt->inner_names[a].name != name) {
+        val = JS_NewSymbolFromAtom(ctx, name, JS_ATOM_TYPE_PRIVATE);
+        if (JS_IsException(val))
+            return -1;
+        symbol = js_symbol_to_atom(ctx, val);
+        if (js_resize_array(ctx, (void **)&rt->inner_names, sizeof(rt->inner_names[0]),
+                            &rt->inner_name_size, rt->inner_name_count + 1))
+            return -1;
+        memmove(rt->inner_names + a + 1, rt->inner_names + a,
+                sizeof(rt->inner_names[0]) * (rt->inner_name_count - a));
+        rt->inner_name_count++;
+        /* both stay as long as the runtime */
+        rt->inner_names[a].name = JS_DupAtom(ctx, name);
+        rt->inner_names[a].symbol = symbol;
+    }
+    *patom = JS_DupAtom(ctx, rt->inner_names[a].symbol);
+    JS_FreeAtom(ctx, name);
+    return 0;
+}
+
+/* graviton: the private symbol that '_name' is in a script of our own */
+JSValue JS_InnerName(JSContext *ctx, JSValueConst name)
+{
+    JSValue text = JS_ConcatString3(ctx, "_", js_dup(name), ""), ret;
+    JSAtom atom;
+
+    if (JS_IsException(text))
+        return text;
+    atom = JS_ValueToAtom(ctx, text);
+    JS_FreeValue(ctx, text);
+    if (atom == JS_ATOM_NULL)
+        return JS_EXCEPTION;
+    if (js_inner_name(ctx, &atom)) {
+        JS_FreeAtom(ctx, atom);
+        return JS_EXCEPTION;
+    }
+    ret = JS_AtomToValue(ctx, atom);
+    JS_FreeAtom(ctx, atom);
+    return ret;
+}
+
 /* graviton: atoms are made when they are first needed.
    JS_ReadObjectAtoms() has checked their texts. */
 static no_inline int bc_make_atom(BCReaderState *s, uint32_t *p)
@@ -42431,7 +42927,7 @@ static no_inline int bc_make_atom(BCReaderState *s, uint32_t *p)
         atom = __JS_FindAtom(ctx->rt, (const char *)text, len >> 1, type);
         if (atom != JS_ATOM_NULL) {
             *p = atom;
-            return 0;
+            return s->code->has_inner_names ? js_inner_name(ctx, p) : 0;
         }
     }
     str = js_alloc_string(ctx, len >> 1, len & 1);
@@ -42446,7 +42942,7 @@ static no_inline int bc_make_atom(BCReaderState *s, uint32_t *p)
         return -1;
     }
     *p = atom;
-    return 0;
+    return s->code->has_inner_names ? js_inner_name(ctx, p) : 0;
 }
 
 static int bc_idx_to_atom(BCReaderState *s, JSAtom *patom, uint32_t idx)
@@ -43635,6 +44131,7 @@ static int JS_ReadObjectAtoms(BCReaderState *s, bool is_static)
     if (!code)
         return s->error_state = -1;
     code->ref_count = 1;
+    code->has_inner_names = s->has_inner_names;
     list_add_tail(&code->link, &s->ctx->rt->code_list);
     s->code = code;
     code->source = s->source;
@@ -43735,6 +44232,7 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
         s->first_atom = JS_ATOM_END;
     else
         s->first_atom = 1;
+    s->has_inner_names = (flags & JS_READ_OBJ_INNER_NAMES) != 0;
     if (JS_ReadObjectAtoms(s, (flags & JS_READ_OBJ_STATIC) != 0)) {
         obj = JS_EXCEPTION;
     } else {
@@ -51387,6 +51885,76 @@ static int to_utf32_buf(JSContext *ctx, JSString *p, uint32_t **pbuf)
     return j;
 }
 
+/* graviton: the order of two ASCII strings by the places of their characters,
+   where 0 does not count, and then small letters before large ones. undefined
+   if one of the two is something else. */
+static const uint8_t *js_places;
+
+static JSValue js_compare_plain(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv)
+{
+    JSValue a, b, ret = JS_UNDEFINED;
+    const uint8_t *p, *q, *p_end, *q_end;
+    JSString *s, *t;
+    int large = 0, x, y;
+
+    if (!JS_IsString(argv[0]) || !JS_IsString(argv[1]))
+        return JS_UNDEFINED;
+    a = JS_ToString(ctx, argv[0]);
+    if (JS_IsException(a))
+        return a;
+    b = JS_ToString(ctx, argv[1]);
+    if (JS_IsException(b)) {
+        JS_FreeValue(ctx, a);
+        return b;
+    }
+    s = JS_VALUE_GET_STRING(a);
+    t = JS_VALUE_GET_STRING(b);
+    if (s->is_wide_char || t->is_wide_char)
+        goto done;
+    p = str8(s);
+    p_end = p + s->len;
+    q = str8(t);
+    q_end = q + t->len;
+    for (;;) {
+        x = y = 0;
+        while (p < p_end) {
+            if (*p >= 128)
+                goto done;
+            if ((x = js_places[*p++]))
+                break;
+        }
+        while (q < q_end) {
+            if (*q >= 128)
+                goto done;
+            if ((y = js_places[*q++]))
+                break;
+        }
+        if (x != y || !x)
+            break;
+        if (!large && p[-1] != q[-1])
+            large = p[-1] < q[-1] ? 1 : -1; /* 'A' < 'a' */
+    }
+    /* what comes later may still be something else */
+    for (; p < p_end; p++)
+        if (*p >= 128)
+            goto done;
+    for (; q < q_end; q++)
+        if (*q >= 128)
+            goto done;
+    ret = js_int32(x < y ? -1 : x > y ? 1 : large);
+ done:
+    JS_FreeValue(ctx, a);
+    JS_FreeValue(ctx, b);
+    return ret;
+}
+
+JSValue JS_NewPlainOrder(JSContext *ctx, const uint8_t *places)
+{
+    js_places = places;
+    return JS_NewCFunction(ctx, js_compare_plain, "", 2);
+}
+
 static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
                                        int argc, JSValueConst *argv)
 {
@@ -56399,6 +56967,9 @@ static int js_proxy_define_own_property(JSContext *ctx, JSValueConst obj,
             return 0;
         }
     }
+    /* graviton: windows of frames keep what they get elsewhere, not in the target */
+    if (js_is_own_proxy(ctx, JS_VALUE_GET_OBJ(obj)))
+        return 1;
     p = JS_VALUE_GET_OBJ(s->target);
     res = JS_GetOwnPropertyInternal(ctx, &desc, p, prop);
     if (res < 0)
@@ -56435,16 +57006,14 @@ static int js_proxy_define_own_property(JSContext *ctx, JSValueConst obj,
                 }
             }
         } else if (flags & JS_PROP_HAS_VALUE) {
-            if ((desc.flags & (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE)) ==
-                JS_PROP_WRITABLE && !(flags & JS_PROP_WRITABLE)) {
-                /* missing-proxy-check feature */
-                goto fail1;
-            } else if ((desc.flags & (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE)) == 0 &&
+            /* graviton: a descriptor without `writable` asks for nothing */
+            if ((desc.flags & (JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE)) == 0 &&
                 !js_same_value(ctx, val, desc.value)) {
                 goto fail1;
             }
         }
-        if (flags & JS_PROP_HAS_WRITABLE) {
+        /* graviton: and one that says `true` agrees */
+        if ((flags & (JS_PROP_HAS_WRITABLE | JS_PROP_WRITABLE)) == JS_PROP_HAS_WRITABLE) {
             if ((desc.flags & (JS_PROP_GETSET | JS_PROP_CONFIGURABLE |
                                JS_PROP_WRITABLE)) == JS_PROP_WRITABLE) {
                 /* proxy-missing-checks */
@@ -60022,6 +60591,16 @@ JSValue JS_PromiseThen(JSContext *ctx, JSValueConst promise,
         return JS_EXCEPTION;
     }
     return result_promise;
+}
+
+/* graviton: a promise that what has just been thrown rejects */
+static JSValue js_rejected(JSContext *ctx)
+{
+    JSValue error = JS_GetException(ctx), ret;
+
+    ret = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&error), 1);
+    JS_FreeValue(ctx, error);
+    return ret;
 }
 
 static JSValue js_promise_resolve(JSContext *ctx, JSValueConst this_val,

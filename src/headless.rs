@@ -132,7 +132,7 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
         let _ = tx.send((id, o));
     };
     let dark = a.iter().any(|x| x == "--force-dark");
-    let cfg = Config { w, h, scale, look: Look { dark: dark || a.iter().any(|x| x == "--dark"), force: dark, ..Default::default() }, visible: true, screen: (w, h), privileged: false, headless: true, within: None, around: (0, 0), sessions: Default::default() };
+    let cfg = Config { w, h, scale, look: Look { dark: dark || a.iter().any(|x| x == "--dark"), force: dark, ..Default::default() }, visible: true, screen: (w, h), outer: (w, h), privileged: false, headless: true, within: None, around: (0, 0), sessions: Default::default() };
     let all = RefCell::new(Windows { cfg, sink: Arc::new(sink), tabs: BTreeMap::new(), links: Links::default() });
     all.borrow_mut().add(0);
     let tab = Tab(&all);
@@ -215,7 +215,7 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
         let Some((kind, arg)) = a.get(i + 1).and_then(|x| x.split_once(':')) else { continue };
         let n: Vec<f32> = arg.split(',').filter_map(|v| v.parse().ok()).collect();
         let at = |i: usize| n.get(i).copied().unwrap_or(0.);
-        let mouse = |kind| tab.send(Cmd::Mouse(Mouse { kind, x: at(0), y: at(1), button: 0, mods: Mods::default() }));
+        let mouse = |kind| tab.send(Cmd::Mouse(Mouse { kind, x: at(0), y: at(1), on: (at(0), at(1)), button: 0, mods: Mods::default() }));
         let press = |key: String, code: String| {
             for down in [true, false] {
                 tab.send(Cmd::Key(Key { down, key: key.clone(), code: code.clone(), ..Default::default() }));
@@ -250,7 +250,7 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
             "open" => tab.send(Cmd::Navigate(arg.into())),
             "size" => {
                 if let Some((w, h)) = size(arg) {
-                    tab.send(Cmd::Resize { w, h, scale });
+                    tab.send(Cmd::Resize { w, h, scale, outer: (w, h) });
                 }
             }
             "shot" => {
@@ -320,7 +320,7 @@ mod tests {
         });
         let (tx, rx) = channel();
         let tx = Mutex::new(tx);
-        let cfg = Config { w: 600., h: 400., scale: 1., look: Look::default(), visible: true, screen: (600., 400.), privileged: false, headless: true, within: None, around: (0, 0), sessions: Default::default() };
+        let cfg = Config { w: 600., h: 400., scale: 1., look: Look::default(), visible: true, screen: (600., 400.), outer: (600., 400.), privileged: false, headless: true, within: None, around: (0, 0), sessions: Default::default() };
         let mut all = Windows { cfg, sink: Arc::new(move |id, o| drop(tx.lock().unwrap().send((id, o)))), tabs: BTreeMap::new(), links: Links::default() };
         all.add(0);
         all.send(0, Cmd::Navigate(format!("http://127.0.0.1:{port}/shop")));
@@ -332,7 +332,7 @@ mod tests {
             }
             if has("no window null") && !std::mem::replace(&mut clicked, true) {
                 for kind in [MouseKind::Move, MouseKind::Down, MouseKind::Up] {
-                    all.send(0, Cmd::Mouse(Mouse { kind, x: 50., y: 50., button: 0, mods: Mods::default() }));
+                    all.send(0, Cmd::Mouse(Mouse { kind, x: 50., y: 50., on: (50., 50.), button: 0, mods: Mods::default() }));
                 }
             }
         }
@@ -341,5 +341,66 @@ mod tests {
             assert!(l.iter().any(|s| s == t), "{t}: {l:?}");
         }
         assert_eq!(all.tabs.len(), 1);
+    }
+
+    /// A click on something in a frame of another site, inside of a closed shadow tree. The frame gets the same events as
+    /// a page of its own would, with places from where it begins itself but the place on the screen of the whole.
+    #[test]
+    fn a_click_reaches_what_is_in_a_frame() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, said) = (l.local_addr().unwrap().port(), Arc::new(Mutex::new(vec![])));
+        let s = said.clone();
+        std::thread::spawn(move || for c in l.incoming() {
+            let (mut c, s) = (c.unwrap(), s.clone());
+            std::thread::spawn(move || {
+                let (mut b, mut got) = ([0; 4096], String::new());
+                while !got.contains("\r\n\r\n") {
+                    let n = c.read(&mut b).unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    got += &String::from_utf8_lossy(&b[..n]);
+                }
+                let path = got.split(' ').nth(1).unwrap().to_string();
+                let page = match path.split('?').next().unwrap() {
+                    "/around" => format!("<body style='margin:0'><iframe style='position:absolute;left:40px;top:30px;border:0' width=300 height=100 src='http://localhost:{port}/in'></iframe>"),
+                    "/in" => "<body style='margin:0'><p></p><script>
+                        const say = t => fetch('/said?' + encodeURIComponent(t)), l = [], put = n => e => l.push(n + ' ' + e.type + ' ' + e.constructor.name + (e.isTrusted ? '' : ' not trusted') + (e.type === 'click' ? ` ${e.clientX},${e.clientY} ${e.screenX},${e.screenY} ${e.detail} ${e.pointerType}` : ''));
+                        const r = document.querySelector('p').attachShadow({ mode: 'closed' }); r.innerHTML = '<input type=checkbox style=position:absolute;left:10px;top:10px;width:20px;height:20px;margin:0>'; const i = r.firstChild;
+                        for (const t of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter', 'pointerdown', 'mousedown', 'focus', 'pointerup', 'mouseup', 'click', 'input', 'change']) i.addEventListener(t, put('box'));
+                        window.addEventListener('focus', put('window')); window.addEventListener('click', e => put('window ' + (e.target === r.host) + e.composedPath().includes(i))(e));
+                        i.addEventListener('change', () => setTimeout(() => say(l.join('; ') + '; ' + i.checked)));
+                        requestAnimationFrame(() => requestAnimationFrame(() => say('there')));</script>".into(),
+                    "/said" => {
+                        let t = path.split_once('?').unwrap().1;
+                        s.lock().unwrap().push(String::from_utf8_lossy(&crate::net::url::percent_decode(t)).into_owned());
+                        String::new()
+                    }
+                    _ => String::new(),
+                };
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+            });
+        });
+        let (tx, rx) = channel();
+        let tx = Mutex::new(tx);
+        let cfg = Config { w: 600., h: 400., scale: 1., look: Look::default(), visible: true, screen: (600., 400.), outer: (600., 400.), privileged: false, headless: true, within: None, around: (0, 0), sessions: Default::default() };
+        let mut all = Windows { cfg, sink: Arc::new(move |id, o| drop(tx.lock().unwrap().send((id, o)))), tabs: BTreeMap::new(), links: Links::default() };
+        all.add(0);
+        all.send(0, Cmd::Navigate(format!("http://127.0.0.1:{port}/around")));
+        let (end, mut clicked) = (Instant::now() + Duration::from_secs(20), None);
+        while Instant::now() < end && said.lock().unwrap().len() < 2 {
+            if let Ok((id, o)) = rx.recv_timeout(Duration::from_millis(50)) {
+                all.said(id, o);
+            }
+            // The page around has to know too that there is something in its frame. Until it does, clicks go nowhere.
+            if !said.lock().unwrap().is_empty() && clicked.is_none_or(|t: Instant| t.elapsed() > Duration::from_secs(2)) {
+                clicked = Some(Instant::now());
+                for kind in [MouseKind::Move, MouseKind::Down, MouseKind::Up] {
+                    all.send(0, Cmd::Mouse(Mouse { kind, x: 60., y: 50., on: (65., 90.), button: 0, mods: Mods::default() }));
+                }
+            }
+        }
+        let l = said.lock().unwrap().clone();
+        assert_eq!(l.get(1).map(String::as_str), Some("box pointerover PointerEvent; box pointerenter PointerEvent; box mouseover MouseEvent; box mouseenter MouseEvent; box pointerdown PointerEvent; box mousedown MouseEvent; window focus FocusEvent; box focus FocusEvent; box pointerup PointerEvent; box mouseup MouseEvent; box click PointerEvent 20,20 65,90 1 mouse; window truefalse click PointerEvent 20,20 65,90 1 mouse; box input Event; box change Event; true"), "{l:?}");
     }
 }

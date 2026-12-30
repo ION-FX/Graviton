@@ -354,7 +354,12 @@ impl Lx<'_> {
             let avail = aw - self.mw(k);
             let rep = matches!(self.b[k as usize].kind, Kind::Rep(_));
             let fill = matches!(ja, Align::Stretch | Align::Normal) && st.width.is_auto() && !st.margin[1].is_auto() && !st.margin[3].is_auto() && !rep && !(ja == Align::Normal && st.aspect.is_some() && !st.height.is_auto());
-            let w = if fill { self.clamp_w(k, avail, Some(aw)) } else { self.fit_w(k, aw, avail, None) };
+            let w = if fill {
+                let w = self.ratio_limits(k, avail, None);
+                self.clamp_w(k, w, Some(aw))
+            } else {
+                self.fit_w(k, aw, avail, None)
+            };
             // Percentage heights resolve only against fixed rows at this point.
             let fixed: Option<f32> = rows[p.r..p.r + p.rs].iter().map(|f| if let (Sz::Px(a), Sz::Px(_)) = f { Some(*a) } else { None }).sum::<Option<f32>>().map(|v| v + gy * (p.rs - 1) as f32);
             let h = self.def_h(k, w, fixed);
@@ -364,7 +369,7 @@ impl Lx<'_> {
             let o = self.b[k as usize].h + m;
             let own = if h.is_none() { self.spec_h(k, &st.min_h, fixed).map(|h| h + m) } else { Some(o) };
             rc.push(Contrib { at: p.r, span: p.rs, auto: own.unwrap_or(if st.scrolls() { edge } else { o }), min: o, max: o, few: own.unwrap_or(edge) });
-            widths.push((w, h, fixed));
+            widths.push((w, h, fixed, fill || rep));
             let e = &self.b[k as usize];
             let by = (pick(st.align_self, s.align_items) == Align::Baseline && !st.margin[0].is_auto() && !st.margin[2].is_auto()).then(|| e.base.unwrap_or(e.h) + e.m[0]);
             deep[p.r] = deep[p.r].max(by.unwrap_or(0.));
@@ -388,13 +393,18 @@ impl Lx<'_> {
         let (cy, rgap) = distribute(s.align_content, boxh - total, rh.len(), false);
         let ys = starts(&rh, cy, gy + rgap, &[]);
         let mut base = None;
-        for ((p, (w, h0, fixed)), down) in places.iter().zip(widths).zip(down) {
+        for ((p, (w, h0, fixed, wide)), down) in places.iter().zip(widths).zip(down) {
             let k = p.b;
             let ((ax, aw), (ay, ah)) = (span(&xs, &cw, p.c, p.cs), span(&ys, &rh, p.r, p.rs));
             let st = self.b[k as usize].style.clone();
             let m = self.b[k as usize].m;
             let rep = matches!(self.b[k as usize].kind, Kind::Rep(_));
             let al = pick(st.align_self, s.align_items);
+            // A part of the height of the area makes a width only now that the area has one.
+            let w = match if wide || !st.width.is_auto() { None } else { self.width_by_ratio(k, Some(ah)) } {
+                Some(w) => self.clamp_w(k, w, Some(aw)),
+                None => w,
+            };
             let fill = matches!(al, Align::Stretch | Align::Normal) && st.height.is_auto() && !st.margin[0].is_auto() && !st.margin[2].is_auto() && !rep && !(al == Align::Normal && st.aspect.is_some());
             let h = if fill { Some(self.clamp_h(k, (ah - m[0] - m[2]).max(0.), Some(ah))) } else { self.def_h(k, w, Some(ah)) };
             match h {
@@ -412,7 +422,18 @@ impl Lx<'_> {
                     _ => 0.,
                 },
             };
-            let dx = place(aw - w - m[1] - m[3], st.margin[3].is_auto(), st.margin[1].is_auto(), pick(st.justify_self, s.justify_items));
+            let mut side = pick(st.justify_self, s.justify_items);
+            let mut ax = ax;
+            if s.rtl {
+                // Columns go the other way, and so does what starts in them.
+                ax = iw - ax - aw;
+                side = match side {
+                    Align::End | Align::FlexEnd => Align::Start,
+                    Align::Center => side,
+                    _ => Align::End,
+                };
+            }
+            let dx = place(aw - w - m[1] - m[3], st.margin[3].is_auto(), st.margin[1].is_auto(), side);
             let dy = down + place(ah - h - m[0] - m[2], st.margin[0].is_auto(), st.margin[2].is_auto(), al);
             self.put(k, left + ax + m[3] + dx, top + ay + m[0] + dy);
             let e = &self.b[k as usize];

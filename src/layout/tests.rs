@@ -19,7 +19,7 @@ fn page(css: &str, html: &str) -> (Dom, Layout) {
     // The second one is as wide, for systems without the first.
     let base = "body{margin:0;font:10px/20px 'DejaVu Sans Mono','Courier New'}";
     let r = parse_sheet(&format!("{base}{css}"), &mut st.layers, None);
-    st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![] });
+    st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![], at: 0 });
     st.rebuild(&mut d);
     st.restyle(&mut d);
     let l = layout(&mut d, &st, &mut Fonts::default(), &NoRes, 800., 600.);
@@ -31,7 +31,7 @@ fn as_large_as_needed() {
     let needs = |css: &str, html: &str| {
         let (mut d, mut st) = (crate::html::parse_document(format!("<!doctype html><body>{html}")), Stylist::new(Env { vw: 25., vh: 25., dpr: 1., dark: false, reduced_motion: false }));
         let r = parse_sheet(&format!("body{{margin:0;font:10px/20px 'DejaVu Sans Mono','Courier New'}}{css}"), &mut st.layers, None);
-        st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![] });
+        st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![], at: 0 });
         st.rebuild(&mut d);
         st.restyle(&mut d);
         let mut l = Layout { fit: true, ..Layout::default() };
@@ -381,11 +381,14 @@ const CLASSES: &[&str] = &[
 const STYLES: &[&str] = &[
     "", "width:80px", "height:33px", "height:auto;width:20%", "margin:5px 10%", "padding:3px", "top:7px;left:9px", "left:20%;bottom:4px", "color:blue", "--w:55px", "--a:22px", "--b:7px;--w:1em", "--a:inherit;--b:initial", "width:inherit", "margin:inherit;border-left:inherit", "text-decoration:inherit", "text-decoration:underline", "font-size:12px", "min-width:50px", "max-height:12px", "transform:rotate(9deg)", "opacity:.3", "flex-grow:2", "border-left:5px solid", "z-index:3",
     "background:red", "letter-spacing:1px", "vertical-align:top", "text-indent:12px", "display:inline-flex", "display:none", "position:relative", "position:absolute;left:0", "overflow:hidden",
+    "contain:size", "contain:content", "contain:strict;contain-intrinsic-size:auto 20px 9px", "content-visibility:auto", "content-visibility:hidden", "container-type:size;height:30px", "perspective:90px", "transform-style:preserve-3d", "scale:1", "rotate:x 60deg", "will-change:transform,opacity", "will-change:position", "mask:none",
+    "clip:rect(1px,20px,auto,2px)", "position:absolute;clip:rect(1px,20px,auto,2px)", "list-style:'- '", "list-style:lower-greek inside", "display:table;height:9px", "display:table-cell;float:left", "font-variant:small-caps", "font-kerning:none",
+    "quotes:'<' '>'", "text-transform:uppercase", "text-transform:capitalize", "height:80%",
 ];
 /// Style sheets that come and go.
 const SHEETS: &[&str] = &[
     ".red{color:green} .bord{border-width:1px}", "p,.ib{margin:4px}", "@media (min-width:300px){.flex{gap:9px} .q{height:7px}}", "body{--w:70px;--b:3px}", ".v{--w:20px}", "@layer a{.m{margin:1px}} @layer b{.m{margin:12px} .pad{padding:2px}}", "@layer b{.pad{padding:9px}} @layer c{.pad{padding:1px}}",
-    ".grid > *{padding:1px} .flex .big{font-size:20px}", ".aft::after{content:'zz'} .bef::before{color:red}", "@property --w{syntax:'*';inherits:false;initial-value:12px}", "@container (max-width:150px){.q{height:44px}}", "html{font-size:20px} .half{height:2rem}", "*{box-sizing:border-box}",
+    ".grid > *{padding:1px} .flex .big{font-size:20px}", ".aft::after{content:'zz'} .bef::before{color:red}", ".bef::before{content:open-quote 'z'} .bef::after{content:close-quote}", "@namespace s 'http://www.w3.org/2000/svg'; s|*{width:9px} :not(s|*){text-indent:3px}", "@property --w{syntax:'*';inherits:false;initial-value:12px}", "@container (max-width:150px){.q{height:44px}}", "html{font-size:20px} .half{height:2rem}", "*{box-sizing:border-box}",
     ".hide{display:block} .in{display:none}", "li:nth-child(3){margin-left:9px} .m + .pad{padding:8px}", "b::part(x),div::part(x){height:12px} :is(.a,section) p{width:44px}",
 ];
 /// For shadow trees.
@@ -514,7 +517,7 @@ fn growth_reaches_boxes_that_kept_a_size() {
     let mut d = crate::html::parse_document("<!doctype html><body><div id=g><div id=h></div><div id=p><div id=c><div id=x></div></div></div></div>".into());
     let mut st = Stylist::new(Env { vw: 400., vh: 300., dpr: 1., dark: false, reduced_motion: false });
     let rules = parse_sheet("body{margin:0}#g{display:grid;grid-template-rows:auto 1fr;height:100px}#h{height:10px}#p,#c{display:flex}#c{flex:1}", &mut st.layers, None);
-    st.sheets.push(Sheet { scope: 0, rules: Rc::new(rules), media: vec![] });
+    st.sheets.push(Sheet { scope: 0, rules: Rc::new(rules), media: vec![], at: 0 });
     st.rebuild(&mut d);
     let (mut fonts, mut l) = (Fonts::default(), Layout::default());
     for (i, (id, h, want)) in [("x", 10, 90.), ("h", 20, 80.), ("x", 200, 200.), ("h", 30, 200.), ("x", 40, 70.)].into_iter().enumerate() {
@@ -540,7 +543,7 @@ fn patches_match_layout_from_scratch() {
         let mut d = crate::html::parse_document(format!("<!doctype html><body>{html}"));
         let mut st = Stylist::new(Env { vw: 400., vh: 300., dpr: 1., dark: false, reduced_motion: false });
         let rules = parse_sheet(&format!("body{{margin:0;font:10px/14px 'DejaVu Sans Mono','Courier New'}}{RULES}"), &mut st.layers, None);
-        st.sheets.push(Sheet { scope: 0, rules: Rc::new(rules), media: vec![] });
+        st.sheets.push(Sheet { scope: 0, rules: Rc::new(rules), media: vec![], at: 0 });
         st.rebuild(&mut d);
         st.restyle(&mut d);
         let (mut fonts, res) = (Fonts::default(), Pics(Default::default()));
@@ -574,7 +577,7 @@ fn patches_match_layout_from_scratch() {
                     7 => {
                         let mut s = String::new();
                         scribble(&mut r, 2, &mut s);
-                        let f = crate::html::Parser::parse_fragment(&mut d, "div", Ns::Html, &s);
+                        let f = crate::html::Parser::parse_fragment(&mut d, "div", Ns::Html, &s, false);
                         let kids: Vec<_> = d.children(e).chain([0]).collect();
                         d.insert(e, f, kids[r.below(kids.len())]);
                     }
@@ -615,7 +618,7 @@ fn patches_match_layout_from_scratch() {
                             _ => {
                                 let s = r.pick(SHEETS);
                                 log.push(s.into());
-                                let s = Sheet { scope: 0, rules: Rc::new(parse_sheet(s, &mut st.layers, None)), media: vec![] };
+                                let s = Sheet { scope: 0, rules: Rc::new(parse_sheet(s, &mut st.layers, None)), media: vec![], at: 0 };
                                 st.sheets.insert(i, s);
                             }
                         }
@@ -626,10 +629,10 @@ fn patches_match_layout_from_scratch() {
                         d.el_mut(e).unwrap().shadow = s;
                         d.restyle_below(e);
                         d.lay(e, BUILD);
-                        let f = crate::html::Parser::parse_fragment(&mut d, "div", Ns::Html, "<b part=x class=red>x</b><slot></slot><p class=big>y<slot name=n></slot></p>");
+                        let f = crate::html::Parser::parse_fragment(&mut d, "div", Ns::Html, "<b part=x class=red>x</b><slot></slot><p class=big>y<slot name=n></slot></p>", false);
                         d.insert(s, f, 0);
                         let rules = Rc::new(parse_sheet(r.pick(SCOPED), &mut st.layers, None));
-                        st.sheets.push(Sheet { scope: s, rules, media: vec![] });
+                        st.sheets.push(Sheet { scope: s, rules, media: vec![], at: 0 });
                         st.rebuild(&mut d);
                     }
                     _ => {}
@@ -648,7 +651,7 @@ fn patches_match_layout_from_scratch() {
             // Styles first, then boxes made from them.
             let mut new = Stylist::new(st.env.clone());
             new.layers.names = st.layers.names.clone();
-            new.sheets = st.sheets.iter().map(|s| Sheet { scope: s.scope, rules: s.rules.clone(), media: vec![] }).collect();
+            new.sheets = st.sheets.iter().map(|s| Sheet { scope: s.scope, rules: s.rules.clone(), media: vec![], at: 0 }).collect();
             new.cont_w = st.cont_w.clone();
             new.rebuild(&mut d);
             new.restyle(&mut d);

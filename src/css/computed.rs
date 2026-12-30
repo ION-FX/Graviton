@@ -1,6 +1,7 @@
 //! Serialises computed styles for `getComputedStyle`.
 use super::style::*;
 use super::values::*;
+use crate::gfx::forms;
 
 /// Properties listed when a script enumerates a style declaration.
 pub const NAMES: &[&str] = &[
@@ -8,23 +9,27 @@ pub const NAMES: &[&str] = &[
     "animation-timing-function", "appearance", "aspect-ratio", "backdrop-filter", "background-attachment", "background-clip", "background-color", "background-image", "background-origin", "background-position", "background-repeat",
     "background-size", "border-bottom-color", "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style", "border-bottom-width", "border-collapse", "border-left-color", "border-left-style", "border-left-width",
     "border-right-color", "border-right-style", "border-right-width", "border-spacing", "border-top-color", "border-top-left-radius", "border-top-right-radius", "border-top-style", "border-top-width", "bottom", "box-shadow", "box-sizing",
-    "caption-side", "clear", "clip-path", "color", "column-gap", "content", "cursor", "direction", "display", "fill", "fill-opacity", "filter", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float", "font-family", "font-size",
-    "font-style", "font-weight", "grid-template-columns", "grid-template-rows", "height", "isolation", "justify-content", "justify-items", "justify-self", "left", "letter-spacing", "line-height", "list-style-position", "list-style-type",
+    "caption-side", "clear", "clip", "clip-path", "color", "column-gap", "contain", "contain-intrinsic-height", "contain-intrinsic-width", "content", "content-visibility", "cursor", "direction", "display", "fill", "fill-opacity", "filter", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float", "font-family", "font-feature-settings", "font-kerning",
+    "font-optical-sizing", "font-size", "font-stretch", "font-style", "font-variant-caps", "font-variant-east-asian", "font-variant-ligatures", "font-variant-numeric", "font-variant-position", "font-variation-settings", "font-weight", "grid-template-columns", "grid-template-rows", "height", "isolation", "justify-content", "justify-items", "justify-self", "left", "letter-spacing", "line-height", "list-style-position", "list-style-type",
     "margin-bottom", "margin-left", "margin-right", "margin-top", "max-height", "max-width", "min-height", "min-width", "mix-blend-mode", "object-fit", "object-position", "opacity", "order", "outline-color", "outline-offset",
-    "outline-style", "outline-width", "overflow-wrap", "overflow-x", "overflow-y", "padding-bottom", "padding-left", "padding-right", "padding-top", "pointer-events", "position", "right", "rotate", "row-gap", "scale", "stroke",
+    "outline-style", "outline-width", "overflow-wrap", "overflow-x", "overflow-y", "padding-bottom", "padding-left", "padding-right", "padding-top", "perspective", "pointer-events", "position", "quotes", "right", "rotate", "row-gap", "scale", "stroke",
     "stroke-dasharray", "stroke-dashoffset", "stroke-width", "table-layout", "text-align", "text-decoration-color", "text-decoration-line", "text-decoration-style", "text-indent", "text-overflow", "text-shadow", "text-transform", "top",
     "transform", "transform-origin", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate", "user-select", "vertical-align", "visibility", "white-space", "width", "will-change",
     "word-break", "word-spacing", "z-index", "zoom",
 ];
 const SHORT: &[&str] = &[
-    "animation", "background", "border", "border-bottom", "border-color", "border-left", "border-radius", "border-right", "border-style", "border-top", "border-width", "flex", "flex-flow", "font", "gap", "grid", "grid-area", "grid-column",
+    "animation", "background", "border", "border-bottom", "border-color", "border-left", "border-radius", "border-right", "border-style", "border-top", "border-width", "flex", "flex-flow", "font", "font-variant", "gap", "grid", "grid-area", "grid-column",
     "grid-row", "grid-template", "grid-template-areas", "grid-auto-flow", "grid-auto-rows", "grid-auto-columns", "grid-column-start", "grid-column-end", "grid-row-start", "grid-row-end", "grid-gap", "inset", "inset-block", "inset-inline",
     "list-style", "margin", "margin-block", "margin-inline", "margin-block-start", "margin-block-end", "margin-inline-start", "margin-inline-end", "mask", "mask-image", "mask-size", "mask-position", "mask-repeat", "mask-clip", "mask-origin", "mask-composite", "outline", "overflow",
     "padding", "padding-block", "padding-inline", "padding-block-start", "padding-block-end", "padding-inline-start", "padding-inline-end", "place-content", "place-items", "place-self", "text-decoration", "transition", "columns",
-    "column-count", "column-width", "inline-size", "block-size", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size", "background-position-x", "background-position-y", "clip", "tab-size", "line-clamp", "stroke-linecap",
+    "column-count", "column-width", "inline-size", "block-size", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size", "background-position-x", "background-position-y", "tab-size", "line-clamp", "stroke-linecap",
     "stroke-linejoin", "stroke-miterlimit", "stroke-opacity", "stop-color", "stop-opacity", "text-anchor", "fill-rule", "word-wrap", "text-wrap", "list-style-image", "container", "container-type", "container-name", "counter-reset",
-    "counter-increment", "border-image", "border-block", "border-inline", "backface-visibility", "transform-style", "paint-order", "-webkit-text-stroke-width", "-webkit-text-stroke-color",
+    "counter-increment", "border-image", "border-block", "border-inline", "backface-visibility", "transform-style", "contain-intrinsic-size", "contain-intrinsic-inline-size", "contain-intrinsic-block-size", "paint-order", "-webkit-text-stroke-width", "-webkit-text-stroke-color",
 ];
+
+fn blank(v: (bool, Option<f32>)) -> String {
+    format!("{}{}", if v.0 { "auto " } else { "" }, v.1.map_or("none".into(), px))
+}
 
 pub fn known(p: &str) -> bool {
     p.starts_with("--") || NAMES.binary_search(&p).is_ok() || SHORT.contains(&p) || super::props::NAMES.contains(&p) && !p.starts_with('-') || super::style::is_ignored(p) || p.starts_with("-webkit-") && !p.starts_with("-webkit-app-region-")
@@ -113,6 +118,18 @@ fn ease(e: &Easing) -> String {
         },
         Easing::Steps(n, start) => if *start { format!("steps({n}, start)") } else { format!("steps({n})") },
     }
+}
+fn words(on: u16, l: &forms::Words) -> String {
+    if on == 0 {
+        return "normal".into();
+    }
+    l.iter().enumerate().filter(|w| on >> w.0 & 1 != 0).map(|w| w.1 .0).collect::<Vec<_>>().join(" ")
+}
+/// Settings by their names in order, each once.
+fn named(l: &Option<std::rc::Rc<[(forms::Name, u32)]>>, val: impl Fn(u32) -> String) -> String {
+    let Some(l) = l else { return "normal".into() };
+    let l: std::collections::BTreeMap<_, _> = l.iter().copied().collect();
+    l.into_iter().map(|(n, v)| format!("\"{}\"{}", String::from_utf8_lossy(&n), val(v))).collect::<Vec<_>>().join(", ")
 }
 fn track(t: &Track) -> String {
     match t {
@@ -215,7 +232,7 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
         "transition-timing-function" => if s.transition.is_empty() { "ease".into() } else { list(&s.transition, |a| ease(&a.ease)) },
         "transition" => if s.transition.is_empty() { "all".into() } else { list(&s.transition, |a| format!("{} {}s {} {}s", a.prop.as_str(), num(a.dur), ease(&a.ease), num(a.delay))) },
         "appearance" | "-webkit-appearance" => if s.appearance { "auto".into() } else { "none".into() },
-        "aspect-ratio" => s.aspect.map_or("auto".into(), |a| format!("{}{} / 1", if s.aspect_auto { "auto " } else { "" }, num(a))),
+        "aspect-ratio" => s.aspect_by.map_or("auto".into(), |r| format!("{}{} / {}", if s.aspect_auto { "auto " } else { "" }, num(r[0]), num(r[1]))),
         "backdrop-filter" => filter(&s.backdrop),
         "filter" => filter(&s.filter),
         "background-attachment" => if s.bg_fixed { "fixed".into() } else { "scroll".into() },
@@ -259,6 +276,7 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
         "text-shadow" => shadow(&s.ink.text_shadow, false),
         "box-sizing" => if s.border_box { "border-box".into() } else { "content-box".into() },
         "clear" => s.clear.css().into(),
+        "clip" => s.clip.map_or("auto".into(), |v| format!("rect({})", v.map(|v| v.map_or("auto".into(), px)).join(", "))),
         "clip-path" => {
             let at = |p: &(Len, Len)| format!("at {} {}", p.0.to_css(), p.1.to_css());
             match &s.clip_path {
@@ -280,7 +298,8 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
                 _ => pair(g(&s.row_gap), g(&s.col_gap)),
             }
         }
-        "content" => s.content.as_ref().map_or("normal".into(), |c| c.iter().map(|c| match c { Content::Str(s) => format!("{s:?}"), Content::Attr(a) => format!("attr({})", a.as_str()), Content::Counter(a, None, _) => format!("counter({})", a.as_str()), Content::Counter(a, Some(s), _) => format!("counters({}, {s:?})", a.as_str()), Content::Img(i) => image(&Some(i.clone())) }).collect::<Vec<_>>().join(" ")),
+        "content" if s.content.as_ref().is_some_and(|c| c.is_empty()) => "none".into(),
+        "content" => s.content.as_ref().map_or("normal".into(), |c| c.iter().map(|c| match c { Content::Str(s) => format!("{s:?}"), Content::Attr(a) => format!("attr({})", a.as_str()), Content::Counter(a, None, _) => format!("counter({})", a.as_str()), Content::Counter(a, Some(s), _) => format!("counters({}, {s:?})", a.as_str()), Content::Quote(open, sign) => format!("{}{}-quote", if *sign { "" } else { "no-" }, if *open { "open" } else { "close" }), Content::Img(i) => image(&Some(i.clone())) }).collect::<Vec<_>>().join(" ")),
         "cursor" => s.cursor.css().into(),
         "direction" => if s.rtl { "rtl".into() } else { "ltr".into() },
         "display" => s.display.css().into(),
@@ -316,7 +335,57 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
         "font-size" => px(s.font_size),
         "font-style" => if s.italic { "italic".into() } else { "normal".into() },
         "font-weight" => s.font_weight.to_string(),
-        "font" => format!("{}{} {} {}", if s.italic { "italic " } else { "" }, s.font_weight, px(s.font_size), value(s, "font-family", None)),
+        "font-variant" => {
+            let f = &s.ink.forms;
+            let all = [(f.ligatures, forms::LIGATURES), (f.caps, forms::CAPS), (f.numeric, forms::NUMERIC), (f.east_asian, forms::EAST_ASIAN), (f.place, forms::PLACE)];
+            let v: Vec<String> = all.iter().filter(|a| a.0 != 0).map(|a| words(a.0, a.1)).collect();
+            if v.is_empty() { "normal".into() } else { v.join(" ") }
+        }
+        "font-variant-ligatures" => words(s.ink.forms.ligatures, forms::LIGATURES),
+        "font-variant-caps" => words(s.ink.forms.caps, forms::CAPS),
+        "font-variant-numeric" => words(s.ink.forms.numeric, forms::NUMERIC),
+        "font-variant-east-asian" => words(s.ink.forms.east_asian, forms::EAST_ASIAN),
+        "font-variant-position" => words(s.ink.forms.place, forms::PLACE),
+        "font-feature-settings" | "-webkit-font-feature-settings" => named(&s.ink.forms.feats, |v| if v == 1 { String::new() } else { format!(" {v}") }),
+        "font-variation-settings" => named(&s.ink.forms.axes, |v| format!(" {}", num(f32::from_bits(v)))),
+        "font-stretch" => format!("{}%", num(100. + s.ink.forms.wide as f32 / 10.)),
+        "font-kerning" => if s.ink.forms.no_kern { "none" } else { "auto" }.into(),
+        "font-optical-sizing" => if s.ink.forms.no_size { "none" } else { "auto" }.into(),
+        "quotes" => match &s.ink.quotes {
+            None => "auto".into(),
+            Some(q) if q.is_empty() => "none".into(),
+            Some(q) => q.iter().map(|q| format!("{q:?}")).collect::<Vec<_>>().join(" "),
+        },
+        // What this cannot say leaves it empty.
+        "font" => {
+            let f = &s.ink.forms;
+            let wide = match f.wide {
+                -500 => "ultra-condensed ",
+                -375 => "extra-condensed ",
+                -250 => "condensed ",
+                -125 => "semi-condensed ",
+                0 => "",
+                125 => "semi-expanded ",
+                250 => "expanded ",
+                500 => "extra-expanded ",
+                1000 => "ultra-expanded ",
+                _ => return String::new(),
+            };
+            let plain = forms::Forms { caps: f.caps, wide: f.wide, ..Default::default() };
+            if *f != plain || !matches!(value(s, "font-variant-caps", None).as_str(), "normal" | "small-caps") {
+                return String::new();
+            }
+            let line = value(s, "line-height", None);
+            format!(
+                "{}{}{}{wide}{}{} {}",
+                if s.italic { "italic " } else { "" },
+                if f.caps != 0 { "small-caps " } else { "" },
+                if s.font_weight != 400 { format!("{} ", s.font_weight) } else { String::new() },
+                px(s.font_size),
+                if line == "normal" { String::new() } else { format!(" / {line}") },
+                value(s, "font-family", None)
+            )
+        }
         "grid-template-columns" | "grid-template-rows" => {
             // Scripts count the columns by this.
             let real = used.map(|u| if p.ends_with("columns") { &u.tracks.0 } else { &u.tracks.1 }).filter(|t| !t.is_empty());
@@ -346,12 +415,11 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
             LineHeight::Mul(k) => px(k * s.font_size),
             LineHeight::Px(v) => px(v),
         },
-        "list-style-type" => s.list_style.css().into(),
-        "list-style" => format!("{} none {}", if s.list_inside { "inside" } else { "outside" }, s.list_style.css()),
-        "list-style-image" | "border-image" | "border-image-source" | "perspective" | "contain" | "scroll-snap-type" => "none".into(),
+        "list-style-type" => s.ink.mark.as_ref().map_or(s.list_style.css().into(), |m| format!("{m:?}")),
+        "list-style" => format!("{} none {}", value(s, "list-style-position", used), value(s, "list-style-type", used)),
+        "list-style-image" | "border-image" | "border-image-source" | "scroll-snap-type" => "none".into(),
         "writing-mode" => "horizontal-tb".into(),
-        "font-variant" | "color-scheme" => "normal".into(),
-        "font-stretch" => "100%".into(),
+        "color-scheme" => "normal".into(),
         "tab-size" => num(s.ink.tab_size),
         "background-position-x" | "background-position-y" => if s.bg_pos.is_empty() { "0%".into() } else { list(&s.bg_pos, |a| if p.ends_with('x') { a.0.to_css() } else { a.1.to_css() }) },
         "mask-image" => if s.mask_image.is_empty() { "none".into() } else { list(&s.mask_image, image) },
@@ -373,7 +441,7 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
         "object-position" => format!("{} {}", s.object_pos.0.to_css(), s.object_pos.1.to_css()),
         "opacity" => num(s.opacity),
         "order" => s.order.to_string(),
-        "outline" => format!("{} {} {}", px(s.outline_w), s.outline_s.css(), col(s.outline_c)),
+        "outline" => format!("{} {} {}", col(s.outline_c), value(s, "outline-style", used), px(s.outline_w)),
         "outline-color" => col(s.outline_c),
         "outline-style" => if s.outline_s == BorderStyle::Hidden { "auto" } else { s.outline_s.css() }.into(),
         "outline-width" => px(s.outline_w),
@@ -408,9 +476,24 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
             Some(u) => format!("{} {}", px(s.pivot().0.px(u.w)), px(s.pivot().1.px(u.h))),
             None => format!("{} {}", s.pivot().0.to_css(), s.pivot().1.to_css()),
         },
-        "translate" => s.translate.as_ref().map_or("none".into(), |t| pair(t.0.to_css(), t.1.to_css())),
-        "rotate" => if s.rotate == 0. { "none".into() } else { format!("{}deg", num(s.rotate)) },
-        "scale" => if s.scale == (1., 1.) { "none".into() } else { pair(num(s.scale.0), num(s.scale.1)) },
+        "translate" => s.translate.as_ref().map_or("none".into(), |t| if t.1 == Len::ZERO { t.0.to_css() } else { format!("{} {}", t.0.to_css(), t.1.to_css()) }),
+        "rotate" => s.rotate.map_or("none".into(), |(on, a)| format!("{}{}deg", ["", "x ", "y "][on as usize], num(a))),
+        "scale" => s.scale.map_or("none".into(), |v| pair(num(v.0), num(v.1))),
+        "perspective" => s.perspective.map_or("none".into(), px),
+        "content-visibility" => s.skip.css().into(),
+        "contain" => {
+            use hold::*;
+            let one = |b: u8, n: &'static str| (s.contain & b != 0).then_some(n);
+            match s.contain {
+                0 => "none".into(),
+                m if m == LAYOUT | STYLE | PAINT => "content".into(),
+                m if m == SIZE | LAYOUT | STYLE | PAINT => "strict".into(),
+                _ => [one(SIZE, "size"), one(INLINE, "inline-size"), one(LAYOUT, "layout"), one(STYLE, "style"), one(PAINT, "paint")].into_iter().flatten().collect::<Vec<_>>().join(" "),
+            }
+        }
+        "contain-intrinsic-width" | "contain-intrinsic-inline-size" => blank(s.blank[0]),
+        "contain-intrinsic-height" | "contain-intrinsic-block-size" => blank(s.blank[1]),
+        "contain-intrinsic-size" => pair(blank(s.blank[0]), blank(s.blank[1])),
         "user-select" | "-webkit-user-select" => if s.user_select { "auto".into() } else { "none".into() },
         "vertical-align" => s.valign_len.as_ref().map_or(s.vertical_align.css().into(), |l| l.to_css()),
         "visibility" => if s.visible { "visible".into() } else { "hidden".into() },
@@ -424,7 +507,7 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
         .into(),
         "backface-visibility" => if s.back_hidden { "hidden" } else { "visible" }.into(),
         "transform-style" => if s.deep { "preserve-3d" } else { "flat" }.into(),
-        "will-change" => if s.will_hold { "transform".into() } else if s.will_change { "opacity".into() } else { "auto".into() },
+        "will-change" => s.will_text.as_ref().map_or("auto".into(), |t| t.to_string()),
         "word-break" => s.word_break.css().into(),
         "z-index" => s.z.map_or("auto".into(), |z| z.to_string()),
         "zoom" => num(s.zoom),

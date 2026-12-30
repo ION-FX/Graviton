@@ -807,6 +807,8 @@ mod tests {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             let d = helper::downloads_dir().join("profile");
+            // It is named after the process, and an earlier one can have had the same number.
+            let _ = std::fs::remove_dir_all(helper::downloads_dir());
             std::fs::create_dir_all(&d).unwrap();
             helper::start(helper::Setup { dir: d, urls: vec![], folders: vec![], exts: vec![], listen: false }, false).unwrap();
         });

@@ -1,6 +1,6 @@
 //! CSS tokenizer and rule parser. Declarations keep their tokens and are
 //! interpreted during the cascade, which gives `var()` and shorthands one path.
-use super::select::{parse_selector_list, Sels};
+use super::select::{parse_selector_list, scope_list, scoped, supported, Around, Sels, Spaces};
 use crate::dom::Atom;
 use crate::net::url::Url;
 use crate::util::{HashMap, HashSet};
@@ -16,9 +16,12 @@ pub enum Tok {
     Func(Rc<str>, Rc<[Tok]>),
     At(Rc<str>),
     Hash(Rc<str>),
+    /// The same for what could not be a name, like `#123`: a colour, but no element.
+    HashNo(Rc<str>),
     Str(Rc<str>),
     Url(Rc<str>),
-    Num(f32),
+    /// Exact, as a `z-index` has more digits than an `f32` holds.
+    Num(f64),
     Pct(f32),
     Dim(f32, Rc<str>),
     Delim(char),
@@ -270,8 +273,10 @@ impl<'a> Lexer<'a> {
                 b'-' if self.s[self.i..].starts_with("-->") => self.i += 3,
                 b'#' if name_char(self.at(1)) || self.at(1) == b'\\' => {
                     self.i += 1;
+                    let id = self.starts_name(0);
                     let n = self.name();
-                    out.push(Tok::Hash(self.share(n)));
+                    let n = self.share(n);
+                    out.push(if id { Tok::Hash(n) } else { Tok::HashNo(n) });
                 }
                 b'@' if self.starts_name(1) => {
                     self.i += 1;
@@ -294,7 +299,8 @@ impl<'a> Lexer<'a> {
                             self.i += 1;
                         }
                     }
-                    let n: f32 = self.s[st..self.i].parse().unwrap_or(0.);
+                    let x: f64 = self.s[st..self.i].parse().unwrap_or(0.);
+                    let n = x as f32;
                     if self.at(0) == b'%' {
                         self.i += 1;
                         out.push(Tok::Pct(n));
@@ -302,7 +308,7 @@ impl<'a> Lexer<'a> {
                         let u = lower(self.name());
                         out.push(Tok::Dim(n, self.share(u)));
                     } else {
-                        out.push(Tok::Num(n));
+                        out.push(Tok::Num(x));
                     }
                 }
                 _ if self.starts_name(0) => {
@@ -379,7 +385,7 @@ pub fn to_css(t: &[Tok]) -> String {
             Tok::Ident(i) => s += i,
             Tok::Func(n, a) => s += &format!("{n}({})", to_css(a)),
             Tok::At(n) => s += &format!("@{n}"),
-            Tok::Hash(h) => s += &format!("#{h}"),
+            Tok::Hash(h) | Tok::HashNo(h) => s += &format!("#{h}"),
             // Scripts read `--sizes: '{"small": 1}'` as JSON.
             Tok::Str(v) if v.starts_with(['{', '[']) && v.contains('"') && !v.contains(['\'', '\\', '\n']) => s += &format!("'{v}'"),
             Tok::Str(v) => s += &format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")),
@@ -546,6 +552,7 @@ pub struct Import {
 pub struct Property {
     pub name: Atom,
     pub inherits: bool,
+    pub syntax: Option<super::syntax::Syntax>,
     pub initial: Option<Rc<[Tok]>>,
 }
 
@@ -556,12 +563,25 @@ pub enum Rule {
     Media(Box<(Rc<[Tok]>, Vec<Rule>)>),
     /// `@container` query (name, condition).
     Container(Box<(Option<Atom>, Rc<[Tok]>, Vec<Rule>)>),
+    /// `@scope` (where it begins, where it ends). Without the first it is about the element around the sheet.
+    Scope(Box<(Option<Sels>, Sels, Vec<Rule>)>),
     Import(Box<Import>),
     /// A layer is named here.
     Layer(u32),
     Keyframes(Atom, Rc<Vec<Keyframe>>),
     FontFace(Rc<Vec<Decl>>),
     Property(Box<Property>),
+}
+impl Rule {
+    /// Whether there is an `@scope` in it that is about the element around the sheet.
+    pub fn is_about_place(&self) -> bool {
+        match self {
+            Rule::Media(b) => b.1.iter().any(Rule::is_about_place),
+            Rule::Container(b) => b.2.iter().any(Rule::is_about_place),
+            Rule::Scope(b) => b.0.is_none() || b.2.iter().any(Rule::is_about_place),
+            _ => false,
+        }
+    }
 }
 const _: () = assert!(size_of::<Rule>() == 24 && size_of::<super::select::Simple>() == 16);
 
@@ -616,16 +636,36 @@ pub struct SheetParser<'a> {
     pub layers: &'a mut Layers,
     anon: u32,
     text: Rc<Text>,
+    spaces: Spaces,
+    stage: u8,
 }
 
 pub fn parse_sheet(css: &str, layers: &mut Layers, layer: Option<u32>) -> Vec<Rule> {
     parse_sheet_at(css, None, layers, layer)
 }
 
-/// Makes `url()` tokens absolute against the sheet they were written in.
+/// Makes `url()` tokens absolute against the sheet they were written in, and the strings that are addresses.
 fn rebase(t: &mut [Tok], base: &Url) {
+    let mut import = false;
     for t in t {
+        let after = import;
+        import = matches!(t, Tok::At(n) if n.eq_ignore_ascii_case("import")) || after && *t == Tok::Ws;
         match t {
+            Tok::Str(u) if after => {
+                if let Some(a) = base.join(u) {
+                    *t = Tok::Url(a.to_string().into());
+                }
+            }
+            Tok::Func(n, a) if n.trim_start_matches("-webkit-") == "image-set" => {
+                let mut v = a.to_vec();
+                for t in &mut v {
+                    if let Tok::Str(u) = t {
+                        *t = Tok::Url(u.clone());
+                    }
+                }
+                rebase(&mut v, base);
+                *a = v.into();
+            }
             Tok::Url(u) if !u.is_empty() && !u.starts_with('#') && !u.starts_with("data:") => {
                 if let Some(a) = base.join(u) {
                     *t = Tok::Url(a.to_string().into());
@@ -710,7 +750,7 @@ fn parse_rules(css: &str, lazy: bool, base: Option<&Url>, layers: &mut Layers, l
     if let Some(b) = base {
         rebase(&mut toks, b);
     }
-    let mut p = SheetParser { anon: layers.names.len() as u32, layers, text: Text::new(css, base) };
+    let mut p = SheetParser { anon: layers.names.len() as u32, layers, text: Text::new(css, base), spaces: Spaces::default(), stage: 0 };
     let name = layer.map(|l| p.layers.names[l as usize].clone());
     p.rules(&toks, layer.unwrap_or(u32::MAX), name.as_deref(), None)
 }
@@ -760,6 +800,84 @@ pub fn parse_decl(d: &[Tok]) -> Option<Decl> {
     }
     let prop = if custom { Atom::new(name) } else { Atom::new(plain_name(&name.to_ascii_lowercase())) };
     Some(Decl { prop, value: v.into(), important, var: has_var(v) })
+}
+
+impl Spaces {
+    /// Takes what comes after `@namespace`.
+    fn declare(&mut self, t: &[Tok]) {
+        let (n, t) = match t {
+            [Tok::Ident(n), r @ ..] => (Some(n), trim(r)),
+            t => (None, t),
+        };
+        let [Tok::Str(s) | Tok::Url(s)] = t else { return };
+        match n {
+            Some(n) => self.named.push((Atom::new(n), Atom::new(s))),
+            None => self.own = Some(Atom::new(s)),
+        }
+    }
+}
+
+const RULES: &[&str] = &[
+    "media", "supports", "container", "layer", "scope", "keyframes", "-webkit-keyframes", "font-face", "page", "property", "counter-style", "starting-style", "font-feature-values", "font-palette-values", "view-transition",
+    "position-try",
+];
+/// How far a sheet has come: at first there can be `@import`, then `@namespace`, and after other rules none
+/// of them. What it is after an at-rule, or `None` if that comes too late to count.
+fn stage(now: u8, name: &str, block: bool) -> Option<u8> {
+    match name {
+        "import" => (now < 2).then_some(1),
+        "namespace" => (now < 3).then_some(2),
+        "layer" if !block => Some(if now == 1 { 2 } else { now }),
+        _ if RULES.contains(&name) => Some(3),
+        _ => Some(now),
+    }
+}
+/// The rules in the text of a sheet as scripts see them, without those that do not count: selectors that are
+/// none, at-rules that nobody knows, and `@import` or `@namespace` after other rules. `nested` is text from within `@media` and the like.
+pub fn valid_rules(mut l: Vec<String>, nested: bool) -> Vec<String> {
+    let (mut spaces, mut at) = (Spaces { any: nested, ..Spaces::default() }, if nested { 3 } else { 0 });
+    let around = scoped();
+    l.retain(|t| {
+        if let Some(r) = t.strip_prefix('@') {
+            let n = r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(r.len());
+            let name = r[..n].to_ascii_lowercase();
+            let Some(s) = stage(at, &name, r.contains('{')) else { return false };
+            at = s;
+            if name == "namespace" {
+                spaces.declare(trim(&tokenize(r[n..].trim_end_matches(';'))));
+            }
+            // Those in the margins of a page are only within others.
+            let margin = nested && ["top-", "bottom-", "left-", "right-"].iter().any(|p| name.starts_with(p));
+            return RULES.contains(&name.as_str()) || margin || matches!(name.as_str(), "import" | "namespace");
+        }
+        let ok = before_block(t).is_some_and(|s| parse_selector_list(&tokenize(s), Around::new(nested.then_some(&around), &spaces)).is_some());
+        if ok {
+            at = 3;
+        }
+        ok
+    });
+    l
+}
+/// What stands before the first `{` that is in neither quotes nor brackets.
+fn before_block(t: &str) -> Option<&str> {
+    let (b, mut i, mut depth) = (t.as_bytes(), 0, 0);
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    i += 1 + (b[i] == b'\\') as usize;
+                }
+            }
+            b'\\' => i += 1,
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth -= 1,
+            b'{' if depth <= 0 => return t.get(..i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 impl SheetParser<'_> {
@@ -844,9 +962,13 @@ impl SheetParser<'_> {
                         Some(&Tok::Raw(a, b)) => {
                             i += 1;
                             if self.text.read(a, b, |s| s.trim().is_empty()) {
+                                if self.stage < 3 && parse_selector_list(prelude, Around::new(parent, &self.spaces)).is_some() {
+                                    self.stage = 3;
+                                }
                                 continue;
                             }
-                            if let Some(s) = parse_selector_list(prelude, parent) {
+                            if let Some(s) = parse_selector_list(prelude, Around::new(parent, &self.spaces)) {
+                                self.stage = 3;
                                 flush!();
                                 let decls = Rc::new(Block { list: OnceCell::new(), text: Some((self.text.clone(), a, b)) });
                                 out.push(Rule::Style { sels: Rc::new(s.into()), decls, layer });
@@ -854,7 +976,8 @@ impl SheetParser<'_> {
                         }
                         Some(Tok::Curly(b)) => {
                             i += 1;
-                            if let Some(s) = parse_selector_list(prelude, parent) {
+                            if let Some(s) = parse_selector_list(prelude, Around::new(parent, &self.spaces)) {
+                                self.stage = 3;
                                 flush!();
                                 let sels = Rc::new(s.into());
                                 out.extend(self.rules(b, layer, lname, Some(&sels)));
@@ -877,7 +1000,12 @@ impl SheetParser<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn at_rule(&mut self, name: &str, prelude: &[Tok], body: Option<Rc<[Tok]>>, layer: u32, lname: Option<&str>, parent: Option<&Sels>, out: &mut Vec<Rule>) {
+        match stage(self.stage, name, body.is_some()) {
+            Some(s) => self.stage = s,
+            None => return,
+        }
         match (name, body) {
+            ("namespace", None) => self.spaces.declare(prelude),
             ("media", Some(b)) => {
                 let r = self.rules(&b, layer, lname, parent);
                 out.push(Rule::Media(Box::new((prelude.into(), r))));
@@ -894,6 +1022,27 @@ impl SheetParser<'_> {
                 };
                 let r = self.rules(&b, layer, lname, parent);
                 out.push(Rule::Container(Box::new((n, cond.into(), r))));
+            }
+            ("scope", Some(b)) => {
+                let (start, to) = match prelude {
+                    [Tok::Paren(a), r @ ..] => (Some(a), trim(r)),
+                    p => (None, p),
+                };
+                let end = match to {
+                    [] => None,
+                    [t, r @ ..] if t.is_ident("to") => match trim(r) {
+                        [Tok::Paren(a)] => Some(a),
+                        _ => return,
+                    },
+                    _ => return,
+                };
+                let inner = scoped();
+                let start = start.map(|a| scope_list(a, Around::new(parent, &self.spaces)));
+                let end = end.map_or(Some(Rc::new([].into())), |a| scope_list(a, Around::new(Some(&inner), &self.spaces)));
+                if let (None | Some(Some(_)), Some(end)) = (&start, end) {
+                    let r = self.rules(&b, layer, lname, Some(&inner));
+                    out.push(Rule::Scope(Box::new((start.flatten(), end, r))));
+                }
             }
             ("layer", b) => {
                 let names: Vec<String> = split_comma(prelude).iter().filter(|n| !n.is_empty()).map(|n| to_css(n)).collect();
@@ -981,12 +1130,18 @@ impl SheetParser<'_> {
             ("property", Some(b)) => {
                 let Some(Tok::Ident(n)) = prelude.first() else { return };
                 let d = parse_decls(&b);
-                let get = |k: &str| d.iter().find(|d| d.prop.as_str() == k);
-                out.push(Rule::Property(Box::new(Property {
-                    name: Atom::new(n),
-                    inherits: get("inherits").map_or(true, |d| d.value.first().is_some_and(|t| t.is_ident("true"))),
-                    initial: get("initial-value").map(|d| d.value.clone()),
-                })));
+                let get = |k: &str| d.iter().rev().find(|d| d.prop.as_str() == k).map(|d| d.value.clone());
+                // Without one of these two, or with a value that is not of the kind, there is no such rule.
+                let syntax = get("syntax");
+                let Some([Tok::Str(s)]) = syntax.as_deref().map(trim) else { return };
+                let (Some(syntax), true) = (super::syntax::Syntax::parse(s), n.starts_with("--")) else { return };
+                let inherits = match get("inherits").as_deref().map(trim) {
+                    Some([t]) if t.is_ident("true") => true,
+                    Some([t]) if t.is_ident("false") => false,
+                    _ => return,
+                };
+                let Some(initial) = super::syntax::initial(&syntax, get("initial-value")) else { return };
+                out.push(Rule::Property(Box::new(Property { name: Atom::new(n), inherits, syntax, initial })));
             }
             _ => {}
         }
@@ -1009,7 +1164,7 @@ pub fn supports(t: &[Tok]) -> bool {
                 _ => supports(p),
             }
         }
-        Tok::Func(n, a) if &**n == "selector" => parse_selector_list(a, None).is_some(),
+        Tok::Func(n, a) if &**n == "selector" => supported(a),
         _ => false,
     };
     let mut acc = one(&t[0]);

@@ -1,31 +1,95 @@
-// A small Intl: English texts, number formats for common locales, real time zones from the system database.
+// `Intl` with the words and patterns of the languages in locales.txt (from the Unicode CLDR, made by
+// tests/locales.js), and real time zones from the system database.
 (function (N, G) {
 'use strict';
 const def = (o, p) => { for (const k of Reflect.ownKeys(p)) Object.defineProperty(o, k, { ...Object.getOwnPropertyDescriptor(p, k), enumerable: false }); };
 const canon = t => { t = String(t); if (!/^[A-Za-z]{2,8}([-_][A-Za-z0-9]{1,8})*$/.test(t)) throw new RangeError('Incorrect locale information provided'); return t.replace(/_/g, '-').split('-').map((p, i) => i === 0 ? p.toLowerCase() : p.length === 4 && /^[a-z]+$/i.test(p) ? p[0].toUpperCase() + p.slice(1).toLowerCase() : p.length === 2 ? p.toUpperCase() : p.toLowerCase()).join('-'); };
-const list = l => l == null ? [] : (typeof l === 'string' ? [l] : l instanceof Locale ? [l.toString()] : [...l].map(String)).map(canon);
-const pick = l => list(l)[0] || N.langs()[0] || 'en-US';
-// [group, decimal]
-const sep = l => { const g = l.split('-')[0]; if (/^(de|es|it|pt|nl|id|tr|da|el|vi|hr|sl|ro)$/.test(g)) return l === 'de-CH' ? ['’', '.'] : l === 'pt-PT' || l === 'es' || l === 'es-ES' ? [l === 'pt-PT' ? '\u00a0' : '.', ',', 2] : /^es-(MX|US|419)/.test(l) ? [',', '.'] : ['.', ',']; if (/^(fr|sv|fi|nb|no|nn|ru|uk|cs|sk|pl|hu|bg|lt|lv|et)$/.test(g)) return [g === 'fr' ? '\u202f' : '\u00a0', ',']; return [',', '.']; };
-const symbols = { USD: '$', EUR: '€', GBP: '£', JPY: '¥', CNY: 'CN¥', KRW: '₩', INR: '₹', BRL: 'R$', VND: '₫', AUD: 'A$', CAD: 'CA$', NZD: 'NZ$', HKD: 'HK$', TWD: 'NT$', MXN: 'MX$', ILS: '₪', PHP: '₱' };
+const list = l => l == null ? [] : (typeof l === 'string' ? [l] : l instanceof Locale ? [l.toString()] : [...l].map(x => { if (typeof x !== 'string' && !(x instanceof Locale)) throw new TypeError('Incorrect locale information provided'); return String(x); })).map(canon);
+
+// ---- Words and patterns
+const own = l => { const g = l.split('-')[0]; return g === 'no' || g === 'nn' ? 'nb' : g === 'tl' ? 'fil' : g; };
+// The texts for a locale, the nearest that there are; `i` is 1 for the names of regions and languages.
+const kept = [new Map(), new Map()], read = (l, i) => { const t = N.locale(l, i); return t == null ? undefined : JSON.parse(t); };
+const words = (l, i = 0) => {
+  let d = kept[i].get(l); if (d) return d;
+  const p = l.replace(/-u-.*$/, '').split('-'), g = own(l), r = p.find((x, i) => i && /^([A-Z]{2}|\d{3})$/.test(x)), hant = p.includes('Hant') || !p.includes('Hans') && /^(TW|HK|MO)$/.test(r);
+  const near = g === 'zh' ? hant && (/^(HK|MO)$/.test(r) ? 'zh-HK' : 'zh-TW') : g === 'en' ? r && !/^(US|PH|PR|AS|GU|MH|MP|UM|VI)$/.test(r) && 'en-GB' : g === 'es' ? r && r !== 'ES' && 'es-419' : g === 'pt' ? r && r !== 'BR' && 'pt-PT' : false;
+  d = read(g, i) || read('en', i); const more = r && g !== 'zh' && read(g + '-' + r, i) || near && read(near, i);
+  // Only what differs is there for a region.
+  for (const k in more) d[k] = k.length < 3 && k !== 'k' && k !== 'l' && d[k] && typeof more[k] === 'object' && !Array.isArray(more[k]) ? { ...d[k], ...more[k] } : more[k];
+  if (kept[i].size > 40) kept[i].clear(); kept[i].set(l, d); return d;
+};
+const spoken = l => N.locale(own(l), 0) != null, pick = l => list(l).find(spoken) || N.langs().find(spoken) || 'en-US';
+// A choice among words that an option has.
+const opt = (o, k, l, or) => { let v = o[k]; if (v === undefined) return or; v = String(v); if (!l.includes(v)) throw new RangeError(`Value ${v} out of range for Intl options property ${k}`); return v; };
+const need = (x, C) => { if (!(x instanceof C)) throw new TypeError(`Method called on incompatible receiver ${String(x)}`); return x; };
+const text = p => { let s = ''; for (const x of p) s += x.value; return s; };
+// [group, decimal, digits before a group]
+const sep = l => words(l).n;
 const names = { USD: 'US Dollar', EUR: 'Euro', GBP: 'British Pound', JPY: 'Japanese Yen', CNY: 'Chinese Yuan', KRW: 'South Korean Won', INR: 'Indian Rupee', BRL: 'Brazilian Real', SEK: 'Swedish Krona', IDR: 'Indonesian Rupiah', MYR: 'Malaysian Ringgit', SGD: 'Singapore Dollar', THB: 'Thai Baht', PHP: 'Philippine Peso', VND: 'Vietnamese Dong', AUD: 'Australian Dollar', CAD: 'Canadian Dollar' };
-const local = { 'en-AU': 'AUD', 'en-CA': 'CAD', 'en-NZ': 'NZD', 'zh-HK': 'HKD', 'zh-TW': 'TWD', 'es-MX': 'MXN', 'zh-CN': 'CNY', zh: 'CNY' };
+
+// ---- Plural forms, by the digits that are shown
+const cardinal = (l, s) => {
+  const g = own(l), [a, b = ''] = s.split('.'), i = +a, n = +s, v = b.length, f = +b, t = +b.replace(/0+$/, ''), i1 = i % 10, i2 = i % 100, f1 = f % 10, f2 = f % 100, few = (x, y) => x >= 2 && x <= 4 && !(y >= 12 && y <= 14), big = !v && i && i % 1e6 === 0 ? 'many' : 'other';
+  switch (g) {
+    case 'id': case 'ms': case 'vi': case 'ja': case 'ko': case 'zh': return 'other';
+    case 'fr': return i < 2 ? 'one' : big;
+    case 'pt': return (/^pt-(?!BR)[A-Z]{2}/.test(l) ? i === 1 && !v : i < 2) ? 'one' : big;
+    case 'es': return n === 1 ? 'one' : big;
+    case 'it': case 'ca': return i === 1 && !v ? 'one' : big;
+    case 'en': case 'sv': case 'de': case 'nl': case 'et': case 'fi': return i === 1 && !v ? 'one' : 'other';
+    case 'da': return n === 1 || t && i < 2 ? 'one' : 'other';
+    case 'is': return !t && i1 === 1 && i2 !== 11 || t % 10 === 1 && t % 100 !== 11 ? 'one' : 'other';
+    case 'hi': return i === 0 || n === 1 ? 'one' : 'other';
+    case 'cs': case 'sk': return v ? 'many' : i === 1 ? 'one' : i >= 2 && i <= 4 ? 'few' : 'other';
+    case 'pl': return v ? 'other' : i === 1 ? 'one' : few(i1, i2) ? 'few' : 'many';
+    case 'ru': case 'uk': return v ? 'other' : i1 === 1 && i2 !== 11 ? 'one' : few(i1, i2) ? 'few' : 'many';
+    case 'hr': case 'sr': return !v && i1 === 1 && i2 !== 11 || f1 === 1 && f2 !== 11 ? 'one' : !v && few(i1, i2) || few(f1, f2) ? 'few' : 'other';
+    case 'sl': return v ? 'few' : i2 === 1 ? 'one' : i2 === 2 ? 'two' : i2 === 3 || i2 === 4 ? 'few' : 'other';
+    case 'lt': return f ? 'many' : i2 > 10 && i2 < 20 || !i1 ? 'other' : i1 === 1 ? 'one' : 'few';
+    case 'lv': return !t && (!i1 || i2 > 10 && i2 < 20) || v === 2 && f2 > 10 && f2 < 20 ? 'zero' : !t && i1 === 1 || v === 2 && f1 === 1 && f2 !== 11 || v !== 2 && f1 === 1 ? 'one' : 'other';
+    case 'ro': return i === 1 && !v ? 'one' : v || !n || i2 > 0 && i2 < 20 ? 'few' : 'other';
+    case 'he': return i === 1 && !v || !i && v ? 'one' : i === 2 && !v ? 'two' : 'other';
+    case 'ar': return t ? 'other' : i < 3 ? ['zero', 'one', 'two'][i] : i2 > 2 && i2 < 11 ? 'few' : i2 > 10 ? 'many' : 'other';
+    default: return n === 1 ? 'one' : 'other';
+  }
+};
+const ordinal = (l, s) => {
+  const n = +s, a = n % 10, b = n % 100; if (n % 1) return 'other';
+  switch (own(l)) {
+    case 'en': return a === 1 && b !== 11 ? 'one' : a === 2 && b !== 12 ? 'two' : a === 3 && b !== 13 ? 'few' : 'other';
+    case 'sv': return (a === 1 || a === 2) && b !== 11 && b !== 12 ? 'one' : 'other';
+    case 'fr': case 'ms': case 'vi': case 'ro': return n === 1 ? 'one' : 'other';
+    case 'it': return n === 11 || n === 8 || n === 80 || n === 800 ? 'many' : 'other';
+    case 'ca': return n === 1 || n === 3 ? 'one' : n === 2 ? 'two' : n === 4 ? 'few' : 'other';
+    case 'hu': return n === 1 || n === 5 ? 'one' : 'other';
+    case 'uk': return a === 3 && b !== 13 ? 'few' : 'other';
+    case 'hi': return n === 1 ? 'one' : n === 2 || n === 3 ? 'two' : n === 4 ? 'few' : n === 6 ? 'many' : 'other';
+    default: return 'other';
+  }
+};
+// The text among `f` for a number with the digits `s`.
+const form = (f, l, s) => typeof f === 'string' ? f : f[cardinal(l, s)] ?? f.other ?? Object.values(f)[0];
+
+// ---- Numbers
 // `whole` has the digits of a BigInt. Large numbers have no more digits than String() shows, and zeros after them.
 const round = (v, d, mode, whole) => { if (d > 20) d = 20; if (!whole && Math.abs(v) >= 2 ** 53) { const [m, e] = Math.abs(v).toExponential().split('e'); whole = m.replace('.', '').padEnd(+e + 1, '0'); } if (whole) return whole + (d ? '.' + '0'.repeat(d) : ''); let s = Math.abs(v).toFixed(d); const k = Math.pow(10, d), e = Math.abs(v) * k; if (mode === 'trunc' || mode === 'floor') s = (Math.floor(e + 1e-9) / k).toFixed(d); else if (mode === 'ceil') s = (Math.ceil(e - 1e-9) / k).toFixed(d); else if (Math.abs(e % 1 - 0.5) < 1e-9) s = (Math.ceil(e - 1e-9) / k).toFixed(d); return s; };
 class NumberFormat {
   constructor(l, o = {}) {
-    if (!new.target) return new NumberFormat(l, o);
-    o = o || {}; const style = o.style || 'decimal', cur = o.currency && String(o.currency).toUpperCase();
-    if (style === 'currency' && !cur) throw new TypeError('Currency code is required with currency style.'); if (cur && !/^[A-Z]{3}$/.test(cur)) throw new RangeError('Invalid currency code : ' + o.currency);
-    const cd = ['JPY', 'KRW', 'VND', 'CLP', 'ISK', 'XAF', 'XOF', 'PYG', 'UGX'].includes(cur) ? 0 : 2, compact = o.notation === 'compact';
+    if (o === null) throw new TypeError('Cannot convert undefined or null to object'); const style = opt(o, 'style', ['decimal', 'percent', 'currency', 'unit'], 'decimal'), cur = o.currency !== undefined ? String(o.currency).toUpperCase() : undefined;
+    if (cur !== undefined && !/^[A-Z]{3}$/.test(cur)) throw new RangeError('Invalid currency code : ' + o.currency); if (style === 'currency' && !cur) throw new TypeError('Currency code is required with currency style.'); if (style === 'unit' && o.unit === undefined) throw new TypeError('Required option "unit" must not be undefined');
+    const cd = /^(BIF|CLP|DJF|GNF|ISK|JPY|KMF|KRW|PYG|RWF|UGX|UYI|VND|VUV|XAF|XOF|XPF)$/.test(cur) ? 0 : /^(BHD|IQD|JOD|KWD|LYD|OMR|TND)$/.test(cur) ? 3 : 2, notation = opt(o, 'notation', ['standard', 'scientific', 'engineering', 'compact'], 'standard'), compact = notation === 'compact';
     const dmin = style === 'currency' && !compact ? cd : 0, dmax = style === 'currency' && !compact ? cd : style === 'percent' || compact ? 0 : 3;
     let lo = o.minimumFractionDigits, hi = o.maximumFractionDigits;
     for (const x of [lo, hi]) if (x !== undefined && !(x >= 0 && x <= 100)) throw new RangeError('maximumFractionDigits value is out of range.');
+    if (lo !== undefined && hi !== undefined && +lo > +hi) throw new RangeError('maximumFractionDigits value is out of range.');
+    for (const x of [o.minimumSignificantDigits, o.maximumSignificantDigits, o.minimumIntegerDigits]) if (x !== undefined && !(x >= 1 && x <= 21)) throw new RangeError('minimumIntegerDigits value is out of range.');
     if (lo === undefined) lo = hi === undefined ? dmin : Math.min(dmin, hi); if (hi === undefined) hi = Math.max(dmax, lo);
-    this._o = { locale: pick(l), numberingSystem: 'latn', style, currency: cur, currencyDisplay: o.currencyDisplay || 'symbol', currencySign: o.currencySign || 'standard', trailingZeroDisplay: o.trailingZeroDisplay || 'auto', unit: o.unit, unitDisplay: o.unitDisplay || 'short', minimumIntegerDigits: o.minimumIntegerDigits || 1, minimumFractionDigits: +lo, maximumFractionDigits: +hi, minimumSignificantDigits: o.minimumSignificantDigits ?? (o.maximumSignificantDigits !== undefined ? 1 : undefined), maximumSignificantDigits: o.maximumSignificantDigits ?? (o.minimumSignificantDigits !== undefined ? 21 : undefined), useGrouping: o.useGrouping ?? 'auto', notation: o.notation || 'standard', compactDisplay: o.compactDisplay || 'short', signDisplay: o.signDisplay || 'auto', roundingMode: o.roundingMode || 'halfExpand' };
-    Object.defineProperty(this, '_o', { enumerable: false }); Object.defineProperty(this, 'format', { value: v => this.formatToParts(v).map(p => p.value).join(''), enumerable: false });
-    this._auto = compact && o.maximumFractionDigits === undefined && o.minimumFractionDigits === undefined && o.maximumSignificantDigits === undefined; Object.defineProperty(this, '_auto', { enumerable: false });
+    const group = o.useGrouping;
+    this._o = { locale: pick(l), numberingSystem: 'latn', style, ...(style === 'currency' ? { currency: cur, currencyDisplay: opt(o, 'currencyDisplay', ['code', 'symbol', 'narrowSymbol', 'name'], 'symbol'), currencySign: opt(o, 'currencySign', ['standard', 'accounting'], 'standard') } : {}), ...(style === 'unit' ? { unit: String(o.unit), unitDisplay: opt(o, 'unitDisplay', ['short', 'narrow', 'long'], 'short') } : {}), minimumIntegerDigits: Math.floor(o.minimumIntegerDigits || 1), minimumFractionDigits: Math.floor(lo), maximumFractionDigits: Math.floor(hi), minimumSignificantDigits: o.minimumSignificantDigits ?? (o.maximumSignificantDigits !== undefined ? 1 : undefined), maximumSignificantDigits: o.maximumSignificantDigits ?? (o.minimumSignificantDigits !== undefined ? 21 : undefined), useGrouping: group === undefined || group === 'auto' || group === 'true' || group === 'false' ? compact ? 'min2' : 'auto' : group === true || group === 'always' ? 'always' : group === 'min2' ? 'min2' : false, notation, ...(compact ? { compactDisplay: opt(o, 'compactDisplay', ['short', 'long'], 'short') } : {}), signDisplay: opt(o, 'signDisplay', ['auto', 'never', 'always', 'exceptZero', 'negative'], 'auto'), roundingIncrement: 1, roundingMode: o.roundingMode || 'halfExpand', roundingPriority: o.roundingPriority || 'auto', trailingZeroDisplay: o.trailingZeroDisplay || 'auto' };
+    this._auto = compact && o.maximumFractionDigits === undefined && o.minimumFractionDigits === undefined && o.maximumSignificantDigits === undefined; this._d = words(this._o.locale);
   }
+  get format() { return this._fn ??= v => text(this.formatToParts(v)); }
   _digits(v, whole) {
     const o = this._o;
     // Such a number is whole, and has more digits than fit into it.
@@ -35,35 +99,44 @@ class NumberFormat {
     if (this._auto && Math.abs(v) < 100) return String(+Number(Math.abs(v).toPrecision(2)));
     let s = round(v, o.maximumFractionDigits, o.roundingMode, whole); if (s.includes('.')) { while (s.endsWith('0') && s.length - s.indexOf('.') - 1 > o.minimumFractionDigits) s = s.slice(0, -1); if (s.endsWith('.')) s = s.slice(0, -1); } return s;
   }
-  formatToParts(v) {
-    const o = this._o, parts = [], whole = typeof v === 'bigint' && o.style !== 'percent' && o.notation !== 'compact' ? String(v).replace('-', '') : ''; v = Number(v);
-    let suf = '', sufs = ['', 'K', 'M', 'B', 'T'], neg = v < 0 || Object.is(v, -0); const [g, d, mg] = sep(o.locale), en = /^en|^zh|^ja|^ko|^th|^hi|^es-(MX|US)/.test(o.locale);
-    if (o.style === 'percent') v *= 100;
-    if (o.notation === 'compact' && isFinite(v)) { let e = 0, a = Math.abs(v); while (a >= 999.5 && e < 4) { a /= 1000; e++; } v = neg ? -a : a; suf = o.compactDisplay === 'long' ? ['', ' thousand', ' million', ' billion', ' trillion'][e] : sufs[e]; }
-    let num;
-    if (isNaN(v)) { num = [{ type: 'nan', value: 'NaN' }]; neg = false; } else if (!isFinite(v)) num = [{ type: 'infinity', value: '∞' }];
-    else {
-      let [i, f] = this._digits(v, whole).split('.'); if (o.trailingZeroDisplay === 'stripIfInteger' && !+f) f = ''; i = i.padStart(o.minimumIntegerDigits, '0'); num = [];
-      if (+i === 0 && !+(f || 0) && !Object.is(v, -0)) neg = neg && o.signDisplay === 'always';
-      const grp = o.useGrouping !== false && o.useGrouping !== 'false' && !(mg === 2 && i.length < 5) && !(o.useGrouping === 'min2' && i.length < 5);
-      if (grp) { const c = []; if (/-IN$/.test(o.locale) && i.length > 3) { c.unshift(i.slice(-3)); let r = i.slice(0, -3); while (r) { c.unshift(r.slice(-2)); r = r.slice(0, -2); } } else for (let k = i.length; k > 0; k -= 3) c.unshift(i.slice(Math.max(0, k - 3), k)); c.forEach((x, k) => { if (k) num.push({ type: 'group', value: g }); num.push({ type: 'integer', value: x }); }); } else num.push({ type: 'integer', value: i });
-      if (f) num.push({ type: 'decimal', value: d }, { type: 'fraction', value: f });
-    }
-    if (suf) num.push({ type: 'compact', value: suf });
-    const sd = o.signDisplay, sign = sd === 'never' ? '' : neg ? '-' : sd === 'always' || (sd === 'exceptZero' && v !== 0) ? '+' : '';
-    if (sign) parts.push({ type: sign === '-' ? 'minusSign' : 'plusSign', value: sign === '-' && /^(sv|nb|no|nn|fi|lt|et|sl|hr)/.test(o.locale) ? '\u2212' : sign });
-    if (o.style === 'currency') {
-      const c = o.currency, home = local[o.locale] === c, us = c === 'USD' && o.currencyDisplay === 'symbol' && (/^(sv|pt|id|nl|nb|no|es-419|es-MX)/.test(o.locale) ? 'US$' : /^fr/.test(o.locale) ? '$US' : ''); let s = us ? us : o.currencyDisplay === 'code' ? c : o.currencyDisplay === 'name' ? names[c] ? /^en/.test(o.locale) ? names[c].replace(/\S+$/, w => w.toLowerCase()) + (/(Yen|Won|Baht|Dong|Yuan)$/.test(names[c]) || num.map(p => p.value).join('') === '1' ? '' : 's').replace(/^s$/, c === 'SEK' ? '' : 's') : names[c] : c : (o.currencyDisplay === 'narrowSymbol' || home) && symbols[c] ? symbols[c].replace(/^(CN|A|CA|NZ|HK|NT|MX)(?=[$¥])/, '') : symbols[c] || c;
-      if (o.currencyDisplay === 'name') parts.push(...num, { type: 'literal', value: ' ' }, { type: 'currency', value: s });
-      else if (en || /^(pt-BR|tr|nl|id|ms|de-CH)/.test(o.locale)) { parts.push({ type: 'currency', value: s }); if (/^[A-Z]{3}$/.test(s) || /^(pt-BR|nl|de-CH)/.test(o.locale)) parts.push({ type: 'literal', value: '\u00a0' }); parts.push(...num); } else parts.push(...num, { type: 'literal', value: '\u00a0' }, { type: 'currency', value: s });
-    } else if (o.style === 'percent') parts.push(...num, ...(en || /^(it|pt|id|nl|tr)/.test(o.locale) ? [] : [{ type: 'literal', value: '\u00a0' }]), { type: 'percentSign', value: '%' });
-    else if (o.style === 'unit') { const u = { kilobyte: 'kB', megabyte: 'MB', gigabyte: 'GB', byte: 'byte', kilometer: 'km', meter: 'm', second: 'sec', minute: 'min', hour: 'hr', day: Math.abs(v) === 1 ? 'day' : 'days', percent: '%', celsius: '°C', fahrenheit: '°F', kilogram: 'kg', gram: 'g', pound: 'lb', ounce: 'oz', liter: 'L', milliliter: 'mL', centimeter: 'cm', millimeter: 'mm', mile: 'mi', foot: 'ft', inch: 'in', yard: 'yd', terabyte: 'TB', bit: 'bit', millisecond: 'ms', 'kilometer-per-hour': 'km/h', 'mile-per-hour': 'mph', 'meter-per-second': 'm/s', ...Object.fromEntries(['week', 'month', 'year'].map(k => [k, k.slice(0, k === 'month' ? 3 : k === 'year' ? 1 : 2).replace(/^y$/, 'yr').replace(/^we$/, 'wk') + (Math.abs(v) === 1 ? '' : 's')])) }[o.unit] || o.unit; parts.push(...num, ...(/^(%|°)/.test(u) ? [] : [{ type: 'literal', value: ' ' }]), { type: 'unit', value: u }); } else parts.push(...num);
-    if (sign === '-' && o.currencySign === 'accounting' && en) { parts[0] = { type: 'literal', value: '(' }; parts.push({ type: 'literal', value: ')' }); }
-    return parts;
+  // The digits of `v` and the words for its size, as in `1.2 million`.
+  _short(v) {
+    const table = this._d.k[this._o.compactDisplay[0]]; let a = Math.abs(v);
+    for (let e = Math.floor(Math.log10(a) + 1e-12); e > 2; e++) { const [wide, f] = table[Math.min(e, 14) - 3], w = wide + Math.max(0, e - 14), s = this._digits(a / 10 ** (e + 1 - w)); if (+s >= 10 ** w) { a = 10 ** (e + 1); continue; } return [s, form(f, this._o.locale, s)]; }
+    const s = this._digits(a); return +s >= 1000 ? this._short(1000) : [s, '{}'];
   }
-  formatRange(a, b) { return this.format(a) + '–' + this.format(b); } resolvedOptions() { return JSON.parse(JSON.stringify(this._o)); }
+  formatToParts(v) {
+    const o = this._o, D = this._d, whole = typeof v === 'bigint' && o.style !== 'percent' && o.notation !== 'compact' ? String(v).replace('-', '') : ''; v = Number(v);
+    const [g, d, min, minus] = D.n; let neg = v < 0 || Object.is(v, -0), num = [], shown = ''; if (o.style === 'percent') v *= 100;
+    if (isNaN(v)) { num.push({ type: 'nan', value: D.n[4] }); neg = false; } else if (!isFinite(v)) num.push({ type: 'infinity', value: '∞' });
+    else {
+      let around = '{}', exp = ''; if (o.notation === 'compact') [shown, around] = this._short(v);
+      else if (/^(sci|eng)/.test(o.notation) && v) { let e = Math.floor(Math.log10(Math.abs(v))); if (o.notation === 'engineering') e = Math.floor(e / 3) * 3; shown = this._digits(v / 10 ** e); exp = e; } else { shown = this._digits(v, whole); if (o.notation !== 'standard') exp = 0; }
+      let [i, f] = shown.split('.'); if (o.trailingZeroDisplay === 'stripIfInteger' && !+f) f = ''; i = i.padStart(o.minimumIntegerDigits, '0');
+      if (o.useGrouping && i.length > 3 && (o.useGrouping === 'always' || i.length > (o.useGrouping === 'min2' || min === 2 ? 4 : 3))) { const c = [], by = +D.g.at(-2) || 3; for (let k = i.length, n = 3; k > 0; k -= n, n = by) c.unshift(i.slice(Math.max(0, k - (c.length ? by : 3)), k)); c.forEach((x, k) => { if (k) num.push({ type: 'group', value: g }); num.push({ type: 'integer', value: x }); }); } else num.push({ type: 'integer', value: i });
+      if (f) num.push({ type: 'decimal', value: d }, { type: 'fraction', value: f }); if (exp !== '') { num.push({ type: 'exponentSeparator', value: 'E' }); if (exp < 0) num.push({ type: 'exponentMinusSign', value: minus }); num.push({ type: 'exponentInteger', value: String(Math.abs(exp)) }); }
+      num = around2(around, num, 'compact');
+    }
+    const zero = !/[1-9]/.test(shown) && isFinite(v), sd = o.signDisplay, sign = sd === 'never' || (sd === 'exceptZero' || sd === 'negative') && zero || isNaN(v) ? '' : neg ? '-' : sd === 'always' || sd === 'exceptZero' ? '+' : '';
+    const mark = sign && { type: sign === '-' ? 'minusSign' : 'plusSign', value: sign === '-' ? minus : '+' }, fill = (p, more = {}) => { const out = []; if (mark && !/\{-\}|^\(/.test(p)) p = '{-}' + p; for (const m of p.match(/\{.\}|[^{]+/g)) if (m === '{n}') out.push(...num); else if (m === '{-}') mark && out.push(mark); else if (m === '{c}') out.push({ type: 'currency', value: more.c }); else if (m === '%' || m === '٪') out.push({ type: 'percentSign', value: m }); else { const [, a, b] = /^([^%٪]*)([%٪]?)$/.exec(m) || [, m, '']; if (a) out.push({ type: 'literal', value: a }); if (b) out.push({ type: 'percentSign', value: b }); } return out; };
+    if (o.style === 'percent') return fill(D.P);
+    if (o.style === 'currency') {
+      const c = o.currency, [sym, narrow = sym] = (D.C[c] || c).split('|');
+      if (o.currencyDisplay === 'name') return fill(form(D.c[5], o.locale, shown), { c: D.Cn[c] ? form(D.Cn[c][1], o.locale, shown) : names[c] || c });
+      const s = o.currencyDisplay === 'code' ? c : o.currencyDisplay === 'symbol' ? sym : narrow, word = /\p{L}$/u.test(s) ? 1 : 0;
+      return fill(!mark ? D.c[word] : sign === '-' && o.currencySign === 'accounting' ? D.c[word ? 6 : 4] : D.c[2 + word], { c: s });
+    }
+    if (o.style === 'unit') { const u = D.u[o.unit], at = { short: 0, long: 1, narrow: 2 }[o.unitDisplay]; return [...(mark ? [mark] : []), ...around2(u ? form(u[at] ?? u[0], o.locale, shown) : '{} ' + o.unit.replace('-per-', '/'), num, 'unit')]; }
+    return mark ? [mark, ...num] : num;
+  }
+  formatRange(a, b) { return text(this.formatRangeToParts(a, b)); }
+  formatRangeToParts(a, b) { if (a === undefined || b === undefined) throw new TypeError('Invalid argument'); const x = this.formatToParts(a), y = this.formatToParts(b); if (text(x) === text(y)) return [{ type: 'approximatelySign', value: '~', source: 'shared' }, ...x.map(p => ({ ...p, source: 'shared' }))]; return [...x.map(p => ({ ...p, source: 'startRange' })), { type: 'literal', value: x.length > 1 && /currency|unit/.test(x[0].type + x.at(-1).type) ? ' – ' : '–', source: 'shared' }, ...y.map(p => ({ ...p, source: 'endRange' }))]; }
+  resolvedOptions() { return JSON.parse(JSON.stringify(need(this, NumberFormat)._o)); }
 }
-const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'], days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+// The parts `num` in a text like `{} km`, whose words are of the kind `type`.
+const around2 = (t, num, type) => { if (t === '{}') return num; const [a, b] = t.split('{}'), out = [], put = s => { const [, x, w, y] = /^(\s*)(.*?)(\s*)$/s.exec(s); if (x) out.push({ type: 'literal', value: x }); if (w) out.push({ type, value: w }); if (y) out.push({ type: 'literal', value: y }); }; if (a) put(a); if (b !== undefined) { out.push(...num); if (b) put(b); } return out; };
+
+// ---- Dates
 // The zones that have a name in American English.
 const american = {}; for (const [n, l] of Object.entries({ Eastern: 'New_York Detroit Toronto Montreal Indiana/Indianapolis Kentucky/Louisville', Central: 'Chicago Winnipeg Menominee', Mountain: 'Denver Boise Edmonton Phoenix', Pacific: 'Los_Angeles Vancouver Tijuana', Alaska: 'Anchorage Juneau' })) for (const z of l.split(' ')) american['America/' + z] = n;
 const areas = { Eastern: 'E', Central: 'C', Mountain: 'M', Pacific: 'P', Alaska: 'AK', 'Hawaii-Aleutian': 'H', Atlantic: 'A' };
@@ -71,42 +144,134 @@ const areas = { Eastern: 'E', Central: 'C', Mountain: 'M', Pacific: 'P', Alaska:
 const zoneName = (z, t, long, l) => {
   const u = american[z]; if (u && /^en(-(US|CA))?$/.test(l)) { const s = N.tzOffset(z, t) === { Eastern: -240, Central: -300, Mountain: -360, Pacific: -420, Alaska: -480 }[u]; return long ? `${u} ${s ? 'Daylight' : 'Standard'} Time` : (u === 'Alaska' ? 'AK' : u[0]) + (s ? 'DT' : 'ST'); } if (z === 'Pacific/Honolulu' && l === 'en-US') return long ? 'Hawaii-Aleutian Standard Time' : 'HST';
   const own = z === N.tz() && /\((?!GMT[+-])(.*)\)$/.exec(new Date(t))?.[1], [, area, s] = /^(\S+) ([SD])\w+ Time$/.exec(own) || []; if (own && long) return own; if (areas[area] && /^en(-US|-CA)?$/.test(l)) return areas[area] + s + 'T'; const m = N.tzOffset(z, t), a = Math.abs(m); if (z === 'UTC') return long ? 'Coordinated Universal Time' : 'UTC'; return 'GMT' + (m ? (m < 0 ? '-' : '+') + (long ? String(a / 60 | 0).padStart(2, '0') : a / 60 | 0) + (a % 60 || long ? ':' + String(a % 60).padStart(2, '0') : '') : ''); };
+const units = { y: 'year', M: 'month', L: 'month', N: 'month', d: 'day', E: 'weekday', c: 'weekday', e: 'weekday', h: 'hour', m: 'minute', s: 'second', S: 'fractionalSecond', a: 'dayPeriod', z: 'timeZoneName' }, dates = ['weekday', 'year', 'month', 'day'], clock = ['hour', 'minute', 'second', 'fractionalSecondDigits'], two = v => String(v).padStart(2, '0');
 class DateTimeFormat {
   constructor(l, o = {}) {
-    if (!new.target) return new DateTimeFormat(l, o);
-    o = { ...(o || {}) }; const loc = pick(l); let tz = o.timeZone === undefined ? N.tz() : String(o.timeZone); if (/^(utc|gmt|etc\/utc|etc\/gmt)$/i.test(tz)) tz = 'UTC'; if (N.tzOffset(tz, 0) === undefined) throw new RangeError('Invalid time zone specified: ' + tz);
-    if (!['weekday', 'year', 'month', 'day', 'hour', 'minute', 'second', 'dateStyle', 'timeStyle', 'fractionalSecondDigits', 'dayPeriod'].some(k => o[k] !== undefined)) o.year = o.month = o.day = 'numeric';
-    const h12 = o.hour12 !== undefined ? o.hour12 : o.hourCycle ? /h1[12]/.test(o.hourCycle) : /^(en(-(US|CA|AU|NZ|IN|PH))?|hi|ko|ar)$/.test(loc);
-    Object.defineProperties(this, { _o: { value: o }, _l: { value: loc }, _z: { value: tz }, _h: { value: h12 }, format: { value: d => this.formatToParts(d).map(p => p.value).join('') } });
+    if (o === null) throw new TypeError('Cannot convert undefined or null to object'); o = { ...o }; const L = list(l), loc = pick(l), x = /-u-(?:.*-)?hc-(h\d\d)/.exec(L.find(spoken) || ''); let tz = o.timeZone === undefined ? N.tz() : String(o.timeZone); if (/^(utc|gmt|etc\/utc|etc\/gmt)$/i.test(tz)) tz = 'UTC'; if (N.tzOffset(tz, 0) === undefined) throw new RangeError('Invalid time zone specified: ' + tz);
+    const words2 = ['narrow', 'short', 'long'], digits = ['numeric', '2-digit'], styles = ['full', 'long', 'medium', 'short'];
+    for (const [k, v] of Object.entries({ weekday: words2, era: words2, year: digits, month: [...digits, ...words2], day: digits, dayPeriod: words2, hour: digits, minute: digits, second: digits, timeZoneName: ['short', 'long', 'shortOffset', 'longOffset', 'shortGeneric', 'longGeneric'], dateStyle: styles, timeStyle: styles })) opt(o, k, v);
+    if (o.fractionalSecondDigits !== undefined && !(o.fractionalSecondDigits >= 1 && o.fractionalSecondDigits <= 3)) throw new RangeError('fractionalSecondDigits value is out of range.');
+    if (o.dateStyle !== undefined || o.timeStyle !== undefined) { const k = [...dates, ...clock, 'era', 'dayPeriod', 'timeZoneName'].find(k => o[k] !== undefined); if (k) throw new TypeError(`Can't set option ${k} when ${o.dateStyle !== undefined ? 'dateStyle' : 'timeStyle'} is used`); }
+    else if (![...dates, ...clock, 'dayPeriod'].some(k => o[k] !== undefined)) o.year = o.month = o.day = 'numeric';
+    this._d = words(loc); this._o = o; this._l = loc; this._z = tz; this._h = o.hour12 !== undefined ? !!o.hour12 : o.hourCycle || x ? /h1[12]/.test(o.hourCycle || x[1]) : !!this._d.h;
+    [this._a, this._b] = [this._date(), this._time()];
+    const t = this._b, a = this._a; this._p = a && t ? this._join(a, t) : a || t;
   }
-  formatToParts(d) {
-    let t = d === undefined ? Date.now() : +(typeof d === 'string' ? NaN : d); if (isNaN(t)) throw new RangeError('Invalid time value');
-    let o = this._o; const x = new Date(t + N.tzOffset(this._z, t) * 60000), l = this._l, us = /^en(-(US|PH))?$/.test(l), p2 = v => String(v).padStart(2, '0');
-    if (o.dateStyle || o.timeStyle) { const ds = o.dateStyle, ts = o.timeStyle; o = { ...(ds === 'full' ? { weekday: 'long' } : {}), ...(ds ? ds === 'short' ? { year: /^(en-(GB|CA)|fr|sv|pt)/.test(l) ? 'numeric' : '2-digit', month: 'numeric', day: 'numeric' } : { year: 'numeric', month: ds === 'medium' ? 'short' : 'long', day: 'numeric' } : {}), ...(ts ? { hour: 'numeric', minute: '2-digit', ...(ts !== 'short' ? { second: '2-digit' } : {}), ...(ts === 'long' || ts === 'full' ? { timeZoneName: ts === 'full' ? 'long' : 'short' } : {}) } : {}) }; }
-    const out = [], P = (type, value) => out.push({ type, value: String(value) }), L = v => P('literal', v);
-    const Y = o.year === '2-digit' ? p2(x.getUTCFullYear() % 100) : x.getUTCFullYear(), D = o.day === '2-digit' || (!us && o.day && o.month && !/long|short|narrow/.test(o.month) && /^(en-GB|fr|es-MX|pt|it|pl|ru|uk)/.test(l)) ? p2(x.getUTCDate()) : x.getUTCDate(), mi = x.getUTCMonth(), wd = days[x.getUTCDay()];
-    const word = o.month && /long|short|narrow/.test(o.month), M = !word ? (o.month === '2-digit' || (!us && /^(en-GB|fr|pt|it|pl|ru|uk)/.test(l)) ? p2(mi + 1) : mi + 1) : o.month === 'long' ? months[mi] : o.month === 'short' ? (mi === 8 && l === 'en-GB' ? 'Sept' : months[mi].slice(0, 3)) : months[mi][0];
-    if (o.weekday) { P('weekday', o.weekday === 'long' ? wd : o.weekday === 'short' ? wd.slice(0, 3) : wd[0]); if (o.month || o.day || o.year) L(', '); }
-    if (word) { if (us || !/^en/.test(l)) { P('month', M); if (o.day) { L(' '); P('day', D); } if (o.year) { L(o.day ? ', ' : ' '); P('year', Y); } } else { if (o.day) { P('day', D); L(' '); } P('month', M); if (o.year) { L(' '); P('year', Y); } } }
-    else { const iso = /^(sv|en-CA|lt|fr-CA)/.test(l), cjk = /^(zh|ja|ko)/.test(l), s = iso ? '-' : /^(de|ru|pl|fi|nb|no|cs|tr|uk)/.test(l) ? '.' : '/', ord = iso || cjk ? ['year', 'month', 'day'] : us ? ['month', 'day', 'year'] : ['day', 'month', 'year']; let n = 0; for (const k of ord) if (o[k]) { if (n++) L(s); P(k, k === 'year' ? Y : k === 'month' ? (iso ? p2(mi + 1) : M) : iso ? p2(x.getUTCDate()) : D); } }
-    if (o.hour || o.minute || o.second || o.fractionalSecondDigits) {
-      if (out.length) L(o.weekday && !o.day ? ' ' : word && this._o.dateStyle && /long|full/.test(this._o.dateStyle) ? ' at ' : ', '); let n = 0; const h = x.getUTCHours();
-      if (o.hour) { const v = this._h ? h % 12 || 12 : h; P('hour', o.hour === '2-digit' || !this._h ? p2(v) : v); n++; } if (o.minute) { if (n++) L(':'); P('minute', o.hour || o.minute === '2-digit' && o.second ? p2(x.getUTCMinutes()) : x.getUTCMinutes()); } if (o.second) { if (n++) L(':'); P('second', o.minute ? p2(x.getUTCSeconds()) : x.getUTCSeconds()); } if (o.fractionalSecondDigits) { if (n) L('.'); P('fractionalSecond', String(x.getUTCMilliseconds()).padStart(3, '0').slice(0, o.fractionalSecondDigits)); }
-      if (o.hour && this._h) { L(' '); P('dayPeriod', l === 'en-GB' || l === 'en-AU' ? (h < 12 ? 'am' : 'pm') : h < 12 ? 'AM' : 'PM'); }
+  // Which of the patterns for dates it is, by the parts that it has.
+  _index() { const o = this._o, w = o.weekday === undefined ? 0 : o.weekday === 'long' ? 2 : 1, m = o.month === undefined ? 0 : o.month === 'long' ? 3 : /short|narrow/.test(o.month) ? 2 : 1; return w * 16 + (o.year === undefined ? 0 : 8) + m * 2 + (o.day === undefined ? 0 : 1); }
+  // With as many digits as were asked for.
+  _wide(p) {
+    const o = this._o; if (o.dateStyle) return p;
+    if (o.year === '2-digit') p = p.replace(/\{y(?=>?\})/g, '{yy'); if (o.month === '2-digit') p = p.replace(/\{M(?=>?\})/g, '{MM'); if (o.day === '2-digit') p = p.replace(/\{d(?=>?\})/g, '{dd'); if (o.month === 'narrow') p = p.replace(/\{([MLN])\1\1(?=>?\})/g, '{MMMMM'); if (o.weekday === 'narrow') p = p.replace(/\{([Ece])\1\1(?=>?\})/g, '{EEEEE'); return p;
+  }
+  _date() { const o = this._o, D = this._d; if (o.dateStyle) return D.D.split('|')[['full', 'long', 'medium', 'short'].indexOf(o.dateStyle)]; const i = this._index(); return i ? this._wide(D.p.split('|')[i]) : ''; }
+  _time() {
+    const o = this._o, D = this._d, t = D.t[+this._h].split('|'); if (o.timeStyle) return /full|long/.test(o.timeStyle) ? this._h === !!D.h ? D.T.split('|')[o.timeStyle === 'full' ? 0 : 1] : t[2] + ' {z}' : t[o.timeStyle === 'short' ? 1 : 2];
+    const h = o.hour !== undefined, m = o.minute !== undefined, s = o.second !== undefined; let p = h ? t[s ? 2 : m ? 1 : 0] : m && s ? t[3] : m ? '{m}' : s ? '{s}' : '';
+    if (o.hour === '2-digit') p = p.replace('{h}', '{hh}'); if (o.fractionalSecondDigits) p = s ? p.replace(/\{ss?\}/, x => x + D.n[1] + '{S}') : p + '{S}'; if (o.timeZoneName && p) p += ' {z}'; return p;
+  }
+  _join(a, b) { const o = this._o, i = this._index(); return (i === 16 || i === 32 ? '{D} {T}' : this._d.j[o.dateStyle ? ['full', 'long', 'medium', 'short'].indexOf(o.dateStyle) : o.month === 'long' ? o.weekday === undefined ? 5 : 4 : /short|narrow/.test(o.month) ? 6 : 7]).replace('{D}', () => a).replace('{T}', () => b); }
+  get format() { return this._fn ??= d => text(this.formatToParts(d)); }
+  _when(d) { const t = d === undefined ? Date.now() : +(typeof d === 'string' ? NaN : d); if (isNaN(t) || Math.abs(t) > 864e13) throw new RangeError('Invalid time value'); return t; }
+  // The parts of the pattern `p` for a time, or for two where the names end with `>`.
+  _parts(p, t, t2) {
+    const D = this._d, o = this._o, day = t => new Date(t + N.tzOffset(this._z, t) * 60000), x = day(t), x2 = t2 === undefined ? x : day(t2), out = [], word = (l, i) => l.split('|')[i];
+    for (const [, k, end, lit] of p.matchAll(/\{([A-Za-z]+)(>?)\}|([^{]+)/g)) {
+      if (lit !== undefined) { out.push({ type: 'literal', value: lit }); continue; }
+      const v = end ? x2 : x, n = k.length, c = k[0], h = v.getUTCHours(), num = i => n === 2 ? two(i) : String(i);
+      const value = c === 'y' ? n === 2 ? two(Math.abs(v.getUTCFullYear()) % 100) : String(v.getUTCFullYear()) : /[MLN]/.test(c) ? n < 3 ? num(v.getUTCMonth() + 1) : word(D.M[k], v.getUTCMonth()) : c === 'd' ? num(v.getUTCDate()) : /[Ece]/.test(c) ? word(D.W[k], v.getUTCDay())
+        : c === 'h' ? num(this._h ? h % 12 || 12 : h) : c === 'm' ? num(v.getUTCMinutes()) : c === 's' ? num(v.getUTCSeconds()) : c === 'S' ? String(v.getUTCMilliseconds()).padStart(3, '0').slice(0, o.fractionalSecondDigits) : c === 'a' ? D.a[h < 12 ? 0 : 1] : zoneName(this._z, end ? t2 : t, o.timeStyle ? o.timeStyle === 'full' : /long/i.test(o.timeZoneName), /Offset/.test(o.timeZoneName) ? '' : this._l);
+      out.push({ type: units[c], value, ...(end ? { source: 'endRange' } : {}) });
     }
-    if (o.timeZoneName) { if (out.length) L(', '.slice(o.hour ? 1 : 0)); P('timeZoneName', zoneName(this._z, t, /long/i.test(o.timeZoneName), /Offset/.test(o.timeZoneName) ? '' : l)); }
     return out;
   }
-  formatRange(a, b) { return this.format(a) + ' – ' + this.format(b); } formatRangeToParts(a, b) { return [...this.formatToParts(a), { type: 'literal', value: ' – ' }, ...this.formatToParts(b)]; }
-  resolvedOptions() { return { locale: this._l, calendar: 'gregory', numberingSystem: 'latn', timeZone: this._z, ...(this._o.hour ? { hourCycle: this._h ? 'h12' : 'h23', hour12: this._h } : {}), ...Object.fromEntries(['weekday', 'year', 'month', 'day', 'hour', 'minute', 'second', 'dateStyle', 'timeStyle'].filter(k => this._o[k] !== undefined).map(k => [k, this._o[k]])) }; }
+  formatToParts(d) { const t = this._when(d); return this._parts(this._o.timeZoneName && !this._b ? this._d.z.replace('{D}', () => this._a) : this._p, t); }
+  formatRange(a, b) { return text(this.formatRangeToParts(a, b)); }
+  formatRangeToParts(a, b) {
+    if (a === undefined || b === undefined) throw new TypeError('startDate or endDate cannot be undefined'); a = this._when(a); b = this._when(b);
+    const x = this.formatToParts(a), y = this.formatToParts(b), all = (l, source) => l.map(p => ({ ...p, source })); if (text(x) === text(y)) return all(x, 'shared');
+    const at = t => new Date(t + N.tzOffset(this._z, t) * 60000), u = at(a), v = at(b), o = this._o, D = this._d, far = u.getUTCFullYear() !== v.getUTCFullYear() ? 2 : u.getUTCMonth() !== v.getUTCMonth() ? 1 : u.getUTCDate() !== v.getUTCDate() ? 0 : -1; let p;
+    if (!this._b && far >= 0) p = D.r[o.dateStyle || this._index()]?.split('|')[far];
+    else if (far < 0 && this._h === !!D.h && (o.timeStyle === 'short' || o.hour !== undefined && o.minute !== undefined && o.second === undefined && !o.fractionalSecondDigits && !o.timeZoneName)) { p = D.r.t.split('|')[u.getUTCHours() === v.getUTCHours() ? 0 : (u.getUTCHours() < 12) === (v.getUTCHours() < 12) ? 1 : 2]; if (p && this._a) p = this._join(this._a, p); }
+    if (!p) return [...all(x, 'startRange'), { type: 'literal', value: D.r[''], source: 'shared' }, ...all(y, 'endRange')];
+    const l = this._parts(this._wide(p), a, b), twice = new Set(l.filter(p => p.source).map(p => p.type)); for (const p of l) if (!p.source && p.type !== 'literal') p.source = twice.has(p.type) ? 'startRange' : 'shared';
+    return l.map((p, i) => p.source ? p : { ...p, source: l[i - 1]?.source === l[i + 1]?.source ? l[i + 1]?.source || 'shared' : 'shared' });
+  }
+  resolvedOptions() { need(this, DateTimeFormat); const p = this._p, o = this._o, has = k => p.includes('{' + k); return { locale: this._l, calendar: 'gregory', numberingSystem: 'latn', timeZone: this._z, ...(has('h') ? { hourCycle: this._h ? 'h12' : 'h23', hour12: this._h } : {}), ...(o.dateStyle || o.timeStyle ? {} : Object.fromEntries([['weekday', o.weekday], ['year', o.year], ['month', has('MM}') ? '2-digit' : o.month], ['day', has('dd') ? '2-digit' : o.day], ['hour', o.hour], ['minute', has('mm') ? '2-digit' : o.minute], ['second', has('ss') ? '2-digit' : o.second], ['fractionalSecondDigits', o.fractionalSecondDigits], ['timeZoneName', o.timeZoneName]].filter(([k, v]) => o[k] !== undefined && v !== undefined))), ...(o.dateStyle ? { dateStyle: o.dateStyle } : {}), ...(o.timeStyle ? { timeStyle: o.timeStyle } : {}) }; }
 }
-class PluralRules { constructor(l, o = {}) { this._l = pick(l); this._t = (o && o.type) || 'cardinal'; } select(n) { n = Math.abs(+n); const g = this._l.split('-')[0]; if (this._t === 'ordinal') { if (g !== 'en') return 'other'; const a = n % 10, b = n % 100; return a === 1 && b !== 11 ? 'one' : a === 2 && b !== 12 ? 'two' : a === 3 && b !== 13 ? 'few' : 'other'; } if (/^(zh|ja|ko|id|vi|th|ms)$/.test(g)) return 'other'; if (/^(ru|uk|be)$/.test(g) && Number.isInteger(n)) { const a = n % 10, b = n % 100; return a === 1 && b !== 11 ? 'one' : a >= 2 && a <= 4 && !(b >= 12 && b <= 14) ? 'few' : 'many'; } if (g === 'pl' && Number.isInteger(n)) { const a = n % 10, b = n % 100; return n === 1 ? 'one' : a >= 2 && a <= 4 && !(b >= 12 && b <= 14) ? 'few' : 'many'; } if (g === 'fr' || g === 'pt') return n < 2 ? 'one' : 'other'; return n === 1 ? 'one' : 'other'; } resolvedOptions() { return { locale: this._l, type: this._t, pluralCategories: ['one', 'other'] }; } }
-class RelativeTimeFormat { constructor(l, o = {}) { this._l = pick(l); this._n = (o && o.numeric) || 'always'; this._s = (o && o.style) || 'long'; } format(v, u) { u = String(u).replace(/s$/, ''); v = +v; if (this._n === 'auto') { const t = { day: { '-1': 'yesterday', 0: 'today', 1: 'tomorrow' }, year: { '-1': 'last year', 0: 'this year', 1: 'next year' }, month: { '-1': 'last month', 0: 'this month', 1: 'next month' }, week: { '-1': 'last week', 0: 'this week', 1: 'next week' }, hour: { 0: 'this hour' }, minute: { 0: 'this minute' }, second: { 0: 'now' } }[u]; if (t && t[v]) return t[v]; } const a = Math.abs(v), w = this._s === 'long' ? u + (a === 1 ? '' : 's') : { second: 'sec.', minute: 'min.', hour: 'hr.', day: a === 1 ? 'day' : 'days', week: 'wk.', month: 'mo.', year: 'yr.', quarter: 'qtr.' }[u] || u, n = new NumberFormat(this._l).format(a); return v < 0 || Object.is(v, -0) ? `${n} ${w} ago` : `in ${n} ${w}`; } formatToParts(v, u) { return [{ type: 'literal', value: this.format(v, u) }]; } resolvedOptions() { return { locale: this._l, numeric: this._n, style: this._s }; } }
-class ListFormat { constructor(l, o = {}) { this._l = pick(l); this._t = (o && o.type) || 'conjunction'; } format(x) { x = [...x]; const w = this._t === 'disjunction' ? 'or' : 'and'; if (this._t === 'unit') return x.join(', '); return x.length < 2 ? x.join('') : x.length === 2 ? `${x[0]} ${w} ${x[1]}` : `${x.slice(0, -1).join(', ')}, ${w} ${x[x.length - 1]}`; } formatToParts(x) { return [{ type: 'literal', value: this.format(x) }]; } }
-class Collator { constructor(l, o = {}) { o = o || {}; this._l = pick(l); this._o = o; const fold = s => { s = String(s).normalize('NFD'); if (o.sensitivity === 'base' || o.sensitivity === 'accent') s = s.toLowerCase(); return o.sensitivity === 'base' || o.sensitivity === 'case' ? s.replace(/[\u0300-\u036f]/g, '') : s; }; const base = s => s.replace(/[\u0300-\u036f]/g, '').toLowerCase(); Object.defineProperty(this, 'compare', { value: (a, b) => { a = fold(a); b = fold(b); if (o.numeric) { const r = /(\d+)|(\D+)/g, x = a.match(r) || [], y = b.match(r) || []; for (let i = 0; i < Math.min(x.length, y.length); i++) { if (/^\d/.test(x[i]) && /^\d/.test(y[i])) { const d = +x[i] - +y[i]; if (d) return d < 0 ? -1 : 1; } else { const p = base(x[i]), q = base(y[i]); if (p !== q) return p < q ? -1 : 1; } } if (x.length !== y.length) return x.length < y.length ? -1 : 1; } const p = base(a), q = base(b); if (p !== q) return p < q ? -1 : 1; return a === b ? 0 : a.toLowerCase() === b.toLowerCase() ? (a > b ? -1 : 1) : a < b ? -1 : 1; } }); } resolvedOptions() { return { locale: this._l, usage: 'sort', sensitivity: this._o.sensitivity || 'variant', numeric: !!this._o.numeric, ignorePunctuation: false, collation: 'default', caseFirst: 'false' }; } }
-class Locale { constructor(t, o = {}) { const p = canon(t).split('-'); this.language = p[0]; this.script = (o && o.script) || p.find((x, i) => i && x.length === 4); this.region = (o && o.region) || p.find((x, i) => i && (/^[A-Z]{2}$/.test(x) || /^\d{3}$/.test(x))); this.baseName = [this.language, this.script, this.region].filter(Boolean).join('-'); } toString() { return this.baseName; } maximize() { return new Locale(this.baseName); } minimize() { return new Locale(this.language); } get textInfo() { return { direction: /^(ar|he|fa|ur)$/.test(this.language) ? 'rtl' : 'ltr' }; } getTextInfo() { return this.textInfo; } getWeekInfo() { return { firstDay: this.region === 'US' ? 7 : 1, weekend: [6, 7], minimalDays: 1 }; } }
-class Segmenter { constructor(l, o = {}) { this._l = pick(l); this._g = (o && o.granularity) || 'grapheme'; } segment(s) { s = String(s); const g = this._g; const r = g === 'grapheme' ? /\r\n|\p{RI}\p{RI}|\P{M}(?:\p{M}|\u200d\P{M}|[\u{1f3fb}-\u{1f3ff}\ufe0f])*|\p{M}+/gsu : g === 'word' ? /[\p{L}\p{N}_'’]+|\s+|[^\p{L}\p{N}_\s]/gu : /[^.!?]+[.!?]*\s*/gu; return { *[Symbol.iterator]() { for (const m of s.matchAll(r)) yield { segment: m[0], index: m.index, input: s, ...(g === 'word' ? { isWordLike: /[\p{L}\p{N}]/u.test(m[0]) } : {}) }; } }; } resolvedOptions() { return { locale: this._l, granularity: this._g }; } }
-class DisplayNames { constructor(l, o = {}) { this._l = pick(l); this._t = (o || {}).type; this._f = (o || {}).fallback; } of(c) { return (this._t === 'currency' && names[c]) || (this._t === 'language' && { en: 'English', id: 'Indonesian', zh: 'Chinese', sv: 'Swedish', de: 'German', fr: 'French', es: 'Spanish', ja: 'Japanese', ko: 'Korean', ru: 'Russian', pt: 'Portuguese' }[c]) || (this._f === 'none' ? undefined : c); } }
+
+// ---- Words
+class PluralRules {
+  constructor(l, o = {}) { this._t = opt(o, 'type', ['cardinal', 'ordinal'], 'cardinal'); this._n = new NumberFormat(l, { minimumIntegerDigits: o.minimumIntegerDigits, minimumFractionDigits: o.minimumFractionDigits, maximumFractionDigits: o.maximumFractionDigits, minimumSignificantDigits: o.minimumSignificantDigits, maximumSignificantDigits: o.maximumSignificantDigits }); this._l = this._n._o.locale; }
+  select(n) { n = Number(n); return isFinite(n) ? (this._t === 'ordinal' ? ordinal : cardinal)(this._l, this._n._digits(n)) : 'other'; }
+  selectRange(a, b) { if (a === undefined || b === undefined || isNaN(a) || isNaN(b)) throw new RangeError('Invalid number value'); return this.select(b); }
+  resolvedOptions() { const { minimumIntegerDigits, minimumFractionDigits, maximumFractionDigits } = this._n._o, has = new Set([...Array(201).keys(), .5, 1.5, 800, 1e6].map(n => this.select(n))); return { locale: this._l, type: this._t, minimumIntegerDigits, minimumFractionDigits, maximumFractionDigits, pluralCategories: ['zero', 'one', 'two', 'few', 'many', 'other'].filter(k => has.has(k)) }; }
+}
+class RelativeTimeFormat {
+  constructor(l, o = {}) { this._s = opt(o, 'style', ['long', 'short', 'narrow'], 'long'); this._u = opt(o, 'numeric', ['always', 'auto'], 'always'); this._n = new NumberFormat(l); this._l = this._n._o.locale; }
+  format(v, u) { return text(this.formatToParts(v, u)); }
+  formatToParts(v, u) {
+    v = Number(v); const m = /^(second|minute|hour|day|week|month|quarter|year)s?$/.exec(String(u)); if (!m) throw new RangeError(`Invalid unit argument for format() '${u}'`); if (!isFinite(v)) throw new RangeError('Invalid number value');
+    const r = words(this._l).rel, k = m[1], [past, next, auto] = this._s === 'narrow' && r.narrow[k] || this._s !== 'long' && r.short[k] || r.long[k], back = v < 0 || Object.is(v, -0);
+    if (this._u === 'auto' && auto[v] !== undefined) return [{ type: 'literal', value: auto[v] }];
+    const num = this._n.formatToParts(Math.abs(v)), [a, b] = form(back ? past : next, this._l, this._n._digits(v)).split('{}'); return [...(a ? [{ type: 'literal', value: a }] : []), ...(b === undefined ? [] : num.map(p => ({ ...p, unit: k }))), ...(b ? [{ type: 'literal', value: b }] : [])];
+  }
+  resolvedOptions() { return { locale: this._l, style: this._s, numeric: this._u, numberingSystem: 'latn' }; }
+}
+class ListFormat {
+  constructor(l, o = {}) { this._l = pick(l); this._t = opt(o, 'type', ['conjunction', 'disjunction', 'unit'], 'conjunction'); this._s = opt(o, 'style', ['long', 'short', 'narrow'], 'long'); }
+  format(x) { return text(this.formatToParts(x)); }
+  formatToParts(x) {
+    const l = x === undefined ? [] : [...x]; for (const s of l) if (typeof s !== 'string') throw new TypeError('Iterable yielded a non-String value');
+    const L = words(this._l).l, [pair, first, mid, last] = (L[this._t[0] + this._s[0]] || L[this._t[0] + 'l']).split('|'), out = [], g = own(this._l);
+    l.forEach((s, i) => {
+      if (i) { let w = l.length === 2 ? pair : i === l.length - 1 ? last : i === 1 ? first : mid; if (g === 'es' && i === l.length - 1) { if (/^h?i(?![aeu])|^y$/i.test(s)) w = w.replace(' y ', ' e '); if (/^(h?o|8|11(\D|$))/i.test(s)) w = w.replace(' o ', ' u '); } out.push({ type: 'literal', value: w }); }
+      out.push({ type: 'element', value: s });
+    }); return out;
+  }
+  resolvedOptions() { return { locale: this._l, type: this._t, style: this._s }; }
+}
+class Collator {
+  constructor(l, o = {}) { this._l = pick(l); const u = /-u-(.*)$/.exec(list(l)[0] || '')?.[1] || ''; this._o = { usage: opt(o, 'usage', ['sort', 'search'], 'sort'), sensitivity: opt(o, 'sensitivity', ['base', 'accent', 'case', 'variant'], 'variant'), ignorePunctuation: !!o.ignorePunctuation, collation: 'default', numeric: o.numeric === undefined ? /(^|-)kn(-true)?(-[a-z]{2}(-|$)|$)/.test(u) : !!o.numeric, caseFirst: opt(o, 'caseFirst', ['upper', 'lower', 'false'], own(this._l) === 'da' ? 'upper' : 'false') }; const c = this._o; this._how = { base: 0, accent: 1, case: 2, variant: 3 }[c.sensitivity] | (c.numeric ? 4 : 0) | (c.ignorePunctuation ? 8 : 0) | (c.caseFirst === 'upper' ? 16 : 0); }
+  get compare() { const g = own(this._l), how = this._how, plain = how === 3 && N.isPlain(g); return this._fn ??= (a, b) => { a = String(a); b = String(b); let r = plain ? N.plainOrder(a, b) : undefined; if (r !== undefined) return r; r = a === b ? 0 : N.collate(a, b, g, how); return r === null ? N.collate(a.normalize('NFD'), b.normalize('NFD'), g, how | 32) : r; }; }
+  resolvedOptions() { return { locale: this._l, ...this._o }; }
+}
+class Locale {
+  constructor(t, o = {}) {
+    if (typeof t !== 'string' && typeof t !== 'object' || t === null) throw new TypeError('First argument to Intl.Locale constructor can\'t be empty or missing'); const [a, u] = canon(t).split(/-u-/), p = a.split('-'), get = (k, v) => o[k] !== undefined ? String(o[k]) : v; this._u = new Map();
+    if (u) { let k = ''; for (const x of u.split('-')) if (x.length === 2) this._u.set(k = x.toLowerCase(), ''); else if (k) this._u.set(k, (this._u.get(k) ? this._u.get(k) + '-' : '') + x); }
+    for (const [k, n] of Object.entries({ ca: 'calendar', co: 'collation', hc: 'hourCycle', kf: 'caseFirst', kn: 'numeric', nu: 'numberingSystem' })) if (o[n] !== undefined) this._u.set(k, o[n] === true ? '' : String(o[n]));
+    this._p = [get('language', p[0]), get('script', p.find((x, i) => i && /^[A-Z][a-z]{3}$/.test(x))), get('region', p.find((x, i) => i && /^([A-Z]{2}|\d{3})$/.test(x)))];
+  }
+  get language() { return this._p[0]; } get script() { return this._p[1]; } get region() { return this._p[2]; } get baseName() { return this._p.filter(Boolean).join('-'); }
+  get calendar() { return this._u.get('ca'); } get collation() { return this._u.get('co'); } get hourCycle() { return this._u.get('hc'); } get caseFirst() { return this._u.get('kf'); } get numberingSystem() { return this._u.get('nu'); } get numeric() { return this._u.has('kn') && this._u.get('kn') !== 'false'; }
+  toString() { const u = [...this._u].sort((a, b) => a[0] < b[0] ? -1 : 1).map(([k, v]) => '-' + k + (v && v !== 'true' ? '-' + v : '')).join(''); return this.baseName + (u && '-u' + u); }
+  _with(p) { const l = new Locale(p.filter(Boolean).join('-')); l._u = new Map(this._u); return l; }
+  maximize() { const [g, s, r] = this._p; if (!spoken(g)) return this._with(this._p); const [, s2, r2] = words(r && s === undefined ? g + '-' + r : g).x.split('-'); return this._with([g, s || s2, r || r2]); }
+  minimize() { const m = this.maximize(), [g, s, r] = m._p, full = m.baseName; for (const p of [[g], [g, undefined, r], [g, s]]) if (new Locale(p.filter(Boolean).join('-')).maximize().baseName === full) return this._with(p); return m; }
+  getTextInfo() { return { direction: /^(ar|he|fa|ur|ps|sd|ug|yi|dv|ckb)$/.test(this.language) ? 'rtl' : 'ltr' }; } get textInfo() { return this.getTextInfo(); }
+  getWeekInfo() { const r = this.maximize().region; return { firstDay: /^(US|CA|MX|JP|KR|TW|HK|IN|IL|BR|ID|PH|ZA|SA|PT|CO|PE|VE|TH|SG)$/.test(r) ? 7 : /^(EG|AE|DZ|IQ|JO|KW|QA|SY)$/.test(r) ? 6 : 1, weekend: /^(AE)$/.test(r) || !/^(IL|EG|SA|DZ|IQ|JO|KW|QA|SY)$/.test(r) ? [6, 7] : [5, 6] }; } get weekInfo() { return this.getWeekInfo(); }
+  getHourCycles() { return [words(this.toString()).h ? 'h12' : 'h23']; } getCalendars() { return ['gregory']; } getNumberingSystems() { return ['latn']; } getCollations() { return ['emoji', 'eor']; }
+}
+class Segmenter {
+  constructor(l, o = {}) { this._l = pick(l); this._g = opt(o, 'granularity', ['grapheme', 'word', 'sentence'], 'grapheme'); }
+  segment(s) {
+    s = String(s); const g = this._g, r = () => g === 'grapheme' ? /\r\n|\p{RI}\p{RI}|\P{M}(?:\p{M}|\u200d\P{M}|[\u{1f3fb}-\u{1f3ff}\ufe0f])*|\p{M}+/gsu : g === 'word' ? /[\p{L}\p{N}_'’]+|\s+|[^\p{L}\p{N}_\s]/gu : /[^.!?]+[.!?]*\s*/gu, seg = m => ({ segment: m[0], index: m.index, input: s, ...(g === 'word' ? { isWordLike: /[\p{L}\p{N}]/u.test(m[0]) } : {}) });
+    return { containing(i = 0) { i = Math.trunc(i) || 0; if (i < 0 || i >= s.length) return undefined; for (const m of s.matchAll(r())) if (i < m.index + m[0].length) return seg(m); }, *[Symbol.iterator]() { for (const m of s.matchAll(r())) yield seg(m); } };
+  }
+  resolvedOptions() { return { locale: this._l, granularity: this._g }; }
+}
+class DisplayNames {
+  constructor(l, o) { if (o === undefined) throw new TypeError('Cannot convert undefined or null to object'); this._l = pick(l); this._t = opt(o, 'type', ['language', 'region', 'script', 'currency', 'calendar', 'dateTimeField']); if (!this._t) throw new TypeError('Required option "type" must not be undefined'); this._s = opt(o, 'style', ['narrow', 'short', 'long'], 'long'); this._f = opt(o, 'fallback', ['code', 'none'], 'code'); this._g = opt(o, 'languageDisplay', ['dialect', 'standard'], 'dialect'); }
+  of(c) {
+    c = String(c); let v; const bad = () => { throw new RangeError('Invalid argument to Intl.DisplayNames.prototype.of'); };
+    if (this._t === 'region') { if (!/^([a-z]{2}|\d{3})$/i.test(c)) bad(); c = c.toUpperCase(); v = words(this._l, 1).R[c]; }
+    else if (this._t === 'currency') { if (!/^[a-z]{3}$/i.test(c)) bad(); c = c.toUpperCase(); v = words(this._l).Cn[c]?.[0] || names[c]; }
+    else if (this._t === 'language') { if (!/^[a-z]{2,8}(-[a-z0-9]{2,8})*$/i.test(c)) bad(); c = canon(c); const { L, R } = words(this._l, 1); v = this._g === 'dialect' && L[c]; if (!v) { const p = c.split('-'), r = p.find((x, i) => i && /^([A-Z]{2}|\d{3})$/.test(x)); v = L[p[0]] && p.length === (r ? 2 : 1) ? L[p[0]] + (r ? ` (${R[r] || r})` : '') : L[c]; } }
+    return v || (this._f === 'none' ? undefined : c);
+  }
+  resolvedOptions() { return { locale: this._l, style: this._s, type: this._t, fallback: this._f, ...(this._t === 'language' ? { languageDisplay: this._g } : {}) }; }
+}
 // Duration unit words for common locales, from CLDR; other locales fall back to English.
 const dunits = ['years', 'months', 'weeks', 'days', 'hours', 'minutes', 'seconds', 'milliseconds', 'microseconds', 'nanoseconds'];
 const dsing = { years: 'year', months: 'month', weeks: 'week', days: 'day', hours: 'hour', minutes: 'minute', seconds: 'second', milliseconds: 'millisecond', microseconds: 'microsecond', nanoseconds: 'nanosecond' };
@@ -259,17 +424,23 @@ class DurationFormat {
 }
 const Intl = {};
 for (const C of [NumberFormat, DateTimeFormat, PluralRules, RelativeTimeFormat, ListFormat, Collator, Locale, Segmenter, DisplayNames, DurationFormat]) {
-  if (C !== Locale) C.supportedLocalesOf = l => list(l);
+  if (C !== Locale) def(C, { supportedLocalesOf(l) { return list(l).filter(spoken); } });
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: 'Intl.' + C.name, configurable: true });
   // `Intl.NumberFormat()` works without `new`.
   const F = /Number|DateTime|Collator/.test(C.name) ? new Proxy(C, { apply: (t, _, a) => new C(...a) }) : C;
-  def(Intl, { [C.name]: F });
+  def(Intl, { [C.name]: F }); if (F !== C) C.prototype.constructor = F;
 }
-def(Intl, { getCanonicalLocales: l => [...new Set(list(l))], supportedValuesOf: k => k === 'currency' ? Object.keys(names).sort() : k === 'timeZone' ? N.tzList() : k === 'calendar' ? ['gregory'] : k === 'numberingSystem' ? ['latn'] : [], [Symbol.toStringTag]: 'Intl' });
+def(Intl, { getCanonicalLocales: l => [...new Set(list(l))], supportedValuesOf: k => { const D = words('en'); switch (String(k)) { case 'currency': return Object.keys({ ...D.C, ...names }).sort(); case 'timeZone': return N.tzList(); case 'calendar': return ['gregory']; case 'numberingSystem': return ['latn']; case 'unit': return Object.keys(D.u).filter(u => !u.includes('-per-')).sort(); case 'collation': return ['emoji', 'eor']; default: throw new RangeError('Invalid key : ' + k); } } });
+Object.defineProperty(Intl, Symbol.toStringTag, { value: 'Intl', configurable: true });
 def(G, { Intl });
-const need = (o, a, b) => { o = { ...(o || {}) }; const has = ks => ks.some(k => o[k] !== undefined); if (!has(['weekday', 'year', 'month', 'day', 'hour', 'minute', 'second', 'dateStyle', 'timeStyle'])) { if (a) o.year = o.month = o.day = 'numeric'; if (b) { o.hour = 'numeric'; o.minute = o.second = '2-digit'; } } return o; };
-def(Number.prototype, { toLocaleString(l, o) { return new NumberFormat(l, o).format(+this); } }); def(BigInt.prototype, { toLocaleString(l, o) { return new NumberFormat(l, o).format(this); } });
-def(Date.prototype, { toLocaleString(l, o) { return isNaN(this) ? 'Invalid Date' : new DateTimeFormat(l, need(o, 1, 1)).format(this); }, toLocaleDateString(l, o) { return isNaN(this) ? 'Invalid Date' : new DateTimeFormat(l, need(o, 1, 0)).format(this); }, toLocaleTimeString(l, o) { return isNaN(this) ? 'Invalid Date' : new DateTimeFormat(l, need(o, 0, 1)).format(this); } });
-def(String.prototype, { localeCompare(b, l, o) { return new Collator(l, o).compare(this, b); } });
-def(Array.prototype, { toLocaleString() { return this.map(x => x == null ? '' : x.toLocaleString()).join(','); } });
+// The same few formats are asked for again and again.
+const made = new Map(), keep = (C, l, o) => { let k; try { k = C.name + JSON.stringify([l, o, C === DateTimeFormat && N.tz()]); } catch { return new C(l, o); } let f = made.get(k); if (!f) { f = new C(l, o); if (made.size > 60) made.clear(); made.set(k, f); } return f; };
+// What a date shows without options that say something else.
+const plain = (o, a, b) => { o = o === undefined ? {} : { ...o }; const has = ks => ks.some(k => o[k] !== undefined); if (o.dateStyle !== undefined || o.timeStyle !== undefined) { if (!b && o.timeStyle !== undefined || !a && o.dateStyle !== undefined) throw new TypeError(`Invalid option : ${b ? 'dateStyle' : 'timeStyle'}`); } else if (!has([...a ? ['weekday', 'year', 'month', 'day'] : [], ...b ? ['dayPeriod', 'hour', 'minute', 'second', 'fractionalSecondDigits'] : []])) { if (a) o.year = o.month = o.day = 'numeric'; if (b) o.hour = o.minute = o.second = 'numeric'; } return o; };
+def(Number.prototype, { toLocaleString(l, o) { return keep(NumberFormat, l, o).format(+this); } }); def(BigInt.prototype, { toLocaleString(l, o) { return keep(NumberFormat, l, o).format(this); } });
+const shown = (d, l, o, a, b) => { const t = Date.prototype.getTime.call(d); return isNaN(t) ? 'Invalid Date' : keep(DateTimeFormat, l, plain(o, a, b)).format(t); };
+def(Date.prototype, { toLocaleString(l, o) { return shown(this, l, o, 1, 1); }, toLocaleDateString(l, o) { return shown(this, l, o, 1, 0); }, toLocaleTimeString(l, o) { return shown(this, l, o, 0, 1); } });
+let lang, last; // Those of the last comparison: one list is sorted at a time.
+def(String.prototype, { localeCompare(b, l, o) { if (o !== undefined || typeof l === 'object') return keep(Collator, l, o).compare(this, b); if (!last || l !== lang) { last = keep(Collator, l).compare; lang = l; } return last(this, b); } });
+def(Array.prototype, { toLocaleString(l, o) { return this.map(x => x == null ? '' : x.toLocaleString(l, o)).join(','); } });
 })

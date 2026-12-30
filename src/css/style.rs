@@ -3,6 +3,7 @@ use super::parse::{split_comma, tokenize, trim, Decl, Tok};
 use super::props as P;
 use super::values::*;
 use crate::dom::{Atom, BUILD, BELOW, MOVE, PAINT, SIZE};
+use crate::gfx::forms::{self, Forms};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -44,6 +45,7 @@ kw!(TextTransform { None = "none", Upper = "uppercase", Lower = "lowercase", Cap
 kw!(BorderStyle { None = "none", Hidden = "hidden", Solid = "solid", Dashed = "dashed", Dotted = "dotted", Double = "double", Groove = "groove", Ridge = "ridge", Inset = "inset", Outset = "outset" });
 kw!(Fit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" });
 kw!(BgBox { Border = "border-box", Padding = "padding-box", Content = "content-box", Text = "text" });
+kw!(Skip { Visible = "visible", Auto = "auto", Hidden = "hidden" });
 kw!(Compose { Add = "add" | "source-over", Subtract = "subtract" | "source-out", Intersect = "intersect" | "source-in", Exclude = "exclude" | "xor" });
 kw!(Repeat { Yes = "repeat", No = "no-repeat", Space = "space", Round = "round" });
 kw!(Cursor {
@@ -51,7 +53,7 @@ kw!(Cursor {
     ColResize = "col-resize" | "ew-resize" | "e-resize" | "w-resize", RowResize = "row-resize" | "ns-resize" | "n-resize" | "s-resize", Wait = "wait" | "progress", Crosshair = "crosshair" | "cell",
     Help = "help", None = "none", Other = "nwse-resize" | "nesw-resize" | "ne-resize" | "nw-resize" | "se-resize" | "sw-resize" | "copy" | "alias" | "context-menu" | "zoom-in" | "zoom-out",
 });
-kw!(ListStyle { None = "none", Disc = "disc", Circle = "circle", Square = "square", Decimal = "decimal", Zero = "decimal-leading-zero", Shut = "disclosure-closed", Open = "disclosure-open", LowerAlpha = "lower-alpha" | "lower-latin", UpperAlpha = "upper-alpha" | "upper-latin", LowerRoman = "lower-roman", UpperRoman = "upper-roman" });
+kw!(ListStyle { None = "none", Disc = "disc", Circle = "circle", Square = "square", Decimal = "decimal", Zero = "decimal-leading-zero", Shut = "disclosure-closed", Open = "disclosure-open", LowerAlpha = "lower-alpha" | "lower-latin", UpperAlpha = "upper-alpha" | "upper-latin", LowerRoman = "lower-roman", UpperRoman = "upper-roman", Greek = "lower-greek" });
 kw!(WordBreak { Normal = "normal" | "auto-phrase", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word" });
 kw!(OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere" });
 kw!(VAlign { Baseline = "baseline", Top = "top", Middle = "middle", Bottom = "bottom", TextTop = "text-top", TextBottom = "text-bottom", Sub = "sub", Super = "super" });
@@ -132,6 +134,8 @@ pub enum Content {
     Img(Image),
     /// The name, what goes between the numbers of `counters()`, and their style.
     Counter(Atom, Option<Rc<str>>, ListStyle),
+    /// Whether a quotation begins or ends, and whether that has a sign.
+    Quote(bool, bool),
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SvgPaint {
@@ -282,6 +286,8 @@ pub struct Style {
     pub overflow_y: Overflow,
     pub z: Option<i32>,
     pub aspect: Option<f32>,
+    /// The numbers of the ratio as they were written.
+    pub aspect_by: Option<[f32; 2]>,
     /// The natural ratio of a picture goes before `aspect`.
     pub aspect_auto: bool,
     /// Has the parent's value of a property that is not inherited by itself.
@@ -306,7 +312,11 @@ pub struct Style {
     pub line_clamp: u32,
     pub table_fixed: bool,
     pub container: bool,
-    pub contain_paint: bool,
+    /// `container-type: size`: its height does not come from what is inside either.
+    pub container_high: bool,
+    /// The bits of `hold` that `contain` names, and what `content-visibility` says. Ask `held`.
+    pub contain: u8,
+    pub skip: Skip,
     /// In the top layer: above everything else, and nothing around it matters.
     pub top: bool,
     pub appearance: bool,
@@ -317,13 +327,11 @@ pub struct Style {
     pub bg_color: Rgba,
     pub outline_w: f32,
     pub outline_s: BorderStyle,
-    pub clip_empty: bool,
     pub blend: Blend,
     pub isolate: bool,
     pub deco_line: u8,
-    /// What `will-change` names makes a stacking context, or also holds fixed boxes.
-    pub will_change: bool,
-    pub will_hold: bool,
+    /// What the properties that `will-change` names would do, as bits of `will`.
+    pub will: u8,
     /// `backface-visibility: hidden`, and `transform-style: preserve-3d`.
     pub back_hidden: bool,
     pub deep: bool,
@@ -338,6 +346,7 @@ pub struct Ink {
     pub border_spacing: (f32, f32),
     pub text_shadow: Rc<[Shadow]>,
     pub tab_size: f32,
+    pub forms: Forms,
     pub fill: SvgPaint,
     pub stroke: SvgPaint,
     pub stroke_width: Len,
@@ -360,6 +369,10 @@ pub struct Ink {
     pub text_line_c: Option<Rgba>,
     pub line_first: bool,
     pub accent: Option<Rgba>,
+    /// `list-style-type: "→ "`.
+    pub mark: Option<Rc<str>>,
+    /// The signs around what is quoted, two for each level, or those of the language.
+    pub quotes: Option<Rc<[Rc<str>]>>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct More {
@@ -379,8 +392,9 @@ pub struct More {
     pub outline_off: f32,
     pub transform: Rc<[TOp]>,
     pub translate: Option<(Len, Len)>,
-    pub rotate: f32,
-    pub scale: (f32, f32),
+    /// The axis, `z`, `x` or `y`, and the angle.
+    pub rotate: Option<(u8, f32)>,
+    pub scale: Option<(f32, f32)>,
     /// See `pivot`.
     pub origin: (Len, Len),
     /// `transform-box: fill-box`.
@@ -421,9 +435,16 @@ pub struct Rare {
     pub filter: Rc<[FOp]>,
     pub backdrop: Rc<[FOp]>,
     pub clip_path: ClipPath,
+    /// `clip: rect()`: top, right, bottom and left from the corner of the border box. `None` is `auto`.
+    pub clip: Option<[Option<f32>; 4]>,
     pub stop_color: Rgba,
     pub stop_opacity: f32,
     pub drag_region: Option<bool>,
+    pub perspective: Option<f32>,
+    /// `contain-intrinsic-width` and `-height`: `auto`, and the length.
+    pub blank: [(bool, Option<f32>); 2],
+    /// `will-change` in words.
+    pub will_text: Option<Rc<str>>,
 }
 impl std::ops::Deref for Style {
     type Target = More;
@@ -522,6 +543,7 @@ impl Style {
             overflow_y: Overflow::Visible,
             z: None,
             aspect: None,
+            aspect_by: None,
             aspect_auto: false,
             takes: false,
             vertical_align: VAlign::Baseline,
@@ -544,7 +566,9 @@ impl Style {
             line_clamp: 0,
             table_fixed: false,
             container: false,
-            contain_paint: false,
+            container_high: false,
+            contain: 0,
+            skip: Skip::Visible,
             top: false,
             appearance: true,
             object_fit: Fit::Fill,
@@ -553,18 +577,17 @@ impl Style {
             bg_color: Rgba::CLEAR,
             outline_w: 3.,
             outline_s: BorderStyle::None,
-            clip_empty: false,
             blend: Blend::Normal,
             isolate: false,
             deco_line: 0,
-            will_change: false,
-            will_hold: false,
+            will: 0,
             back_hidden: false,
             deep: false,
             ink: Part(Rc::new(Ink {
                 border_spacing: (0., 0.),
                 text_shadow: Rc::new([]),
                 tab_size: 8.,
+                forms: Forms::default(),
                 fill: SvgPaint::Color(Rgba::BLACK),
                 stroke: SvgPaint::None,
                 stroke_width: Len::Px(1.),
@@ -585,6 +608,8 @@ impl Style {
                 text_line_c: None,
                 line_first: false,
                 accent: None,
+                mark: None,
+                quotes: None,
             })),
             more: Part(Rc::new(More {
                 border_c: [None; 4],
@@ -602,8 +627,8 @@ impl Style {
                 outline_off: 0.,
                 transform: Rc::new([]),
                 translate: None,
-                rotate: 0.,
-                scale: (1., 1.),
+                rotate: None,
+                scale: None,
                 origin: (Len::Auto, Len::Auto),
                 fill_box: false,
                 thin: false,
@@ -638,9 +663,13 @@ impl Style {
                     filter: Rc::new([]),
                     backdrop: Rc::new([]),
                     clip_path: ClipPath::None,
+                    clip: None,
                     stop_color: Rgba::BLACK,
                     stop_opacity: 1.,
                     drag_region: None,
+                    perspective: None,
+                    blank: [(false, None); 2],
+                    will_text: None,
                 })),
             })),
         }
@@ -660,10 +689,14 @@ macro_rules! prop_table {
 }
 prop_table!(
     "color" => [color], "font-family" => [font_family], "font-size" => [font_size, fs_abs], "font-weight" => [font_weight], "font-style" => [italic],
-    "font" => [font_family, font_size, fs_abs, font_weight, italic, line_height], "line-height" => [line_height], "letter-spacing" => [letter_spacing], "word-spacing" => [word_spacing],
+    "font" => [font_family, font_size, fs_abs, font_weight, italic, line_height, ink.forms],
+    "font-variant" => [ink.forms.ligatures, ink.forms.caps, ink.forms.numeric, ink.forms.east_asian, ink.forms.place], "font-variant-ligatures" => [ink.forms.ligatures], "font-variant-caps" => [ink.forms.caps],
+    "font-variant-numeric" => [ink.forms.numeric], "font-variant-east-asian" => [ink.forms.east_asian], "font-variant-position" => [ink.forms.place], "font-feature-settings" | "-webkit-font-feature-settings" => [ink.forms.feats],
+    "font-variation-settings" => [ink.forms.axes], "font-stretch" => [ink.forms.wide], "font-kerning" => [ink.forms.no_kern], "font-optical-sizing" => [ink.forms.no_size],
+     "line-height" => [line_height], "letter-spacing" => [letter_spacing], "word-spacing" => [word_spacing],
     "text-align" => [text_align, align_kids], "text-indent" => [text_indent], "text-transform" => [text_transform], "white-space" => [ws_pre, ws_lines, ws_wrap],
     "white-space-collapse" => [ws_pre, ws_lines], "text-wrap" => [ws_wrap, balance], "text-wrap-mode" => [ws_wrap], "text-wrap-style" => [balance], "word-break" => [word_break], "overflow-wrap" | "word-wrap" => [overflow_wrap],
-    "visibility" => [visible], "cursor" => [cursor], "list-style-type" => [list_style], "list-style-position" => [list_inside], "list-style" => [list_style, list_inside],
+    "visibility" => [visible], "cursor" => [cursor], "list-style-type" => [list_style, ink.mark], "quotes" => [ink.quotes], "list-style-position" => [list_inside], "list-style" => [list_style, ink.mark, list_inside],
     "pointer-events" => [pointer_events], "user-select" | "-webkit-user-select" => [user_select], "border-collapse" => [border_collapse], "caption-side" => [caption_bottom], "border-spacing" => [ink.border_spacing],
     "direction" => [rtl], "text-shadow" => [ink.text_shadow], "tab-size" => [ink.tab_size], "fill" => [ink.fill], "stroke" => [ink.stroke], "stroke-width" => [ink.stroke_width],
     "stroke-linecap" => [ink.stroke_cap], "stroke-linejoin" => [ink.stroke_join], "stroke-miterlimit" => [ink.stroke_miter], "stroke-dasharray" => [ink.stroke_dash], "stroke-dashoffset" => [ink.stroke_offset],
@@ -686,7 +719,7 @@ prop_table!(
     "border-block-width" => [border_w[0], border_w[2]], "border-block-style" => [border_s[0], border_s[2]], "border-block-color" => [border_c[0], border_c[2]],
     "border-radius" => [radius], "border-top-left-radius" | "border-start-start-radius" => [radius[0]], "border-top-right-radius" | "border-start-end-radius" => [radius[1]],
     "border-bottom-right-radius" | "border-end-end-radius" => [radius[2]], "border-bottom-left-radius" | "border-end-start-radius" => [radius[3]],
-    "box-sizing" => [border_box], "overflow" => [overflow_x, overflow_y], "overflow-x" => [overflow_x], "overflow-y" => [overflow_y], "z-index" => [z], "aspect-ratio" => [aspect, aspect_auto],
+    "box-sizing" => [border_box], "overflow" => [overflow_x, overflow_y], "overflow-x" => [overflow_x], "overflow-y" => [overflow_y], "z-index" => [z], "aspect-ratio" => [aspect, aspect_auto, aspect_by],
     "vertical-align" => [vertical_align, valign_len], "flex-direction" => [flex_dir], "flex-wrap" => [flex_wrap], "flex-flow" => [flex_dir, flex_wrap], "flex" => [grow, shrink, basis], "flex-grow" => [grow], "flex-shrink" => [shrink], "flex-basis" => [basis],
     "order" => [order], "align-items" => [align_items], "align-self" => [align_self], "align-content" => [align_content], "justify-content" => [justify_content], "justify-items" => [justify_items], "justify-self" => [justify_self],
     "place-items" => [align_items, justify_items], "place-content" => [align_content, justify_content], "place-self" => [align_self, justify_self],
@@ -701,20 +734,23 @@ prop_table!(
     "mask-size" | "-webkit-mask-size" => [mask_size], "mask-repeat" | "-webkit-mask-repeat" => [mask_repeat],
     "box-shadow" | "-webkit-box-shadow" => [shadow], "outline" => [outline_w, outline_s, outline_c], "outline-color" => [outline_c], "outline-width" => [outline_w], "outline-style" => [outline_s], "outline-offset" => [outline_off],
     "transform" | "-webkit-transform" => [transform], "translate" => [translate], "rotate" => [rotate], "scale" => [scale], "transform-origin" | "-webkit-transform-origin" => [origin], "filter" | "-webkit-filter" => [filter], "backdrop-filter" => [backdrop],
-    "clip-path" | "-webkit-clip-path" => [clip_path], "clip" => [clip_empty], "mix-blend-mode" => [blend], "isolation" => [isolate], "text-decoration-line" => [deco_line], "text-decoration-color" => [deco_color], "text-decoration" => [deco_line, deco_color, deco_style, deco_thick],
+    "clip-path" | "-webkit-clip-path" => [clip_path], "clip" => [clip], "mix-blend-mode" => [blend], "isolation" => [isolate], "text-decoration-line" => [deco_line], "text-decoration-color" => [deco_color], "text-decoration" => [deco_line, deco_color, deco_style, deco_thick],
     "text-decoration-style" => [deco_style], "text-decoration-thickness" => [deco_thick], "text-underline-offset" => [deco_offset], "table-layout" => [table_fixed],
     "transition" | "-webkit-transition" | "transition-duration" => [transition], "animation" | "-webkit-animation" | "animation-name" => [animation], "appearance" | "-webkit-appearance" => [appearance], "zoom" => [zoom], "columns" => [columns], "column-count" => [columns.0], "column-width" => [columns.1],
-    "counter-reset" => [counter_reset], "counter-increment" => [counter_inc], "container-type" => [container], "container-name" => [container_name], "container" => [container, container_name],
-    "stop-color" => [stop_color], "stop-opacity" => [stop_opacity], "will-change" => [will_change, will_hold],
+    "counter-reset" => [counter_reset], "counter-increment" => [counter_inc], "container-type" => [container, container_high], "container-name" => [container_name], "container" => [container, container_high, container_name],
+    "contain" => [contain], "content-visibility" => [skip], "contain-intrinsic-size" => [blank], "contain-intrinsic-width" | "contain-intrinsic-inline-size" => [blank[0]], "contain-intrinsic-height" | "contain-intrinsic-block-size" => [blank[1]],
+    "perspective" | "-webkit-perspective" => [perspective],
+    "stop-color" => [stop_color], "stop-opacity" => [stop_opacity], "will-change" => [will, will_text],
     "clip-rule" => [ink.clip_evenodd], "dominant-baseline" | "alignment-baseline" => [ink.baseline], "image-rendering" => [ink.pixelated], "vector-effect" => [thin], "transform-box" => [fill_box],
 );
 
 pub fn is_inherited(p: &str) -> bool {
     matches!(
         p,
-        "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "font" | "line-height" | "letter-spacing" | "word-spacing" | "text-align" | "text-indent" | "text-transform" | "white-space" | "white-space-collapse"
+        "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "font" | "font-variant" | "font-variant-ligatures" | "font-variant-caps" | "font-variant-numeric" | "font-variant-east-asian" | "font-variant-position"
+            | "font-feature-settings" | "-webkit-font-feature-settings" | "font-variation-settings" | "font-stretch" | "font-kerning" | "font-optical-sizing" | "line-height" | "letter-spacing" | "word-spacing" | "text-align" | "text-indent" | "text-transform" | "white-space" | "white-space-collapse"
             | "text-wrap" | "text-wrap-mode" | "text-wrap-style" | "word-break" | "overflow-wrap" | "word-wrap" | "visibility" | "cursor" | "list-style-type" | "list-style-position" | "list-style" | "pointer-events" | "border-collapse"
-            | "border-spacing" | "direction" | "text-shadow" | "tab-size" | "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset"
+            | "border-spacing" | "direction" | "text-shadow" | "tab-size" | "quotes" | "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset"
             | "fill-opacity" | "stroke-opacity" | "fill-rule" | "text-anchor" | "-webkit-text-fill-color" | "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color" | "paint-order" | "accent-color" | "color-scheme" | "user-select" | "-webkit-user-select"
             | "clip-rule" | "dominant-baseline" | "image-rendering"
     )
@@ -724,16 +760,73 @@ pub fn is_inherited(p: &str) -> bool {
 pub fn is_ignored(p: &str) -> bool {
     matches!(
         p,
-        "font-variant" | "font-variant-numeric" | "font-variant-ligatures" | "font-variant-caps" | "font-variant-east-asian" | "font-feature-settings" | "font-variation-settings" | "font-kerning" | "font-stretch" | "font-optical-sizing" | "font-synthesis" | "font-display"
-            | "font-size-adjust" | "font-palette" | "text-rendering" | "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "-webkit-tap-highlight-color" | "-webkit-text-size-adjust" | "text-size-adjust" | "touch-action" | "resize" | "contain"
-            | "content-visibility" | "contain-intrinsic-size" | "scroll-behavior" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scroll-margin" | "scroll-margin-top" | "scroll-margin-bottom" | "scroll-padding" | "scroll-padding-top"
-            | "scrollbar-color" | "scrollbar-gutter" | "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overflow-anchor" | "perspective" | "perspective-origin"
-            | "transform-box" | "hyphens" | "quotes" | "orphans" | "widows" | "page-break-inside" | "break-inside" | "break-after" | "break-before" | "forced-color-adjust" | "print-color-adjust" | "-webkit-print-color-adjust"
+        "font-variant-alternates" | "font-variant-emoji" | "font-synthesis" | "font-display"
+            | "font-size-adjust" | "font-palette" | "text-rendering" | "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "-webkit-tap-highlight-color" | "-webkit-text-size-adjust" | "text-size-adjust" | "touch-action" | "resize"
+            | "scroll-behavior" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scroll-margin" | "scroll-margin-top" | "scroll-margin-bottom" | "scroll-padding" | "scroll-padding-top"
+            | "scrollbar-color" | "scrollbar-gutter" | "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overflow-anchor" | "perspective-origin"
+            | "transform-box" | "hyphens" | "orphans" | "widows" | "page-break-inside" | "break-inside" | "break-after" | "break-before" | "forced-color-adjust" | "print-color-adjust" | "-webkit-print-color-adjust"
             | "image-rendering" | "caret-color" | "text-decoration-skip-ink" | "text-underline-position" | "text-size" | "writing-mode" | "unicode-bidi" | "speak" | "all" | "empty-cells" | "text-align-last" | "text-justify" | "line-break"
             | "column-rule" | "column-fill" | "column-span" | "-webkit-box-pack" | "-webkit-box-align" | "vector-effect" | "shape-rendering" | "color-interpolation-filters" | "clip-rule" | "interpolate-size" | "field-sizing"
             | "view-transition-name" | "transition-behavior" | "text-emphasis" | "mask-type" | "mask-mode" | "dominant-baseline" | "alignment-baseline" | "baseline-shift"
             | "background-blend-mode" | "border-image" | "border-image-source" | "border-image-slice" | "border-image-width" | "border-image-repeat" | "border-image-outset" | "shape-outside" | "counter-set" | "math-style" | "-moz-appearance"
     )
+}
+
+/// `font-stretch`: how many tenths of a percent wider than normal.
+pub fn stretch(t: &Tok) -> Option<i16> {
+    const NAMES: [(&str, i16); 9] = [
+        ("ultra-condensed", -500),
+        ("extra-condensed", -375),
+        ("condensed", -250),
+        ("semi-condensed", -125),
+        ("normal", 0),
+        ("semi-expanded", 125),
+        ("expanded", 250),
+        ("extra-expanded", 500),
+        ("ultra-expanded", 1000),
+    ];
+    match t {
+        Tok::Pct(p) if *p >= 0. => Some((*p * 10. - 1000.).round().min(30_000.) as i16),
+        t => NAMES.iter().find(|n| t.is_ident(n.0)).map(|n| n.1),
+    }
+}
+/// The bit of a word in a list of those of `font-variant`.
+fn one_of(t: &[&Tok], l: &forms::Words) -> Option<u16> {
+    l.iter().position(|w| t[0].is_ident(w.0)).map(|i| 1 << i)
+}
+/// Some of the words of a list, where none rules out another.
+fn set_of(t: &[&Tok], l: &forms::Words) -> Option<u16> {
+    if let [t] = t {
+        if t.is_ident("normal") {
+            return Some(0);
+        }
+    }
+    let (mut out, mut seen) = (0, 0u32);
+    for t in t {
+        let i = l.iter().position(|w| t.is_ident(w.0))?;
+        if seen >> l[i].1 & 1 != 0 {
+            return None;
+        }
+        seen |= 1 << l[i].1;
+        out |= 1 << i;
+    }
+    (out != 0).then_some(out)
+}
+/// `"name" value, …` or `normal`.
+#[allow(clippy::type_complexity)]
+fn named(t: &[Tok], val: impl Fn(Option<&Tok>) -> Option<u32>) -> Option<Option<Rc<[(forms::Name, u32)]>>> {
+    if let [t] = trim(t) {
+        if t.is_ident("normal") {
+            return Some(None);
+        }
+    }
+    let one = |t: &[Tok]| {
+        let w = words(t);
+        let (Tok::Str(name), v, 1..=2) = (*w.first()?, w.get(1).copied(), w.len()) else { return None };
+        let name: forms::Name = name.as_bytes().try_into().ok().filter(|n: &forms::Name| n.iter().all(|c| (0x20..0x7f).contains(c)))?;
+        Some((name, val(v)?))
+    };
+    split_comma(t).into_iter().map(one).collect::<Option<Vec<_>>>().map(|l| Some(l.into()))
 }
 
 /// The parts of a value between spaces. Nearly always there are few.
@@ -748,6 +841,60 @@ impl<'a> std::ops::Deref for Words<'a> {
         if self.n <= 4 { &self.few[..self.n] } else { &self.all }
     }
 }
+/// What `contain` holds together.
+pub mod hold {
+    pub const SIZE: u8 = 1;
+    pub const INLINE: u8 = 2;
+    pub const LAYOUT: u8 = 4;
+    pub const STYLE: u8 = 8;
+    pub const PAINT: u8 = 16;
+}
+/// What is there already for a property that will change: a stacking context (of a box, not of
+/// a part of a line), and the place that fixed and absolute boxes inside count from.
+pub mod will {
+    pub const STACK: u8 = 1;
+    pub const BOX: u8 = 2;
+    pub const HOLD: u8 = 4;
+    pub const HOLD_BOX: u8 = 8;
+    pub const HOLD_ABS: u8 = 16;
+
+    pub fn of(name: &str) -> u8 {
+        match name.to_ascii_lowercase().as_str() {
+            "opacity" | "clip-path" | "-webkit-clip-path" | "mask" | "mask-image" | "-webkit-mask" | "-webkit-mask-image" | "mix-blend-mode" | "isolation" | "view-transition-name" => STACK,
+            "position" => STACK | HOLD_ABS,
+            "filter" | "-webkit-filter" | "backdrop-filter" | "-webkit-backdrop-filter" => STACK | HOLD,
+            "transform" | "-webkit-transform" | "translate" | "rotate" | "scale" | "offset-path" | "perspective" | "-webkit-perspective" | "transform-style" | "-webkit-transform-style" | "contain" => BOX | HOLD_BOX,
+            _ => 0,
+        }
+    }
+}
+fn containment(w: &[&Tok]) -> Option<u8> {
+    use hold::*;
+    match w {
+        [t] if t.is_ident("none") => return Some(0),
+        [t] if t.is_ident("strict") => return Some(SIZE | LAYOUT | STYLE | PAINT),
+        [t] if t.is_ident("content") => return Some(LAYOUT | STYLE | PAINT),
+        _ => {}
+    }
+    let mut m = 0;
+    for t in w {
+        let bit = [("size", SIZE), ("inline-size", INLINE), ("layout", LAYOUT), ("style", STYLE), ("paint", PAINT)].iter().find(|k| t.is_ident(k.0))?.1;
+        // Nothing twice, and only one of the sizes.
+        if m & if bit <= INLINE { SIZE | INLINE } else { bit } != 0 {
+            return None;
+        }
+        m |= bit;
+    }
+    Some(m)
+}
+/// One `contain-intrinsic-*` size from `w[i]` on, and where the next one starts.
+fn blank(w: &[&Tok], i: usize, cx: &Cx) -> Option<((bool, Option<f32>), usize)> {
+    let auto = w.get(i)?.is_ident("auto");
+    let i = i + auto as usize;
+    let t = w.get(i)?;
+    Some(((auto, if t.is_ident("none") { None } else { Some(length_px(t, cx).filter(|v| *v >= 0.)?) }), i + 1))
+}
+
 fn words(t: &[Tok]) -> Words<'_> {
     let mut w = Words { n: 0, few: [&Tok::Ws; 4], all: vec![] };
     for t in t.iter().filter(|t| !matches!(t, Tok::Ws)) {
@@ -1423,18 +1570,27 @@ impl Style {
             }
             P::overflow_x | P::overflow_inline => set!(overflow_x, Overflow::parse(one)),
             P::overflow_y | P::overflow_block => set!(overflow_y, Overflow::parse(one)),
-            P::z_index => self.z = if one.is_ident("auto") { None } else { Some(number(one, cx)?.clamp(-2e9, 2e9) as i32) },
+            P::z_index => {
+                self.z = match one {
+                    Tok::Num(n) if n.fract() != 0. => return None,
+                    Tok::Num(n) => Some(*n as i32),
+                    t if t.is_ident("auto") => None,
+                    t => Some(number(t, cx)?.round() as i32),
+                }
+            }
             P::aspect_ratio => {
                 let n: Vec<f32> = w.iter().filter_map(|t| number(t, cx)).collect();
                 self.aspect_auto = !n.is_empty() && w.iter().any(|t| t.is_ident("auto"));
-                self.aspect = match n[..] {
-                    [a] if a > 0. => Some(a),
-                    [a, b] if a > 0. && b > 0. => Some(a / b),
+                self.aspect_by = match n[..] {
+                    [a] if a >= 0. => Some([a, 1.]),
+                    [a, b] if a >= 0. && b >= 0. => Some([a, b]),
                     _ => {
                         first_only(one.is_ident("auto"))?;
                         None
                     }
                 };
+                // Nothing to go by if one of them is zero.
+                self.aspect = self.aspect_by.filter(|r| r[0] > 0. && r[1] > 0.).map(|r| r[0] / r[1]);
             }
             P::vertical_align => match VAlign::parse(one) {
                 Some(v) => (self.vertical_align, self.valign_len) = (v, None),
@@ -1659,20 +1815,76 @@ impl Style {
                 first_only(["normal", "italic", "oblique"].iter().any(|k| one.is_ident(k)))?;
                 self.italic = !one.is_ident("normal");
             }
+            P::font_variant => {
+                let w = words(t);
+                let mut f = Forms::default();
+                if single && one.is_ident("none") {
+                    f.ligatures = 1;
+                } else if !(single && one.is_ident("normal")) {
+                    for x in w.iter().copied() {
+                        let x = std::slice::from_ref(&x);
+                        let to = [
+                            (&mut f.ligatures, &forms::LIGATURES[1..], 1),
+                            (&mut f.caps, forms::CAPS, 0),
+                            (&mut f.numeric, forms::NUMERIC, 0),
+                            (&mut f.east_asian, forms::EAST_ASIAN, 0),
+                            (&mut f.place, forms::PLACE, 0),
+                        ];
+                        let (to, bit) = to.into_iter().find_map(|(to, l, skip)| Some((to, one_of(x, l)? << skip)))?;
+                        first_only(*to & bit == 0)?;
+                        *to |= bit;
+                    }
+                }
+                let to = &mut self.ink.forms;
+                (to.ligatures, to.caps, to.numeric, to.east_asian, to.place) = (f.ligatures, f.caps, f.numeric, f.east_asian, f.place);
+            }
+            P::font_variant_ligatures => self.ink.forms.ligatures = if one.is_ident("none") && single { 1 } else { set_of(&words(t), forms::LIGATURES).filter(|v| v & 1 == 0)? },
+            P::font_variant_caps => self.ink.forms.caps = set_of(&words(t), forms::CAPS)?,
+            P::font_variant_numeric => self.ink.forms.numeric = set_of(&words(t), forms::NUMERIC)?,
+            P::font_variant_east_asian => self.ink.forms.east_asian = set_of(&words(t), forms::EAST_ASIAN)?,
+            P::font_variant_position => self.ink.forms.place = set_of(&words(t), forms::PLACE)?,
+            P::font_feature_settings | P::webkit_font_feature_settings => {
+                self.ink.forms.feats = named(t, |v| match v {
+                    None => Some(1),
+                    Some(Tok::Num(n)) if *n >= 0. && n.fract() == 0. => Some(*n as u32),
+                    Some(t) if t.is_ident("on") => Some(1),
+                    Some(t) if t.is_ident("off") => Some(0),
+                    _ => None,
+                })?
+            }
+            P::font_variation_settings => self.ink.forms.axes = named(t, |v| number(v?, cx).map(f32::to_bits))?,
+            P::font_stretch => {
+                first_only(single)?;
+                self.ink.forms.wide = stretch(one)?
+            }
+            P::font_kerning => {
+                first_only(single && ["auto", "normal", "none"].iter().any(|k| one.is_ident(k)))?;
+                self.ink.forms.no_kern = one.is_ident("none")
+            }
+            P::font_optical_sizing => {
+                first_only(single && ["auto", "none"].iter().any(|k| one.is_ident(k)))?;
+                self.ink.forms.no_size = one.is_ident("none")
+            }
             P::font => {
                 if single {
                     // Safari's own ones have to stay unknown, as sites ask `@supports` for them.
                     first_only(["caption", "icon", "menu", "message-box", "small-caption", "status-bar"].iter().any(|k| one.is_ident(k)))?;
                     self.font_family = Rc::new(["system-ui".into()]);
+                    self.reset_forms();
                     return Some(());
                 }
                 let i = t.iter().position(|t| length(t, cx).is_some() || ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large", "smaller", "larger"].iter().any(|k| t.is_ident(k)))?;
                 // A size alone is not enough.
                 first_only(t[i + 1..].iter().any(|t| matches!(t, Tok::Ident(_) | Tok::Str(_))))?;
                 (self.font_weight, self.italic, self.line_height) = (400, false, LineHeight::Normal);
+                self.reset_forms();
                 for x in words(&t[..i]).iter().copied() {
                     if x.is_ident("italic") || x.is_ident("oblique") {
                         self.italic = true;
+                    } else if x.is_ident("small-caps") {
+                        self.ink.forms.caps = 1;
+                    } else if let Some(w) = stretch(x).filter(|w| *w != 0) {
+                        self.ink.forms.wide = w;
                     } else if !x.is_ident("normal") {
                         self.apply(Atom::new("font-weight"), std::slice::from_ref(x), parent, cx);
                     }
@@ -1730,18 +1942,26 @@ impl Style {
                 self.visible = one.is_ident("visible");
             }
             P::cursor => self.cursor = split_comma(t).last().and_then(|t| words(t).first().and_then(|t| Cursor::parse(t)))?,
-            P::list_style_type => self.list_style = ListStyle::parse(one).unwrap_or(ListStyle::Disc),
+            P::list_style_type => self.set_list(one)?,
             P::list_style_position => self.list_inside = one.is_ident("inside"),
             P::list_style => {
+                (self.list_inside, self.list_style, self.ink.mark) = (false, ListStyle::Disc, None);
                 for t in w.iter() {
                     if t.is_ident("inside") || t.is_ident("outside") {
                         self.list_inside = t.is_ident("inside");
-                    } else if let Some(l) = ListStyle::parse(t) {
-                        self.list_style = l;
+                    } else {
+                        // What is left is a picture.
+                        let _ = self.set_list(t);
                     }
                 }
             }
             P::list_style_image => {}
+            P::quotes => self.ink.quotes = match w[..] {
+                [t] if t.is_ident("auto") => None,
+                [t] if t.is_ident("none") => Some([].into()),
+                _ if w.len() % 2 == 0 => Some(w.iter().map(|t| if let Tok::Str(s) = t { Some(s.clone()) } else { None }).collect::<Option<Vec<_>>>()?.into()),
+                _ => return None,
+            },
             P::pointer_events => self.pointer_events = !one.is_ident("none"),
             P::user_select | P::webkit_user_select => self.user_select = !one.is_ident("none"),
             P::border_collapse => self.border_collapse = one.is_ident("collapse"),
@@ -1814,7 +2034,7 @@ impl Style {
             P::webkit_box_orient => {}
             P::content => {
                 if one.is_ident("none") || one.is_ident("normal") {
-                    self.content = None;
+                    self.content = one.is_ident("none").then(|| [].into());
                     return Some(());
                 }
                 let t = t.split(|t| *t == Tok::Delim('/')).next()?;
@@ -1833,8 +2053,10 @@ impl Style {
                             }
                             _ => return None,
                         },
-                        t if t.is_ident("open-quote") => Content::Str("“".into()),
-                        t if t.is_ident("close-quote") => Content::Str("”".into()),
+                        t if t.is_ident("open-quote") => Content::Quote(true, true),
+                        t if t.is_ident("close-quote") => Content::Quote(false, true),
+                        t if t.is_ident("no-open-quote") => Content::Quote(true, false),
+                        t if t.is_ident("no-close-quote") => Content::Quote(false, false),
                         t => Content::Img(image(t, cx)?),
                     });
                 }
@@ -1855,12 +2077,25 @@ impl Style {
                     self.counter_inc = v.into()
                 }
             }
-            P::container_type => self.container = w.iter().any(|t| t.is_ident("inline-size") || t.is_ident("size")),
+            P::container_type => {
+                self.container_high = w.iter().any(|t| t.is_ident("size"));
+                self.container = self.container_high || w.iter().any(|t| t.is_ident("inline-size"));
+            }
             P::container_name => self.container_name = if let Tok::Ident(i) = one { Some(Atom::new(i)) } else { None },
             P::container => {
                 self.container_name = if let Tok::Ident(i) = one { Some(Atom::new(i)) } else { None };
-                self.container = w.iter().any(|t| t.is_ident("inline-size") || t.is_ident("size"));
+                self.container_high = w.iter().any(|t| t.is_ident("size"));
+                self.container = self.container_high || w.iter().any(|t| t.is_ident("inline-size"));
             }
+            P::contain => self.contain = containment(&w)?,
+            P::content_visibility => set!(skip, Skip::parse(one)),
+            P::contain_intrinsic_size => {
+                let (a, i) = blank(&w, 0, cx)?;
+                self.blank = [a, if i < w.len() { blank(&w, i, cx).filter(|b| b.1 == w.len())?.0 } else { a }];
+            }
+            P::contain_intrinsic_width | P::contain_intrinsic_inline_size => self.blank[0] = blank(&w, 0, cx).filter(|b| b.1 == w.len())?.0,
+            P::contain_intrinsic_height | P::contain_intrinsic_block_size => self.blank[1] = blank(&w, 0, cx).filter(|b| b.1 == w.len())?.0,
+            P::perspective | P::webkit_perspective => self.perspective = if one.is_ident("none") { None } else { Some(length_px(one, cx).filter(|v| *v >= 0.)?) },
             P::appearance | P::webkit_appearance => self.appearance = !one.is_ident("none") && !one.is_ident("textfield"),
             P::object_fit => set!(object_fit, Fit::parse(one)),
             P::object_position => set!(object_pos, position(t, cx)),
@@ -1931,13 +2166,30 @@ impl Style {
             P::outline_offset => set!(outline_off, length_px(one, cx)),
             P::transform | P::webkit_transform => set!(transform, transforms(t, cx)),
             P::translate => self.translate = if one.is_ident("none") { None } else { Some((ln(one)?, w.get(1).map_or(Some(Len::ZERO), |t| ln(t))?)) },
-            P::rotate => self.rotate = if one.is_ident("none") { 0. } else { angle(w.last()?, cx)? },
+            P::rotate => {
+                self.rotate = match &w[..] {
+                    [t] if t.is_ident("none") => None,
+                    [t] => Some((0, angle(t, cx)?)),
+                    [n, a] => {
+                        // The angle may come first.
+                        let (n, a) = if matches!(n, Tok::Ident(_)) { (n, a) } else { (a, n) };
+                        Some((["z", "x", "y"].iter().position(|k| n.is_ident(k))? as u8, angle(a, cx)?))
+                    }
+                    [x, y, z, a] => Some(match (number(x, cx)?, number(y, cx)?, number(z, cx)?, angle(a, cx)?) {
+                        (0., 0., z, a) => (0, if z < 0. { -a } else { a }),
+                        (x, y, _, a) => (if y.abs() > x.abs() { 2 } else { 1 }, a),
+                    }),
+                    _ => return None,
+                }
+            }
             P::scale => {
                 self.scale = if one.is_ident("none") {
-                    (1., 1.)
+                    None
                 } else {
                     let a = num_or_pct(one, cx)?;
-                    (a, w.get(1).map_or(Some(a), |t| num_or_pct(t, cx))?)
+                    // What is across the page is not drawn.
+                    w.get(2).map_or(Some(0.), |t| num_or_pct(t, cx))?;
+                    Some((a, w.get(1).map_or(Some(a), |t| num_or_pct(t, cx))?))
                 }
             }
             P::transform_origin | P::webkit_transform_origin => {
@@ -1990,11 +2242,14 @@ impl Style {
                 }
             }
             P::clip => {
-                // Legacy screen-reader-only idiom: rect(0 0 0 0) / rect(1px,1px,1px,1px).
-                self.clip_empty = matches!(one, Tok::Func(n, a) if &**n == "rect" && {
-                    let v: Vec<f32> = a.iter().filter_map(|t| length_px(t, cx)).collect();
-                    v.len() == 4 && (v[2] <= v[0] || v[1] <= v[3])
-                })
+                self.clip = match one {
+                    t if t.is_ident("auto") => None,
+                    Tok::Func(n, a) if &**n == "rect" => {
+                        let v = a.iter().filter(|t| !matches!(t, Tok::Ws | Tok::Comma)).map(|t| if t.is_ident("auto") { Some(None) } else { length_px(t, cx).map(Some) }).collect::<Option<Vec<_>>>()?;
+                        Some(v.try_into().ok()?)
+                    }
+                    _ => return None,
+                }
             }
             P::mix_blend_mode => set!(blend, Blend::parse(one)),
             P::isolation => self.isolate = one.is_ident("isolate"),
@@ -2029,9 +2284,15 @@ impl Style {
             P::backface_visibility | P::webkit_backface_visibility => self.back_hidden = one.is_ident("hidden"),
             P::transform_style | P::webkit_transform_style => self.deep = one.is_ident("preserve-3d"),
             P::will_change => {
-                let any = |v: &[&str]| w.iter().any(|t| v.iter().any(|n| t.is_ident(n)));
-                self.will_hold = any(&["transform", "-webkit-transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter"]);
-                self.will_change = self.will_hold || any(&["opacity", "position", "z-index", "clip-path", "mask", "mix-blend-mode", "isolation"]);
+                (self.will, self.will_text) = if w.len() == 1 && one.is_ident("auto") {
+                    (0, None)
+                } else {
+                    let names = list(t, |t| match &words(t)[..] {
+                        [t @ Tok::Ident(n)] if !["auto", "none", "all", "initial", "inherit", "unset", "revert", "revert-layer", "default"].iter().any(|k| t.is_ident(k)) => Some(n.clone()),
+                        _ => None,
+                    })?;
+                    (names.iter().fold(0, |m, n| m | will::of(n)), Some(names.join(", ").into()))
+                }
             }
             P::webkit_app_region => self.drag_region = Some(one.is_ident("drag")),
             P::transition | P::webkit_transition => set!(transition, transitions(t, cx)),
@@ -2076,6 +2337,24 @@ impl Style {
     }
 
     /// Final adjustments that depend on several properties at once.
+    /// A field, a button or the like (`tag`) is never part of a table nor broken into lines. One without `look`, its
+    /// appearance, is only what it has to be to have a size.
+    pub fn as_control(&mut self, tag: &str, look: bool) {
+        self.display = match self.display {
+            Display::Contents if tag != "button" => Display::None,
+            Display::Inline if look || !matches!(tag, "meter" | "progress") => Display::InlineBlock,
+            Display::InlineTable | Display::Row | Display::RowGroup | Display::Cell | Display::Caption | Display::Col if look => Display::InlineBlock,
+            Display::Table | Display::ListItem if look => Display::Block,
+            d => d,
+        };
+    }
+
+    fn reset_forms(&mut self) {
+        if self.ink.forms != Forms::default() {
+            self.ink.forms = Forms::default();
+        }
+    }
+
     pub fn finish(&mut self, is_root: bool, parent_display: Display) {
         for i in 0..4 {
             if matches!(self.border_s[i], BorderStyle::None | BorderStyle::Hidden) {
@@ -2108,7 +2387,7 @@ impl Style {
                 Display::InlineFlex => Display::Flex,
                 Display::InlineGrid => Display::Grid,
                 Display::InlineTable => Display::Table,
-                Display::Row | Display::RowGroup | Display::Cell | Display::Caption if item || self.position != Position::Static => Display::Block,
+                Display::Row | Display::RowGroup | Display::Cell | Display::Caption => Display::Block,
                 d => d,
             };
         }
@@ -2153,10 +2432,25 @@ impl Style {
         if self.origin.0.is_auto() { (Len::Pct(0.5), Len::Pct(0.5)) } else { self.origin.clone() }
     }
     pub fn has_transform(&self) -> bool {
-        !self.transform.is_empty() || self.translate.is_some() || self.rotate != 0. || self.scale != (1., 1.)
+        !self.transform.is_empty() || self.translate.is_some() || self.rotate.is_some() || self.scale.is_some()
     }
     pub fn clips(&self) -> bool {
-        self.overflow_x != Overflow::Visible || self.overflow_y != Overflow::Visible || self.contain_paint
+        self.overflow_x != Overflow::Visible || self.overflow_y != Overflow::Visible || self.held() & hold::PAINT != 0
+    }
+    fn set_list(&mut self, t: &Tok) -> Option<()> {
+        (self.list_style, self.ink.mark) = match t {
+            Tok::Str(s) => (ListStyle::Decimal, Some(s.clone())),
+            // Names without a style of theirs count like this.
+            Tok::Ident(_) => (ListStyle::parse(t).unwrap_or(ListStyle::Decimal), None),
+            _ => return None,
+        };
+        Some(())
+    }
+    /// What `clip` leaves of a box of this size.
+    pub fn clip_rect(&self, w: f32, h: f32) -> Option<crate::gfx::Rect> {
+        let [t, r, b, l] = self.clip.filter(|_| matches!(self.position, Position::Absolute | Position::Fixed))?;
+        let (x, y) = (l.unwrap_or(0.), t.unwrap_or(0.));
+        Some(crate::gfx::Rect::new(x, y, (r.unwrap_or(w) - x).max(0.), (b.unwrap_or(h) - y).max(0.)))
     }
     pub fn scrolls(&self) -> bool {
         matches!(self.overflow_x, Overflow::Auto | Overflow::Scroll | Overflow::Hidden) || matches!(self.overflow_y, Overflow::Auto | Overflow::Scroll | Overflow::Hidden)
@@ -2187,15 +2481,15 @@ impl Style {
             BUILD | BELOW => font_family font_size fs_abs font_weight italic line_height letter_spacing word_spacing text_align align_kids text_indent text_transform ws_pre ws_lines ws_wrap
                 balance word_break overflow_wrap list_style list_inside border_collapse caption_bottom rtl zoom outer;
             PAINT | BELOW => color dark visible cursor pointer_events user_select;
-            BUILD => display was_inline position float overflow_x overflow_y line_clamp container contain_paint top;
-            SIZE => clear width height min_w min_h max_w max_h margin padding border_w border_box aspect aspect_auto vertical_align valign_len flex_dir flex_wrap grow shrink basis order
+            BUILD => display was_inline position float overflow_x overflow_y line_clamp container container_high contain skip top;
+            SIZE => clear width height min_w min_h max_w max_h margin padding border_w border_box aspect aspect_by aspect_auto vertical_align valign_len flex_dir flex_wrap grow shrink basis order
                 align_items align_self align_content justify_content justify_items justify_self row_gap col_gap text_overflow table_fixed;
             MOVE => inset;
-            PAINT => takes border_s z appearance object_fit scrollbar_none opacity bg_color outline_w outline_s clip_empty blend isolate deco_line will_change will_hold back_hidden deep;
+            PAINT => takes border_s z appearance object_fit scrollbar_none opacity bg_color outline_w outline_s blend isolate deco_line will back_hidden deep;
         }
         if !self.ink.is(&o.ink) {
             classes! { Ink {} &*self.ink, &*o.ink =>
-                BUILD | BELOW => border_spacing tab_size;
+                BUILD | BELOW => border_spacing tab_size forms mark quotes;
                 PAINT | BELOW => text_shadow fill stroke stroke_width stroke_cap stroke_join stroke_miter stroke_dash stroke_offset fill_opacity stroke_opacity fill_evenodd
                     clip_evenodd baseline pixelated
                     text_anchor text_fill text_line text_line_c line_first accent;
@@ -2209,19 +2503,46 @@ impl Style {
             if !self.rare.is(&o.rare) {
                 classes! { Rare {} &*self.rare, &*o.rare =>
                     BUILD => content counter_reset counter_inc container_name;
-                    SIZE => grid_cols grid_rows auto_cols auto_rows grid_areas grid_flow_col grid_dense grid_col grid_row columns;
-                    PAINT => mask_image mask_pos mask_size mask_repeat mask_clip mask_origin mask_comp filter backdrop clip_path stop_color stop_opacity drag_region;
+                    SIZE => blank grid_cols grid_rows auto_cols auto_rows grid_areas grid_flow_col grid_dense grid_col grid_row columns;
+                    PAINT => mask_image mask_pos mask_size mask_repeat mask_clip mask_origin mask_comp filter backdrop clip_path clip stop_color stop_opacity drag_region perspective will_text;
                 }
             }
         }
         // These also hold the fixed and absolute boxes inside.
-        let holds = |s: &Style| s.has_transform() || !s.filter.is_empty() || !s.backdrop.is_empty() || s.will_hold;
+        let holds = |s: &Style| (s.holds(true, false), s.holds(false, false));
         if m & PAINT != 0 && holds(self) != holds(o) { m | MOVE } else { m }
     }
 
     pub fn stacking(&self) -> bool {
-        (self.position != Position::Static && self.z.is_some()) || matches!(self.position, Position::Fixed | Position::Sticky) || self.opacity < 1. || self.has_transform() || !self.filter.is_empty() || !self.backdrop.is_empty()
-            || self.isolate || self.blend != Blend::Normal || self.clip_path != ClipPath::None || !self.mask_image.is_empty() || self.will_change
+        self.stacking_inline() || self.has_transform() || self.perspective.is_some() || self.deep || self.will & will::BOX != 0 || self.held() & (hold::LAYOUT | hold::PAINT) != 0
+    }
+    /// The same for a part of a line, which cannot be transformed or held together.
+    pub fn stacking_inline(&self) -> bool {
+        (self.position != Position::Static && self.z.is_some()) || matches!(self.position, Position::Fixed | Position::Sticky) || self.opacity < 1. || !self.filter.is_empty() || !self.backdrop.is_empty()
+            || self.isolate || self.blend != Blend::Normal || self.clip_path != ClipPath::None || self.mask_image.iter().any(|m| m.is_some()) || self.will & will::STACK != 0
+    }
+    /// Whether it is what `fixed`, or else absolute, boxes inside are placed in, though it need not be positioned itself.
+    pub fn holds(&self, fixed: bool, inline: bool) -> bool {
+        !self.filter.is_empty()
+            || !self.backdrop.is_empty()
+            || self.will & (will::HOLD | if fixed { 0 } else { will::HOLD_ABS }) != 0
+            || !inline && (self.has_transform() || self.perspective.is_some() || self.deep || self.will & will::HOLD_BOX != 0 || self.held() & (hold::LAYOUT | hold::PAINT) != 0)
+    }
+    /// What `contain` and `content-visibility` hold together, as bits of `hold`, where they apply.
+    pub fn held(&self) -> u8 {
+        let all = self.contain
+            | match self.skip {
+                Skip::Visible => 0,
+                Skip::Auto => hold::LAYOUT | hold::STYLE | hold::PAINT,
+                Skip::Hidden => hold::SIZE | hold::LAYOUT | hold::STYLE | hold::PAINT,
+            }
+            | if self.container_high { hold::SIZE } else { 0 };
+        match self.display {
+            _ if all == 0 => 0,
+            Display::None | Display::Contents | Display::Inline | Display::Ruby | Display::Row | Display::RowGroup | Display::Col => 0,
+            Display::Table | Display::InlineTable | Display::Cell => all & !(hold::SIZE | hold::INLINE),
+            _ => all,
+        }
     }
 
     /// Writes the interpolation of `prop` between `a` and `b` into `self`.
@@ -2337,8 +2658,14 @@ impl Style {
                 let z = (Len::ZERO, Len::ZERO);
                 self.translate = Some(pl(a.translate.as_ref().unwrap_or(&z), b.translate.as_ref().unwrap_or(&z)));
             }
-            "rotate" => self.rotate = f(a.rotate, b.rotate),
-            "scale" => self.scale = (f(a.scale.0, b.scale.0), f(a.scale.1, b.scale.1)),
+            "rotate" => {
+                let on = b.rotate.or(a.rotate).map_or(0, |r| r.0);
+                self.rotate = Some((on, f(a.rotate.map_or(0., |r| r.1), b.rotate.map_or(0., |r| r.1))));
+            }
+            "scale" => {
+                let (a, b) = (a.scale.unwrap_or((1., 1.)), b.scale.unwrap_or((1., 1.)));
+                self.scale = Some((f(a.0, b.0), f(a.1, b.1)));
+            }
             "transform" => self.transform = lerp_transform(&a.transform, &b.transform, t),
             "transform-origin" => self.origin = pl(&a.pivot(), &b.pivot()),
             "box-shadow" | "text-shadow" => {
@@ -2364,6 +2691,12 @@ impl Style {
                     (ClipPath::Ellipse(r, s, x), ClipPath::Ellipse(q, u, y)) => ClipPath::Ellipse(r.lerp(q, t), s.lerp(u, t), pl(x, y)),
                     (ClipPath::Polygon(x), ClipPath::Polygon(y)) if x.len() == y.len() => ClipPath::Polygon(x.iter().zip(y.iter()).map(|(x, y)| pl(x, y)).collect()),
                     (x, y) => if t < 0.5 { x.clone() } else { y.clone() },
+                }
+            }
+            "clip" => {
+                self.clip = match (&a.clip, &b.clip) {
+                    (Some(x), Some(y)) if (0..4).all(|i| x[i].is_some() == y[i].is_some()) => Some(std::array::from_fn(|i| x[i].zip(y[i]).map(|(x, y)| f(x, y)))),
+                    (x, y) => if t < 0.5 { *x } else { *y },
                 }
             }
             "filter" | "backdrop-filter" => {
@@ -2522,7 +2855,9 @@ pub fn longhands(p: &str) -> &'static [&'static str] {
         "mask" | "-webkit-mask" => ["mask-position" "mask-size" "mask-image" "mask-repeat"];
         "outline" => ["outline-color" "outline-width" "outline-style"];
         "text-decoration" => ["text-decoration-line" "text-decoration-color"];
-        "font" => ["font-size" "font-weight" "line-height" "font-family" "font-style"];
+        "font" => ["font-size" "font-weight" "line-height" "font-family" "font-style" "font-variant" "font-stretch" "font-feature-settings" "font-variation-settings" "font-kerning" "font-optical-sizing"];
+        "font-variant" => ["font-variant-ligatures" "font-variant-caps" "font-variant-numeric" "font-variant-east-asian" "font-variant-position"];
+        "-webkit-font-feature-settings" => ["font-feature-settings"];
         "flex" => ["flex-grow" "flex-shrink" "flex-basis"];
         "gap" | "grid-gap" => ["row-gap" "column-gap"];
         "grid-template" => ["grid-template-rows" "grid-template-columns" "grid-template-areas"];

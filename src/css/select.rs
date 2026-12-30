@@ -51,8 +51,14 @@ pub type Sels = Rc<Box<[Selector]>>;
 pub struct AttrTest {
     op: AttrOp,
     v: Rc<str>,
-    /// Compare without regard to case.
-    ci: bool,
+    ci: Case,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Case {
+    Strict,
+    Loose,
+    /// Capitals make no difference, but only for what the attribute is in HTML.
+    Html,
 }
 #[derive(Debug)]
 pub struct Nth {
@@ -72,6 +78,8 @@ impl Nth {
 #[derive(Clone, Debug)]
 pub enum Simple {
     Tag(Atom),
+    /// The namespace of the element, empty for none.
+    Space(Atom),
     /// The name in `::highlight()`, which says nothing about the element.
     Marked(Atom),
     Id(Atom),
@@ -142,14 +150,57 @@ fn max_spec(l: &[Selector]) -> u32 {
     l.iter().map(|s| s.spec).max().unwrap_or(0)
 }
 
-pub fn parse_selector_list(t: &[Tok], parent: Option<&Sels>) -> Option<Vec<Selector>> {
-    split_comma(t).into_iter().map(|s| parse_selector(s, parent)).collect()
+/// What `@namespace` has declared: names with what they stand for, and what counts without a name.
+#[derive(Default)]
+pub struct Spaces {
+    pub named: Vec<(Atom, Atom)>,
+    pub own: Option<Atom>,
+    /// Takes names that nobody has declared, for text from the middle of a sheet.
+    pub any: bool,
+}
+impl Spaces {
+    fn of(&self, name: &str) -> Option<Simple> {
+        match self.named.iter().rev().find(|n| n.0.as_str() == name) {
+            Some(n) => Some(Simple::Space(n.1)),
+            None => self.any.then_some(Simple::Never),
+        }
+    }
+}
+/// Where a selector is written.
+#[derive(Clone, Copy)]
+pub struct Around<'a> {
+    pub parent: Option<&'a Sels>,
+    pub spaces: &'a Spaces,
+    /// In the brackets of another one.
+    inner: bool,
+    /// In those of `:has()`.
+    has: bool,
+    /// Everything in it has to be known, even what is otherwise passed over.
+    strict: bool,
+}
+impl<'a> Around<'a> {
+    pub fn new(parent: Option<&'a Sels>, spaces: &'a Spaces) -> Around<'a> {
+        Around { parent, spaces, inner: false, has: false, strict: false }
+    }
+}
+
+/// A selector list on its own, like one from a script.
+pub fn parse_selectors(t: &[Tok]) -> Option<Vec<Selector>> {
+    parse_selector_list(t, Around::new(None, &Spaces::default()))
+}
+/// Whether a selector is one that has an effect here, for `@supports`.
+pub fn supported(t: &[Tok]) -> bool {
+    parse_selector_list(t, Around { strict: true, ..Around::new(None, &Spaces::default()) }).is_some()
+}
+pub fn parse_selector_list(t: &[Tok], at: Around) -> Option<Vec<Selector>> {
+    split_comma(t).into_iter().map(|s| parse_selector(s, at)).collect()
 }
 
 /// `:is()`/`:where()` drop invalid branches instead of failing. In nested rules, only what is
 /// around them gets a `&` in front.
-fn forgiving(t: &[Tok], parent: Option<&Sels>) -> Sels {
-    Rc::new(split_comma(t).into_iter().filter_map(|s| parse_complex(s, parent)).collect())
+fn forgiving(t: &[Tok], at: Around) -> Option<Sels> {
+    let l: Vec<Selector> = split_comma(t).into_iter().filter_map(|s| parse_complex(s, at)).collect();
+    (!at.strict || !l.is_empty() && l.len() == split_comma(t).len()).then(|| Rc::new(l.into()))
 }
 
 fn has_amp(t: &[Tok]) -> bool {
@@ -160,36 +211,105 @@ fn has_amp(t: &[Tok]) -> bool {
     })
 }
 
-fn parse_selector(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
+fn parse_selector(t: &[Tok], at: Around) -> Option<Selector> {
     let t = trim(t);
     if t.is_empty() {
         return None;
     }
-    if let Some(p) = parent {
-        if !has_amp(t) {
+    if let Some(p) = at.parent {
+        // In `@scope` a selector is about whatever is in there, with or without the element that it begins at.
+        if !has_amp(t) && (!is_scoped(p) || matches!(t[0], Tok::Delim('>' | '+' | '~'))) {
             // Implicit `& ` prefix for nested rules.
             let mut v = vec![Tok::Delim('&')];
             if !matches!(t[0], Tok::Delim('>' | '+' | '~')) {
                 v.push(Tok::Ws);
             }
             v.extend_from_slice(t);
-            return parse_complex(&v, Some(p));
+            return parse_complex(&v, at);
         }
     }
-    parse_complex(t, parent)
+    parse_complex(t, at)
 }
 
-fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
+/// What is in the brackets of `:host()` and `::slotted()`: about one element only.
+fn single(t: &[Tok], at: Around) -> Option<Sels> {
+    let l = parse_selector_list(t, Around { parent: None, ..at })?;
+    l.iter().all(|s| !s.list.iter().any(|x| matches!(x, Simple::Left(_)))).then(|| Rc::new(l.into()))
+}
+/// What `&` stands for right within `@scope`: `:where(:scope)`. Written twice to tell it from a `&` that is not in anything.
+pub(super) fn scoped() -> Sels {
+    let s = || Simple::State(State::Scope);
+    Rc::new([Selector { list: [s(), s()].into(), pseudo: None, spec: 0 }].into())
+}
+fn is_scoped(p: &Sels) -> bool {
+    matches!(&***p, [Selector { list, .. }] if matches!(**list, [Simple::State(State::Scope), Simple::State(State::Scope)]))
+}
+/// The selectors that say where an `@scope` begins or ends.
+pub(super) fn scope_list(t: &[Tok], at: Around) -> Option<Sels> {
+    let one = |t| if at.parent.is_some_and(is_scoped) { parse_selector(t, at) } else { parse_complex(trim(t), at) };
+    split_comma(t).into_iter().map(one).collect::<Option<Vec<_>>>().map(|l| Rc::new(l.into()))
+}
+
+/// What there is at the end of a selector so far, which decides what may still come.
+#[derive(Clone, Copy, PartialEq)]
+enum Tail {
+    Element,
+    /// A pseudo-element with nothing more to say about it.
+    Alone,
+    /// `::selection`.
+    Chosen,
+    /// `::before` and `::after`, which can have a marker.
+    Made,
+    /// What the mouse can be over.
+    Live,
+    /// Something of a scrollbar.
+    Bar,
+    Slotted,
+    /// `::part()` and what else is like an element.
+    Whole,
+}
+impl Tail {
+    /// Whether the pseudo-class `n` may follow.
+    fn takes(self, n: &str) -> bool {
+        let live = matches!(n, "hover" | "active" | "focus" | "focus-visible" | "focus-within");
+        match self {
+            Tail::Element => true,
+            Tail::Chosen => n == "window-inactive",
+            Tail::Alone | Tail::Made | Tail::Slotted => false,
+            Tail::Live => live,
+            Tail::Bar => live || matches!(n, "enabled" | "disabled") || BAR.contains(&n),
+            Tail::Whole => !matches!(n, "root" | "empty" | "scope") && (n == "window-inactive" || !BAR.contains(&n)) && !n.ends_with("-child") && !n.ends_with("-of-type"),
+        }
+    }
+    /// The same for the pseudo-element `n`.
+    fn has(self, n: &str) -> bool {
+        match self {
+            Tail::Element => true,
+            Tail::Made => n == "marker",
+            Tail::Slotted => matches!(n, "before" | "after" | "marker" | "placeholder" | "file-selector-button"),
+            Tail::Whole => !matches!(n, "part" | "slotted"),
+            _ => false,
+        }
+    }
+}
+/// What `:vertical` and others say about parts of a scrollbar.
+const BAR: &[&str] = &["horizontal", "vertical", "decrement", "increment", "start", "end", "double-button", "single-button", "no-button", "corner-present", "window-inactive"];
+
+fn parse_complex(t: &[Tok], at: Around) -> Option<Selector> {
+    let inside = Around { inner: true, ..at };
+    let named = |i: usize| matches!(t.get(i), Some(Tok::Ident(_) | Tok::Delim('*')));
     let mut cur: Vec<Simple> = vec![];
     let mut spec = 0u32;
     let mut pseudo = None;
     let mut i = 0;
     let mut has_any = false;
+    let mut tail = Tail::Element;
     while i < t.len() {
         let mut comb = None;
         while let Some(c) = t.get(i) {
             comb = match c {
                 Tok::Ws => comb.or(Some(Comb::Desc)),
+                _ if matches!(comb, Some(Comb::Child | Comb::Next | Comb::Later)) && matches!(c, Tok::Delim('>' | '+' | '~')) => return None,
                 Tok::Delim('>') => Some(Comb::Child),
                 Tok::Delim('+') => Some(Comb::Next),
                 Tok::Delim('~') => Some(Comb::Later),
@@ -202,14 +322,31 @@ fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
                 return None;
             }
             cur.push(Simple::Left(c));
-            if pseudo.is_some() {
-                return None;
+        }
+        if tail != Tail::Element && (comb.is_some() || t[i] != Tok::Colon) {
+            return None;
+        }
+        // The name of an element comes first.
+        let first = comb.is_some() || !has_any;
+        if first && t[i] == Tok::Delim('|') && named(i + 1) {
+            cur.push(Simple::Space(Atom::new("")));
+            i += 1;
+        } else if first && named(i) && t.get(i + 1) == Some(&Tok::Delim('|')) && named(i + 2) {
+            if let Tok::Ident(n) = &t[i] {
+                cur.push(at.spaces.of(n)?);
+            }
+            i += 2;
+        } else if let (true, Some(own)) = (first && (named(i) || !at.inner), at.spaces.own) {
+            // Whatever is not said to be in another one. Hosts are in none.
+            if t[i] != Tok::Delim('&') && !matches!((&t[i], t.get(i + 1)), (Tok::Colon, Some(Tok::Ident(n) | Tok::Func(n, _))) if n.starts_with("host")) {
+                cur.push(Simple::Space(own));
             }
         }
         match &t[i] {
+            Tok::Delim('*') | Tok::Ident(_) if !first => return None,
             Tok::Delim('*') => {}
-            Tok::Delim('|') => {}
-            Tok::Delim('&') => match parent {
+            Tok::Delim('|') => return None,
+            Tok::Delim('&') => match at.parent {
                 Some(p) => {
                     spec += max_spec(p);
                     cur.push(Simple::Is(p.clone()));
@@ -231,7 +368,7 @@ fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
                 spec += 1 << 10;
             }
             Tok::Square(a) => {
-                cur.push(parse_attr(a)?);
+                cur.push(parse_attr(a, at.spaces)?);
                 spec += 1 << 10;
             }
             Tok::Colon => {
@@ -244,7 +381,22 @@ fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
                     Tok::Ident(n) => {
                         let n = n.to_ascii_lowercase();
                         if dbl || matches!(n.as_str(), "before" | "after" | "first-line" | "first-letter") {
+                            if at.inner || !tail.has(&n) {
+                                return None;
+                            }
+                            let of = tail;
+                            tail = match n.as_str() {
+                                "before" | "after" => Tail::Made,
+                                "selection" => Tail::Chosen,
+                                "cue" | "file-selector-button" => Tail::Live,
+                                "details-content" => Tail::Whole,
+                                _ if n.starts_with("-webkit-scrollbar") || n == "-webkit-resizer" => Tail::Bar,
+                                _ if n.starts_with("-webkit-") => Tail::Live,
+                                _ => Tail::Alone,
+                            };
                             pseudo = Some(match n.as_str() {
+                                // The marker of what is made up itself.
+                                _ if pseudo.is_some() && of != Tail::Element => Pseudo::Other,
                                 "before" => Pseudo::Before,
                                 "after" => Pseudo::After,
                                 "placeholder" | "-webkit-input-placeholder" => Pseudo::Placeholder,
@@ -255,29 +407,51 @@ fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
                                 "-webkit-scrollbar-track" => Pseudo::ScrollbarTrack,
                                 "backdrop" => Pseudo::Backdrop,
                                 "file-selector-button" | "-webkit-file-upload-button" => Pseudo::FileButton,
+                                _ if at.strict && n.starts_with("-webkit-") && !n.starts_with("-webkit-scrollbar") => return None,
                                 _ if n.starts_with("-webkit-") || matches!(n.as_str(), "first-line" | "first-letter" | "details-content" | "cue") => Pseudo::Other,
                                 _ => return None,
                             });
                             spec += 1;
                         } else {
-                            cur.push(simple_pseudo(&n)?);
+                            if !tail.takes(&n) {
+                                return None;
+                            }
+                            match n.as_str() {
+                                // The one at the side is the only one with a look of its own.
+                                "vertical" if tail == Tail::Bar => {}
+                                n if tail != Tail::Element && BAR.contains(&n) => cur.push(Simple::Never),
+                                n => cur.push(simple_pseudo(n)?),
+                            }
                             spec += 1 << 10;
                         }
                     }
                     Tok::Func(n, a) => {
+                        let known = matches!(&**n, "is" | "where" | "-webkit-any") || tail == Tail::Whole && matches!(&**n, "dir" | "lang" | "state");
+                        if dbl && (at.inner || !tail.has(n)) || !dbl && !known && tail != Tail::Element {
+                            return None;
+                        }
                         let s = match &**n {
-                            "is" | "matches" | "-webkit-any" | "-moz-any" => {
-                                let l = forgiving(a, parent);
+                            // None of these can say anything about it but what the mouse does.
+                            _ if !dbl && matches!(tail, Tail::Alone | Tail::Chosen | Tail::Made | Tail::Slotted) => {
+                                if at.strict {
+                                    return None;
+                                }
+                                Simple::Never
+                            },
+                            "is" | "-webkit-any" => {
+                                let l = forgiving(a, inside)?;
                                 spec += max_spec(&l);
                                 Simple::Is(l)
                             }
-                            "where" => Simple::Where(forgiving(a, parent)),
+                            "where" => Simple::Where(forgiving(a, inside)?),
                             "not" => {
-                                let l: Sels = Rc::new(split_comma(a).into_iter().map(|s| parse_complex(s, parent)).collect::<Option<_>>()?);
+                                let l: Sels = Rc::new(split_comma(a).into_iter().map(|s| parse_complex(s, inside)).collect::<Option<_>>()?);
                                 spec += max_spec(&l);
                                 Simple::Not(l)
                             }
+                            "has" if at.has => return None,
                             "has" => {
+                                let inside = Around { has: true, ..inside };
                                 let mut v = vec![];
                                 for s in split_comma(a) {
                                     let (c, r) = match s.first()? {
@@ -286,7 +460,7 @@ fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
                                         Tok::Delim('~') => (Comb::Later, trim(&s[1..])),
                                         _ => (Comb::Desc, s),
                                     };
-                                    v.push((c, parse_complex(r, parent)?));
+                                    v.push((c, parse_complex(r, inside)?));
                                 }
                                 spec += v.iter().map(|(_, s)| s.spec).max().unwrap_or(0);
                                 Simple::Has(Rc::new(v))
@@ -297,7 +471,7 @@ fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
                                 let (x, y) = parse_nth(&a[..of.unwrap_or(a.len())])?;
                                 let of = match of {
                                     Some(i) => {
-                                        let l = Rc::new(parse_selector_list(&a[i + 1..], None)?.into_boxed_slice());
+                                        let l = Rc::new(parse_selector_list(&a[i + 1..], Around { parent: None, ..inside })?.into_boxed_slice());
                                         spec += max_spec(&l);
                                         Some(l)
                                     }
@@ -307,24 +481,27 @@ fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
                             }
                             "host" => {
                                 spec += 1 << 10;
-                                Simple::Host(Some(Rc::new(parse_selector_list(a, None)?.into())))
+                                Simple::Host(Some(single(a, inside)?))
                             }
                             "host-context" => Simple::Never,
                             "highlight" if dbl => {
                                 let Some(Tok::Ident(p)) = trim(a).first() else { return None };
                                 spec += 1;
                                 pseudo = Some(Pseudo::Highlight);
+                                tail = Tail::Alone;
                                 Simple::Marked(Atom::new(p))
                             }
                             "slotted" if dbl => {
                                 spec += 1;
-                                Simple::Slotted(Rc::new(parse_selector_list(a, None)?.into()))
+                                tail = Tail::Slotted;
+                                Simple::Slotted(single(a, inside)?)
                             }
                             "part" if dbl => {
                                 let Some(Tok::Ident(p)) = trim(a).first() else { return None };
                                 spec += 1;
+                                tail = Tail::Whole;
                                 cur.push(Simple::Left(Comb::Part));
-                                Simple::Attr(Atom::new("part"), Rc::new(AttrTest { op: AttrOp::Word, v: p.clone(), ci: false }))
+                                Simple::Attr(Atom::new("part"), Rc::new(AttrTest { op: AttrOp::Word, v: p.clone(), ci: Case::Strict }))
                             }
                             "lang" => {
                                 spec += 1 << 10;
@@ -338,7 +515,8 @@ fn parse_complex(t: &[Tok], parent: Option<&Sels>) -> Option<Selector> {
                                 Simple::Dir(trim(a).first()?.is_ident("rtl"))
                             }
                             "state" | "active-view-transition-type" => Simple::Never,
-                            _ if dbl => {
+                            _ if dbl && !at.strict => {
+                                tail = Tail::Live;
                                 pseudo = Some(Pseudo::Other);
                                 Simple::Never
                             }
@@ -412,16 +590,39 @@ fn simple_pseudo(n: &str) -> Option<Simple> {
     })
 }
 
-fn parse_attr(t: &[Tok]) -> Option<Simple> {
+fn parse_attr(t: &[Tok], spaces: &Spaces) -> Option<Simple> {
     let mut t: Vec<&Tok> = t.iter().filter(|t| **t != Tok::Ws).collect();
-    // Namespace prefixes (`*|href`, `|href`) are accepted and ignored.
-    while matches!(t.first(), Some(Tok::Delim('*' | '|'))) {
-        t.remove(0);
+    // Attributes in namespaces are known by their usual names, like `xlink:href`.
+    let mut space = "";
+    let mut any = false;
+    match t[..] {
+        [Tok::Delim('|'), Tok::Ident(_), ..] => drop(t.remove(0)),
+        [Tok::Delim('*'), Tok::Delim('|'), Tok::Ident(_), ..] => {
+            any = true;
+            t.drain(..2);
+        }
+        [Tok::Ident(p), Tok::Delim('|'), Tok::Ident(_), ..] => {
+            space = match spaces.of(p)? {
+                Simple::Space(s) if s.as_str() == crate::dom::XLINK => "xlink:",
+                Simple::Space(s) if s.as_str() == crate::dom::XML => "xml:",
+                Simple::Space(s) if s.as_str().is_empty() => "",
+                _ => return Some(Simple::Never),
+            };
+            t.drain(..2);
+        }
+        _ => {}
     }
     let Some(Tok::Ident(name)) = t.first() else { return None };
-    let name = Atom::new(&name.to_ascii_lowercase());
+    let name = name.to_ascii_lowercase();
+    if any {
+        let one = |p: &str| Some(Selector { list: [attr_test(Atom::new(&format!("{p}{name}")), &t)?].into(), pseudo: None, spec: 0 });
+        return Some(Simple::Is(Rc::new(vec![one("")?, one("xlink:")?, one("xml:")?].into())));
+    }
+    attr_test(Atom::new(&format!("{space}{name}")), &t)
+}
+fn attr_test(name: Atom, t: &[&Tok]) -> Option<Simple> {
     let (op, i) = match t.get(1) {
-        None => return Some(Simple::Attr(name, Rc::new(AttrTest { op: AttrOp::Has, v: "".into(), ci: false }))),
+        None => return Some(Simple::Attr(name, Rc::new(AttrTest { op: AttrOp::Has, v: "".into(), ci: Case::Strict }))),
         Some(Tok::Delim('=')) => (AttrOp::Eq, 2),
         Some(Tok::Delim('~')) => (AttrOp::Word, 3),
         Some(Tok::Delim('|')) => (AttrOp::Dash, 3),
@@ -433,20 +634,34 @@ fn parse_attr(t: &[Tok]) -> Option<Simple> {
     attr_value(name, op, t.get(i..)?)
 }
 
+/// Attributes of HTML whose values are the same in capitals.
+const LOOSE: &[&str] = &[
+    "accept", "accept-charset", "align", "alink", "axis", "bgcolor", "charset", "checked", "clear", "codetype", "color", "compact", "declare", "defer", "dir", "direction", "disabled", "enctype", "face",
+    "frame", "hreflang", "http-equiv", "lang", "language", "link", "media", "method", "multiple", "nohref", "noresize", "noshade", "nowrap", "readonly", "rel", "rev", "rules", "scope", "scrolling",
+    "selected", "shape", "target", "text", "type", "valign", "valuetype", "vlink",
+];
+
 fn attr_value(name: Atom, op: AttrOp, t: &[&Tok]) -> Option<Simple> {
     let v: Rc<str> = match t.first()? {
         Tok::Str(s) | Tok::Ident(s) => s.clone(),
-        Tok::Num(n) => n.to_string().into(),
-        Tok::Dim(n, u) => format!("{n}{u}").into(),
         _ => return None,
     };
-    let ci = t.get(1).is_some_and(|t| t.is_ident("i")) || matches!(name.as_str(), "type" | "method" | "dir");
+    let ci = match t.get(1..)? {
+        [] if LOOSE.contains(&name.as_str()) => Case::Html,
+        [] => Case::Strict,
+        [t] if t.is_ident("i") => Case::Loose,
+        [t] if t.is_ident("s") => Case::Strict,
+        _ => return None,
+    };
     Some(Simple::Attr(name, Rc::new(AttrTest { op, v, ci })))
 }
 
 fn parse_nth(t: &[Tok]) -> Option<(i32, i32)> {
-    let s: String = super::parse::to_css(t).chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
-    match s.as_str() {
+    let s = super::parse::to_css(t).to_ascii_lowercase();
+    let s = s.trim();
+    // Numbers too large to count to are as good as the largest.
+    let num = |s: &str| s.parse::<i64>().ok().map(|n| n.clamp(i32::MIN.into(), i32::MAX.into()) as i32).filter(|_| !s[1..].starts_with(['+', '-']));
+    match s {
         "odd" => return Some((2, 1)),
         "even" => return Some((2, 0)),
         _ => {}
@@ -456,11 +671,21 @@ fn parse_nth(t: &[Tok]) -> Option<(i32, i32)> {
             let a = match a {
                 "" | "+" => 1,
                 "-" => -1,
-                a => a.trim_start_matches('+').parse().ok()?,
+                a => num(a)?,
             };
-            Some((a, if b.is_empty() { 0 } else { b.trim_start_matches('+').parse().ok()? }))
+            // There may be blanks around the second sign, and only there.
+            let b = b.trim_start();
+            let (minus, b) = match b.strip_prefix(['+', '-']) {
+                Some(n) => (b.starts_with('-'), n.trim_start()),
+                None => (false, b),
+            };
+            if b.is_empty() {
+                return s.ends_with('n').then_some((a, 0));
+            }
+            let b = Some(b).filter(|b| b.bytes().all(|c| c.is_ascii_digit())).and_then(num)?;
+            Some((a, if minus { -b } else { b }))
         }
-        None => Some((0, s.trim_start_matches('+').parse().ok()?)),
+        None => Some((0, num(s)?)),
     }
 }
 
@@ -677,6 +902,7 @@ impl Simple {
         }
         match self {
             Simple::Tag(t) => e.tag == *t || (e.ns == Ns::Html && t.as_str().len() == e.tag.as_str().len() && t.as_str().eq_ignore_ascii_case(e.tag.as_str())),
+            Simple::Space(s) => d.space(id) == s.as_str(),
             Simple::Id(i) => e.id == Some(*i),
             Simple::Class(c) => e.classes.contains(c),
             Simple::Attr(n, t) => {
@@ -686,7 +912,13 @@ impl Simple {
                     return true;
                 }
                 let (la, lv);
-                let (a, v): (&str, &str) = if *ci {
+                let ci = match ci {
+                    Case::Strict => false,
+                    Case::Loose => true,
+                    // Not those that only have the same name in another namespace.
+                    Case::Html => e.ns == Ns::Html && d.attr_space(id, n.as_str()).is_empty(),
+                };
+                let (a, v): (&str, &str) = if ci {
                     la = a.to_ascii_lowercase();
                     lv = v.to_ascii_lowercase();
                     (&la, &lv)
@@ -767,6 +999,8 @@ impl Simple {
                 if *a == 0 {
                     i == *b
                 } else {
+                    // Any of the three can be as large as a number gets.
+                    let (i, a, b) = (i64::from(i), i64::from(*a), i64::from(*b));
                     (i - b) % a == 0 && (i - b) / a >= 0
                 }
             }
@@ -818,7 +1052,7 @@ impl Simple {
                 State::ReadWrite => is_text_input(d, id) && d.attr(id, "readonly").is_none() && !is_disabled(d, id) || d.attr(id, "contenteditable").is_some_and(|v| v != "false"),
                 State::ReadOnly => !(is_text_input(d, id) && d.attr(id, "readonly").is_none() && !is_disabled(d, id)),
                 State::PlaceholderShown => is_text_input(d, id) && d.attr(id, "placeholder").is_some() && control_value(d, id).is_empty(),
-                State::Defined => !e.tag.as_str().contains('-') || d.defined.contains(&e.tag),
+                State::Defined => e.ns != Ns::Html || !e.tag.as_str().contains('-') || d.defined.contains(&e.tag),
                 State::Target => d.target == id,
                 State::Scope => {
                     if cx.scope != 0 {
@@ -1007,7 +1241,7 @@ mod tests {
     use super::*;
     fn q(html: &str, sel: &str) -> usize {
         let d = crate::html::parse_document(html.into());
-        let s = parse_selector_list(&tokenize(sel), None).unwrap_or_else(|| panic!("bad selector {sel}"));
+        let s = parse_selectors(&tokenize(sel)).unwrap_or_else(|| panic!("bad selector {sel}"));
         query(&d, d.root, &s, false).len()
     }
     #[test]
@@ -1021,6 +1255,17 @@ mod tests {
             assert_eq!(q(h, s), n, "{s}");
         }
     }
+    #[test]
+    fn wrong_ones() {
+        for s in [".a*", "[a]p", "a ~~ b", "a > > b", "> a", "a >", "[a=1]", "[a='b' j]", "[a=b|]", ":nth-child(+ n)", ":nth-child(n+ -1)", ":nth-child(3 n)", ":nth-child()", "a,", ""] {
+            assert!(parse_selectors(&tokenize(s)).is_none(), "{s}");
+        }
+        // The values of some attributes of HTML are the same in small and in capital letters.
+        let h = "<p align=Left data-k=Left lang=x></p>";
+        for (s, n) in [("[align=left]", 1), ("[align=left s]", 0), ("[data-k=left]", 0), ("[data-k=left i]", 1), ("p:nth-child(+n + 1)", 1), ("p:nth-child(2n- 1)", 1), ("p:nth-child(99999999999)", 0), ("p:nth-child(-99999999999n + 1)", 1), ("p:nth-child(-n - 99999999999)", 0)] {
+            assert_eq!(q(h, s), n, "{s}");
+        }
+    }
     /// The shortcuts of `query` against looking at every element, while the document changes.
     #[test]
     fn queries_find_the_same_without_the_index() {
@@ -1031,7 +1276,7 @@ mod tests {
             (seed >> 8) as usize % n
         };
         let sels = ["i", ".x", ".y, i", "#a .x", "#b i, b", ".z > i", "[data-k]", "[viewbox]", "svg g", ".x.z", ".y i", "i:not(.x)", "DIV", "p", ".x + .y", "#a, #b", "b .w", "* > .z", "[data-k] ~ b", ".w b"];
-        let sels = sels.map(|s| parse_selector_list(&tokenize(s), None).unwrap());
+        let sels = sels.map(|s| parse_selectors(&tokenize(s)).unwrap());
         let mut els = vec![d.body(), d.by_id("a")];
         for step in 0..3000 {
             let n = els[rnd(els.len())];
@@ -1066,7 +1311,7 @@ mod tests {
     }
     #[test]
     fn specificity() {
-        let sp = |s: &str| parse_selector_list(&tokenize(s), None).unwrap()[0].spec;
+        let sp = |s: &str| parse_selectors(&tokenize(s)).unwrap()[0].spec;
         assert_eq!(sp("#a .b c"), (1 << 20) + (1 << 10) + 1);
         assert_eq!(sp(":where(#a) b"), 1);
         assert_eq!(sp(":is(#a, b)"), 1 << 20);
@@ -1075,7 +1320,7 @@ mod tests {
     #[test]
     fn invalid() {
         for s in ["", "a >", "> a", "a:bogus", ".", "a,,b", "::nope"] {
-            assert!(parse_selector_list(&tokenize(s), None).is_none(), "{s}");
+            assert!(parse_selectors(&tokenize(s)).is_none(), "{s}");
         }
     }
 }

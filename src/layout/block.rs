@@ -163,6 +163,23 @@ impl Lx<'_> {
         Some(if s.border_box { h * r } else { (h - self.pbh(b)).max(0.) * r + self.pbw(b) })
     }
 
+    /// Width that the height in the style makes through `aspect-ratio`, after the limits of the height.
+    pub(super) fn width_by_ratio(&self, b: BoxId, cb_h: Option<f32>) -> Option<f32> {
+        let s = &self.b[b as usize].style;
+        s.aspect?;
+        let h = self.spec_h(b, &s.height, cb_h)?;
+        self.ratio_w(b, self.clamp_h(b, h, cb_h))
+    }
+    /// Limits of the height are limits of an automatic width too.
+    pub(super) fn ratio_limits(&self, b: BoxId, w: f32, cb_h: Option<f32>) -> f32 {
+        let s = &self.b[b as usize].style;
+        if s.aspect.is_none() || !s.width.is_auto() {
+            return w;
+        }
+        let lim = |l: &Len| self.spec_h(b, l, cb_h).and_then(|h| self.ratio_w(b, h));
+        w.min(lim(&s.max_h).unwrap_or(f32::MAX)).max(lim(&s.min_h).unwrap_or(0.))
+    }
+
     /// Definite border-box height, if the style gives one.
     pub(super) fn def_h(&mut self, b: BoxId, w: f32, cb_h: Option<f32>) -> Option<f32> {
         if let Kind::Rep(_) = self.b[b as usize].kind {
@@ -185,15 +202,7 @@ impl Lx<'_> {
         let s = x.style.clone();
         let w = match self.spec_w(b, &s.width, Some(cb_w)) {
             Some(w) => w,
-            None => match self.spec_h(b, &s.height, cb_h).and_then(|h| self.ratio_w(b, h)) {
-                Some(w) => w,
-                // Limits of the height are limits of the width too.
-                None if s.aspect.is_some() => {
-                    let lim = |l: &Len| self.spec_h(b, l, cb_h).and_then(|h| self.ratio_w(b, h));
-                    avail.min(lim(&s.max_h).unwrap_or(f32::MAX)).max(lim(&s.min_h).unwrap_or(0.))
-                }
-                None => avail,
-            },
+            None => self.width_by_ratio(b, cb_h).unwrap_or_else(|| self.ratio_limits(b, avail, cb_h)),
         };
         self.clamp_w(b, w, Some(cb_w))
     }
@@ -209,13 +218,11 @@ impl Lx<'_> {
         let w = match self.spec_w(b, &s.width, Some(cb_w)) {
             Some(w) if table => w.max(self.intrinsic(b).0),
             Some(w) => w,
-            None => {
+            None => self.width_by_ratio(b, cb_h).unwrap_or_else(|| {
                 let h = self.spec_h(b, &s.height, cb_h);
-                h.and_then(|h| self.ratio_w(b, h)).unwrap_or_else(|| {
-                    let (mn, mx) = self.intrinsic_h(b, h);
-                    mx.min(avail.max(mn))
-                })
-            }
+                let (mn, mx) = self.intrinsic_h(b, h);
+                self.ratio_limits(b, mx.min(avail.max(mn)), cb_h)
+            }),
         };
         self.clamp_w(b, w, Some(cb_w))
     }
@@ -341,7 +348,7 @@ impl Lx<'_> {
             || (s.clips() && !(s.overflow_x == Overflow::Clip && s.overflow_y == Overflow::Clip))
             || s.container
             || s.align_content != Align::Normal
-            || s.contain_paint
+            || s.held() & (hold::LAYOUT | hold::PAINT) != 0
             || matches!(p.kind, Kind::Flex | Kind::Grid)
             || p.vcenter
             || x.fieldset
@@ -372,9 +379,12 @@ impl Lx<'_> {
             }
             match if s.width.has_pct() || s.width == Len::FitContent { None } else { self.spec_w(b, &s.width, None) } {
                 Some(w) => (mn, mx) = (w, w),
-                None => match self.spec_h(b, &s.height, up).and_then(|h| self.ratio_w(b, h)) {
+                None => match self.width_by_ratio(b, up) {
                     Some(w) => (mn, mx) = (w, w),
-                    None => (mn, mx) = self.intrinsic(b),
+                    None => {
+                        (mn, mx) = self.intrinsic(b);
+                        (mn, mx) = (self.ratio_limits(b, mn, up), self.ratio_limits(b, mx, up));
+                    }
                 },
             }
             let lo = self.spec_w(b, &s.min_w, None).unwrap_or(0.);
@@ -415,7 +425,10 @@ impl Lx<'_> {
         let edges = self.save_edges(b);
         let (mn, mx) = match self.b[b as usize].kind.clone() {
             // Containers that are asked for their width cannot get it from their contents.
-            Kind::Block | Kind::Flex | Kind::Grid if self.b[b as usize].style.container => (0., 0.),
+            Kind::Block | Kind::Flex | Kind::Grid | Kind::Caption if self.b[b as usize].style.container || self.b[b as usize].style.held() & (hold::SIZE | hold::INLINE) != 0 => {
+                let w = self.b[b as usize].style.blank[0].1.unwrap_or(0.);
+                (w, w)
+            }
             Kind::Rep(_) => {
                 let w = self.rep_size(b, None, None, None).0 - self.pbw(b);
                 (w, w)
@@ -568,8 +581,21 @@ impl Lx<'_> {
         } else {
             ch
         };
+        let n = self.b[b as usize].node;
+        let area = self.b[b as usize].shrink && self.d.tag(n) == "textarea" && self.b[b as usize].pseudo.is_none();
+        let ch = if area {
+            let (up, down) = self.strut(b);
+            self.d.attr(n, "rows").and_then(|v| v.trim().parse::<u16>().ok()).filter(|r| *r > 0).unwrap_or(2) as f32 * (up + down)
+        } else {
+            ch
+        };
+        let held = s.held();
+        // Nor is the height of what holds its size to itself up to its contents.
+        let ch = if held & hold::SIZE != 0 && !matches!(self.b[b as usize].kind, Kind::Rep(_)) { s.blank[1].1.unwrap_or(0.) } else { ch };
         let auto = |me: &Self, c: f32| me.clamp_h(b, c + pbh, cb_h);
         let used = match (h, ratio) {
+            // Tables are never lower than their rows.
+            (Some(h), _) if self.b[b as usize].kind == Kind::Table => h.max(ch + pbh),
             (Some(h), _) => h,
             (None, Some(r)) if s.clips() || !s.min_h.is_auto() => r,
             // Content taller than the ratio box stretches it.
@@ -599,9 +625,19 @@ impl Lx<'_> {
         }
         let x = &mut self.b[b as usize];
         x.h = used;
+        if area {
+            (x.base, x.last_base) = (None, None);
+        } else if x.vcenter && x.base.is_none() {
+            // An empty button stands on the line with what would be its contents.
+            x.base = Some(used - x.bw[2] - x.pad[2]);
+            x.last_base = x.base;
+        }
         if (used - pbh - ch).abs() > 0.01 {
             // `min-height` and the like keep the last margin inside.
             x.trail = Mg::default();
+        }
+        if held & hold::LAYOUT != 0 {
+            (x.base, x.last_base) = (None, None);
         }
         let size = Size { h: used, base: x.base, last_base: x.last_base, trail: x.trail };
         x.calm = calm;
@@ -784,7 +820,7 @@ impl Lx<'_> {
         let (left, top) = (x.bw[3] + x.pad[3], x.bw[0] + x.pad[0]);
         let bfc_root = self.is_bfc(b);
         let mut at_top = !bfc_root && top == 0.;
-        let open_bottom = !bfc_root && x.bw[2] + x.pad[2] == 0. && x.style.height.is_auto() && (ih.is_none() || x.split);
+        let open_bottom = !bfc_root && x.bw[2] + x.pad[2] == 0. && (x.style.height.is_auto() || x.style.height.has_pct()) && (ih.is_none() || x.split);
         let kids = x.kids.clone();
         if let (Some(n), true) = (self.col_count(b, iw), kids.len() > 1) {
             return self.layout_columns(b, iw, n);
@@ -800,7 +836,8 @@ impl Lx<'_> {
             self.layout(k, w, h, ih, None);
             let x = &self.b[k as usize];
             let auto = |i: usize| x.style.margin[i].is_auto() as u8 as f32;
-            let dx = (avail - w).max(0.) * auto(3) / (auto(1) + auto(3)).max(1.);
+            let start = if self.b[b as usize].style.rtl && auto(1) + auto(3) == 0. { 1. } else { auto(3) };
+            let dx = (avail - w).max(0.) * start / (auto(1) + auto(3)).max(1.);
             let (m, h) = (x.m, x.h);
             y = (m[0] + h + m[2] - self.b[b as usize].bw[0]).max(0.);
             self.put(k, left + m[3] + dx, m[0]);
@@ -812,7 +849,10 @@ impl Lx<'_> {
                 continue;
             }
             if self.is_abs(k) {
-                self.put(k, left + self.lone_x(b, k, iw), top + y + mg.sum());
+                let at = y + mg.sum();
+                // What would stand in a line stands beside the floats.
+                let (l, r) = if bfc.fl.is_empty() || !self.b[k as usize].style.was_inline { (ox, ox + iw) } else { bfc.band(oy + at, 0., ox, ox + iw) };
+                self.put(k, left + l - ox + self.lone_x(b, k, r - l), top + at);
                 continue;
             }
             self.edges(k, iw);
@@ -871,7 +911,10 @@ impl Lx<'_> {
             let st = self.b[k as usize].style.clone();
             let free = r - l - w;
             let align = self.b[b as usize].style.text_align;
+            let rtl = self.b[b as usize].style.rtl;
             let dx = match (st.margin[3].is_auto(), st.margin[1].is_auto()) {
+                // What does not fit sticks out where lines end.
+                _ if rtl && free < 0. => free,
                 (true, true) => (free / 2.).max(0.),
                 (true, false) => free.max(0.),
                 (false, true) => 0.,
@@ -880,7 +923,7 @@ impl Lx<'_> {
                     TextAlign::Right => free.max(0.),
                     _ => 0.,
                 },
-                _ if self.b[b as usize].style.rtl && free > 0. => free,
+                _ if rtl => free,
                 _ => 0.,
             };
             let cx = l - ox + dx;
@@ -1002,7 +1045,8 @@ impl Lx<'_> {
                 y = 0.;
             }
             let m = self.b[*k as usize].m;
-            self.put(*k, left + c as f32 * (cw + gap) + m[3], top + y + m[0]);
+            let at = if s.rtl { n.saturating_sub(c + 1) } else { c };
+            self.put(*k, left + at as f32 * (cw + gap) + m[3], top + y + m[0]);
             y += h;
             mx = mx.max(y);
         }

@@ -12,8 +12,8 @@ use super::compile::{self, Scripts};
 use super::{fetch, files, input, ports, storage, windows, worker, worlds, Msg, Out};
 use crate::css::cascade::media_matches;
 use crate::css::computed;
-use crate::css::parse::{parse_decl, parse_decls, parse_sheet_at, plain_name, supports, to_css, tokenize, Decl, Rule, Tok};
-use crate::css::select::{self, parse_selector_list, Pseudo, Sels};
+use crate::css::parse::{parse_decl, parse_decls, parse_sheet_at, plain_name, supports, to_css, tokenize, valid_rules, Decl, Rule, Tok};
+use crate::css::select::{self, parse_selectors, Pseudo, Sels};
 use crate::css::style::*;
 use crate::css::values::{color, Cx, Easing, Rgba};
 use crate::dom::*;
@@ -41,6 +41,8 @@ const CRYPTO_JS: &str = include_str!("js/crypto.js");
 const IDB_JS: &str = include_str!("js/idb.js");
 const FILES_JS: &str = include_str!("js/files.js");
 const WINDOWS_JS: &str = include_str!("js/windows.js");
+const GEOMETRY_JS: &str = include_str!("js/geometry.js");
+const SHAPE_JS: &str = include_str!("js/shape.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 const HIDE_JS: &str = include_str!("js/hide.js");
 static INTL: Own = OnceLock::new();
@@ -49,7 +51,7 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 fn dom_text() -> String {
-    DOM_JS.replacen("__MEDIA__", MEDIA_JS, 1).replacen("__CANVAS__", CANVAS_JS, 1).replacen("__WEBGL__", WEBGL_JS, 1).replacen("__EDIT__", EDIT_JS, 1).replacen("__WASM__", WASM_JS, 1).replacen("__XPATH__", XPATH_JS, 1).replacen("__CRYPTO__", CRYPTO_JS, 1).replacen("__IDB__", IDB_JS, 1).replacen("__FILES__", FILES_JS, 1).replacen("__WINDOWS__", WINDOWS_JS, 1)
+    DOM_JS.replacen("__MEDIA__", MEDIA_JS, 1).replacen("__CANVAS__", CANVAS_JS, 1).replacen("__WEBGL__", WEBGL_JS, 1).replacen("__EDIT__", EDIT_JS, 1).replacen("__WASM__", WASM_JS, 1).replacen("__XPATH__", XPATH_JS, 1).replacen("__CRYPTO__", CRYPTO_JS, 1).replacen("__IDB__", IDB_JS, 1).replacen("__FILES__", FILES_JS, 1).replacen("__WINDOWS__", WINDOWS_JS, 1).replacen("__GEOMETRY__", GEOMETRY_JS, 1).replacen("__SHAPE__", SHAPE_JS, 1)
 }
 /// Loads the browser's own scripts, as every page needs them.
 pub fn prepare() {
@@ -383,11 +385,13 @@ fn url_parts(u: &Url) -> Vec<String> {
     ]
 }
 fn url_set(u: &mut Url, i: u32, v: &str) -> bool {
+    // Line breaks and tabs are nowhere in an address.
+    let v = &*v.replace(['\t', '\n', '\r'], "");
     match i {
         8 => u.set_fragment(v),
         7 => u.set_query(v),
-        _ if u.opaque => {}
         1 => u.set_scheme(v),
+        _ if u.opaque || matches!(i, 2 | 3 | 5) && (u.host.is_empty() || u.scheme == "file") => {}
         2 => u.set_user(v),
         3 => u.set_password(v),
         4 | 10 => return u.set_host(v, i == 10),
@@ -403,7 +407,7 @@ pub fn selectors(h: &Host, s: &str) -> Option<Sels> {
     if let Some(l) = st.selectors.get(s) {
         return l.clone();
     }
-    let l: Option<Sels> = parse_selector_list(&tokenize(s), None).map(|v| Rc::new(v.into()));
+    let l: Option<Sels> = parse_selectors(&tokenize(s)).map(|v| Rc::new(v.into()));
     if st.selectors.len() > 500 {
         st.selectors.clear();
     }
@@ -421,11 +425,14 @@ fn usual(d: &mut Decl) {
         let mut out: Option<Vec<Tok>> = None;
         for (i, x) in t.iter().enumerate() {
             let y = if let Tok::Func(n, a) = x { spaced(a).map(|a| Tok::Func(n.clone(), a.into())) } else { None };
-            let gap = *x == Tok::Comma && t.get(i + 1).is_some_and(|t| *t != Tok::Ws);
-            if out.is_none() && (y.is_some() || gap) {
+            let slash = *x == Tok::Delim('/');
+            let gap = (*x == Tok::Comma || slash) && t.get(i + 1).is_some_and(|t| *t != Tok::Ws);
+            let before = slash && i > 0 && t[i - 1] != Tok::Ws;
+            if out.is_none() && (y.is_some() || gap || before) {
                 out = Some(t[..i].to_vec());
             }
             if let Some(o) = &mut out {
+                o.extend(before.then_some(Tok::Ws));
                 o.push(y.unwrap_or_else(|| x.clone()));
                 o.extend(gap.then_some(Tok::Ws));
             }
@@ -437,7 +444,7 @@ fn usual(d: &mut Decl) {
         return;
     }
     let len = matches!(p, "width" | "height" | "top" | "right" | "bottom" | "left" | "inset" | "font-size" | "gap" | "row-gap" | "column-gap") || ["margin", "padding", "min-", "max-"].iter().any(|k| p.starts_with(k)) || p.starts_with("border-") && (p.ends_with("width") || p.ends_with("radius"));
-    let rgb = |t: &Tok| matches!(t, Tok::Hash(_)) || matches!(t, Tok::Func(n, a) if matches!(&**n, "rgb" | "rgba" | "hsl" | "hsla") && !a.iter().any(|t| t.is_ident("from")));
+    let rgb = |t: &Tok| matches!(t, Tok::Hash(_) | Tok::HashNo(_)) || matches!(t, Tok::Func(n, a) if matches!(&**n, "rgb" | "rgba" | "hsl" | "hsla") && !a.iter().any(|t| t.is_ident("from")));
     let zero = |t: &Tok| len && *t == Tok::Num(0.);
     if d.value.iter().any(|t| zero(t) || rgb(t)) {
         let cx = Cx { em: 16., ch: 0.5, rem: 16., lh: 19., vw: 1280., vh: 800., cqw: 1280., zoom: 1., color: Rgba::BLACK, dark: false, binds: vec![] };
@@ -450,9 +457,38 @@ fn usual(d: &mut Decl) {
     if let Some(v) = spaced(&d.value) {
         d.value = v.into();
     }
+    // The case of letters only matters in names that a page has made up.
+    let big = |t: &Tok| matches!(t, Tok::Ident(i) if i.bytes().any(|c| c.is_ascii_uppercase()));
+    if d.value.iter().any(big) && !["font", "animation", "grid", "counter", "contain", "list-style", "will-change", "view-transition"].iter().any(|k| p.starts_with(k)) {
+        d.value = d.value.iter().map(|t| match t {
+            Tok::Ident(i) => Tok::Ident(i.to_ascii_lowercase().into()),
+            t => t.clone(),
+        }).collect();
+    }
+}
+/// A style as other browsers write it, without what is not valid in it.
+fn style_text(s: &str) -> String {
+    let mut l: Vec<Decl> = vec![];
+    for mut d in parse_decls(&tokenize(s)).into_iter().filter(|d| d.var || supports_decl(d)) {
+        if l.iter().any(|x| x.prop == d.prop && x.important && !d.important) {
+            continue;
+        }
+        l.retain(|x| x.prop != d.prop);
+        usual(&mut d);
+        l.push(d);
+    }
+    write_decls(&l)
 }
 fn write_decls(l: &[Decl]) -> String {
-    l.iter().map(|d| format!("{}: {}{};", d.prop.as_str(), to_css(&d.value).trim(), if d.important { " !important" } else { "" })).collect::<Vec<_>>().join(" ")
+    let name = |p: &str| match p.strip_prefix("--").filter(|r| r.contains(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '-' && c != '_')) {
+        Some(r) => r.chars().fold(String::from("--"), |s, c| match c {
+            c if c.is_ascii_control() => s + &format!("\\{:x} ", c as u32),
+            c if c.is_ascii() && !c.is_ascii_alphanumeric() && c != '-' && c != '_' => s + "\\" + c.encode_utf8(&mut [0; 4]),
+            c => s + c.encode_utf8(&mut [0; 4]),
+        }),
+        None => p.to_string(),
+    };
+    l.iter().map(|d| format!("{}: {}{};", name(d.prop.as_str()), to_css(&d.value).trim(), if d.important { " !important" } else { "" })).collect::<Vec<_>>().join(" ")
 }
 /// Longhands whose value a shorthand sets, for reading `style.marginTop` after `margin: 1px`.
 fn covers(short: &str, long: &str) -> bool {
@@ -525,8 +561,16 @@ fn style_names(d: &Dom, n: NodeId) -> Vec<&'static str> {
         let lines = s == "font" && x.value.contains(&Tok::Delim('/'));
         let whole = x.var || lines || parts.is_empty() || !exact(&x.value) && parts.iter().any(|k| words_for(&x, k).is_none());
         let new = if whole { vec![s] } else { parts };
-        out.retain(|o| !new.contains(o));
-        out.extend(new);
+        if new[..] != [s] {
+            out.retain(|o| !new.contains(o));
+        }
+        // One of those from a shorthand that is set again keeps its place, as scripts change them while
+        // they go through the list.
+        for n in new {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
     }
     out
 }
@@ -636,13 +680,16 @@ fn metrics(d: &mut Doc, n: NodeId, k: usize) -> f64 {
     let mut op = 0;
     // Sizes do not depend on where it is.
     let place = !(2..10).contains(&k);
-    if place && e.style.position != Position::Fixed && n != body {
+    if place && n != body {
+        let fixed = e.style.position == Position::Fixed;
         let mut p = d.d.flat_parent(n);
         while p != 0 {
             let pb = l.box_of(p);
-            if pb != 0 && d.d.el(p).is_some() {
+            // One inside a shadow tree that `n` is only shown in is nothing for its scripts.
+            if pb != 0 && d.d.el(p).is_some() && d.d.in_sight(p, n) {
                 let s = &l.b[pb as usize].style;
-                if p == body || s.position != Position::Static || s.has_transform() || (e.style.position == Position::Static && matches!(d.d.tag(p), "td" | "th" | "table")) {
+                let holds = s.holds(fixed, matches!(l.b[pb as usize].kind, crate::layout::Kind::Inline));
+                if holds || !fixed && (p == body || s.position != Position::Static) || (e.style.position == Position::Static && matches!(d.d.tag(p), "td" | "th" | "table")) {
                     op = p;
                     break;
                 }
@@ -738,10 +785,20 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
     if let Some(ps) = ps {
         return match d.st.pseudos.get(&(n, ps)).cloned() {
             Some(s) => computed::value(&s, p, None),
-            None if p == "content" => "none".into(),
+            None if p == "content" && matches!(ps, Pseudo::Before | Pseudo::After) => "none".into(),
             // It is not there, but would look like this.
             None => computed::value(&Style::inherit(&own), p, None),
         };
+    }
+    // Only there does it mean something: as small as what is in it.
+    if matches!(p, "min-width" | "min-height" | "min-inline-size" | "min-block-size") && (if p.ends_with("width") || p.contains("inline") { &own.min_w } else { &own.min_h }).is_auto() && own.display != Display::None && !matches!(own.position, Position::Absolute | Position::Fixed) {
+        let mut up = d.d.flat_parent(n);
+        while d.d.el(up).is_some() && d.st.style_of(&d.d, up).display == Display::Contents {
+            up = d.d.flat_parent(up);
+        }
+        if d.d.el(up).is_some() && matches!(d.st.style_of(&d.d, up).display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid) {
+            return "auto".into();
+        }
     }
     let b = d.l.box_of(n);
     let used = (geo && b != 0 && own.display != Display::None).then(|| {
@@ -760,7 +817,7 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
             [t.or(bo.map(|x| -x)).unwrap_or(0.), r.or(l.map(|x| -x)).unwrap_or(0.), bo.or(t.map(|x| -x)).unwrap_or(0.), l.or(r.map(|x| -x)).unwrap_or(0.)]
         };
         let tracks = d.l.grids.get(&b).filter(|_| matches!(own.display, Display::Grid | Display::InlineGrid)).cloned().unwrap_or_default();
-        computed::Used { w: e.w, h: e.h, pad: e.pad, bw: e.bw, m: e.m, inset, tracks }
+        computed::Used { w: e.w, h: e.h, pad: e.pad, bw: e.bw, m: d.l.margins(b), inset, tracks }
     });
     computed::value(&own, p, used.as_ref())
 }
@@ -880,7 +937,7 @@ pub fn after_insert(h: &Host, l: &[NodeId]) -> u32 {
         while let Some(n) = stack.pop() {
             if let Some(e) = d.d.el(n) {
                 let (tag, sh) = (e.tag, e.shadow);
-                if s.auto == 0 && matches!(tag.as_str(), "input" | "textarea") && d.d.attr(n, "autofocus").is_some() {
+                if s.auto == 0 && d.d.attr(n, "autofocus").is_some() {
                     s.auto = n;
                 }
                 match tag.as_str() {
@@ -1165,7 +1222,64 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             if at != 0 { l.push(Walk { k, root, at, before }); }
         };
         walked |k: u32| Nul(h.doc.borrow().d.walks.iter().find(|w| w.k == k).map(|w| vec![w.at, w.before as u32]));
-        fits |p: u32, n: u32, old: u32| nodes::fits(&h.doc.borrow().d, p, n, old);
+        wrong |p: u32, n: u32, b: u32, old: u32| nodes::wrong(&h.doc.borrow().d, p, n, b, old);
+        same |a: u32, b: u32| h.doc.borrow().d.same(a, b);
+        // The ends of ranges, by their numbers: they move with the document.
+        spot |k: u32, a: u32, i: u32, b: u32, j: u32| {
+            let (l, ends) = (&mut h.doc.borrow_mut().d.spots, [(a, i), (b, j)]);
+            match l.binary_search_by_key(&k, |s| s.k) {
+                Ok(at) => l[at].ends = ends,
+                Err(at) => l.insert(at, Spot { k, ends }),
+            }
+        };
+        spotAt |k: u32| {
+            let l = &h.doc.borrow().d.spots;
+            Nul(l.binary_search_by_key(&k, |s| s.k).ok().map(|at| { let [a, b] = l[at].ends; vec![a.0, a.1, b.0, b.1] }))
+        };
+        unspot |k: u32| {
+            let l = &mut h.doc.borrow_mut().d.spots;
+            if let Ok(at) = l.binary_search_by_key(&k, |s| s.k) { l.remove(at); }
+        };
+        shift |n: u32, lo: u32, hi: u32, to: u32, at: u32| h.doc.borrow_mut().d.shift(n, lo, hi, to, at);
+        // Which of two places in one tree comes first.
+        places |a: u32, i: u32, b: u32, j: u32| nodes::places(&h.doc.borrow().d, (a, i), (b, j));
+        // What a document of a script is: the type and the address. Then these nodes, not in any document, belong to it.
+        docIs |n: u32, kind: T, url: T| { h.doc.borrow_mut().d.docs.insert(n, crate::dom::Doc { kind: kind.0.into(), url: url.0.into() }); };
+        docKind |c: Ctx<'js>, n: u32, url: bool| bind::js(&c, Nul(h.doc.borrow().d.docs.get(&n).map(|d| if url { &*d.url } else { &*d.kind })));
+        home |n: u32, doc: u32| {
+            let d = &mut h.doc.borrow_mut().d;
+            if doc == d.root { d.homes.remove(&n); } else { d.homes.insert(n, doc); }
+        };
+        docOf |n: u32| h.doc.borrow().d.doc_of(n);
+        inXml |n: u32| h.doc.borrow().d.in_xml(n);
+        createDoctype |t: T| { let n = h.doc.borrow_mut().d.alloc(Data::Doctype(t.0.into())); h.s.borrow_mut().orphans.push(n); n };
+        // Makes this text a CDATA section, this comment an instruction for `to`, and gives this element its namespace.
+        asCdata |n: u32| { h.doc.borrow_mut().d.odd.insert(n, Odd::Cdata); };
+        asPi |n: u32, to: T| { h.doc.borrow_mut().d.odd.insert(n, Odd::Pi(to.0.into())); };
+        piTo |c: Ctx<'js>, n: u32| bind::js(&c, match h.doc.borrow().d.odd.get(&n) { Some(Odd::Pi(t)) => &**t, _ => "" });
+        named |n: u32, space: T, prefix: T| { h.doc.borrow_mut().d.odd.insert(n, Odd::Name { space: space.0.into(), prefix: prefix.0.into() }); };
+        // The namespace of an attribute, and the full name of the one with a namespace and a name without prefix.
+        attrSpace |c: Ctx<'js>, n: u32, k: T| bind::js(&c, h.doc.borrow().d.attr_space(n, k.0));
+        attrIn |c: Ctx<'js>, n: u32, space: T, k: T| {
+            let b = h.doc.borrow();
+            let l = b.d.el(n).map_or(&[][..], |e| &e.attrs);
+            let own = |a: &str| { let s = b.d.attr_space(n, a); s == space.0 && if s.is_empty() { a == k.0 } else { a.split_once(':').map_or(a, |x| x.1) == k.0 } };
+            bind::js(&c, Nul(l.iter().map(|a| a.0.as_str()).find(|a| own(a))))
+        };
+        setSpace |n: u32, k: T, space: T| {
+            let (d, k) = (&mut h.doc.borrow_mut().d, Atom::new(k.0));
+            if d.attr_space(n, k.as_str()) != space.0 {
+                let l = d.spaces.entry(n).or_default();
+                l.retain(|x| x.0 != k);
+                l.push((k, space.0.into()));
+            }
+        };
+        // Elements below `n` by namespace and name, where `*` is any: with the name as it was written if there is no namespace.
+        byNames |c: Ctx<'js>, n: u32, any: bool, space: T, k: T, p: Value<'js>| {
+            let l = nodes::by_names(&h.doc.borrow().d, n, Some(space.0).filter(|_| any), k.0);
+            home(&c).and_then(|x| x.list(&l, p.as_raw()))
+        };
+        prefixed | | h.doc.borrow().d.odd.values().any(|o| matches!(o, Odd::Name { prefix, .. } if !prefix.is_empty()));
         connected |n: u32| h.doc.borrow().d.connected(n);
         rootOf |n: u32, c: Rest<bool>| h.doc.borrow().d.root_of(n, c.0.first() == Some(&true));
         order |a: u32, b: u32| h.doc.borrow().d.order(a, b) as i32;
@@ -1189,6 +1303,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         createFragment | | { let n = h.doc.borrow_mut().d.alloc(Data::Fragment); h.s.borrow_mut().orphans.push(n); n };
         clone |n: u32, deep: bool| {
             let c = h.doc.borrow_mut().d.clone_node(n, deep);
+            h.shaded();
             h.copy_started(n, c);
             h.s.borrow_mut().orphans.push(c);
             c
@@ -1225,22 +1340,25 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         };
         text |n: u32| h.doc.borrow().d.text_content(n);
         data |c: Ctx<'js>, n: u32| match &h.doc.borrow().d.n(n).data { Data::Text(s) | Data::Comment(s) => bind::js(&c, &**s), Data::Doctype(s) => bind::js(&c, &**s), _ => bind::js(&c, "") };
-        setData |n: u32, s: T| {
+        // The text of a node is now `s`: `come` characters have come to `at`, where `gone` were.
+        setData |n: u32, s: T, at: u32, gone: u32, come: u32| {
             let mut d = h.doc.borrow_mut();
-            d.d.set_text(n, &s.0);
+            d.d.splice_text(n, at, gone, come, &s.0);
             let p = d.d.n(n).parent;
             d.style_text(p);
         };
         html |n: u32, outer: Rest<bool>| { let mut s = String::new(); h.doc.borrow().d.serialize(n, outer.0.first() == Some(&true), &mut s); s };
         innerText |n: u32| inner_text(&mut h.doc.borrow_mut(), n);
-        parse |cx_: Ctx<'js>, n: u32, s: T| {
+        // `shades`: templates can be shadow trees.
+        parse |cx_: Ctx<'js>, n: u32, s: T, shades: Rest<bool>| {
             let (f, fresh) = {
                 let mut d = h.doc.borrow_mut();
                 let (tag, ns) = d.d.el(n).map_or(("body", Ns::Html), |e| (e.tag.as_str(), e.ns));
                 d.d.fresh.clear();
-                let f = Parser::parse_fragment(&mut d.d, tag, ns, &s.0);
+                let f = Parser::parse_fragment(&mut d.d, tag, ns, &s.0, shades.0.first() == Some(&true));
                 (f, std::mem::take(&mut d.d.fresh))
             };
+            h.shaded();
             h.mark_started(f);
             h.s.borrow_mut().orphans.push(f);
             let on: Vec<u32> = { let d = h.doc.borrow(); fresh.into_iter().filter(|&n| d.d.el(n).is_some_and(|e| e.attrs.iter().any(|a| a.0.as_str().starts_with("on")))).collect() };
@@ -1258,16 +1376,17 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
                 c = d.d.next_in(c, n);
             }
         };
-        // The text is read as XML if there are two arguments, and as nothing if the second is false.
+        // The text is read as XML if there are two arguments, and as nothing if the second is false. With three
+        // it is HTML whose templates can be shadow trees.
         parseDoc |s: S, xml: Rest<bool>| {
             // Built in the same arena, with the live document's root and id index put aside.
             let mut d = h.doc.borrow_mut();
             let r = d.d.alloc(Data::Document);
             let (root, ids, quirks) = (std::mem::replace(&mut d.d.root, r), std::mem::take(&mut d.d.ids), d.d.quirks);
-            let html = match xml.0.first() {
-                None => Some(s.0),
-                Some(false) => None,
-                Some(true) => crate::html::parse_xml(&mut d.d, s.0).err().map(|e| {
+            let html = match xml.0[..] {
+                [] | [_, _, ..] => Some(s.0),
+                [false] => None,
+                [true] => crate::html::parse_xml(&mut d.d, s.0).err().map(|e| {
                     let l: Vec<u32> = d.d.children(r).collect();
                     for c in l {
                         d.d.detach(c);
@@ -1278,12 +1397,16 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             };
             if let Some(t) = html {
                 let mut p = Parser::new(t);
+                if xml.0.len() > 1 {
+                    p = p.with_shades();
+                }
                 p.scripting = false;
                 while let crate::html::Step::Script(_) = p.run(&mut d.d) {}
             }
             (d.d.root, d.d.ids, d.d.quirks) = (root, ids, quirks);
             d.d.fresh.clear();
             drop(d);
+            h.shaded();
             h.mark_started(r);
             h.s.borrow_mut().orphans.push(r);
             r
@@ -1306,19 +1429,25 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             Nul(d.d.named(Name::Tag(t)).filter(|_| !deep).map(|l| { let mut l = l.to_vec(); l.sort_by(|&a, &b| d.d.order(a, b)); l }))
         };
         shadow |n: u32| h.doc.borrow().d.el(n).map_or(0, |e| e.shadow);
-        attachShadow |n: u32, closed: bool| {
+        canHost |n: u32| h.doc.borrow().d.can_host(n);
+        noShade |s: T| h.doc.borrow_mut().d.no_shade.push(Atom::new(s.0));
+        // The bits of `dom::shade`; with `to` they change.
+        shade |s: u32, to: Rest<u32>| {
             let mut d = h.doc.borrow_mut();
-            let s = d.d.alloc(Data::Shadow { host: n });
-            if let Some(e) = d.d.el_mut(n) { e.shadow = s }
-            d.d.restyle_below(n);
-            d.d.lay(n, BUILD);
+            if let (Some(h), Some(to)) = (d.d.shades.get_mut(&s), to.0.first()) { *h = *to as u8 }
+            u32::from(d.d.shades.get(&s).copied().unwrap_or(0))
+        };
+        attachShadow |n: u32, how: u32| {
+            let mut d = h.doc.borrow_mut();
+            let s = d.d.attach(n, how as u8);
             d.sheets_dirty = true;
             h.s.borrow_mut().epoch += 1;
-            h.worlds.close(s, closed);
+            h.worlds.close(s, how as u8 & crate::dom::shade::CLOSED != 0);
             s
         };
         slotOf |n: u32| nodes::slot_of(&h.doc.borrow().d, n);
-        path |n: u32, composed: bool| nodes::path(&h.doc.borrow().d, n, composed);
+        path |n: u32, composed: bool, rel: u32| nodes::path(&h.doc.borrow().d, n, composed, rel);
+        seenFrom |n: u32, from: u32| nodes::seen_from(&h.doc.borrow().d, n, from);
         assigned |n: u32| h.doc.borrow().d.assigned(n);
         content |n: u32| h.doc.borrow().d.el(n).map_or(0, |e| e.content);
         touch |n: u32| h.doc.borrow_mut().d.touch(n);
@@ -1516,7 +1645,8 @@ fn geometry<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         scroll |n: u32, k: u32| { let mut d = h.doc.borrow_mut(); d.flush(); let s = d.scroll(n); if k == 0 { s.0 as f64 } else { s.1 as f64 } };
         scrollTo |n: u32, x: f64, y: f64, smooth: bool| { let mut d = h.doc.borrow_mut(); d.flush(); d.st.now = h.now() / 1000.; d.scroll_to(n, x as f32, y as f32, smooth) };
         scrollIntoView |n: u32, b: S, i: S, smooth: bool| { let mut d = h.doc.borrow_mut(); d.st.now = h.now() / 1000.; d.scroll_into_view(n, &b.0, &i.0, smooth) };
-        view |k: u32| { let d = h.doc.borrow(); [d.vw, d.vh, h.screen.0.max(d.vw), h.screen.1.max(d.vh), d.scale][k as usize] as f64 };
+        // The screen is never smaller than the window, which a test can make as large as it likes.
+        view |k: u32| { let (d, o) = (h.doc.borrow(), h.outer.get()); [d.vw, d.vh, h.screen.0.max(o.0), h.screen.1.max(o.1), d.scale, o.0, o.1][k as usize] as f64 };
         // Whether the user has just done something.
         recent | | h.ui.borrow().last_input.is_some_and(|t| t.elapsed().as_secs_f32() < 5.);
         fullAsk |on: bool| (h.out)(Out::Fullscreen(on));
@@ -1549,12 +1679,15 @@ fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         cssNames | | computed::NAMES.to_vec();
         cssKnown |p: T| computed::known(&p.0);
         cssSupports |s: T| supports(&tokenize(&s.0));
+        cssRegister |n: T, s: T, i: bool, has: bool, v: T| { let d = &mut *h.doc.borrow_mut(); d.st.register(&mut d.d, &n.0, &s.0, i, has.then_some(&v.0)) as i32 };
         color |s: S| Nul(canvas2d::css_color(&s.0).map(|c| c.to_css()));
+        styleText |s: T| style_text(&s.0);
         styleGet |n: u32, p: T| style_get(&h.doc.borrow().d, n, &p.0);
         styleSet |n: u32, p: T, v: T, i: bool| style_set(&h, n, &p.0, &v.0, i);
         stylePrio |n: u32, p: T| if says(&inline_decls(&h.doc.borrow().d, n), plain_name(&p.0)).is_some_and(|x| x.important) { "important" } else { "" };
         styleNames |n: u32| style_names(&h.doc.borrow().d, n);
-        splitRules |s: S| split_rules(&s.0);
+        // `how` is 0 for a whole sheet, 1 for what is within another rule and 2 for key frames.
+        splitRules |s: S, how: u32| { let l = split_rules(&s.0); if how == 2 { l } else { valid_rules(l, how == 1) } };
         sheetList |n: u32| h.doc.borrow_mut().sheet_list(n);
         sheetShut |n: u32| h.doc.borrow().sheet_shut(n);
         sheetIns |n: u32, i: u32, r: S| {
@@ -1622,6 +1755,9 @@ fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
 fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {
     prims! { o, cx, h;
         now | | h.now();
+        // When that was 0, by the clock.
+        born | | std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |t| t.as_micros() as f64 / 1000.) - h.now();
+        inModule | | h.worker.as_ref().is_some_and(|w| w.module);
         timer |c: Ctx<'js>, ms: f64, rep: bool| h.add_timer(ms, rep, worlds::number(&c));
         clearTimer |id: f64| h.clear_timer(id as u32);
         random |n: u32| Buf(crate::crypto::random(n.min(65536) as usize));
@@ -1655,7 +1791,11 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             }
             Nul(crate::net::decode_as(&b.0, &l))
         };
-        // How many bytes at the end are the start of a letter of which the rest is still to come.
+        charset | | { let d = h.doc.borrow(); d.early.as_ref().and_then(|e| e.charset()).unwrap_or(d.charset) };
+        // The encoding that is meant by a label.
+        encoding |c: Ctx<'js>, l: T| bind::js(&c, Nul(crate::net::labels::encoding(l.0)));
+        // How many bytes at the end are the start of a letter of which the rest is still to come, in UTF-8 and others.
+        unfinished |b: Buf, l: S| crate::net::unfinished(&b.0, &l.0) as u32;
         half |b: Buf| (1..(b.0.len() + 1).min(4)).find(|n| matches!(std::str::from_utf8(&b.0[b.0.len() - n..]), Err(e) if e.valid_up_to() == 0 && e.error_len().is_none())).unwrap_or(0) as u32;
         b64 |b: Buf| base64(&b.0);
         unb64 |s: T| Buf(crate::net::base64_decode(s.0.as_bytes()));
@@ -1667,6 +1807,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         href | | h.doc.borrow().url.to_string();
         referrer | | h.doc.borrow().referrer.clone();
         opened | | h.doc.borrow().opened as u32;
+        stage |k: u32| h.stages.get()[k as usize];
         cookie | | if h.origin() == "null" { String::new() } else { crate::net::net().cookies(&h.site(), h.reach(), &h.part()) };
         setCookie |s: S| if h.origin() != "null" { crate::net::net().set_cookie(&h.site(), &s.0, h.reach(), &h.part()) };
         origin | | h.origin();
@@ -1785,10 +1926,14 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         tz | | storage::local_zone();
         tzOffset |z: S, t: f64| storage::zone_offset(&z.0, t);
         tzList | | storage::zones();
+        locale |l: S, names: u32| Nul(super::words::locale(&l.0, names != 0));
+        isPlain |l: S| super::words::is_plain(&l.0);
+        collate |a: S, b: S, l: S, how: u32| Nul((how & 32 != 0 || a.0.is_ascii() && b.0.is_ascii()).then(|| super::words::collate(&a.0, &b.0, &l.0, how) as i32));
         import |id: u32, base: S, spec: S| Nul(h.start_import(id, &base.0, &spec.0).err());
         invoke |id: u32, chan: S, args: S| h.send(Out::Invoke { id, chan: chan.0, args: args.0 });
     }
-    Ok(())
+    // SAFETY: a new function of this context, and the places stay as long as the program.
+    o.set("plainOrder", unsafe { rquickjs::Value::from_raw(cx.clone(), rquickjs::qjs::JS_NewPlainOrder(cx.as_raw().as_ptr(), super::words::places().as_ptr())) })
 }
 
 fn web_assembly<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {

@@ -1004,6 +1004,29 @@ JS_EXTERN JSValue JS_NewArray(JSContext *ctx);
 // takes ownership of the values
 JS_EXTERN JSValue JS_NewArrayFrom(JSContext *ctx, int count,
                                   const JSValue *values);
+/* graviton: gives what a class of the browser ('ctor') or its prototype has the
+   attributes that Web IDL wants. Returns -1 if there is no memory. */
+JS_EXTERN int JS_ListProperties(JSContext *ctx, JSValueConst obj, bool ctor);
+/* graviton: what a function wants: enough arguments; an object of the browser
+   for 'this' too; one with a mark of JS_SetBrands() */
+#define JS_GUARD_ARGS  1
+#define JS_GUARD_GLOBAL 2 /* or undefined, which is the window */
+#define JS_GUARD_THIS  3
+#define JS_GUARD_BRAND 4
+#define JS_GUARD_CLASS 5 /* only JS_SetFunctionCalls() gives that */
+#define JS_CALLS_NONE   1
+#define JS_CALLS_REJECT 2
+JS_EXTERN void JS_SetFunctionCalls(JSValueConst func, int how);
+/* graviton: whether it is a proxy that a script of the browser has made */
+JS_EXTERN bool JS_IsOwnProxy(JSContext *ctx, JSValueConst val);
+/* graviton: a function that compares two ASCII strings by the places that the
+   128 characters have in `places`, which has to stay */
+JS_EXTERN JSValue JS_NewPlainOrder(JSContext *ctx, const uint8_t *places);
+JS_EXTERN int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard);
+JS_EXTERN void JS_SetBrands(JSContext *ctx, JSValueConst a, JSValueConst b);
+JS_EXTERN JSValue JS_InnerName(JSContext *ctx, JSValueConst name);
+JS_EXTERN int JS_DefineKept(JSContext *ctx, JSValueConst obj, JSValueConst name, JSValueConst setter);
+JS_EXTERN int JS_SetFunctionLength(JSContext *ctx, JSValueConst func, int length);
 /* graviton: */
 JS_EXTERN JSValue JS_NewListFrom(JSContext *ctx, JSValueConst proto, int count,
                                  const JSValue *values);
@@ -1388,6 +1411,9 @@ JS_EXTERN void JS_SetImportFunction(JSContext *ctx, JSValueConst func);
 /* graviton: bytecode is copied, since functions are only taken from it when
    they are first called. Not with this flag: 'buf' has to outlive the runtime. */
 #define JS_READ_OBJ_STATIC    (1 << 4)
+/* graviton: names that begin with '_' are private symbols, the same in all
+   that is read like this */
+#define JS_READ_OBJ_INNER_NAMES (1 << 5)
 // IMPORTANT: don't pass untrusted input to JS_ReadObject or JS_ReadObject2
 JS_EXTERN JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags);
 JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,

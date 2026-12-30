@@ -51,22 +51,22 @@ function fileGiven(no, name, type, size, lastModified, path) {
 }
 const filesGiven = l => { const r = []; for (let i = 0; i < l.length; i += 6) r.push(fileGiven(...l.slice(i, i + 6))); return r; };
 class FileReader extends EventTarget {
-  constructor() { super(); this.readyState = 0; this.result = this.error = null; hide(this, '_n', 0); }
+  constructor() { super(); this._readyState = 0; this._result = this._error = null; hide(this, '_n', 0); }
   _r(b, f) {
-    if (!(b instanceof Blob)) throw new TypeError("parameter 1 is not of type 'Blob'."); if (this.readyState === 1) throw new DOMException('The object is already busy reading Blobs.', 'InvalidStateError');
-    const n = ++this._n, total = b.size, on = () => n === this._n, ev = (t, loaded = total) => { if (on()) this.dispatchEvent(new ProgressEvent(t, { lengthComputable: true, loaded, total })); }; this.readyState = 1; this.result = this.error = null;
-    const end = u => { if (!on()) return; this.readyState = 2; this.result = f(u); ev('load'); ev('loadend'); };
+    if (!(b instanceof Blob)) throw new TypeError("parameter 1 is not of type 'Blob'."); if (this._readyState === 1) throw new DOMException('The object is already busy reading Blobs.', 'InvalidStateError');
+    const n = ++this._n, total = b.size, on = () => n === this._n, ev = (t, loaded = total) => { if (on()) deliver(this, new ProgressEvent(t, { lengthComputable: true, loaded, total })); }; this._readyState = 1; this._result = this._error = null;
+    const end = u => { if (!on()) return; this._readyState = 2; this._result = f(u); ev('load'); ev('loadend'); };
     if (b._b) return soon(() => { ev('loadstart', 0); if (total) ev('progress'); end(b._b); });
     soon(async () => {
       ev('loadstart', 0); let all, last = N.now();
       try {
         if (total > 1 << 29) throw null; all = new Uint8Array(total);
         for (let at = 0; at < total && on();) { const u = await blobRead(b, at, Math.min(1 << 22, total - at)); all.set(u, at); at += u.length; if (at === total || N.now() - last > 50) { last = N.now(); ev('progress', at); } }
-      } catch { if (on()) { this.readyState = 2; this.error = unreadable(); ev('error', 0); ev('loadend', 0); } return; }
+      } catch { if (on()) { this._readyState = 2; this._error = unreadable(); ev('error', 0); ev('loadend', 0); } return; }
       end(all);
     });
   }
-  abort() { if (this.readyState !== 1) return; this._n++; this.readyState = 2; this.result = null; for (const t of ['abort', 'loadend']) this.dispatchEvent(new ProgressEvent(t)); }
+  abort() { if (this._readyState !== 1) return; this._n++; this._readyState = 2; this._result = null; for (const t of ['abort', 'loadend']) deliver(this, new ProgressEvent(t)); }
   readAsText(b, l) { this._r(b, u => asText(u, l, b)); } readAsArrayBuffer(b) { this._r(b, u => b._b ? copyBuf(u) : u.buffer); } readAsDataURL(b) { this._r(b, u => asDataURL(u, b)); } readAsBinaryString(b) { this._r(b, asBinary); }
 }
 const asText = (u, l, b) => { let d; try { d = new TextDecoder(l || /charset=([^;]+)|$/.exec(b.type)[1] || 'utf-8'); } catch { d = new TextDecoder(); } return d.decode(u); };
@@ -74,7 +74,7 @@ const asDataURL = (u, b) => `data:${b.type || 'application/octet-stream'};base64
 ['EMPTY', 'LOADING', 'DONE'].forEach((k, i) => { FileReader[k] = i; hide(FileReader.prototype, k, i); });
 addHandlers(FileReader.prototype, ['load', 'loadend', 'loadstart', 'error', 'progress', 'abort']);
 // For workers.
-class FileReaderSync { readAsText(b, l) { return asText(blobNow(b), l, b); } readAsArrayBuffer(b) { return copyBuf(blobNow(b)); } readAsDataURL(b) { return asDataURL(blobNow(b), b); } readAsBinaryString(b) { return asBinary(blobNow(b)); } }
+class FileReaderSync { readAsText(b, l = undefined) { return asText(blobNow(b), l, b); } readAsArrayBuffer(b) { return copyBuf(blobNow(b)); } readAsDataURL(b) { return asDataURL(blobNow(b), b); } readAsBinaryString(b) { return asBinary(blobNow(b)); } }
 
 // ---- `<input type=file>`
 // What is in it, for script and on the screen.

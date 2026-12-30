@@ -32,6 +32,7 @@ mod wasm;
 pub mod storage;
 pub mod tab;
 pub mod windows;
+mod words;
 pub mod worker;
 pub mod worlds;
 pub mod webgl;
@@ -135,7 +136,8 @@ pub enum Cmd {
     Reload(bool),
     Stop,
     Go(i32),
-    Resize { w: f32, h: f32, scale: f32 },
+    /// `outer` is the size of the whole window, in pixels that do not depend on the zoom.
+    Resize { w: f32, h: f32, scale: f32, outer: (f32, f32) },
     Show(bool),
     /// Whether websites are asked for their dark design, and which of them get darkened.
     Look(Look),

@@ -30,6 +30,16 @@ pub struct Tok {
     brk: bool,
     done: bool,
 }
+impl Tok {
+    /// Puts what comes next elsewhere.
+    fn nudge(&mut self, d: f32) {
+        if d != 0. && !self.g.is_empty() {
+            let mut g = self.g.to_vec();
+            g.last_mut().unwrap().adv += d;
+            (self.g, self.w) = (g.into(), self.w + d);
+        }
+    }
+}
 
 pub(super) fn cjk(c: char) -> bool {
     matches!(c as u32, 0x2e80..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff | 0xff01..=0xff60 | 0x1f300..=0x1faff | 0x20000..=0x3ffff)
@@ -46,7 +56,7 @@ pub(super) fn may_break(p: Option<char>, a: char, b: char, keep: bool) -> bool {
         '\u{200b}' | '\u{ad}' => true,
         '-' | '\u{2010}' if b == '-' => true,
         '?' if b == '-' => true,
-        _ if no_start(b) || no_end(a) || a == '\u{200d}' || crate::gfx::font::invisible(b) => false,
+        _ if no_start(b) || no_end(a) || a == '\u{200d}' || crate::gfx::font::invisible(b) || crate::gfx::emoji::is_skin(b) => false,
         '-' | '\u{2010}' => !b.is_ascii_digit() || p.is_some_and(|p| p.is_alphanumeric()),
         '\u{2013}' | '\u{2014}' | '…' | '?' => (a, b) != ('\u{2014}', '\u{2014}'),
         '!'..='~' if matches!(b, '(' | '[' | '{' | '<') => !a.is_alphanumeric() && !"'$/<@^_`".contains(a),
@@ -208,13 +218,17 @@ impl Lx<'_> {
                 Item::Br(b) => out.push(simple(TK::Br, b)),
                 Item::Text { b, s, e } => {
                     let st = self.b[b as usize].style.clone();
-                    let set = self.fonts.set(&st.font_family, st.font_weight, st.italic);
+                    let set = self.fonts.set(&st.font_family, st.font_weight, st.italic, &st.ink.forms, st.letter_spacing != 0.);
                     let t = &text[s as usize..e as usize];
                     // `<wbr>` works where nothing else may break.
                     let wbr = t == "\u{200b}" && self.d.is_html(self.b[self.b[b as usize].parent as usize].node, "wbr");
                     let word = |me: &mut Self, a: usize, z: usize, brk: bool, out: &mut Vec<Tok>| {
                         let g = me.fonts.shape(&set, st.font_size, &t[a..z]);
                         let w = Self::glyph_w(&g, &st);
+                        if let Some(p) = out.last_mut().filter(|p| p.k == TK::Space && p.b == b) {
+                            let d = me.fonts.kern(&set, st.font_size, p.g.last(), g.first());
+                            p.nudge(d);
+                        }
                         let x = if t[a..z].ends_with('\u{ad}') { Self::glyph_w(&me.fonts.shape(&set, st.font_size, "-"), &st) } else { 0. };
                         out.push(Tok { k: TK::Word, b, s: s + a as u32, e: s + z as u32, g, w, x, brk: brk && st.ws_wrap || wbr, done: false });
                     };
@@ -248,7 +262,12 @@ impl Lx<'_> {
                                 let g = self.fonts.shape(&set, st.font_size, if c == ' ' { &t[i..z] } else { " " });
                                 let w = Self::glyph_w(&g, &st) + st.word_spacing * g.len() as f32;
                                 let x = if c == '\t' { w * st.ink.tab_size } else { 0. };
+                                let d = match out.last() {
+                                    Some(p) if c == ' ' && p.k == TK::Word && p.b == b => self.fonts.kern(&set, st.font_size, p.g.last(), g.first()),
+                                    _ => 0.,
+                                };
                                 out.push(Tok { k: TK::Space, b, s: s + i as u32, e: s + z as u32, g: if c == ' ' { g } else { none.clone() }, w: if x > 0. { x } else { w }, x, brk: st.ws_wrap, done: false });
+                                out.last_mut().unwrap().nudge(d);
                             }
                             (p2, p1) = (None, None);
                             continue;
@@ -374,7 +393,7 @@ impl Lx<'_> {
     }
     fn vm(&mut self, b: BoxId) -> Vm {
         let s = self.b[b as usize].style.clone();
-        let set = self.fonts.set(&s.font_family, s.font_weight, s.italic);
+        let set = self.fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
         let m = self.fonts.metrics(&set, s.font_size);
         let lh = match s.line_height {
             LineHeight::Normal => m.asc + m.desc + m.gap,
@@ -523,7 +542,10 @@ impl Lx<'_> {
                             let avail = iw - self.mw(k);
                             let fw = self.fit_w(k, iw, avail, ih) + self.mw(k);
                             // A float that does not fit beside the text goes below this line.
-                            if any && w + fw > r - l || !below.is_empty() {
+                            // The space before it is not in its way.
+                            let last = toks[i..j].iter().rev().find(|t| !matches!(t.k, TK::Open | TK::Close | TK::Abs | TK::Float));
+                            let free = last.filter(|t| t.k == TK::Space && !self.b[t.b as usize].style.ws_pre).map_or(0., |t| t.w);
+                            if any && w - free + fw > r - l + 0.02 || !below.is_empty() {
                                 below.push(k);
                             } else {
                                 self.place_float(k, iw, ih, bfc, ox, oy, oy + y, left, top);
@@ -591,7 +613,9 @@ impl Lx<'_> {
                 // Only floats, positioned boxes or collapsed space: no line box.
                 for t in &toks[i..] {
                     if matches!(t.k, TK::Abs | TK::Open) {
-                        self.put(t.b, left + self.lone_x(b, t.b, iw), top + y);
+                        // Floats are only in the way of what is in a line.
+                        let x = if self.b[t.b as usize].style.was_inline { l - ox + self.lone_x(b, t.b, r - l) } else { 0. };
+                        self.put(t.b, left + x, top + y);
                     }
                     if t.k == TK::Open {
                         let c = &mut self.b[t.b as usize];
@@ -616,14 +640,15 @@ impl Lx<'_> {
                 TextAlign::End => if st.rtl { TextAlign::Left } else { TextAlign::Right },
                 a => a,
             };
-            let mut dx = l - ox;
+            // The first line of a paragraph starts on the other side, too.
+            let mut dx = l - ox - if st.rtl { indent } else { 0. };
             match align {
                 TextAlign::Center => dx += (free / 2.).max(0.),
                 TextAlign::Right => dx += if st.rtl { free } else { free.max(0.) },
                 TextAlign::Justify if !last && !forced && free > 0. => justify(&mut line, free, &self.b[b as usize].inl.as_ref().unwrap().text),
                 _ => {}
             }
-            self.shift_line(&mut line, left + dx, top + y, left + l - ox);
+            self.shift_line(&mut line, left + dx, top + y, left);
             y += line.h;
             let br = line.br;
             lines.push(line);
@@ -796,6 +821,11 @@ impl Lx<'_> {
                     let e = &self.b[t.b as usize];
                     let mh = e.h + e.m[0] + e.m[2];
                     let bl = match (&e.kind, e.style.scrolls() && !e.shrink && !matches!(e.kind, Kind::Flex | Kind::Grid)) {
+                        // Those of the system stand on the line, whatever room is below them.
+                        (Kind::Rep(Rep::Control), _) if e.style.appearance && self.d.tag(e.node) == "input" => {
+                            let swatch = self.d.attr(e.node, "type").is_some_and(|t| t.eq_ignore_ascii_case("color"));
+                            e.m[0] + e.h - if swatch { e.bw[2] + e.pad[2] + 4. } else { 0. }
+                        }
                         (Kind::Rep(_), _) | (_, true) => mh,
                         _ => e.last_base.map_or(mh, |b| b + e.m[0]),
                     };
@@ -864,7 +894,7 @@ impl Lx<'_> {
     /// Shows the soft hyphen that the line ends with.
     fn hyphen(&mut self, b: BoxId, w: f32, l: &mut Line) {
         let st = self.b[b as usize].style.clone();
-        let set = self.fonts.set(&st.font_family, st.font_weight, st.italic);
+        let set = self.fonts.set(&st.font_family, st.font_weight, st.italic, &st.ink.forms, st.letter_spacing != 0.);
         let hy = self.fonts.shape(&set, st.font_size, "-");
         let Some(at) = l.frags.iter().rposition(|f| f.b == b) else { return };
         if let FragKind::Text { s, e, g, .. } = &mut l.frags[at].k {
@@ -893,14 +923,16 @@ impl Lx<'_> {
 
     /// Where a box outside the flow would start in a line of `b` that has nothing else.
     pub(super) fn lone_x(&self, b: BoxId, k: BoxId, iw: f32) -> f32 {
-        match self.b[b as usize].style.text_align {
+        let s = &self.b[b as usize].style;
+        match s.text_align {
+            TextAlign::Start | TextAlign::Justify if s.rtl && self.b[k as usize].style.was_inline => iw,
             TextAlign::Center if self.b[k as usize].style.was_inline => iw / 2.,
             TextAlign::Right if self.b[k as usize].style.was_inline => iw,
             _ => 0.,
         }
     }
 
-    /// `x0` is where the line would start without `text-align`.
+    /// `x0` is where a block would start.
     fn shift_line(&mut self, l: &mut Line, dx: f32, dy: f32, x0: f32) {
         let (base, h, mut solid) = (dy + l.base, l.h, false);
         l.frags.retain_mut(|f| {
@@ -927,7 +959,7 @@ impl Lx<'_> {
     /// Cuts the line at `avail`, counted like the places in it, and appends an ellipsis.
     pub(super) fn truncate(&mut self, b: BoxId, l: &mut Line, avail: f32) {
         let st = self.b[b as usize].style.clone();
-        let set = self.fonts.set(&st.font_family, st.font_weight, st.italic);
+        let set = self.fonts.set(&st.font_family, st.font_weight, st.italic, &st.ink.forms, st.letter_spacing != 0.);
         let dots = self.fonts.shape(&set, st.font_size, "…");
         let ew: f32 = dots.iter().map(|g| g.adv).sum();
         let lim = (avail - ew).max(0.);

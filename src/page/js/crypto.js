@@ -178,7 +178,7 @@ def(SubtleCrypto.prototype, {
       if (a.hash) k.hash = a.hash; k.b = trim(N.random(Math.ceil(k.bits / 8)), k.bits); return newKey(k);
     }
     const [mine, theirs] = keyUses[name].map(l => uses.filter(u => l.includes(u))); if (mine.length + theirs.length < uses.length) checkUses(uses, name); someUse(mine);
-    if (isRsa(name)) { while (a.e[0] === 0) a.e.shift(); if (!/^(3|1,0,1)$/.test(a.e.join()) || a.len < 512 || a.len > 8192 || a.len % 8) throw failed('Keys have 512 to 8192 bits and the exponent 3 or 65537'); Object.assign(k, { hash: a.hash, bits: a.len, e: Uint8Array.from(a.e) }); }
+    if (isRsa(name)) { while (a.e[0] === 0) a.e.shift(); if (!/^(3|1,0,1)$/.test(a.e.join()) || a.len < 512 || a.len > 8192 || a.len % 8) throw failed('Keys have 512 to 8192 bits and the exponent 3 or 65537'); assignTo(k, { hash: a.hash, bits: a.len, e: Uint8Array.from(a.e) }); }
     if (a.curve) k.curve = a.curve; const kind = kindOf(k), b = worked(await work('make', kind, '', a.len ? [a.len, a.e.length] : [])), p = worked(await work('public', kind, '', [], b));
     return { publicKey: newKey({ ...k, type: 'public', ext: true, uses: theirs, b: p }), privateKey: newKey({ ...k, type: 'private', uses: mine, b }) };
   },

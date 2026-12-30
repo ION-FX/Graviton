@@ -45,7 +45,8 @@ impl Browser {
         let (_, _, w, h) = self.room();
         let least = (LEAST * self.scale).ceil() as i32;
         let size = if panel { (side(w, self.scale), h.max(1)) } else { (least, least) };
-        let Some((inst, page)) = self.start_sized((size.0 as f32 / self.scale, size.1 as f32 / self.scale, self.scale), true, false, Some(HashMap::new())) else { return };
+        let (w, h) = (size.0 as f32 / self.scale, size.1 as f32 / self.scale);
+        let Some((inst, page)) = self.start_sized((w, h, self.scale), (w, h), true, false, Some(HashMap::new())) else { return };
         if !panel {
             page.send(Cmd::Fit);
         }
@@ -109,7 +110,8 @@ impl Browser {
         let size = if p.panel { (side(hw, k), hh.max(1)) } else { (fit(needs.0, MOST.0, hw), fit(needs.1, MOST.1, hh)) };
         if size != p.size {
             p.size = size;
-            p.page.send(Cmd::Resize { w: size.0 as f32 / k, h: size.1 as f32 / k, scale: k });
+            let (w, h) = (size.0 as f32 / k, size.1 as f32 / k);
+            p.page.send(Cmd::Resize { w, h, scale: k, outer: (w, h) });
         }
         if p.drawn != size {
             return;

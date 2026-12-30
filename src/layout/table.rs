@@ -407,7 +407,11 @@ impl Lx<'_> {
             let e = &mut self.b[c.b as usize];
             (e.h, e.shift) = (h, shift.max(0.));
             self.grow(c.b);
-            self.put(c.b, xs[c.c] - sx, t.lines.get(c.r).map_or(0., |l| l.0[0]));
+            let mut x = xs[c.c] - sx;
+            if self.b[b as usize].style.rtl {
+                x = inner - x - self.b[c.b as usize].w;
+            }
+            self.put(c.b, x, t.lines.get(c.r).map_or(0., |l| l.0[0]));
         }
         // Row groups wrap their rows, whose offsets become relative to the group.
         for k in self.b[b as usize].kids.clone() {

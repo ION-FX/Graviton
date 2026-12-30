@@ -8,7 +8,7 @@ use super::Msg;
 use crate::html::{lines, Scan};
 use crate::net::pieces::{Piece, Pieces, Took, Utf8};
 use crate::net::url::Url;
-use crate::net::{charset, decode_as, decode_text, net, old_charset, unsaid, Kept, Kind, Request, Response};
+use crate::net::{charset, decode_as, decode_text, net, old_charset, page_charset, unsaid, Kept, Kind, Request, Response};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -44,6 +44,8 @@ struct Text {
     guess: bool,
     /// It turned out to be in this one.
     legacy: Option<String>,
+    /// The encoding, by the name for scripts.
+    charset: Option<&'static str>,
     /// What the document has not taken yet.
     text: String,
     /// What has not been looked at, and where in the text of the page it starts.
@@ -141,6 +143,7 @@ impl Early {
             t.old = old_charset(&t.raw, t.ct.as_deref());
             if !t.old {
                 let b = std::mem::take(&mut t.raw);
+                t.charset = Some(page_charset(&b, t.ct.as_deref()));
                 t.guess = !b.starts_with(&[0xef, 0xbb, 0xbf]) && charset(&b, t.ct.as_deref()).is_none();
                 let b = b.strip_prefix(&[0xef, 0xbb, 0xbf]).map(<[u8]>::to_vec).unwrap_or(b);
                 self.add(&mut t, b);
@@ -156,6 +159,7 @@ impl Early {
                 None => {}
                 old => {
                     t.guess = false;
+                    t.charset = Some(page_charset(&b, None));
                     t.legacy = old.filter(|o| *o).map(|_| charset(&b, None).unwrap_or_else(|| "windows-1252".into()));
                 }
             }
@@ -325,6 +329,7 @@ impl Early {
             t.new.push_str(&end);
             t.tell();
         } else if t.ct.is_some() {
+            t.charset = Some(page_charset(&t.raw, t.ct.as_deref()));
             t.text = lines(decode_text(&std::mem::take(&mut t.raw), t.ct.as_deref()), &mut false);
             t.new = t.text.clone();
         }
@@ -335,6 +340,7 @@ impl Early {
     pub fn whole(self: &Arc<Self>, r: &Response, within: Option<&Within>) {
         if r.status == 200 && !self.knows() && self.head(r, within) {
             let mut t = self.text.lock().unwrap();
+            t.charset = Some(page_charset(&r.body, t.ct.as_deref()));
             t.text = lines(r.text(), &mut false);
             t.new = t.text.clone();
             t.ended = true;
@@ -346,6 +352,10 @@ impl Early {
         let mut t = self.text.lock().unwrap();
         t.told = false;
         (std::mem::take(&mut t.text), t.ended)
+    }
+    /// The encoding that the page is in, as far as that is known.
+    pub fn charset(&self) -> Option<&'static str> {
+        self.text.lock().unwrap().charset
     }
     /// Whether there has been a video since the last time.
     pub fn film(&self) -> bool {

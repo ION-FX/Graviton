@@ -57,6 +57,8 @@ pub struct Parser {
     /// For a piece of a document: an element like the one that it is for.
     ctx: NodeId,
     fragment: bool,
+    /// Whether templates can be the shadow trees of what they are in.
+    shades: bool,
     /// Whether `<noscript>` is just text.
     pub scripting: bool,
     skip_lf: bool,
@@ -513,6 +515,30 @@ const BLOCKS: &[&str] = &[
     "section", "select", "summary", "ul",
 ];
 /// Whether a doctype, in lower case, is one of those that old pages have.
+/// What a doctype says, as `Data::Doctype` has it.
+fn doctype_of(d: &str, lower: bool) -> String {
+    let d = d.trim_start();
+    let (name, mut rest) = d.split_at(d.find(|c: char| c.is_ascii_whitespace()).unwrap_or(d.len()));
+    let mut out = if lower { name.to_ascii_lowercase() } else { name.to_string() };
+    rest = rest.trim_start();
+    let public = rest.get(..6).is_some_and(|k| k.eq_ignore_ascii_case("public"));
+    if public || rest.get(..6).is_some_and(|k| k.eq_ignore_ascii_case("system")) {
+        rest = &rest[6..];
+        let mut id = || {
+            rest = rest.trim_start();
+            let q = rest.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+            let (v, r) = rest[1..].split_once(q).unwrap_or((&rest[1..], ""));
+            rest = r;
+            Some(v)
+        };
+        let (a, b) = (id().unwrap_or(""), id().unwrap_or(""));
+        let (p, s) = if public { (a, b) } else { ("", a) };
+        if !p.is_empty() || !s.is_empty() {
+            out += &format!("\0{p}\0{s}");
+        }
+    }
+    out
+}
 fn quirky(d: &str) -> bool {
     let Some(rest) = d.strip_prefix("html").filter(|r| !r.starts_with(|c: char| !c.is_ascii_whitespace())) else { return true };
     let mut q = rest.split(['"', '\'']);
@@ -525,6 +551,15 @@ fn quirky(d: &str) -> bool {
     old.iter().any(|o| id.starts_with(o)) || sys.is_none() && bare.iter().any(|o| id.starts_with(o)) || matches!(id, "html" | "-/w3c/dtd html 4.0 transitional/en")
 }
 const DEPTH: usize = 512;
+/// What a `<template shadowrootmode>` says about the shadow tree that it stands for.
+fn declared(attrs: &[(String, String)]) -> Option<u8> {
+    let get = |k: &str| attrs.iter().find(|a| a.0 == k).map(|a| a.1.as_str());
+    let mode = get("shadowrootmode")?;
+    let closed = mode.eq_ignore_ascii_case("closed");
+    let bits = [("shadowrootdelegatesfocus", shade::FOCUS), ("shadowrootclonable", shade::CLONABLE), ("shadowrootserializable", shade::SERIAL)];
+    let how = bits.iter().filter(|b| get(b.0).is_some()).fold(shade::DECLARED, |a, b| a | b.1);
+    (closed || mode.eq_ignore_ascii_case("open")).then_some(if closed { how | shade::CLOSED } else { how })
+}
 const SCOPE: &[&str] = &["applet", "caption", "html", "table", "td", "th", "marquee", "object", "select", "template"];
 /// Whether an element is one of those in `l`, or one that holds HTML or text within `<svg>` or `<math>`.
 fn among(dom: &Dom, n: NodeId, l: &[&str]) -> bool {
@@ -539,13 +574,18 @@ fn among(dom: &Dom, n: NodeId, l: &[&str]) -> bool {
 impl Parser {
     pub fn new(src: String) -> Parser {
         let mut cr = false;
-        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false, plain: false }
+        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, shades: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false, plain: false }
     }
 
     /// How far it has got in the text that came from the server, or a bit less. After `<plaintext>`
     /// that is beyond everything, as nothing that follows is a tag.
     pub fn at(&self) -> usize {
         if self.plain { usize::MAX } else { self.pos.saturating_sub(self.written) }
+    }
+    /// The text is of a page, or a script trusts it as much.
+    pub fn with_shades(mut self) -> Parser {
+        self.shades = true;
+        self
     }
     /// Stops once before anything is in the document.
     pub fn root_first(mut self) -> Parser {
@@ -641,11 +681,11 @@ impl Parser {
         r
     }
 
-    pub fn parse_fragment(dom: &mut Dom, ctx: &str, ns: Ns, html: &str) -> NodeId {
+    pub fn parse_fragment(dom: &mut Dom, ctx: &str, ns: Ns, html: &str, shades: bool) -> NodeId {
         let frag = dom.alloc(Data::Fragment);
         let root = dom.element("html", Ns::Html);
         let mut p = Parser::new(html.into());
-        p.fragment = true;
+        (p.fragment, p.shades) = (true, shades);
         p.stack.push(root);
         p.ctx = dom.element(ctx, ns);
         if p.ctx_is(dom, "template") {
@@ -1168,7 +1208,7 @@ impl Parser {
                     Tok::Doctype(d) => {
                         let l = d.to_ascii_lowercase();
                         dom.quirks = quirky(&l);
-                        let n = dom.alloc(Data::Doctype(d.split_whitespace().next().unwrap_or("html").to_ascii_lowercase().into()));
+                        let n = dom.alloc(Data::Doctype(doctype_of(&d, true).into()));
                         dom.append(dom.root, n);
                         self.mode = BeforeHtml;
                         return None;
@@ -1577,7 +1617,20 @@ impl Parser {
                     self.mode = Mode::InNoscript;
                 }
                 "template" => {
-                    self.insert_el(dom, &name, Ns::Html, attrs, foster);
+                    let host = self.cur();
+                    match declared(&attrs).filter(|_| self.shades && self.stack.len() > 1 && dom.can_host(host) && dom.el(host).is_some_and(|e| e.shadow == 0)) {
+                        // The element is nowhere. What is in it goes to the shadow tree.
+                        Some(how) => {
+                            let (t, s) = (dom.element("template", Ns::Html), dom.attach(host, how));
+                            dom.new_shades.push(s);
+                            let old = std::mem::replace(&mut dom.el_mut(t).unwrap().content, s);
+                            dom.free(old);
+                            self.stack.push(t);
+                        }
+                        None => {
+                            self.insert_el(dom, &name, Ns::Html, attrs, foster);
+                        }
+                    }
                     self.fmt.push(0);
                     self.mode = Mode::InTemplate;
                     self.inner.push(Mode::InTemplate);
@@ -1596,8 +1649,16 @@ impl Parser {
         }
         None
     }
-    fn end_template(&mut self, dom: &Dom) {
+    fn end_template(&mut self, dom: &mut Dom) {
+        let t = self.stack.iter().rev().copied().find(|&n| dom.is_html(n, "template")).unwrap_or(0);
         self.pop_to(dom, "template");
+        if let Some(e) = dom.el_mut(t).filter(|e| e.content != 0) {
+            let s = e.content;
+            if matches!(dom.n(s).data, Data::Shadow { .. }) {
+                dom.el_mut(t).unwrap().content = 0;
+                dom.free(t);
+            }
+        }
         self.clear_fmt();
         self.inner.pop();
         self.reset_mode(dom);
@@ -1828,7 +1889,7 @@ pub fn parse_xml(dom: &mut Dom, src: String) -> Result<(), &'static str> {
     let mut p = 0;
     let mut open = vec![dom.root];
     // Which prefix stands for what, and with how many open elements that was said.
-    let mut names: Vec<(usize, String, Ns)> = vec![];
+    let mut names: Vec<(usize, String, Ns, String)> = vec![];
     let after = |p: usize, end: &str| s[p..].find(end).map(|e| (p + e, p + e + end.len())).ok_or("something has no end");
     while p < s.len() {
         let (rest, top) = (&s[p..], *open.last().unwrap());
@@ -1851,22 +1912,28 @@ pub fn parse_xml(dom: &mut Dom, src: String) -> Result<(), &'static str> {
         } else if rest.starts_with("<![CDATA[") && !outside {
             let (e, n) = after(p + 9, "]]>")?;
             let t = dom.text(&s[p + 9..e]);
+            dom.odd.insert(t, Odd::Cdata);
             dom.append(top, t);
             p = n;
         } else if rest.starts_with("<?") {
-            p = after(p, "?>")?.1;
+            let (e, n) = after(p + 2, "?>")?;
+            let (to, text) = s[p + 2..e].split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((&s[p + 2..e], ""));
+            // The first line is none.
+            if !to.eq_ignore_ascii_case("xml") {
+                let c = dom.alloc(Data::Comment(text.trim_start().into()));
+                dom.odd.insert(c, Odd::Pi(to.into()));
+                dom.append(top, c);
+            }
+            p = n;
         } else if rest.starts_with("<!DOCTYPE") && outside {
             let end = rest.find(['[', '>']).ok_or("the doctype has no end")?;
-            let name = rest[9..end].split_ascii_whitespace().next().unwrap_or("");
-            let d = dom.alloc(Data::Doctype(name.into()));
+            let d = dom.alloc(Data::Doctype(doctype_of(&rest[9..end], false).into()));
             dom.append(top, d);
             p = if rest.as_bytes()[end] == b'[' { after(after(p, "]")?.1, ">")?.1 } else { p + end + 1 };
         } else if let Some(r) = rest.strip_prefix("</") {
             let (e, n) = after(p + 2, ">")?;
             let name = r[..e - p - 2].trim_end();
-            // A prefix has only been kept if the namespace is none of ours.
-            let tag = dom.tag(top);
-            if outside || tag != name && name.split_once(':').is_none_or(|x| x.1 != tag) {
+            if outside || dom.full_name(top) != name {
                 return Err("an end tag without its start");
             }
             open.pop();
@@ -1900,14 +1967,30 @@ pub fn parse_xml(dom: &mut Dom, src: String) -> Result<(), &'static str> {
                         "http://www.w3.org/1998/Math/MathML" => Ns::MathMl,
                         _ => Ns::Other,
                     };
-                    names.push((open.len() + 1, prefix.trim_start_matches(':').into(), ns));
+                    names.push((open.len() + 1, prefix.trim_start_matches(':').into(), ns, decode_entities(v, true)));
                 }
                 attrs.push((k, decode_entities(v, false)));
                 a = r.trim_start();
             }
             let (prefix, local) = name.split_once(':').unwrap_or(("", name));
-            let ns = names.iter().rev().find(|n| n.1 == prefix).map_or(Ns::Other, |n| n.2);
-            let el = dom.element(if ns == Ns::Other { name } else { local }, ns);
+            let of = |prefix: &str| names.iter().rev().find(|n| n.1 == prefix);
+            let (ns, space) = of(prefix).map_or((Ns::Other, ""), |n| (n.2, if n.2 == Ns::Other { &*n.3 } else { "" }));
+            let el = dom.element(local, ns);
+            if !prefix.is_empty() || !space.is_empty() {
+                dom.odd.insert(el, Odd::Name { space: space.into(), prefix: prefix.into() });
+            }
+            let own: Vec<(Atom, Box<str>)> = attrs.iter().filter_map(|(k, _)| {
+                let (prefix, _) = k.split_once(':')?;
+                let space = match prefix {
+                    "xmlns" => XMLNS,
+                    "xml" => XML,
+                    p => &*of(p)?.3,
+                };
+                Some((Atom::new(k), space.into()))
+            }).collect();
+            if !own.is_empty() {
+                dom.spaces.insert(el, own);
+            }
             let e = dom.el_mut(el).unwrap();
             attrs.iter().for_each(|(k, v)| e.give(k, v));
             let to = dom.el(top).filter(|e| e.content != 0).map_or(top, |e| e.content);
@@ -1958,8 +2041,8 @@ mod tests {
         };
         let same = "<!DOCTYPE rss><rss version=\"2.0\"><!--c--><pubDate>1 &amp; 2</pubDate><dc:x xmlns:dc=\"a\" y=\"&lt;&quot;\">z</dc:x><svg xmlns=\"http://www.w3.org/2000/svg\"><linearGradient id=\"g\"/></svg><e/></rss>";
         assert_eq!(run(same).unwrap(), same);
-        assert_eq!(run("\u{feff}<?xml version='1.0'?>\r\n<!DOCTYPE a [<!ENTITY b 'c'>]><a ><![CDATA[<b>&amp;]]></a >\n").unwrap(), "<!DOCTYPE a><a>&lt;b&gt;&amp;amp;</a>");
-        assert_eq!(run("<s:svg xmlns:s='http://www.w3.org/2000/svg'><s:g/></s:svg>").unwrap(), "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:s=\"http://www.w3.org/2000/svg\"><g/></svg>");
+        assert_eq!(run("\u{feff}<?xml version='1.0'?>\r\n<!DOCTYPE a [<!ENTITY b 'c'>]><a ><![CDATA[<b>&amp;]]></a >\n").unwrap(), "<!DOCTYPE a><a><![CDATA[<b>&amp;]]></a>");
+        assert_eq!(run("<s:svg xmlns:s='http://www.w3.org/2000/svg'><s:g/></s:svg>").unwrap(), "<s:svg xmlns:s=\"http://www.w3.org/2000/svg\"><s:g/></s:svg>");
         for bad in ["", "x", "<a>", "<a></b>", "<a/><b/>", "<a b/>", "<a b=c/>", "<a b='1' b='2'/>", "<a><", "<a", "<a>x < y</a>", "</a>", "<a/>x", "<!--", "<a b='"] {
             assert!(run(bad).is_err(), "{bad}");
         }
@@ -1967,7 +2050,7 @@ mod tests {
         let mut p = Parser::new("<svg><use xlink:href='#a'/></svg><br><p>".into());
         p.run(&mut d);
         let mut o = String::new();
-        d.xml(d.body(), Some(Ns::Html), &mut o);
+        d.xml(d.body(), Some(HTML), &mut o);
         assert_eq!(o, "<body><svg xmlns=\"http://www.w3.org/2000/svg\"><use xmlns:xlink=\"http://www.w3.org/1999/xlink\" xlink:href=\"#a\"/></svg><br /><p></p></body>");
     }
     #[test]
@@ -2015,10 +2098,42 @@ mod tests {
     #[test]
     fn templates_and_fragments() {
         let mut d = Dom::new();
-        let f = Parser::parse_fragment(&mut d, "div", Ns::Html, "<tr><td>x</td></tr><template><tr><td>y</td></tr></template>");
+        let f = Parser::parse_fragment(&mut d, "div", Ns::Html, "<tr><td>x</td></tr><template><tr><td>y</td></tr></template>", false);
         let mut o = String::new();
         d.serialize(f, false, &mut o);
         assert_eq!(o, "x<template><tr><td>y</td></tr></template>");
+    }
+    #[test]
+    fn shadow_trees() {
+        let tree = |html: &str, shades: bool| {
+            let mut d = Dom::new();
+            let f = Parser::parse_fragment(&mut d, "div", Ns::Html, html, shades);
+            let p = d.n(f).first;
+            let (s, mut o) = (d.el(p).map_or(0, |e| e.shadow), String::new());
+            d.serialize(p, false, &mut o);
+            o.push('|');
+            d.serialize(s, false, &mut o);
+            (o, d.shades.get(&s).copied(), d.new_shades.len())
+        };
+        let (open, all) = (Some(shade::DECLARED), Some(shade::DECLARED | shade::CLOSED | shade::FOCUS | shade::CLONABLE | shade::SERIAL));
+        assert_eq!(tree("<p><template shadowrootmode=open><b>1</template>2", true), ("2|<b>1</b>".into(), open, 1));
+        // It does not have to have an end.
+        assert_eq!(tree("<h1>2<template shadowrootmode=Closed shadowrootdelegatesfocus shadowrootclonable shadowrootserializable>1", true), ("2|1".into(), all, 1));
+        for (html, shades) in [("<p><template shadowrootmode=open>1</template>", false), ("<p><template shadowrootmode=no>1</template>", true), ("<ul><template shadowrootmode=open>1</template>", true)] {
+            let r = tree(html, shades);
+            assert!(r.0.contains("1</template>") && r.0.ends_with('|') && r.2 == 0, "{html}: {r:?}");
+        }
+        // The one that is there stays, and a template in one that is not used is a template.
+        assert_eq!(tree("<p><template shadowrootmode=open>1</template><template shadowrootmode=open>2</template>", true).0, "<template shadowrootmode=\"open\">2</template>|1");
+        // Copies have it if it lets itself be copied, also without anything else.
+        let mut d = Dom::new();
+        let f = Parser::parse_fragment(&mut d, "div", Ns::Html, "<p>x<template shadowrootmode=open shadowrootclonable><i>y", true);
+        let c = d.clone_node(d.n(f).first, false);
+        let (s, mut o) = (d.el(c).unwrap().shadow, String::new());
+        d.serialize(s, false, &mut o);
+        assert!(d.n(c).first == 0 && o == "<i>y</i>");
+        d.free(c);
+        assert!(!d.shades.contains_key(&s));
     }
     #[test]
     fn scanning() {

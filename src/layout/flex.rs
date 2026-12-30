@@ -127,7 +127,7 @@ impl Lx<'_> {
             let (base, min, max);
             if row {
                 let stretch_h = match (ih, wrap, self.self_align(k, &s)) {
-                    (Some(h), Wrap::No, Align::Stretch) if st.height.is_auto() && !st.margin[0].is_auto() && !st.margin[2].is_auto() && self.stretchy(k) => Some(h - mc),
+                    (Some(h), Wrap::No, Align::Stretch) if st.height.is_auto() && !st.margin[0].is_auto() && !st.margin[2].is_auto() && self.stretchy(k) => Some(if st.aspect.is_some() { self.clamp_h(k, h - mc, ih) } else { h - mc }),
                     _ => None,
                 };
                 // Pictures keep their ratio when their height is known.
@@ -139,7 +139,10 @@ impl Lx<'_> {
                     None if rep => rep_w.unwrap_or_else(|| self.rep_size(k, Some(iw), ih, None).0),
                     None => match tall.filter(|_| st.aspect.is_some()) {
                         Some(h) => self.ratio_w(k, h).unwrap_or(0.),
-                        None => self.intrinsic_h(k, tall).1,
+                        None => {
+                            let w = self.intrinsic_h(k, tall).1;
+                            self.ratio_limits(k, w, ih)
+                        }
                     },
                 };
                 max = self.spec_w(k, &st.max_w, Some(iw)).unwrap_or(f32::MAX);
@@ -375,7 +378,8 @@ impl Lx<'_> {
         let avail = iw - self.mw(k);
         let stretch = self.self_align(k, s) == Align::Stretch && !st.margin[1].is_auto() && !st.margin[3].is_auto() && wrap == Wrap::No;
         if stretch && st.width.is_auto() && self.stretchy(k) {
-            return self.clamp_w(k, avail, Some(iw));
+            let w = self.ratio_limits(k, avail, None);
+            return self.clamp_w(k, w, Some(iw));
         }
         self.fit_w(k, iw, avail, None)
     }

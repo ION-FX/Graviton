@@ -102,7 +102,7 @@ pub struct Line {
 impl Line {
     pub fn new(fonts: &mut Fonts, font: &str, letters: &str, words: &str, baseline: &str, text: &str) -> Line {
         let s = text_style(font, letters, words);
-        let set = fonts.set(&s.font_family, s.font_weight, s.italic);
+        let set = fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
         let text = text.replace(|c: char| c.is_ascii_whitespace(), " ");
         let mut w = 0.;
         let shaped = fonts.shape(&set, s.font_size, &text);

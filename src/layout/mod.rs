@@ -270,6 +270,8 @@ pub struct Layout {
     pub has_sticky: bool,
     /// Overflow of the viewport, taken from the root or body element.
     pub view_overflow: (Overflow, Overflow),
+    /// The page starts on the right, as its body says or else the root element.
+    view_rtl: bool,
     /// Size containers.
     pub conts: Vec<BoxId>,
     /// Generated content shows an image, whose size matters.
@@ -308,6 +310,7 @@ pub struct Lx<'a> {
     vw: f32,
     vh: f32,
     view_overflow: (Overflow, Overflow),
+    view_rtl: bool,
     pass: u32,
     root: BoxId,
     /// Nodes whose boxes were made in this pass, and those that need it although unmarked.
@@ -571,6 +574,9 @@ impl<'a> Lx<'a> {
         if matches!(tag, "input" | "textarea" | "select") && html {
             return self.control(n, b, tag, &st);
         }
+        if self.hides(b) {
+            return;
+        }
         if st.display == Display::ListItem && !st.list_inside {
             let m = self.marker_text(n, &st);
             self.b[b as usize].marker = m;
@@ -578,6 +584,12 @@ impl<'a> Lx<'a> {
         let mut kids = vec![];
         self.kids_into(n, b, &st, &mut kids);
         self.adopt(b, kids);
+    }
+
+    /// Whether `content-visibility: hidden` keeps everything in a box out. Only for boxes that can hold it together.
+    fn hides(&self, b: BoxId) -> bool {
+        let x = &self.b[b as usize];
+        x.style.skip == Skip::Hidden && !matches!(x.kind, Kind::Inline | Kind::Table | Kind::RowGroup | Kind::Row)
     }
 
     /// HTML inside of a drawing: each `<foreignObject>` is a positioned box in the box of the `<svg>`.
@@ -613,33 +625,86 @@ impl<'a> Lx<'a> {
         Rc::new(s)
     }
 
-    fn marker_text(&self, n: NodeId, st: &Style) -> Option<Rc<str>> {
-        let index = |me: &Self| {
-            let p = me.d.n(n).parent;
-            let item = |c: NodeId| c == n || me.d.tag(c) == "li";
-            let down = me.d.is_html(p, "ol") && me.d.attr(p, "reversed").is_some();
-            let first = if down { me.d.children(p).filter(|&c| item(c)).count() as i32 } else { 1 };
-            let mut i = me.d.attr(p, "start").and_then(|v| v.parse().ok()).unwrap_or(first);
-            for c in me.d.children(p).filter(|&c| item(c)) {
-                i = me.d.attr(c, "value").and_then(|v| v.parse().ok()).unwrap_or(i);
-                if c == n {
-                    break;
-                }
-                i += if down { -1 } else { 1 };
+    /// What number the list item that holds `n` has.
+    fn item_index(&self, n: NodeId) -> i32 {
+        let is = |c: NodeId| self.d.tag(c) == "li";
+        let n = std::iter::successors(Some(n), |&n| Some(self.d.n(n).parent)).take_while(|&n| n != 0).find(|&n| is(n)).unwrap_or(n);
+        let p = self.d.n(n).parent;
+        let item = |c: NodeId| c == n || is(c);
+        let down = self.d.is_html(p, "ol") && self.d.attr(p, "reversed").is_some();
+        let first = if down { self.d.children(p).filter(|&c| item(c)).count() as i32 } else { 1 };
+        let mut i: i32 = self.d.attr(p, "start").and_then(|v| v.parse().ok()).unwrap_or(first);
+        for c in self.d.children(p).filter(|&c| item(c)) {
+            i = self.d.attr(c, "value").and_then(|v| v.parse().ok()).unwrap_or(i);
+            if c == n {
+                break;
             }
-            i
+            i = i.saturating_add(if down { -1 } else { 1 });
+        }
+        i
+    }
+    fn counter_text(&mut self, n: NodeId, a: &Atom, sep: &Option<Rc<str>>, style: ListStyle) -> Rc<str> {
+        self.counts = true;
+        let all: Vec<String> = match self.counters.get(a).filter(|c| !c.is_empty()) {
+            Some(c) => c.iter().map(|c| numeral(style, c.1)).collect(),
+            None => vec![numeral(style, if a.as_str() == "list-item" { self.item_index(n) } else { 0 })],
         };
+        match sep {
+            Some(s) => all.join(s).into(),
+            None => all.last().unwrap().as_str().into(),
+        }
+    }
+
+    /// The text before a list item, or one of the signs in `sign`.
+    fn marker_text(&mut self, n: NodeId, st: &Style) -> Option<Rc<str>> {
+        if let Some(c) = self.st.pseudos.get(&(n, Pseudo::Marker)).and_then(|p| p.content.clone()) {
+            let mut t = String::new();
+            for c in c.iter() {
+                match c {
+                    Content::Str(s) => t += s,
+                    Content::Attr(a) => t += self.d.attr(n, a.as_str()).unwrap_or(""),
+                    Content::Counter(a, sep, style) => t += &self.counter_text(n, a, sep, *style),
+                    Content::Img(_) | Content::Quote(..) => {}
+                }
+            }
+            return (!t.is_empty()).then(|| t.into());
+        }
+        if let Some(m) = &st.ink.mark {
+            return (!m.is_empty()).then(|| m.clone());
+        }
         Some(match st.list_style {
             ListStyle::None => return None,
-            s @ (ListStyle::Disc | ListStyle::Circle | ListStyle::Square | ListStyle::Shut | ListStyle::Open) => numeral(s, 0).into(),
-            s => (numeral(s, index(self)) + ".").into(),
+            ListStyle::Disc => "\u{1}".into(),
+            ListStyle::Circle => "\u{2}".into(),
+            ListStyle::Square => "\u{3}".into(),
+            ListStyle::Shut => "\u{4}".into(),
+            ListStyle::Open => "\u{5}".into(),
+            s => (numeral(s, self.item_index(n)) + ". ").into(),
         })
     }
 
     fn kids_into(&mut self, n: NodeId, b: BoxId, st: &Rc<Style>, kids: &mut Vec<BoxId>) {
         if st.display == Display::ListItem && st.list_inside {
             if let Some(t) = self.marker_text(n, st) {
-                let k = self.mk(0, st.clone(), Kind::Text(format!("{t} ").into()), b);
+                let own = self.st.pseudos.get(&(n, Pseudo::Marker)).cloned();
+                let s = own.as_ref().unwrap_or(st);
+                let k = if sign(&t) {
+                    let set = self.fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
+                    let (w, _) = sign_size(&t, self.fonts.metrics(&set, s.font_size).asc, s.font_size);
+                    let (before, after) = if t.as_ref() >= "\u{4}" { (0., 0.4) } else { (-1., 1.) };
+                    let mut s = Style { display: Display::InlineBlock, width: Len::Px(w), height: Len::Px(0.), ..Style::anon(s) };
+                    (s.margin[3], s.margin[1]) = (Len::Px(before), Len::Px(after * s.font_size));
+                    let k = self.mk(0, Rc::new(s), Kind::Block, b);
+                    self.b[k as usize].marker = Some(t);
+                    k
+                } else {
+                    let s = own.map_or(st.clone(), |s| Rc::new(Style { display: Display::Inline, ..Style::anon(&s) }));
+                    let line = self.mk(n, Rc::new(Style { display: Display::Inline, ..Style::anon(&s) }), Kind::Inline, b);
+                    self.b[line as usize].pseudo = Some(Pseudo::Marker);
+                    let t = self.mk(0, self.b[line as usize].style.clone(), Kind::Text(t), line);
+                    self.adopt(line, vec![t]);
+                    line
+                };
                 kids.push(k);
             }
         }
@@ -678,18 +743,17 @@ impl<'a> Lx<'a> {
         self.b[b as usize].pseudo = Some(p);
         // `display: table` is known from clearfixes: margins do not go through it.
         self.b[b as usize].shrink = matches!(st.display, Display::Table | Display::InlineTable);
-        let mut kids = vec![];
+        let (mut kids, mut quotes) = (vec![], None);
         for c in st.content.iter().flat_map(|c| c.iter()) {
             let t: Rc<str> = match c {
                 Content::Str(s) => s.clone(),
                 Content::Attr(a) => self.d.attr(n, a.as_str()).unwrap_or("").into(),
-                Content::Counter(a, sep, style) => {
-                    self.counts = true;
-                    let all: Vec<String> = self.counters.get(a).filter(|c| !c.is_empty()).map_or(vec![0], |c| c.iter().map(|c| c.1).collect()).into_iter().map(|v| numeral(*style, v)).collect();
-                    match sep {
-                        Some(s) => all.join(s).into(),
-                        None => all.last().unwrap().as_str().into(),
-                    }
+                Content::Counter(a, sep, style) => self.counter_text(n, a, sep, *style),
+                Content::Quote(open, sign) => {
+                    let at = *quotes.get_or_insert_with(|| self.quoted(n, p));
+                    let at = if *open { at } else { at - 1 };
+                    quotes = Some(at + *open as i32);
+                    if *sign && at >= 0 { self.quote(n, &st, at as usize, *open) } else { "".into() }
                 }
                 Content::Img(Image::Url(u)) => {
                     self.gen_images = true;
@@ -706,12 +770,56 @@ impl<'a> Lx<'a> {
                 Content::Img(_) => continue,
             };
             if !t.is_empty() {
-                let k = self.mk(0, st.clone(), Kind::Text(t), b);
+                let k = self.mk(0, st.clone(), Kind::Text(transform(&t, &st)), b);
                 kids.push(k);
             }
         }
         self.adopt(b, kids);
         out.push(b);
+    }
+    /// How many quotations are open where `p` of `n` begins.
+    fn quoted(&self, n: NodeId, p: Pseudo) -> i32 {
+        let mut open = 0;
+        let mut n = if p == Pseudo::Before { self.d.flat_parent(n) } else { n };
+        while n != 0 {
+            let c = self.st.pseudos.get(&(n, Pseudo::Before)).filter(|s| s.display != Display::None).and_then(|s| s.content.as_ref());
+            open += c.map_or(0, |c| c.iter().map(|c| if let Content::Quote(o, _) = c { *o as i32 * 2 - 1 } else { 0 }).sum::<i32>().max(0));
+            n = self.d.flat_parent(n);
+        }
+        open
+    }
+    /// The sign at the beginning or the end of a quotation in others.
+    fn quote(&self, n: NodeId, st: &Style, level: usize, open: bool) -> Rc<str> {
+        if let Some(q) = &st.ink.quotes {
+            let at = level.min((q.len() / 2).saturating_sub(1)) * 2 + !open as usize;
+            return q.get(at).cloned().unwrap_or("".into());
+        }
+        let mut up = self.d.flat_parent(n);
+        while up != 0 && self.d.attr(up, "lang").is_none() {
+            up = self.d.flat_parent(up);
+        }
+        let lang = self.d.attr(up, "lang").unwrap_or("").to_ascii_lowercase();
+        let of = |lang: &str| Some(match lang.split('-').next().unwrap_or("") {
+            "zh" if lang.contains("hant") || lang.contains("tw") || lang.contains("hk") => "「」『』",
+            "ja" => "「」『』",
+            "sv" | "fi" => "””’’",
+            "nb" | "nn" | "no" => "«»‘’",
+            "de" | "cs" | "sk" | "sl" | "hr" | "is" => "„“‚‘",
+            "bg" | "lt" | "ka" => "„“„“",
+            "pl" | "ro" => "„”«»",
+            "hu" => "„”»«",
+            "et" => "„“«»",
+            "sr" | "mk" => "„“‘’",
+            "fr" | "hy" => "«»«»",
+            "ru" | "uk" | "be" => "«»„“",
+            "es" | "it" | "el" | "ca" | "gl" | "eu" | "sq" => "«»“”",
+            "fa" => "«»‹›",
+            "ar" | "ur" => "”“’‘",
+            "he" => "””’’",
+            _ => return None,
+        });
+        let c = of(&lang).unwrap_or("“”‘’").chars().nth(level.min(1) * 2 + !open as usize);
+        c.map_or("".into(), |c| c.to_string().into())
     }
 
     /// The button for choosing files, and what has been chosen.
@@ -735,7 +843,7 @@ impl<'a> Lx<'a> {
         kids.push(name);
         self.adopt(inner, kids);
         self.b[b as usize].kids = vec![inner];
-        let set = self.fonts.set(&st.font_family, st.font_weight, st.italic);
+        let set = self.fonts.set(&st.font_family, st.font_weight, st.italic, &st.ink.forms, st.letter_spacing != 0.);
         let w = (34. * self.fonts.shape(&set, st.font_size, "0").first().map_or(8., |g| g.adv)).ceil();
         self.b[inner as usize].intr = Some((w, w, -1.));
     }
@@ -771,6 +879,12 @@ impl<'a> Lx<'a> {
             _ => val,
         };
         let mut text: Rc<str> = text.into();
+        if tag == "select" && s.line_height == LineHeight::Normal {
+            // Lists leave out what a font wants between lines.
+            let set = self.fonts.set(&st.font_family, st.font_weight, st.italic, &st.ink.forms, st.letter_spacing != 0.);
+            let m = self.fonts.metrics(&set, st.font_size);
+            s.line_height = LineHeight::Px(m.asc + m.desc);
+        }
         let button = matches!(ty.as_str(), "button" | "submit" | "reset") && tag == "input";
         if !button && tag != "select" {
             s.user_select = true;
@@ -784,6 +898,12 @@ impl<'a> Lx<'a> {
                 }
             }
         }
+        if tag == "select" && st.appearance {
+            // The arrow has its place even if a page wants no padding.
+            let (l, r) = if st.rtl { (16., 4.) } else { (4., 16.) };
+            s.padding = [1., r, 1., l].map(Len::Px);
+        }
+        text = same_length(&text, &s);
         if text.ends_with('\n') || text.is_empty() {
             // Keeps a line box alive for the caret.
             text = format!("{text}\u{200b}").into();
@@ -795,23 +915,29 @@ impl<'a> Lx<'a> {
         self.b[b as usize].kids = vec![inner];
         // Default sizes in average character widths, as `size`/`cols` specify.
         if !button {
-            let set = self.fonts.set(&st.font_family, st.font_weight, st.italic);
-            let em = self.fonts.shape(&set, st.font_size, "0").first().map_or(8., |g| g.adv);
-            let num = |a: &str, d: f32| self.d.attr(n, a).and_then(|v| v.parse::<f32>().ok()).filter(|v| *v > 0.).unwrap_or(d);
+            let set = self.fonts.set(&st.font_family, st.font_weight, st.italic, &st.ink.forms, st.letter_spacing != 0.);
+            let x = self.fonts.shape(&set, st.font_size, "x").first().map_or(8., |g| g.adv);
+            let em = x.max(x.round());
+            let num = |a: &str| self.d.attr(n, a).and_then(|v| v.trim().parse::<u32>().ok()).filter(|v| *v > 0).unwrap_or(20) as f32;
             let w = match tag {
-                "textarea" => num("cols", 20.) * em,
-                "input" => num("size", 20.) * em,
+                // With room for a scrollbar, like in other browsers.
+                "textarea" => (num("cols") * em).ceil() + if matches!(st.overflow_y, Overflow::Auto | Overflow::Scroll) && !st.scrollbar_none { 15. } else { 0. },
+                "input" => {
+                    let widest = self.fonts.metrics(&set, st.font_size).span.round();
+                    ((num("size") * em).ceil() + (widest - em).max(0.)).ceil()
+                }
                 _ => {
                     let mut o = self.d.next_in(n, n);
                     let mut mx: f32 = 0.;
                     while o != 0 {
                         if self.d.tag(o) == "option" {
                             let t = self.d.text_content(o).split_whitespace().collect::<Vec<_>>().join(" ");
+                            let t = same_length(&t.into(), st);
                             mx = mx.max(self.fonts.shape(&set, st.font_size, &t).iter().map(|g| g.adv).sum());
                         }
                         o = self.d.next_in(o, n);
                     }
-                    mx + 4.
+                    mx.ceil()
                 }
             };
             self.b[inner as usize].intr = Some((w, w, -1.));
@@ -989,7 +1115,13 @@ impl<'a> Lx<'a> {
 /// no size of its own.
 fn split_style(s: &Style) -> Rc<Style> {
     let no = Len::Auto;
-    Rc::new(Style { display: Display::Block, width: no.clone(), height: no.clone(), min_w: no.clone(), min_h: no.clone(), max_w: no.clone(), max_h: no, ..s.clone() })
+    let mut s = Style { display: Display::Block, width: no.clone(), height: no.clone(), min_w: no.clone(), min_h: no.clone(), max_w: no.clone(), max_h: no, ..s.clone() };
+    (s.aspect, s.aspect_auto, s.contain, s.skip, s.deep) = (None, false, 0, Skip::Visible, false);
+    s.will &= !(will::BOX | will::HOLD_BOX);
+    if s.has_transform() || s.perspective.is_some() {
+        (s.transform, s.translate, s.rotate, s.scale, s.perspective) = (Rc::new([]), None, None, None, None);
+    }
+    Rc::new(s)
 }
 
 pub fn transform(t: &Rc<str>, st: &Style) -> Rc<str> {
@@ -1016,7 +1148,30 @@ pub fn transform(t: &Rc<str>, st: &Style) -> Rc<str> {
     }
 }
 
+/// The same for the text of a field, where the caret counts on each letter keeping its length.
+fn same_length(t: &Rc<str>, st: &Style) -> Rc<str> {
+    let new = transform(t, st);
+    if Rc::ptr_eq(t, &new) || new.chars().map(char::len_utf8).eq(t.chars().map(char::len_utf8)) {
+        return new;
+    }
+    // One by one, without those that would be more letters or longer ones.
+    t.chars().map(|c| if st.text_transform == TextTransform::Lower { c.to_ascii_lowercase() } else { c.to_ascii_uppercase() }).collect::<String>().into()
+}
+
 /// A number as list markers and counters show it.
+/// Whether this marker is drawn: a dot, a ring, a square, or the arrow of `<summary>`, shut or open.
+pub fn sign(m: &str) -> bool {
+    matches!(m, "\u{1}" | "\u{2}" | "\u{3}" | "\u{4}" | "\u{5}")
+}
+/// How wide a sign is with the room at its sides, and by itself.
+pub fn sign_size(m: &str, asc: f32, fs: f32) -> (f32, f32) {
+    if m >= "\u{4}" {
+        return (fs * 0.66, fs * 0.66);
+    }
+    let w = (((asc * 2. / 3.).floor() + 1.) / 2.).floor();
+    (w + 2., w)
+}
+
 fn numeral(s: ListStyle, n: i32) -> String {
     let alpha = |base: u8| {
         let (mut v, mut s) = (n, vec![]);
@@ -1039,6 +1194,14 @@ fn numeral(s: ListStyle, n: i32) -> String {
         ListStyle::UpperAlpha if n > 0 => alpha(b'A'),
         ListStyle::LowerRoman if n > 0 => roman(n).to_lowercase(),
         ListStyle::UpperRoman if n > 0 => roman(n),
+        ListStyle::Greek if n > 0 => {
+            let (all, mut v, mut s) = (['α', 'β', 'γ', 'δ', 'ε', 'ζ', 'η', 'θ', 'ι', 'κ', 'λ', 'μ', 'ν', 'ξ', 'ο', 'π', 'ρ', 'σ', 'τ', 'υ', 'φ', 'χ', 'ψ', 'ω'], n - 1, vec![]);
+            while v >= 0 {
+                s.push(all[(v % 24) as usize]);
+                v = v / 24 - 1;
+            }
+            s.into_iter().rev().collect()
+        }
         _ => n.to_string(),
     }
 }
