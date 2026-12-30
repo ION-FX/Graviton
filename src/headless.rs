@@ -590,4 +590,37 @@ mod tests {
         assert_eq!(l, ["1,,,"]);
         assert!(asked.is_empty(), "{asked:?}");
     }
+    /// What the policy of a window has stopped does not come to life in another one of the site, and what comes from
+    /// there gets no more than the policy of the new one allows.
+    #[test]
+    fn a_policy_goes_for_nodes_of_other_windows() {
+        let strict = "script-src 'nonce-ok'; style-src 'nonce-ok'; img-src 'none'";
+        // `go` moves things from one document to another and says what has run or counted: the handlers in an attribute, in a
+        // shadow tree, taken away, replaced, and that has been there and come back; the styles in an attribute and from a
+        // script; the scripts without a nonce, with one, and that had been in the old document already.
+        let page = "<body><script nonce=ok type=module>
+            self.hits = {}; self.hit = n => { hits[n] = (hits[n] || 0) + 1; }; let no = 0;
+            const frame = o => new Promise(r => { const f = Object.assign(document.createElement('iframe'), o); f.onload = () => r(f.contentDocument); document.body.append(f); });
+            const go = (name, S, D) => {
+                const made = h => { const d = S.createElement('div'); S.body.append(d); d.innerHTML = h; return d.firstChild; }, put = e => D.body.appendChild(e), click = (e, k) => { e.dispatchEvent(new Event('click')); return hits[k] || 0; };
+                const handler = f => { const k = 'h' + no++, b = made(`<b onclick=\"top.hit('${k}')\"></b>`); if (f) f(b); put(b); return [b, k]; };
+                const shade = k => { const b = S.createElement('div'), s = b.attachShadow({ mode: 'open' }); s.innerHTML = `<b onclick=\"top.hit('${k}')\"></b>`; put(b); return click(s.firstChild, k); };
+                const back = ([b, k]) => { S.body.append(b); return click(b, k); }, wide = e => +(D.defaultView.getComputedStyle(put(e)).width === '42px'), own = S.createElement('p'); own.style.width = '42px';
+                const script = (nonce, first) => { const k = 's' + no++, s = S.createElement('script'); s.textContent = `top.hit('${k}')`; if (nonce) s.nonce = 'ok'; if (first) S.body.append(s); put(s); return hits[k] || 0; };
+                const l = [click(...handler()), shade('d' + no++), click(...handler(b => b.onclick = null)), click(...handler(b => b.onclick = () => {})), back(handler()), ' ', wide(made('<p style=width:42px>')), wide(own), ' ', script(), script(true), script(false, true)];
+                put(made(`<img src=/img?${name}>`)); return say(name + ' ' + l.join(''));
+            };
+            const open = await frame({ src: '/open' }), strict = await frame({ src: \"/strict?csp={strict}\" }), sealed = document.createElement('iframe'); sealed.sandbox = 'allow-same-origin';
+            const still = await new Promise(r => { sealed.srcdoc = '<p>'; sealed.onload = () => r(sealed.contentDocument); document.body.append(sealed); });
+            for (const [n, d] of Object.entries({ open, strict, still })) { await go('to-' + n, document, d); await go('from-' + n, d, document); }
+            await go('strict-open', strict, open); await go('open-strict', open, strict); await wait(100); say('end');
+        </script>".replace("{strict}", strict);
+        let (l, _) = under("", &page);
+        assert_eq!(l, ["to-open 11001 11 111", "from-open 11001 11 111", "to-strict 00001 11 011", "from-strict 00000 01 110", "to-still 00001 11 001", "from-still 00000 11 110", "strict-open 00000 01 110", "open-strict 00001 11 011"]);
+        let (l, asked) = under(&format!("Content-Security-Policy: {strict}\r\n"), &page);
+        // The frame without an address of its own has the policy of the page.
+        assert_eq!(l, ["to-open 00000 01 110", "from-open 00001 11 011", "to-strict 00000 01 010", "from-strict 00000 01 010", "to-still 00000 01 000", "from-still 00000 01 010", "strict-open 00000 01 110", "open-strict 00001 11 011"]);
+        let imgs: std::collections::BTreeSet<_> = asked.iter().filter_map(|a| a.strip_prefix("/img?")).collect();
+        assert_eq!(imgs.into_iter().collect::<Vec<_>>(), ["from-open", "open-strict", "strict-open", "to-open"]);
+    }
 }

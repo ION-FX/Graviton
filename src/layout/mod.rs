@@ -15,6 +15,7 @@ use crate::util::{HashMap, HashSet};
 use std::cell::Cell;
 use std::rc::Rc;
 
+mod bidi;
 mod block;
 mod flex;
 mod grid;
@@ -197,6 +198,8 @@ pub enum Item {
 pub struct Inl {
     pub text: String,
     pub items: Vec<Item>,
+    /// The levels of the text, if any of it runs from right to left.
+    order: Option<Box<bidi::Order>>,
     toks: Option<Vec<inline::Tok>>,
     pub lines: Vec<Line>,
     /// Bounds of the lines and of what is drawn for them, once asked for.
@@ -229,8 +232,9 @@ pub struct Frag {
 }
 #[derive(Debug)]
 pub enum FragKind {
-    /// Glyph clusters index the container's text; `base` is the baseline.
-    Text { s: u32, e: u32, g: Vec<Glyph>, base: f32 },
+    /// Glyph clusters index the container's text; `base` is the baseline. The glyphs are in the order they are seen,
+    /// so with `rtl` their clusters count down.
+    Text { s: u32, e: u32, g: Vec<Glyph>, base: f32, rtl: bool },
     Box { first: bool, last: bool },
     Atom,
 }
@@ -933,7 +937,7 @@ impl<'a> Lx<'a> {
                         if self.d.tag(o) == "option" {
                             let t = self.d.text_content(o).split_whitespace().collect::<Vec<_>>().join(" ");
                             let t = same_length(&t.into(), st);
-                            mx = mx.max(self.fonts.shape(&set, st.font_size, &t).iter().map(|g| g.adv).sum());
+                            mx = mx.max(self.fonts.line(&set, st.font_size, &t, st.rtl).iter().map(|g| g.adv).sum());
                         }
                         o = self.d.next_in(o, n);
                     }

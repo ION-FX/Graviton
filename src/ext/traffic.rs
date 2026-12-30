@@ -730,7 +730,7 @@ fn hit(h: &Hit) -> Json {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::hub::tests::Set;
     use super::*;
     use crate::net::{net, Kind};
@@ -741,6 +741,10 @@ mod tests {
     const M: &str = r#""background": {"service_worker": "bg.js"}, "permissions": ["declarativeNetRequest", "declarativeNetRequestFeedback", "webRequest"], "host_permissions": ["http://127.0.0.1/*"],
         "declarative_net_request": {"rule_resources": [{"id": "ads", "enabled": true, "path": "ads.json"}, {"id": "more", "enabled": false, "path": "more.json"}]},
         "web_accessible_resources": [{"resources": ["empty.js"], "matches": ["<all_urls>"]}]"#;
+    /// Rules and listeners are the same for the whole process: nothing of the test before is to be there.
+    pub fn anew() {
+        set(|a| *a = All::default());
+    }
     /// A server that sends back what it has been asked with, for as many times as somebody asks.
     fn server() -> String {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

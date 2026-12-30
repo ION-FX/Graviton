@@ -1947,6 +1947,7 @@ pub(super) mod tests {
     impl Set {
         pub fn new(m: &str, files: &[(&str, &str)]) -> Set {
             let alone = store::tests::alone();
+            traffic::tests::anew();
             let dir = folder::tests::place(&format!("hub-{:?}", std::thread::current().id()).replace(['(', ')'], ""));
             let mut l: Files = files.iter().map(|f| (f.0.to_string(), f.1.as_bytes().to_vec())).collect();
             l.push(("manifest.json".into(), format!(r#"{{"manifest_version": 3, "name": "T", "version": "1", {m}}}"#).into_bytes()));

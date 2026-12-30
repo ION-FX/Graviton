@@ -226,7 +226,7 @@ are already there. A tab with nothing to do uses next to no CPU.
   other's functions, and cannot send a `MessagePort`.
 - HTTP/3
 - Input methods for Chinese, Japanese, Korean
-- Right-to-left and complex scripts (Arabic, Indic), AVIF
+- Complex scripts other than Arabic (Indic, Thai), AVIF
 - `Intl` is mostly English
 - Logins of servers other than `Basic` (`Digest`, `Negotiate`)
 - GPU rendering, developer tools

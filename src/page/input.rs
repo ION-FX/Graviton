@@ -1991,7 +1991,7 @@ fn caret_key(h: &Host, n: NodeId, k: &Key) -> bool {
     let (a, c) = d.d.el(n).unwrap().sel;
     let (c, a) = (c.min(v.len()), a.min(v.len()));
     let b = d.l.field_text(n);
-    let text: String = if area { v.iter().collect() } else { String::new() };
+    let text: String = v.iter().collect();
     let byte = |i: usize| text.char_indices().nth(i).map_or(text.len(), |x| x.0) as u32;
     let (x, y, lh) = if area { d.l.caret(b, byte(c)) } else { Default::default() };
     // What is at a point of the text, which wraps.
@@ -1999,21 +1999,25 @@ fn caret_key(h: &Host, n: NodeId, k: &Key) -> bool {
         let q = d.l.text_at(b, x, y) as usize;
         text.char_indices().take_while(|c| c.0 < q).count()
     };
+    let row = |z: bool| {
+        let q = d.l.row(b, byte(c));
+        text.char_indices().take_while(|c| c.0 < if z { q.1 } else { q.0 } as usize).count()
+    };
     let end = || {
-        let i = at(1e5, y + lh / 2.);
+        let i = row(true);
         // The end of a wrapped line is also the start of the next one, where the caret would be shown.
         if i > 0 && d.l.caret(b, byte(i)).1 > y + 0.5 { i - 1 } else { i }
     };
     let up = matches!(k.key.as_str(), "ArrowUp" | "PageUp");
     let mut goal = None;
+    // In text that runs to the left, the left arrow goes on.
+    let back = (k.key == "ArrowLeft") != d.l.back(b, if secret { 0 } else { byte(c) });
     let to = match k.key.as_str() {
-        "ArrowLeft" if k.mods.ctrl => if secret { 0 } else { word_step(&v, c, true) },
-        "ArrowRight" if k.mods.ctrl => if secret { v.len() } else { word_step(&v, c, false) },
-        "ArrowLeft" if a != c && !k.mods.shift => a.min(c),
-        "ArrowRight" if a != c && !k.mods.shift => a.max(c),
-        "ArrowLeft" => char_step(&v, c, true),
-        "ArrowRight" => char_step(&v, c, false),
-        "Home" => if area && !k.mods.ctrl { at(-1e5, y + lh / 2.) } else { 0 },
+        "ArrowLeft" | "ArrowRight" if k.mods.ctrl && secret => if back { 0 } else { v.len() },
+        "ArrowLeft" | "ArrowRight" if k.mods.ctrl => word_step(&v, c, back),
+        "ArrowLeft" | "ArrowRight" if a != c && !k.mods.shift => if back { a.min(c) } else { a.max(c) },
+        "ArrowLeft" | "ArrowRight" => char_step(&v, c, back),
+        "Home" => if area && !k.mods.ctrl { row(false) } else { 0 },
         "End" => if area && !k.mods.ctrl { end() } else { v.len() },
         "ArrowUp" | "ArrowDown" | "PageUp" | "PageDown" if area => {
             let x = h.ui.borrow().goal.filter(|g| g.0 == (n, c as u32)).map_or(x, |g| g.1);
@@ -2102,10 +2106,13 @@ fn along_text(h: &Host, host: NodeId, k: &Key) -> bool {
         return false;
     }
     let how = match k.key.as_str() {
-        "ArrowLeft" if ctrl => "wordLeft",
-        "ArrowRight" if ctrl => "wordRight",
-        "ArrowLeft" => "left",
-        "ArrowRight" => "right",
+        // In text that runs to the left, the left arrow goes on.
+        "ArrowLeft" | "ArrowRight" => match (ctrl, (k.key == "ArrowLeft") != caret::turned(&d, z)) {
+            (true, true) => "wordLeft",
+            (true, false) => "wordRight",
+            (_, true) => "left",
+            _ => "right",
+        },
         "ArrowUp" => "up",
         "ArrowDown" => "down",
         "Home" => if ctrl { "start" } else { "lineStart" },

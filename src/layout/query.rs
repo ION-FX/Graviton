@@ -256,20 +256,19 @@ impl Layout {
         // A line without text is one newline after the line before.
         let mut best = (f32::MAX, 0);
         for (k, p) in i.lines.iter().enumerate().take_while(|(_, p)| p.y <= l.y) {
-            let end = p.frags.iter().rev().find_map(|f| if let FragKind::Text { e, .. } = &f.k { Some(*e) } else { None });
+            let end = p.frags.iter().filter_map(|f| if let FragKind::Text { e, .. } = &f.k { Some(*e) } else { None }).max();
             best.1 = end.unwrap_or(best.1 + (k > 0 && i.text.as_bytes().get(best.1 as usize) == Some(&b'\n')) as u32);
         }
         for f in &l.frags {
-            if let FragKind::Text { s, e, g, .. } = &f.k {
-                let mut cx = f.x;
-                for (n, q) in g.iter().enumerate() {
-                    for (px, at) in [(cx, s + q.cl), (cx + q.adv, g.get(n + 1).map_or(*e, |q| s + q.cl))] {
-                        if (px - x).abs() < best.0 {
-                            best = ((px - x).abs(), at);
-                        }
+            if let FragKind::Text { .. } = &f.k {
+                // Where text turns around, two places are the same, and the one on this side of it counts.
+                let far = if i.order.is_some() && (x < f.x || x > f.x + f.w) { 0.01 } else { 0. };
+                f.stops(&i.text, |px, at| {
+                    let d = (f.x + px - x).abs() + far;
+                    if d < best.0 {
+                        best = (d, at);
                     }
-                    cx += q.adv;
-                }
+                });
             }
         }
         best.1
@@ -277,20 +276,25 @@ impl Layout {
 
     /// Caret geometry (x, y, height) for a byte offset, in container coordinates.
     pub fn caret(&self, b: BoxId, at: u32) -> (f32, f32, f32) {
+        self.caret_in(b, at, 0)
+    }
+    /// The same in the text of one box, if `own` is not 0.
+    pub fn caret_in(&self, b: BoxId, at: u32, own: BoxId) -> (f32, f32, f32) {
         let e = &self.b[b as usize];
         let Some(i) = &e.inl else { return (0., 0., e.h) };
         let mut r = i.lines.first().map_or((e.pad[3], 0., e.h), |l| (l.x, l.y, l.h));
-        let mut end = 0;
+        let (mut end, mut sure) = (0, false);
         for (k, l) in i.lines.iter().enumerate() {
             let mut any = false;
             for f in &l.frags {
-                if let FragKind::Text { s, e, g, .. } = &f.k {
+                if let FragKind::Text { s, e, .. } = &f.k {
                     any = true;
-                    if at >= *s && at <= *e {
-                        let x = g.iter().take_while(|q| s + q.cl < at).map(|q| q.adv).sum::<f32>();
-                        r = (f.x + x, l.y, l.h);
+                    // Where one text ends and the next starts, the caret is at the start of that.
+                    if at >= *s && at <= *e && (at < *e || !sure) && (own == 0 || own == f.b) {
+                        r = (f.x + f.x_of(&i.text, at), l.y, l.h);
+                        sure = at < *e;
                     }
-                    end = *e;
+                    end = end.max(*e);
                 }
             }
             // An empty line after a newline has no fragments of its own.
@@ -300,6 +304,33 @@ impl Layout {
             }
         }
         r
+    }
+
+    /// Where a line of the text in `b` starts and where it ends, which is the other way round if it runs to the left.
+    pub fn sides(&self, b: BoxId, l: &Line) -> (f32, f32) {
+        let e = &self.b[b as usize];
+        let first = l.frags.iter().filter_map(|f| if let FragKind::Text { s, .. } = &f.k { Some(*s) } else { None }).min();
+        let back = first.map_or(e.style.rtl, |s| self.back(b, s));
+        let (x0, x1) = l.frags.iter().fold((f32::MAX, f32::MIN), |a, f| (a.0.min(f.x), a.1.max(f.x + f.w)));
+        match (l.frags.is_empty(), back) {
+            (true, _) => (l.x, l.x),
+            (_, true) => (x1, x0),
+            _ => (l.x, x1),
+        }
+    }
+
+    /// Whether the paragraph with that byte of the text in `b` runs from right to left.
+    pub fn back(&self, b: BoxId, at: u32) -> bool {
+        let e = &self.b[b as usize];
+        let i = e.inl.as_ref().filter(|i| !i.text.is_empty());
+        i.map_or(e.style.rtl, |i| i.order.as_ref().is_some_and(|o| o.at(at.min(i.text.len() as u32 - 1)) & super::bidi::BACK != 0))
+    }
+    /// The bytes at which the line with the caret for `at` starts and ends.
+    pub fn row(&self, b: BoxId, at: u32) -> (u32, u32) {
+        let y = self.caret(b, at).1;
+        let l = self.b[b as usize].inl.iter().flat_map(|i| &i.lines).find(|l| l.y == y);
+        let own = l.iter().flat_map(|l| &l.frags).filter_map(|f| if let FragKind::Text { s, e, .. } = &f.k { Some((*s, *e)) } else { None });
+        own.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap_or((at, at))
     }
 
     /// Inline container holding the text of a form field.

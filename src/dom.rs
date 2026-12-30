@@ -276,6 +276,8 @@ pub struct Dom {
     /// Attributes shown by generated content, `attr()` in CSS.
     pub shown_attrs: Vec<Atom>,
     pub full_restyle: bool,
+    /// Elements whose direction was found from their text, and whether it was from right to left.
+    pub autos: std::cell::RefCell<HashMap<NodeId, bool>>,
     pub focus: NodeId,
     /// The document of a frame while the focus is outside of it: `:focus` is not for its elements.
     pub aside: bool,
@@ -302,6 +304,9 @@ pub struct Dom {
     /// Those that were written with an attribute twice. Something may have been slipped in there, so a nonce that they
     /// have is not theirs.
     pub twice: HashMap<NodeId, ()>,
+    /// Attributes such as `onclick` that are not code: the policy of the page does not allow it, or a script has put
+    /// something else in their place. In another window that must not come to life again.
+    pub mute: HashMap<NodeId, Vec<Atom>>,
     pub hover: Vec<NodeId>,
     pub active: Vec<NodeId>,
     pub ids: HashMap<Atom, Vec<NodeId>>,
@@ -384,7 +389,7 @@ impl Default for Dom {
 impl Dom {
     pub fn new() -> Dom {
         let nil = Node { parent: 0, first: 0, last: 0, prev: 0, next: 0, data: Data::Free, dirty: 0, lay: 0 };
-        let mut d = Dom { nodes: vec![nil], free: vec![], root: 0, quirks: false, dirty: vec![], dirty_kids: vec![], moved: vec![], relayout: true, shown_attrs: vec![], full_restyle: true, focus: 0, aside: false, sel: Default::default(), walks: vec![], spots: vec![], odd: HashMap::default(), shades: HashMap::default(), new_shades: vec![], spaces: HashMap::default(), docs: HashMap::default(), homes: HashMap::default(), nonces: HashMap::default(), barred: HashMap::default(), twice: HashMap::default(), hover: vec![], active: vec![], ids: HashMap::default(), names: HashMap::default(), key_focus: false, by_mouse: false, target: 0, modal: vec![], pop: vec![], tried: vec![], full: vec![], no_scroll: false, defined: vec![], no_shade: vec![], fresh: vec![], news: None, inval: Default::default(), has_checks: Default::default(), has_rows: Default::default(), has_seen: HashMap::default(), deep: Default::default(), new_ids: vec![], owners: HashMap::default() };
+        let mut d = Dom { nodes: vec![nil], free: vec![], root: 0, quirks: false, dirty: vec![], dirty_kids: vec![], moved: vec![], relayout: true, shown_attrs: vec![], full_restyle: true, autos: Default::default(), focus: 0, aside: false, sel: Default::default(), walks: vec![], spots: vec![], odd: HashMap::default(), shades: HashMap::default(), new_shades: vec![], spaces: HashMap::default(), docs: HashMap::default(), homes: HashMap::default(), nonces: HashMap::default(), barred: HashMap::default(), twice: HashMap::default(), mute: HashMap::default(), hover: vec![], active: vec![], ids: HashMap::default(), names: HashMap::default(), key_focus: false, by_mouse: false, target: 0, modal: vec![], pop: vec![], tried: vec![], full: vec![], no_scroll: false, defined: vec![], no_shade: vec![], fresh: vec![], news: None, inval: Default::default(), has_checks: Default::default(), has_rows: Default::default(), has_seen: HashMap::default(), deep: Default::default(), new_ids: vec![], owners: HashMap::default() };
         d.root = d.alloc(Data::Document);
         d
     }
@@ -1003,6 +1008,7 @@ impl Dom {
                 let was_empty = t.is_empty() != s.is_empty();
                 *t = s.into();
                 self.lay(id, BUILD);
+                self.text_turned(id);
                 for p in [&mut self.sel.0, &mut self.sel.1] {
                     if p.0 == id {
                         p.1 = p.1.min(s.encode_utf16().count() as u32);
@@ -1022,6 +1028,7 @@ impl Dom {
         if let Data::Text(t) = &mut self.nodes[id as usize].data {
             *t = [&**t, s].concat().into();
             self.lay(id, BUILD);
+            self.text_turned(id);
         }
     }
 
@@ -1061,6 +1068,9 @@ impl Dom {
             if l.contains_key(&id) {
                 l.insert(copy, ());
             }
+        }
+        if let Some(l) = self.mute.get(&id).cloned() {
+            self.mute.insert(copy, l);
         }
         if content != 0 {
             let c = if deep { self.clone_node(content, true) } else { self.alloc(Data::Fragment) };
@@ -1112,6 +1122,7 @@ impl Dom {
             self.nonces.remove(&i);
             self.barred.remove(&i);
             self.twice.remove(&i);
+            self.mute.remove(&i);
             self.docs.remove(&i);
             self.homes.remove(&i);
             let n = &mut self.nodes[i as usize];

@@ -12,8 +12,11 @@ miniz_oxide = "0.9.1"
 ring = "0.17.14"
 rquickjs = { version = "0.15.0", default-features = false, features = ["std", "loader"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+# This and `unicode-bidi` are for text that runs from right to left, see `gfx::shape`.
+rustybuzz = "0.20.1"
 # Fonts with several axes have more than 32 variations of a glyph, which only fit with `gvar-alloc`.
 ttf-parser = { version = "0.25.1", features = ["gvar-alloc"] }
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["std", "hardcoded-data"] }
 webpki-roots = "1.0.12"
 zune-jpeg = "0.5.17"
 

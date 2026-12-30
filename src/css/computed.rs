@@ -14,7 +14,7 @@ pub const NAMES: &[&str] = &[
     "margin-bottom", "margin-left", "margin-right", "margin-top", "max-height", "max-width", "min-height", "min-width", "mix-blend-mode", "object-fit", "object-position", "opacity", "order", "outline-color", "outline-offset",
     "outline-style", "outline-width", "overflow-wrap", "overflow-x", "overflow-y", "padding-bottom", "padding-left", "padding-right", "padding-top", "perspective", "pointer-events", "position", "quotes", "right", "rotate", "row-gap", "scale", "stroke",
     "stroke-dasharray", "stroke-dashoffset", "stroke-width", "table-layout", "text-align", "text-decoration-color", "text-decoration-line", "text-decoration-style", "text-indent", "text-overflow", "text-shadow", "text-transform", "top",
-    "transform", "transform-origin", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate", "user-select", "vertical-align", "visibility", "white-space", "width", "will-change",
+    "transform", "transform-origin", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate", "unicode-bidi", "user-select", "vertical-align", "visibility", "white-space", "width", "will-change",
     "word-break", "word-spacing", "z-index", "zoom",
 ];
 const SHORT: &[&str] = &[
@@ -302,6 +302,7 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
         "content" => s.content.as_ref().map_or("normal".into(), |c| c.iter().map(|c| match c { Content::Str(s) => format!("{s:?}"), Content::Attr(a) => format!("attr({})", a.as_str()), Content::Counter(a, None, _) => format!("counter({})", a.as_str()), Content::Counter(a, Some(s), _) => format!("counters({}, {s:?})", a.as_str()), Content::Quote(open, sign) => format!("{}{}-quote", if *sign { "" } else { "no-" }, if *open { "open" } else { "close" }), Content::Img(i) => image(&Some(i.clone())) }).collect::<Vec<_>>().join(" ")),
         "cursor" => s.cursor.css().into(),
         "direction" => if s.rtl { "rtl".into() } else { "ltr".into() },
+        "unicode-bidi" => s.bidi.css().into(),
         "display" => s.display.css().into(),
         "fill" | "stroke" => match if p == "fill" { s.ink.fill } else { s.ink.stroke } {
             SvgPaint::None => "none".into(),

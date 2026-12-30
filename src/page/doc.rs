@@ -607,14 +607,42 @@ impl Doc {
             self.d.full_restyle = true;
         }
     }
-    /// Whether an attribute such as `onclick` may be code. `tell`: the page hears of it if not.
-    pub fn may_handle(&mut self, n: NodeId, text: &str, tell: bool) -> bool {
+    /// Whether an attribute such as `onclick` may be code. `tell`: the page hears of it if not. `k` is its name, or empty
+    /// if it was code in another window: then it can be again, but not here.
+    pub fn may_handle(&mut self, n: NodeId, k: &str, text: &str, tell: bool) -> bool {
         let had = self.breaches.len();
         let ok = self.may_inline(Dir::ScriptAttr, n, true, text);
         if !tell {
             self.breaches.truncate(had);
         }
+        if !k.is_empty() {
+            self.mute(n, k, !ok);
+        }
         ok
+    }
+    /// Takes note of whether such an attribute says nothing, see `Dom::mute`.
+    pub fn mute(&mut self, n: NodeId, k: &str, on: bool) {
+        if on {
+            let (l, k) = (self.d.mute.entry(n).or_default(), Atom::new(k));
+            if !l.contains(&k) {
+                l.push(k);
+            }
+        } else if !self.d.mute.is_empty() {
+            self.d.mute.entry(n).and_modify(|l| l.retain(|x| x.as_str() != k));
+        }
+    }
+    /// The same for all such attributes of an element in a document without scripts, so that nobody else asks. It can
+    /// come to where there are some. `never`: this window has none at all.
+    pub fn judge_handlers(&mut self, n: NodeId, never: bool) {
+        if self.csp.get().is_empty() && !never {
+            return;
+        }
+        let l: Vec<_> = self.d.el(n).map_or(vec![], |e| e.attrs.iter().filter(|a| a.0.as_str().starts_with("on")).map(|(k, v)| (*k, v.to_string())).collect());
+        for (k, v) in l {
+            if never || !self.may_handle(n, k.as_str(), &v, false) {
+                self.mute(n, k.as_str(), true);
+            }
+        }
     }
     /// Takes the nonce out of the attribute, where a style could read it bit by bit.
     pub fn hide_nonce(&mut self, n: NodeId) {
@@ -1231,18 +1259,20 @@ impl Doc {
         self.collect(self.d.root, 0, &mut out);
         self.st.sheets = out;
         let Some(faces) = self.st.rebuild(&mut self.d) else { return };
-        let mut old = std::mem::take(&mut self.fonts.web);
+        let mut old: Vec<Option<WebFont>> = std::mem::take(&mut self.fonts.web).into_iter().map(Some).collect();
+        let mut to = vec![None; old.len()];
         for f in faces {
-            let (state, tried) = match old.iter().position(|o| o.family == f.family && o.weight == f.weight && o.italic == f.italic && o.wide == f.wide && o.srcs == f.srcs) {
+            let (state, tried) = match old.iter().position(|o| o.as_ref().is_some_and(|o| o.family == f.family && o.weight == f.weight && o.italic == f.italic && o.wide == f.wide && o.srcs == f.srcs)) {
                 Some(i) => {
-                    let o = old.swap_remove(i);
-                    (o.state, o.tried)
+                    to[i] = Some(self.fonts.web.len());
+                    old[i].take().map_or((WebState::Idle, 0), |o| (o.state, o.tried))
                 }
                 None => (WebState::Idle, 0),
             };
             self.fonts.web.push(WebFont { family: f.family, weight: f.weight, italic: f.italic, wide: f.wide, ranges: f.ranges, srcs: f.srcs, tried, state });
         }
         self.fonts.wanted.clear();
+        self.fonts.moved(&to);
         self.fonts.invalidate();
         self.new_fonts = true;
         self.need_layout = true;
@@ -1411,12 +1441,20 @@ impl Doc {
         }
         self.caret = now;
         let (x, y, lh) = self.l.caret(t, at);
-        let end = self.l.b[t as usize].inl.iter().flat_map(|i| i.lines.last()).flat_map(|l| l.frags.last()).map(|f| f.x + f.w).fold(0., f32::max);
+        let frags = || self.l.b[t as usize].inl.iter().flat_map(|i| i.lines.last()).flat_map(|l| &l.frags);
+        let end = frags().map(|f| f.x + f.w).fold(0., f32::max);
         let near = |s: f32, a: f32, z: f32, size: f32| s.min(a).max(z - size);
         let s = self.d.el(n).unwrap().scroll;
         if self.d.is_field(n) {
             let k = self.scale;
-            let sx = (near(s.0.min(end + 1. - w), x, x + 1., w).max(0.) * k).round() / k;
+            let sx = if e.style.rtl {
+                // What does not fit is on the left.
+                let start = frags().map(|f| f.x).fold(0., f32::min);
+                near(s.0.max(start), x, x + 1., w).min(0.)
+            } else {
+                near(s.0.min(end + 1. - w), x, x + 1., w).max(0.)
+            };
+            let sx = (sx * k).round() / k;
             if sx != s.0 {
                 self.d.el_mut(n).unwrap().scroll.0 = sx;
                 self.need_paint = true;
@@ -1637,16 +1675,16 @@ impl Doc {
         // Where the range only touches a line counts if it has nothing else.
         let (mut out, mut edge) = (vec![], None);
         for (l, f) in i.lines.iter().flat_map(|l| l.frags.iter().map(move |f| (l, f))) {
-            if let crate::layout::FragKind::Text { s, e, g, .. } = &f.k {
+            if let crate::layout::FragKind::Text { s, e, .. } = &f.k {
                 if f.b != b {
                     continue;
                 }
-                let at = |o: u32| g.iter().take_while(|q| s + q.cl < o).map(|q| q.adv).sum::<f32>();
                 // Offsets are relative to the start of this text box.
                 let st = i.items.iter().find_map(|t| if let crate::layout::Item::Text { b: k, s, .. } = t { (*k == b).then_some(*s) } else { None }).unwrap_or(0);
                 let (a, z) = (a.saturating_add(st).max(*s), z.saturating_add(st).min(*e));
                 if a <= z {
-                    let (x0, x1) = (at(a), at(z));
+                    let (x0, x1) = (f.x_of(&i.text, a), f.x_of(&i.text, z));
+                    let (x0, x1) = (x0.min(x1), x0.max(x1));
                     let (y, h) = if lines { (l.y, l.h) } else { (f.y, f.h) };
                     let r = m.map_rect(&Rect::new(f.x + x0, y, x1 - x0, h));
                     if a < z { out.push(r) } else { edge = edge.or(Some(r)) }

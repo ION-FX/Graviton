@@ -26,6 +26,8 @@ pub struct Forms {
     pub no_kern: bool,
     /// `font-optical-sizing: none`.
     pub no_size: bool,
+    /// The language is written with Arabic letters, for which names like `sans-serif` stand for other fonts.
+    pub arabic: bool,
 }
 
 /// A word, what it cannot stand together with (all of the same number), and what it asks of a font.

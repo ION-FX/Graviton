@@ -1023,7 +1023,8 @@ JS_EXTERN bool JS_IsOwnProxy(JSContext *ctx, JSValueConst val);
    128 characters have in `places`, which has to stay */
 JS_EXTERN JSValue JS_NewPlainOrder(JSContext *ctx, const uint8_t *places);
 JS_EXTERN int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard);
-JS_EXTERN void JS_SetBrands(JSContext *ctx, JSValueConst a, JSValueConst b);
+JS_EXTERN void JS_SetBrands(JSContext *ctx, JSValueConst a, JSValueConst b, JSValueConst c,
+                            JSValueConst func);
 JS_EXTERN JSValue JS_InnerName(JSContext *ctx, JSValueConst name);
 JS_EXTERN int JS_DefineKept(JSContext *ctx, JSValueConst obj, JSValueConst name, JSValueConst setter);
 JS_EXTERN int JS_SetFunctionLength(JSContext *ctx, JSValueConst func, int length);

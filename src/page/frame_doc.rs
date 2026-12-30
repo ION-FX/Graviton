@@ -69,6 +69,16 @@ pub fn is_kid(h: &Host, win: u32) -> bool {
     fr.kids.values().any(|k| k.win == win) || fr.is_retired(win)
 }
 
+/// The frame directly inside this page that `win` is, or that it is somewhere in, by the number of its window; or 0.
+pub fn kid_towards(h: &Host, win: u32) -> u32 {
+    if is_kid(h, win) {
+        return win;
+    }
+    let above = peers(|p| p.get(&win).map(|p| p.above.clone())).unwrap_or_default();
+    // The windows around it, from the closest one up to this one.
+    above.iter().position(|&w| w == h.win).filter(|&i| i > 0).map_or(0, |i| above[i - 1])
+}
+
 /// Whether `win` is a page above this one or a frame below it in the frame tree.
 /// Whether the two windows are related in the same frame tree (caller or callee can be any depth).
 fn kin_windows(h: &Host, win: u32) -> bool {
@@ -196,12 +206,14 @@ pub fn channels() -> (Sender<BridgeMsg>, Inbox) {
 /// One native bridge function's target: window, function id in its table, constructor flag and
 /// the engine instance the table belongs to.
 pub type FnTarget = (u32, u32, bool, String);
+/// So many functions of other windows can be used by a page.
+const MOST_FNS: i32 = 65536;
 
 unsafe extern "C" fn fn_magic_c(raw_cx: *mut qjs::JSContext, this: qjs::JSValue, argc: std::ffi::c_int, argv: *mut qjs::JSValue, magic: std::ffi::c_int) -> qjs::JSValue {
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> rquickjs::Result<qjs::JSValue> {
-        let Some(home) = super::bind::home(raw_cx) else { return Err(rquickjs::Error::Exception) };
+        let Some(home) = super::bind::home(raw_cx) else { return Err(rquickjs::Error::Unknown) };
         let h = &home.h;
-        let Some((win, id, ctor, inst)) = h.fn_handles.borrow().get(&magic).cloned() else { return Err(rquickjs::Error::Exception) };
+        let Some((win, id, ctor, inst)) = h.fn_handles.borrow().get(&magic).cloned() else { return Err(rquickjs::Error::Unknown) };
         // SAFETY: called by the engine while this context is running and argv holds argc values.
         let cx = home.cx.clone();
         // SAFETY: this is a live JS value on this context's stack.
@@ -214,7 +226,7 @@ unsafe extern "C" fn fn_magic_c(raw_cx: *mut qjs::JSContext, this: qjs::JSValue,
             let v = unsafe { Value::from_raw(cx.clone(), qjs::JS_DupValue(raw_cx, *argv.add(i))) };
             args.set(i, v)?;
         }
-        let entry = h.entry.borrow().clone().ok_or(rquickjs::Error::Exception)?;
+        let entry = h.entry.borrow().clone().ok_or(rquickjs::Error::Unknown)?;
         let obj: Object = entry.restore(&cx)?;
         let f: rquickjs::Function = obj.get("winFnCall")?;
         let res: Value = f.call((win, id, is_new, this_val, args, inst))?;
@@ -232,18 +244,18 @@ unsafe extern "C" fn fn_magic_c(raw_cx: *mut qjs::JSContext, this: qjs::JSValue,
 /// Native class means `Function.prototype.toString` gives native code text, and its real name
 /// and length and whether it is a constructor all match the function in the frame.
 pub fn make_win_fn<'js>(cx: &Ctx<'js>, h: &Host, win: u32, id: u32, name: &str, len: u32, ctor: bool, inst: &str) -> rquickjs::Result<Value<'js>> {
-    let magic = {
-        let mut map = h.fn_handles.borrow_mut();
-        // Bounded table: an evicted handle's native call fails cleanly rather than growing forever.
-        if map.len() >= 65536 { if let Some(old) = map.keys().next().copied() { map.remove(&old); } }
-        let mut next = h.fn_next.get().max(1);
-        while map.contains_key(&next) {
-            next = next.wrapping_add(1).max(1);
-        }
+    let (mut numbers, target) = (h.fn_numbers.borrow_mut(), (win, id, ctor, inst.to_string()));
+    let magic = *numbers.entry(target.clone()).or_insert_with(|| {
+        let next = h.fn_next.get().max(1);
         h.fn_next.set(next.wrapping_add(1).max(1));
-        map.insert(next, (win, id, ctor, inst.to_string()));
+        h.fn_handles.borrow_mut().insert(next, target);
         next
-    };
+    });
+    // The table does not grow forever: a call of the function that is gone from it, the oldest one, is an error.
+    if let Some(old) = h.fn_handles.borrow_mut().remove(&(magic - MOST_FNS)) {
+        numbers.remove(&old);
+    }
+    drop(numbers);
     let clean = name.replace('\0', "");
     let cname = std::ffi::CString::new(clean.as_str()).unwrap_or_default();
     let cproto = if ctor { qjs::JSCFunctionEnum_JS_CFUNC_constructor_or_func_magic } else { qjs::JSCFunctionEnum_JS_CFUNC_generic_magic };
@@ -259,12 +271,32 @@ pub fn make_win_fn<'js>(cx: &Ctx<'js>, h: &Host, win: u32, id: u32, name: &str, 
 
 #[cfg(test)]
 mod tests {
-    use super::same_origin;
+    use super::*;
 
     #[test]
     fn bridge_origins() {
         assert!(same_origin("https://a.test", "https://a.test"));
         assert!(!same_origin("null", "null") && !same_origin("https://a.test", "http://a.test"));
         assert!(!same_origin("https://a.test:8443", "https://a.test") && !same_origin("https://b.test", "https://a.test"));
+    }
+
+    #[test]
+    fn many_functions_of_frames() {
+        super::super::worlds::tests::page("<p>x", |js, _| {
+            js.cx.with(|cx| {
+                let h = &js.host;
+                let make = |id| rquickjs::Function::from_value(make_win_fn(&cx, h, 7, id, "f", 0, false, "x").unwrap()).unwrap();
+                // Nobody is there to answer, but it knows whom to ask.
+                let works = |f: &rquickjs::Function| f.call::<_, Value>(()).catch(&cx).is_ok_and(|v| v.is_undefined());
+                let first = make(1);
+                (2..40_000).for_each(|id| drop(make(id)));
+                make(1);
+                assert!(works(&first) && works(&make(39_999)));
+                assert_eq!((h.fn_handles.borrow().len(), h.fn_numbers.borrow().len()), (39_999, 39_999));
+                (40_000..MOST_FNS as u32 + 2).for_each(|id| drop(make(id)));
+                let e = first.call::<_, Value>(()).catch(&cx).unwrap_err().to_string();
+                assert!(e.contains("frame bridge call failed") && works(&make(2)), "{e}");
+            });
+        });
     }
 }

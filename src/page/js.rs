@@ -2,6 +2,7 @@
 //! primitives (`N` in `js/dom.js`) that the DOM classes are built on.
 use super::ask::Kind as Asked;
 use super::bind::{self, T};
+use super::moves::{self, Much};
 use super::nodes::{self, Web};
 use super::{caret, wasm};
 use super::canvas2d::{self, Ctx2d, Line, Params, Source};
@@ -22,6 +23,7 @@ use crate::html::Parser;
 use crate::layout::Kind as BoxKind;
 use crate::net::csp::{Dir, Trust};
 use crate::net::url::Url;
+use rquickjs::convert::List;
 use rquickjs::function::{IntoArgs, Rest};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
@@ -44,6 +46,7 @@ const FILES_JS: &str = include_str!("js/files.js");
 const WINDOWS_JS: &str = include_str!("js/windows.js");
 const GEOMETRY_JS: &str = include_str!("js/geometry.js");
 const SHAPE_JS: &str = include_str!("js/shape.js");
+const MOVES_JS: &str = include_str!("js/moves.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 const HIDE_JS: &str = include_str!("js/hide.js");
 static INTL: Own = OnceLock::new();
@@ -51,8 +54,35 @@ static DOM: Own = OnceLock::new();
 static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
+/// The parts of the browser's own script, where `dom.js` has lines with their names.
+const PARTS: [(&str, &str); 13] = [
+    ("__MEDIA__", MEDIA_JS),
+    ("__CANVAS__", CANVAS_JS),
+    ("__WEBGL__", WEBGL_JS),
+    ("__EDIT__", EDIT_JS),
+    ("__WASM__", WASM_JS),
+    ("__XPATH__", XPATH_JS),
+    ("__CRYPTO__", CRYPTO_JS),
+    ("__IDB__", IDB_JS),
+    ("__FILES__", FILES_JS),
+    ("__WINDOWS__", WINDOWS_JS),
+    ("__GEOMETRY__", GEOMETRY_JS),
+    ("__SHAPE__", SHAPE_JS),
+    ("__MOVES__", MOVES_JS),
+];
 fn dom_text() -> String {
-    DOM_JS.replacen("__MEDIA__", MEDIA_JS, 1).replacen("__CANVAS__", CANVAS_JS, 1).replacen("__WEBGL__", WEBGL_JS, 1).replacen("__EDIT__", EDIT_JS, 1).replacen("__WASM__", WASM_JS, 1).replacen("__XPATH__", XPATH_JS, 1).replacen("__CRYPTO__", CRYPTO_JS, 1).replacen("__IDB__", IDB_JS, 1).replacen("__FILES__", FILES_JS, 1).replacen("__WINDOWS__", WINDOWS_JS, 1).replacen("__GEOMETRY__", GEOMETRY_JS, 1).replacen("__SHAPE__", SHAPE_JS, 1)
+    // In one go, as every copy of a text of this length takes time when the browser starts.
+    let mut out = String::with_capacity(DOM_JS.len() + PARTS.iter().map(|p| p.1.len()).sum::<usize>());
+    for l in DOM_JS.split_inclusive('\n') {
+        match PARTS.iter().find(|p| l.starts_with("__") && l.trim_end() == p.0) {
+            Some(p) => {
+                out.push_str(p.1);
+                out.push_str(&l[p.0.len()..]);
+            }
+            None => out.push_str(l),
+        }
+    }
+    out
 }
 /// Loads the browser's own scripts, as every page needs them.
 pub fn prepare() {
@@ -1313,7 +1343,17 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         };
         nonce |n: u32| h.doc.borrow().d.nonce(n).to_string();
         setNonce |n: u32, v: T| { h.doc.borrow_mut().d.nonces.insert(n, v.0.into()); };
-        mayHandle |n: u32, t: T, tell: bool| h.doc.borrow_mut().may_handle(n, t.0, tell);
+        mayHandle |n: u32, k: T, t: T, tell: bool| {
+            let mut d = h.doc.borrow_mut();
+            // In a frame without scripts this is no code, even if the page around it wants that.
+            let runs = h.allowed(|a| a.scripts);
+            if !runs && !k.0.is_empty() {
+                d.mute(n, k.0, true);
+            }
+            runs && d.may_handle(n, k.0, t.0, tell)
+        };
+        // A script has put something else in the place of what an attribute such as `onclick` says.
+        mute |n: u32, k: T| h.doc.borrow_mut().mute(n, k.0, true);
         // Whether a text may become code. The browser's own scripts have asked in another way before `passEval`.
         mayEval |c: Ctx<'js>, v: Value<'js>| h.passes.replace(false) || h.doc.borrow().csp.get().is_empty() || h.doc.borrow_mut().may_eval(false, &String::from_js(&c, v).unwrap_or_default());
         passEval |on: bool| h.passes.set(on);
@@ -1346,6 +1386,19 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             h.s.borrow_mut().orphans.push(c);
             c
         };
+        // A tree for another window of this origin, or a copy of it, as bytes and the nodes in it; and the same back
+        // from what has come (`moves`), with the attributes that are handlers and whether there are shadow trees.
+        pack |c: Ctx<'js>, n: u32| { let (b, l) = moves::pack(&h, n, Much::All); List((Buf(b), l)).into_js(&c) };
+        look |n: u32, all: bool| Buf(moves::pack(&h, n, if all { Much::All } else { Much::Top }).0);
+        copyOf |n: u32, deep: bool| Buf(moves::copy(&h, n, deep));
+        unpack |c: Ctx<'js>, b: Buf| moves::unpack(&h, &b.0).map(|(l, on, s)| List((l, on.into_iter().map(List).collect::<Vec<_>>(), s)).into_js(&c)).transpose().map(Nul);
+        // The same as `same` and `wrong` for a node that is only there as such bytes.
+        sameAs |n: u32, b: Buf| moves::with(&h, &b.0, |d, m| d.same(n, m)).unwrap_or(false);
+        wrongAs |p: u32, b: Buf, before: u32, old: u32| moves::with(&h, &b.0, |d, m| nodes::wrong(d, p, m, before, old)).unwrap_or(1);
+        // Whether the frame of a window, or one around it, is in a tree.
+        frameIn |n: u32, win: u32| moves::frame_within(&h, n, win);
+        // The element has come from a window where there is a class for its name.
+        customToo |t: T| { let (mut d, t) = (h.doc.borrow_mut(), Atom::new(t.0)); if !d.d.defined.contains(&t) { d.d.define(t) } };
         insert |p: u32, l: Vec<u32>, before: u32| {
             {
                 let mut d = h.doc.borrow_mut();
@@ -1450,6 +1503,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             // What is in there can come into the page as it is.
             for n in std::mem::take(&mut d.d.fresh) {
                 d.judge_style(n, false);
+                d.judge_handlers(n, !h.allowed(|a| a.scripts));
             }
             drop(d);
             h.shaded();
@@ -1580,6 +1634,11 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
             let host = match caret::host_of(&d.d, n) { 0 => d.d.body(), x => x };
             let p = caret::step(&d, host, (n, off), &how.0, None);
             vec![p.0, p.1]
+        };
+        turned |n: u32, off: u32| {
+            let mut d = h.doc.borrow_mut();
+            d.flush();
+            caret::turned(&d, (n, off))
         };
         placeAt |x: f64, y: f64| {
             let mut d = h.doc.borrow_mut();
@@ -2068,12 +2127,12 @@ fn canvas<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         cvFont |f: S| Nul(canvas2d::font_text(&f.0));
         cvFilter |f: S| !canvas2d::filter_ops(&f.0).is_empty();
         cvMeasure |f: S, l: S, w: S, b: S, t: S| {
-            let x = Line::new(&mut h.doc.borrow_mut().fonts, &f.0, &l.0, &w.0, &b.0, &t.0);
+            let x = Line::new(&mut h.doc.borrow_mut().fonts, &f.0, &l.0, &w.0, &b.0, &t.0, false);
             [x.w, x.asc, x.desc, x.down].map(|v| v as f64).to_vec()
         };
-        cvInk |f: S, l: S, w: S, b: S, _a: S, _d: S, t: S| {
+        cvInk |f: S, l: S, w: S, b: S, _a: S, d: S, t: S| {
             let fonts = &mut h.doc.borrow_mut().fonts;
-            Line::new(fonts, &f.0, &l.0, &w.0, &b.0, &t.0).ink(fonts).map(|v| v as f64).to_vec()
+            Line::new(fonts, &f.0, &l.0, &w.0, &b.0, &t.0, &*d.0 == "rtl").ink(fonts).map(|v| v as f64).to_vec()
         };
         cvGet |n: u32, x: i32, y: i32, w: i32, k: i32| Nul(h.s.borrow().canvases.get(&n).filter(|c| !c.tainted && (w as i64 * k as i64) < 64 << 20).map(|c| Buf(c.get(x, y, w, k))));
         cvPut |n: u32, b: Buf, w: i32, r: Vec<f64>| if let (Some(c), Ok(r)) = (h.s.borrow_mut().canvases.get_mut(&n), <[f64; 6]>::try_from(r)) { c.put(&b.0, w, r.map(|v| v as i32)) };

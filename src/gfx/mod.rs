@@ -12,6 +12,7 @@ pub mod moving;
 pub mod path;
 pub mod px;
 pub mod row;
+pub mod shape;
 pub mod tone;
 pub mod woff;
 

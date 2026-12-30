@@ -2,7 +2,8 @@
 use crate::css::parse::{tokenize, trim, Tok};
 use crate::css::style::*;
 use crate::css::values::*;
-use crate::gfx::font::{Fonts, GlyphBm};
+use crate::gfx::font::{Fonts, Glyph, GlyphBm};
+use crate::gfx::shape::{cursive, places};
 use crate::gfx::*;
 use std::sync::Arc;
 
@@ -92,7 +93,8 @@ pub fn filter_ops(f: &str) -> Vec<FOp> {
 /// A piece of text ready to be drawn or measured.
 pub struct Line {
     s: Style,
-    g: Vec<(crate::gfx::font::Glyph, f32)>,
+    /// With where they are.
+    g: Vec<(Glyph, f32, f32)>,
     pub w: f32,
     pub asc: f32,
     pub desc: f32,
@@ -100,18 +102,15 @@ pub struct Line {
     pub down: f32,
 }
 impl Line {
-    pub fn new(fonts: &mut Fonts, font: &str, letters: &str, words: &str, baseline: &str, text: &str) -> Line {
+    pub fn new(fonts: &mut Fonts, font: &str, letters: &str, words: &str, baseline: &str, text: &str, rtl: bool) -> Line {
         let s = text_style(font, letters, words);
         let set = fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
         let text = text.replace(|c: char| c.is_ascii_whitespace(), " ");
-        let mut w = 0.;
-        let shaped = fonts.shape(&set, s.font_size, &text);
-        let g = shaped.iter().map(|g| {
-            let x = w;
-            w += g.adv + s.letter_spacing + if text.as_bytes().get(g.cl as usize) == Some(&b' ') { s.word_spacing } else { 0. };
-            (*g, x)
-        });
-        let g = g.collect();
+        // Letters that join stay together.
+        let letters = if text.contains(cursive) { 0. } else { s.letter_spacing };
+        let gap = |g: &Glyph| letters + if text.as_bytes().get(g.cl as usize) == Some(&b' ') { s.word_spacing } else { 0. };
+        let mut g = vec![];
+        let w = places(&fonts.line(&set, s.font_size, &text, rtl), gap, |q, x, y| g.push((*q, x, y)));
         let m = fonts.metrics(&set, s.font_size);
         let (up, below) = fonts.em_box(&set);
         let down = match baseline {
@@ -127,13 +126,13 @@ impl Line {
     /// The letters as an outline, and those that are pictures.
     fn shapes(&self, fonts: &mut Fonts, px: f32) -> (Path, Vec<(Arc<Bitmap>, Rect)>) {
         let (mut p, mut v) = (Path::new(), vec![]);
-        for (g, x) in &self.g {
+        for (g, x, y) in &self.g {
             let Some(face) = fonts.insts.get(g.face as usize) else { continue };
             if !face.picture(g.id) {
-                p.extend(&face.outline(g.id, self.s.font_size).transform(&Mat::translate(*x, 0.)));
+                p.extend(&face.outline(g.id, self.s.font_size).transform(&Mat::translate(*x, *y)));
             } else if let GlyphBm::Color(b, l, t) = &*fonts.raster(g.face, g.id, px.clamp(1., 512.), 0) {
                 let k = self.s.font_size / px.clamp(1., 512.);
-                v.push((b.clone(), Rect::new(x + *l as f32 * k, *t as f32 * k, b.w as f32 * k, b.h as f32 * k)));
+                v.push((b.clone(), Rect::new(x + *l as f32 * k, y + *t as f32 * k, b.w as f32 * k, b.h as f32 * k)));
             }
         }
         (p, v)
@@ -440,9 +439,9 @@ impl Ctx2d {
                 self.with(p, bounds(&polys), |c| c.fill_polys(polys.clone(), false, &paint));
             }
             _ => {
-                let l = Line::new(fonts, p.s(4), p.s(8), p.s(9), p.s(6), text);
-                let k = if f(2) > 0. && l.w > f(2) { f(2) / l.w } else { 1. };
                 let rtl = p.s(10) == "rtl";
+                let l = Line::new(fonts, p.s(4), p.s(8), p.s(9), p.s(6), text, rtl);
+                let k = if f(2) > 0. && l.w > f(2) { f(2) / l.w } else { 1. };
                 let x = f(0) - l.w * k * match p.s(5) { "center" => 0.5, "right" => 1., "start" if rtl => 1., "end" if !rtl => 1., _ => 0. };
                 let (q, pics) = l.shapes(fonts, l.s.font_size * m.mean_scale());
                 let m = m.mul(&Mat([k, 0., 0., 1., x, f(1) + l.down]));

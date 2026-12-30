@@ -5,6 +5,7 @@ use crate::css::style::*;
 use crate::css::values::*;
 use crate::dom::*;
 use crate::gfx::font::{Fonts, Glyph, GlyphBm};
+use crate::gfx::shape::{cursive, places, MOVE};
 use crate::gfx::*;
 use crate::layout::{ops_matrix, own_matrix};
 use crate::paint::{clip_outline, Pics};
@@ -252,6 +253,16 @@ struct Run {
     gap: f32,
     wide: f32,
 }
+impl Run {
+    fn count(&self) -> usize {
+        self.g.iter().filter(|g| g.id != MOVE).count()
+    }
+    /// The letters with where they are.
+    fn each(&self, mut f: impl FnMut(&Glyph, f32, f32)) {
+        let gap = self.s.letter_spacing + self.gap / self.wide;
+        places(&self.g, |_| gap, |g, x, y| f(g, self.x + x * self.wide, self.y + y));
+    }
+}
 fn number(d: &Dom, n: NodeId, a: &str, base: f32) -> Option<f32> {
     let v = d.attr(n, a)?.trim();
     v.parse().ok().or_else(|| length(tokenize(v).first()?, &cx()).map(|l| l.px(base)))
@@ -278,17 +289,26 @@ type Styler<'a> = &'a mut dyn FnMut(NodeId, &Rc<Style>) -> Rc<Style>;
 impl Pen<'_> {
     fn anchor(&mut self) {
         let v = &mut self.out[self.from..];
-        let w = v.last().map_or(0., |q| q.x + q.w) - v.first().map_or(0., |q| q.x);
+        let (x, rtl) = v.first().map_or((0., false), |q| (q.x, q.s.rtl));
+        let w = v.last().map_or(0., |q| q.x + q.w) - x;
+        if rtl {
+            // The first piece is the one on the right.
+            v.iter_mut().for_each(|q| q.x = 2. * x + w - q.x - q.w);
+        }
         let back = v.first().map_or(0., |q| [0., w / 2., w][q.s.ink.text_anchor.min(2) as usize]);
+        let back = if rtl { w - back } else { back };
         v.iter_mut().for_each(|q| q.x -= back);
         self.from = self.out.len();
     }
     fn write(&mut self, of: NodeId, s: &Rc<Style>, t: &str) {
         let set = self.fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
-        let g = self.fonts.shape(&set, s.font_size, &crate::layout::transform(&t.into(), s));
+        let t = crate::layout::transform(&t.into(), s);
+        let g = self.fonts.line(&set, s.font_size, &t, s.rtl);
+        // Letters that join stay together.
+        let s = &if s.letter_spacing != 0. && t.contains(cursive) { Rc::new(Style { letter_spacing: 0., ..(**s).clone() }) } else { s.clone() };
         let m = self.fonts.metrics(&set, s.font_size);
         let down = [0., m.x_height / 2., (m.asc - m.desc) / 2., m.asc * 0.8, m.asc, -m.desc][s.ink.baseline.min(5) as usize];
-        let w: f32 = g.iter().map(|g| g.adv + s.letter_spacing).sum();
+        let w = places(&g, |_| s.letter_spacing, |_, _, _| {});
         self.out.push(Run { of, g, x: self.x, y: self.y + down, w, s: s.clone(), gap: 0., wide: 1. });
         self.x += w;
     }
@@ -351,7 +371,7 @@ impl Pen<'_> {
             }
         }
         // A given length is reached by moving the letters apart, or by widening them.
-        let (w, c) = (self.x - x0, self.out[first..].iter().map(|q| q.g.len()).sum::<usize>());
+        let (w, c) = (self.x - x0, self.out[first..].iter().map(Run::count).sum::<usize>());
         if let Some(l) = number(d, n, "textLength", self.vw).filter(|l| *l > 0. && w > 0. && self.from <= first && own < 2) {
             if d.attr(n, "lengthAdjust") == Some("spacingAndGlyphs") {
                 let k = l / w;
@@ -360,7 +380,7 @@ impl Pen<'_> {
                 let gap = (l - w) / (c - 1) as f32;
                 let mut before = 0;
                 for q in &mut self.out[first..] {
-                    let c = q.g.len();
+                    let c = q.count();
                     (q.x, q.w, q.gap) = (q.x + gap * before as f32, q.w + gap * c as f32, gap);
                     before += c;
                 }
@@ -380,13 +400,12 @@ fn runs(d: &Dom, fonts: &mut Fonts, n: NodeId, s: &Rc<Style>, style: Styler, vw:
 }
 /// The letters of a piece as a shape.
 fn outline(fonts: &Fonts, q: &Run) -> Path {
-    let (mut p, mut x) = (Path::new(), q.x);
-    for g in q.g.iter() {
+    let mut p = Path::new();
+    q.each(|g, x, y| {
         if let Some(i) = fonts.insts.get(g.face as usize) {
-            p.extend(&i.outline(g.id, q.s.font_size).transform(&Mat([q.wide, 0., 0., 1., x, q.y])));
+            p.extend(&i.outline(g.id, q.s.font_size).transform(&Mat([q.wide, 0., 0., 1., x, y])));
         }
-        x += (g.adv + q.s.letter_spacing) * q.wide + q.gap;
-    }
+    });
     p
 }
 
@@ -1015,16 +1034,15 @@ impl Ctx<'_, '_> {
             let key = p.key();
             self.shape(&Figure::new(p, key), &q.s, 1., 1.);
             // Emoji are pictures.
-            let (mut x, size, k) = (q.x, q.s.font_size, self.c.m.mean_scale());
-            for g in q.g.iter() {
+            let (size, k) = (q.s.font_size, self.c.m.mean_scale());
+            q.each(|g, x, y| {
                 if !self.fonts.insts.get(g.face as usize).is_some_and(|i| i.picture(g.id)) {
                     // Drawn above.
                 } else if let GlyphBm::Color(b, l, t) = &*self.fonts.raster(g.face, g.id, (size * k).clamp(1., 512.), 0) {
                     let k = size / (size * k).clamp(1., 512.);
-                    self.c.draw_bitmap(b, &Rect::new(x + *l as f32 * k, q.y + *t as f32 * k, b.w as f32 * k, b.h as f32 * k), true);
+                    self.c.draw_bitmap(b, &Rect::new(x + *l as f32 * k, y + *t as f32 * k, b.w as f32 * k, b.h as f32 * k), true);
                 }
-                x += (g.adv + q.s.letter_spacing) * q.wide + q.gap;
-            }
+            });
         }
     }
 }

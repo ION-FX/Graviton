@@ -8,6 +8,7 @@ use super::{Msg, Out};
 use crate::css::values::Rgba;
 use crate::dom::NodeId;
 use crate::gfx::font::Fonts;
+use crate::gfx::shape::{first_strong, places};
 use crate::gfx::*;
 use crate::media::player::{self, Answer, Ev, Fetch, Got, Peek, Player, Shown};
 use crate::media::*;
@@ -702,16 +703,15 @@ pub fn hit(r: &Rect, x: f32, y: f32, audio: bool) -> Option<Hit> {
 
 fn text(c: &mut Canvas, fonts: &mut Fonts, size: f32, s: &str, x: f32, base: f32, color: Rgba) -> f32 {
     let set = fonts.set(&sans(), 400, false, &Default::default(), false);
-    let g = fonts.shape(&set, size, s);
-    let (mut p, mut at) = (Path::new(), x);
-    for q in g.iter() {
+    let g = fonts.line(&set, size, s, first_strong(s) == Some(true));
+    let mut p = Path::new();
+    let w = places(&g, |_| 0., |q, dx, dy| {
         if let Some(f) = fonts.insts.get(q.face as usize) {
-            p.extend(&f.outline(q.id, size).transform(&Mat::translate(at, base)));
+            p.extend(&f.outline(q.id, size).transform(&Mat::translate(x + dx, base + dy)));
         }
-        at += q.adv;
-    }
+    });
     c.fill_path(&p, false, &Paint::color(color));
-    at - x
+    w
 }
 fn sans() -> std::rc::Rc<[std::rc::Rc<str>]> {
     std::rc::Rc::new(["sans-serif".into()])
@@ -800,9 +800,9 @@ pub fn paint_message(c: &mut Canvas, fonts: &mut Fonts, r: &Rect, msg: &str) {
     for w in msg.split(' ') {
         let l = lines.last_mut().unwrap();
         let next = if l.0.is_empty() { w.to_string() } else { format!("{} {w}", l.0) };
-        let wide: f32 = fonts.shape(&set, size, &next).iter().map(|g| g.adv).sum();
+        let wide: f32 = fonts.line(&set, size, &next, false).iter().map(|g| g.adv).sum();
         if wide > r.w - 24. && !l.0.is_empty() {
-            let one = fonts.shape(&set, size, w).iter().map(|g| g.adv).sum();
+            let one = fonts.line(&set, size, w, false).iter().map(|g| g.adv).sum();
             lines.push((w.to_string(), one));
         } else {
             *l = (next, wide);
