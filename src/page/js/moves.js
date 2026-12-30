@@ -27,7 +27,13 @@ const noObj = t => ({ ok: false, again: coming !== 0 && t !== undefined && typeo
 const brBusy = { __proto__: null }, onward = (req, f) => { if (req.h > 8) throw brBusy; brHops = (req.h || 0) + 1; try { return f(); } finally { brHops = 0; } };
 function brAsk(win, req) {
   const h = brHops; if (h !== 0) { brHops = 0; req.h = h; }
-  for (let i = 0; i < 2000; i++) { const r = brWay(win, req); if (!r || r.ok !== false || r.again !== true) return r; if (h !== 0) throw brBusy; }
+  // What belongs to lists and records that windows share, see `shared.js`.
+  if (brUsed) req.u = brTurn; if (brGoneAt !== 0 && brGone[win] !== undefined) { req.z = brGone[win]; delete brGone[win]; }
+  for (let i = 0; i < 2000; i++) {
+    const r = brWay(win, req); if (r && r.ok === false && r.again === true) { if (h !== 0) throw brBusy; continue; }
+    if (!r || r.ok !== true && r.denied === true) brRefused(req); if (brUsed && (r ? r.s === true || brLoud[req.op] === true && r.q !== true : brLoud[req.op] === true)) brEnd();
+    return r;
+  }
   return null;
 }
 function brWay(win, req) {
@@ -165,7 +171,6 @@ function arrive(id, h, st, w) {
   }
   return w;
 }
-const brSetProto = Reflect.setPrototypeOf;
 
 // ---- leaving
 // What has been given away of late, by the object of the topmost node. The window that has asked for it can have to do
@@ -228,13 +233,15 @@ function leave(w, id, n, key, st, told) {
 }
 
 // ---- observing
-// The function of an observer that hears what others of its kind have seen in other windows, and the other way round.
 const hearers = brMap(WeakMap), watchers = brMap(Map), aimOf = o => o instanceof IntersectionObserver ? { rootMargin: o._rootMargin, threshold: [...o._thresholds] } : undefined;
+// Lists of this window with what is in those of another one, and in the lists in there.
+const brOwn = v => brIsArray(v) ? brEach(v, brOwn) : v;
+// The function of an observer that hears what others of its kind have seen in other windows, and the other way round.
 function hearing(o, what, st) {
   if (o._for) return brPack(o._for, st.win);
   let f = o._hear;
   if (!f) {
-    f = hide(o, '_hear', what === 'mo' ? l => { for (const r of l) o._q.push(moRecord(...r)); MOs.add(o); if (!moQueued) { moQueued = true; queueMicrotask(flushMO); } } : l => { if (o._at.size) o._cb.call(o, l.map(r => what === 'ro' ? roEntry(...r) : ioEntry(...r)), o); })._hear;
+    f = hide(o, '_hear', what === 'mo' ? l => { for (const r of brOwn(l)) o._q.push(moRecord(...r)); MOs.add(o); if (!moQueued) { moQueued = true; queueMicrotask(flushMO); } } : l => { if (o._at.size) o._cb.call(o, brOwn(l).map(r => what === 'ro' ? roEntry(...r) : ioEntry(...r)), o); })._hear;
     hearers.set(f, o); hide(o, '_at', new Set());
   }
   o._at.add(st); return brPack(f, st.win);
@@ -257,9 +264,11 @@ const farRest = ob => { if (!ob._at || !ob._at.size) return; const l = [...ob._a
 
 // ---- answering
 // What other windows ask about nodes.
-const farOps = { __proto__: null }; for (const k of ['via', 'for', 'lend', 'take', 'look', 'copy', 'react', 'own', 'watch', 'unwatch', 'event']) farOps[k] = true;
+// Who answers a question: `farEntry`, or `brAnswer` in `shared.js`, or else `bridgeEntry` itself. And whether it is a loud one.
+const ofNodes = 1, ofShared = 2, isLoud = 4, brOps = { __proto__: null };
+for (const [how, l] of [[ofNodes, ['via', 'for', 'lend', 'take', 'look', 'copy', 'react', 'own', 'watch', 'unwatch', 'event']], [ofShared, ['plain', 'added', 'share', 'left', 'heirs', 'blame']], [isLoud, brKeys(brLoud)]]) for (const k of l) brOps[k] |= how;
 function farEntry(req, from) {
-  if (req.op === 'via') return { ok: true, v: N.frameBridge(req.win, { op: 'for', from, req: req.req }) };
+  if (req.op === 'via') { const r = { op: 'for', from, req: req.req }; return { ok: true, v: req.tell ? N.frameTell(req.win, r) : N.frameBridge(req.win, r) }; }
   // The window around both has said for whom that is.
   if (req.op === 'for') return bridgeEntry(req.req, req.from);
   if (req.op === 'lend') { const n = brUnpack(req.v), f = foreign(n) && brGet(n, 'nodeType') === 11 && req.how !== 2; if (!foreign(n)) return n && n[I] !== undefined ? { ok: true, v: brPack(n, true) } : { ok: false }; return { ok: true, f, v: brPack(come(n, req.how, document), true) }; }
@@ -270,7 +279,7 @@ function farEntry(req, from) {
     case 'look': { const to = foreign(o); if (to) return { ok: true, v: onward(req, () => lookOf(o, req.all)) }; if (o[I] === undefined) throw noNode(); return { ok: true, v: N.look(o[I], req.all) }; }
     case 'copy': { const to = foreign(o); return { ok: true, v: to ? onward(req, () => askFor(to, 'copy', { deep: req.deep })) : copyFor(o, req.deep) }; }
     // The class of a custom element is in the window that has made it.
-    case 'react': { const f = o[req.k]; if (typeof f === 'function') try { brApply(f, o, brEach(req.args, brUnpack)); } catch (e) { report(e); } return { ok: true }; }
+    case 'react': { const f = o[req.k]; if (typeof f === 'function') try { brApply(f, o, brEach(req.args, x => brUnpack(x))); } catch (e) { report(e); } return { ok: true }; }
     case 'own': return { ok: true, v: brPack(brOwnValue(o, req.k), true) };
     case 'watch': onward(req, () => watchFor(o, req.c, brUnpack(req.f), req.o)); return { ok: true };
     case 'unwatch': { const f = brUnpack(req.f), ob = watchers.get(f); if (ob) if (o) ob.unobserve(o); else { ob.disconnect(); watchers.delete(f); } return { ok: true }; }
@@ -292,7 +301,7 @@ function copyFor(o, deep) {
 function farPass(o, req) {
   if (req.op === 'get') { let d; for (let p = o; p && !d; p = o[ME] ? null : brProto(p)) d = brDesc(p, req.k); return d && brOwns(d, 'value') ? d.value : onward(req, () => farAsk(o, req.k, 0)); }
   if (req.op === 'set') { if (o[ME] || req.k in brProto(o)) onward(req, () => farAsk(o, req.k, 1, brUnpack(req.v))); else o[req.k] = brUnpack(req.v); return true; }
-  return onward(req, () => farAsk(o, req.k, 2, ...brEach(req.args || [], brUnpack)));
+  return onward(req, () => farAsk(o, req.k, 2, ...brEach(req.args || [], x => brUnpack(x))));
 }
 // Tells the class of a custom element that is from another window what has happened to it.
 function relay(w, r) {

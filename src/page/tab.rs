@@ -2023,7 +2023,7 @@ impl Tab {
     fn leave(&mut self) {
         self.save_scroll();
         let Some(p) = self.page.take() else { return };
-        self.farewell(&p);
+        self.farewell(&p, false);
         self.clear_up();
         self.old = Some(p);
         if super::heap_use().0 > LARGE {
@@ -2031,12 +2031,17 @@ impl Tab {
         }
         super::storage::save();
     }
-    fn farewell(&self, p: &Page) {
+    /// `stays`: only the document goes, and the window is there for the next one.
+    fn farewell(&self, p: &Page, stays: bool) {
         self.stop.store(false, Ordering::Relaxed);
         p.host.asks.mute.set(true);
         p.host.deadline.set(Some(Instant::now() + FAREWELL));
         p.js.cx.with(|cx| {
             fire(&cx, &p.host, -1, "PageTransitionEvent", "pagehide", false, false, None);
+            if !stays {
+                // Other windows keep what they know of its objects.
+                call::<_, ()>(&cx, &p.host, "bequeath", ());
+            }
             let (root, seen) = { let mut d = p.host.doc.borrow_mut(); (d.d.root, std::mem::replace(&mut d.visible, false)) };
             if seen {
                 fire(&cx, &p.host, root as i64, "Event", "visibilitychange", true, false, None);
@@ -2337,8 +2342,9 @@ impl Tab {
         // The window stays if its page has only been a stand-in: scripts may have left something there for this one.
         let own = d.site().origin();
         let first = first.filter(|p| {
-            self.farewell(p);
-            own != "null" && p.host.origin() == own && p.host.allow.get() == allow
+            let stays = own != "null" && p.host.origin() == own && p.host.allow.get() == allow;
+            self.farewell(p, stays);
+            stays
         });
         // What the engine has seen of the address must be right.
         let js = match self.spare.take().filter(|j| j.host.doc.borrow().url == d.url && j.host.origin() == own) {

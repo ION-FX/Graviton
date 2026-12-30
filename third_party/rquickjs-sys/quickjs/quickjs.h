@@ -1017,6 +1017,23 @@ JS_EXTERN int JS_ListProperties(JSContext *ctx, JSValueConst obj, bool ctor);
 #define JS_CALLS_NONE   1
 #define JS_CALLS_REJECT 2
 JS_EXTERN void JS_SetFunctionCalls(JSValueConst func, int how);
+/* graviton: what JS_PropertyKinds() says of an object: that it is a proxy, and
+   nothing else is known; that nothing can be added; that something is not
+   listed; that there are accessors or things that cannot be changed; that an
+   array does not simply have all its elements; that it has other properties */
+#define JS_HAS_TRAPS   1
+#define JS_HAS_END     2
+#define JS_HAS_HIDDEN  4
+#define JS_HAS_UNUSUAL 8
+#define JS_HAS_HOLES   16
+#define JS_HAS_NAMES   32
+JS_EXTERN int JS_PropertyKinds(JSContext *ctx, JSValueConst obj);
+/* graviton: what JS_PlainPart() says of what it gives. */
+#define JS_PART_LIST   1
+#define JS_PART_EASY   64
+JS_EXTERN JSValue JS_PlainPart(JSContext *ctx, JSValueConst obj, double most);
+JS_EXTERN bool JS_ReadsQuietly(JSContext *ctx, JSValueConst obj, JSValueConst prop);
+JS_EXTERN JSValue JS_CalledOn(JSContext *ctx);
 /* graviton: whether it is a proxy that a script of the browser has made */
 JS_EXTERN bool JS_IsOwnProxy(JSContext *ctx, JSValueConst val);
 /* graviton: a function that compares two ASCII strings by the places that the

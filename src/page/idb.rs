@@ -364,8 +364,17 @@ fn view(c: *mut qjs::JSContext, v: Raw) -> Result<(Own, usize, usize, usize)> {
 
 // ---------------------------------------------------------------- keys
 
+fn is_int(v: &Own, n: i32) -> bool {
+    // SAFETY: only looks at the value.
+    unsafe { qjs::JS_VALUE_GET_NORM_TAG(v.1) == qjs::JS_TAG_INT && qjs::JS_VALUE_GET_INT(v.1) == n }
+}
+/// Whether this is a list of another window, which comes as a proxy. `help` says so, as it cannot be seen from here.
+fn far_list(c: *mut qjs::JSContext, v: Raw, help: Raw) -> Result<bool> {
+    // SAFETY: both values are alive, as they come from the caller.
+    unsafe { Ok(qjs::JS_IsProxy(v) && is_int(&Own::new(c, qjs::JS_Call(c, help, qjs::JS_UNDEFINED, 1, [v].as_mut_ptr()))?, 1)) }
+}
 /// Writes a key. False if the value is none.
-fn write_key(c: *mut qjs::JSContext, v: Raw, o: &mut Vec<u8>, around: &mut Vec<*mut std::ffi::c_void>) -> Result<bool> {
+fn write_key(c: *mut qjs::JSContext, v: Raw, help: Raw, o: &mut Vec<u8>, around: &mut Vec<*mut std::ffi::c_void>) -> Result<bool> {
     unsafe {
         let mut number = |tag| {
             let mut n = 0.;
@@ -405,7 +414,7 @@ fn write_key(c: *mut qjs::JSContext, v: Raw, o: &mut Vec<u8>, around: &mut Vec<*
             return Ok(true);
         }
         let p = qjs::JS_VALUE_GET_PTR(v);
-        if !qjs::JS_IsArray(v) || around.contains(&p) || around.len() >= key::DEEP {
+        if !qjs::JS_IsArray(v) && !far_list(c, v, help)? || around.contains(&p) || around.len() >= key::DEEP {
             return Ok(false);
         }
         around.push(p);
@@ -423,7 +432,7 @@ fn write_key(c: *mut qjs::JSContext, v: Raw, o: &mut Vec<u8>, around: &mut Vec<*
                 return Err(Error::Exception);
             }
             let x = Own::new(c, x)?;
-            if !write_key(c, x.1, o, around)? {
+            if !write_key(c, x.1, help, o, around)? {
                 return Ok(false);
             }
         }
@@ -432,9 +441,9 @@ fn write_key(c: *mut qjs::JSContext, v: Raw, o: &mut Vec<u8>, around: &mut Vec<*
         Ok(true)
     }
 }
-fn key_of(cx: &Ctx, v: &Value) -> Result<Option<Vec<u8>>> {
+fn key_of(cx: &Ctx, v: &Value, help: &Value) -> Result<Option<Vec<u8>>> {
     let mut o = vec![];
-    Ok(write_key(cx.as_raw().as_ptr(), v.as_raw(), &mut o, &mut vec![])?.then_some(o))
+    Ok(write_key(cx.as_raw().as_ptr(), v.as_raw(), help.as_raw(), &mut o, &mut vec![])?.then_some(o))
 }
 fn unkey<'js>(cx: &Ctx<'js>, b: &[u8]) -> Result<Value<'js>> {
     fn go(c: *mut qjs::JSContext, i: &mut &[u8]) -> Result<Option<Own>> {
@@ -577,9 +586,22 @@ impl Packer {
                 value::size(&mut self.o, at as u64);
                 value::size(&mut self.o, (n / size.max(1)) as u64);
                 self.value(b.1, &[])?;
+            } else if qjs::JS_IsProxy(v) {
+                // A list or record of another window is one like any other. The script throws for all other proxies.
+                let kind = Own::new(c, qjs::JS_Call(c, self.help, qjs::JS_UNDEFINED, 2, [v, qjs::JS_TRUE].as_mut_ptr()))?;
+                if is_int(&kind, 1) {
+                    let mut n = 0;
+                    if qjs::JS_GetLength(c, v, &mut n) < 0 {
+                        return Err(Error::Exception);
+                    }
+                    self.members(v, Some(n as u32), open)?;
+                } else {
+                    self.begin(value::OBJECT);
+                    self.members(v, None, open)?;
+                }
             } else {
                 self.count += 1;
-                self.other(v, qjs::JS_IsProxy(v) || qjs::JS_IsArrayBuffer(v))?;
+                self.other(v, qjs::JS_IsArrayBuffer(v))?;
             }
             self.deep -= 1;
         }
@@ -928,7 +950,7 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> Result<()> 
         iOpen |n: u32, name: Value<'js>, v: Value<'js>| if let Some(name) = buf(&name) { h.idb.op(Op::Open { n, name, version: v.as_number().map(|v| v as u64) }) };
         iDelete |n: u32, name: Value<'js>| if let Some(name) = buf(&name) { h.idb.op(Op::Delete { n, name }) };
         iBegin |n: u32, conn: u32, write: bool, strict: bool, stores: Vec<u32>| h.idb.op(Op::Begin { n, conn, write, strict, stores });
-        iKey |c: Ctx<'js>, v: Value<'js>| key_of(&c, &v).map(|k| k.map(Buf));
+        iKey |c: Ctx<'js>, v: Value<'js>, help: Value<'js>| key_of(&c, &v, &help).map(|k| k.map(Buf));
         iUnkey |c: Ctx<'js>, v: Value<'js>| buf(&v).map(|b| unkey(&c, &b)).transpose();
         // Copies: reading the second one can run a script if it has been given away, and that could free the first.
         iCmp |a: Value<'js>, b: Value<'js>| buf(&a).cmp(&buf(&b)) as i32;

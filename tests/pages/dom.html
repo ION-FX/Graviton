@@ -1270,8 +1270,9 @@ test('scripts in frames set variables of other windows', async () => {
   const f = await loadedFrame({ srcdoc: runs }), g = await loadedFrame({ srcdoc: runs }), w = f.contentWindow, take = k => { const v = window[k]; delete window[k]; return v; };
   g.contentWindow.mark = 'next'; let last; const own = (k, d) => Object.defineProperty(window, k, { configurable: true, ...d });
   own('setFixed', { value: 1 }); own('setThrows', { set() { throw new RangeError('no'); } }); own('setHeard', { set(v) { last = v; } });
-  // The one next to it, by its number in the page around both. Other checks add and remove frames meanwhile, so it can be missed.
-  const next = 'let s; for (let n = 0; !s && n < 50; n++) for (let i = 0; !s && parent.frames[i]; i++) try { if (parent.frames[i].mark === "next") s = parent.frames[i]; } catch { } ';
+  // The one next to it, by its number in the page around both. Other checks add and remove frames meanwhile, so it can be missed,
+  // and a number can be that of another one a moment later.
+  const next = 'let s; for (let n = 0; !s && n < 50; n++) for (let i = 0, x; !s && (x = parent.frames[i]); i++) try { if (x.mark === "next") s = x; } catch { } ';
   for (const mode of ['', '"use strict"; ']) {
     const run = (code, o = f) => runIn(o, mode + code), name = mode ? ' in strict mode' : '';
     ok('set around' + name, [await run('parent.setA = 5; return parent.setA'), take('setA'), await run('top.setB = 6; return [top.setB, "setB" in top, "setC" in top].join()'), take('setB'), await run('return Reflect.set(top, "setD", 1)'), take('setD'), await run('parent.setE = 1; parent.setE += 2; return ++parent.setE'), take('setE'), await run('parent.setF = undefined; return "setF" in parent'), 'setF' in window], [5, 5, '6,true,false', 6, true, 1, 4, 4, true, true]); take('setF');
@@ -1358,7 +1359,32 @@ test('what a window of another origin looks like', async () => {
   }
   delete window.seeOpen; f.remove();
 });
-// Not while others measure times.
+test('errors go from window to window', async () => {
+  if (!near) return;
+  const f = await loadedFrame({ srcdoc: runs }), w = f.contentWindow, thrown = g => { try { return g(); } catch (e) { return e; } };
+  w.eval('window.callIt = f => { try { return "gave " + f(); } catch (e) { return [e.name, e.message, e.code].join(); } }; window.letIt = f => f(); window.own = { f() { throw new RangeError("deep"); }, g() { throw { code: 7 }; } }'); w.cb = () => { throw new TypeError('mine'); };
+  ok('there', [w.eval('callIt(cb)'), w.callIt(() => { throw new RangeError('arg'); }), w.callIt(() => { throw { code: 8 }; }), w.callIt(() => 1)], ['TypeError,mine,', 'RangeError,arg,', ',,8', 'gave 1']);
+  const e = Object.assign(new RangeError('same'), { extra: 1 }), x = thrown(() => w.own.f()); ok('and back', [thrown(() => w.letIt(() => { throw e; })) === e, x.name, x.message, thrown(() => w.own.g()).code, thrown(() => w.letIt(() => { throw 'text'; }))], [true, 'RangeError', 'deep', 7, 'text']);
+  window.shThrows = () => { throw new RangeError('from the page'); }; ok('to a frame', await runIn(f, 'try { parent.shThrows(); } catch (e) { return [e.name, e.message].join(); }'), 'RangeError,from the page'); delete window.shThrows;
+  ok('of promises', [await w.letIt(async () => 1), await w.letIt(async () => { throw e; }).catch(x => x.message)], [1, 'same']);
+  // If nobody is there to catch it, the window that the function is of hears about it.
+  w.eval('window.heard = []; onerror = m => { heard.push(m); return true; }; window.listen = o => o.addEventListener("own", () => { throw new RangeError("unheard"); })'); const here = [], on = e => { here.push(e.message); e.preventDefault(); }, box = el('p'); addEventListener('error', on); w.listen(box); box.dispatchEvent(new Event('own')); await new Promise(r => setTimeout(r)); removeEventListener('error', on);
+  ok('heard of there', [w.eval('heard.length'), w.eval('heard.join()').includes('unheard'), here.filter(m => String(m).includes('unheard'))], [1, true, []]); f.remove();
+});
+// Those of another origin get nothing of it, and have copies of what is sent to them.
+test('nobody else shares lists and objects', async () => {
+  if (!near) return;
+  const f = await loadedFrame({ srcdoc: runs }), away = location.origin.replace('127.0.0.1', 'localhost'); window.shOpen = [1]; f.contentWindow.shOpen = [1];
+  const kinds = [['sandbox', { sandbox: 'allow-scripts', srcdoc: runs }], ['data', { src: 'data:text/html,' + encodeURIComponent(runs) }]]; if (away !== location.origin) kinds.push(['foreign', { src: away + '/frame_probe.html' }]);
+  for (const [name, o] of kinds) {
+    const x = await loadedFrame(o), no = 'const no = f => { try { f(); return "quiet"; } catch (e) { return e.name; } }; ', sent = [1, { a: 1 }];
+    ok(name + ' gets none', [await runIn(x, no + 'return [no(() => parent.shOpen.push(2)), no(() => { const l = parent.shOpen; l[0] = 2; })].join()'), window.shOpen, f.contentWindow.shOpen], ['SecurityError,SecurityError', [1], [1]]);
+    try { x.contentWindow.shOpen = window.shOpen; } catch { } ok(name + ' is given none', [failsWith(() => x.contentWindow.shOpen), await runIn(x, 'return "shOpen" in window')], ['SecurityError', false]);
+    const e = await frameMsg(x, d => d && 'ran' in d, () => x.contentWindow.postMessage({ run: 'e.data.sent.push(2); e.data.sent[1].a = 5; return JSON.stringify(e.data.sent)', sent }, '*')); ok(name + ' has a copy', [e?.data.ran, sent], ['[1,{"a":5},2]', [1, { a: 1 }]]); x.remove();
+  }
+  delete window.shOpen; f.remove();
+});
+// Not while others measure times, as the two after it.
 const threeWindows = async () => {
   if (!near) return;
   const pool = el('div'), all = [], bad = []; document.body.append(pool); let hits = 0, ended = 0;
@@ -1369,6 +1395,89 @@ const threeWindows = async () => {
   for (let i = 0; i < 400 && ended < 2; i++) { try { const x = all[i % 12]; (i % 3 ? pool : fs[i % 2].contentDocument.body).append(x); } catch (e) { bad.push(String(e)); } await new Promise(r => setTimeout(r, i < 100 ? 0 : 10)); }
   for (const x of all) { pool.append(x); x.click(); }
   ok('none is lost', [bad, ended, hits, all.every((x, i) => x.parentNode === pool && x.ownerDocument === document && x.mine === i && x.textContent === String(i)), pool.childNodes.length], [[], 2, 12, true, 12]); pool.remove(); fs.forEach(f => f.remove()); delete window.wanted;
+};
+// Lists and plain objects that are of one window and used by others of the same origin.
+const sharedThings = async () => {
+  if (!near) return;
+  const f = await loadedFrame({ srcdoc: runs }), g = await loadedFrame({ srcdoc: runs }), w = f.contentWindow; g.contentWindow.mark = 'shared'; const run = (code, o = f) => runIn(o, code);
+  const next = 'let s; for (let i = 0, x; !s && (x = parent.frames[i]); i++) try { if (x.mark === "shared") s = x; } catch { } ';
+  // Lists, up, down and across.
+  ok('push around', [await run('parent.shList = [1]; parent.shList.push(2); return [parent.shList.length, parent.shList.push(3), parent.shList.join()].join("|")'), window.shList], ['2|3|1,2,3', [1, 2, 3]]);
+  w.list = [1]; ok('push in a frame', [w.list.push(2), w.list.length, await run('list.push(3); return list.join()'), w.list.join()], [2, 2, '1,2,3', '1,2,3']);
+  ok('push next to it', [await run(next + 's.list = [1]; s.list.push(2); s.list[2] = 5; s.list.length++; return [s.list.length, s.list.join(), s.list === s.list].join("|")'), await run('return JSON.stringify(list)', g)], ['4|1,2,5,|true', '[1,2,5,null]']);
+  // What pages that count their visitors do: the list has a `push` of its own.
+  window.shLayer = []; shLayer.seen = 0; shLayer.push = function (...a) { shLayer.seen += a.length; return Array.prototype.push.apply(this, a); };
+  await run('(parent.shLayer = parent.shLayer || []).push({ event: "x", v: { a: 1 } }); parent.shLayer.push({ event: "y" }, 3)'); ok('a list with its own push', [shLayer.length, shLayer.seen, shLayer[0].v.a, shLayer[1].event, shLayer[2]], [3, 3, 1, 'y', 3]);
+  // Objects that are changed after they have been handed over, from both sides.
+  ok('changed later', [await run('const o = window.o = { a: 1 }; parent.shLate = o; o.a = 2; o.b = { c: 1 }; return [parent.shLate.a, parent.shLate === o, parent.shLate.b === o.b].join()'), shLate.a, shLate === w.o, shLate.b === shLate.b], ['2,true,true', 2, true, true]);
+  shLate.a = 9; shLate.d = 'd'; delete shLate.b; Object.defineProperty(shLate, 'g', { get: () => 5, configurable: true }); ok('changed from here', [await run('const l = JSON.stringify(o) + o.g + Object.keys(o); o.e = [1]; return l'), shLate.g, Object.keys(shLate), JSON.stringify(shLate), shLate.e.length], ['{"a":9,"d":"d"}5a,d', 5, ['a', 'd', 'e'], '{"a":9,"d":"d","e":[1]}', 1]);
+  const kept = shLate.e; await run('o.e.push(2); o.e = null'); ok('one that is kept', [kept.length, shLate.e, await run('o.a = 10'), shLate.a], [2, null, undefined, 10]);
+  // What has come along with them does not get old: not once others have had their turn, nor after a script of another window has run, by
+  // a call, a getter or a setter of the same one or of a third, nor for a script that is called while another one of its window waits.
+  w.eval('window.age = { n: 0, l: [] }; window.grow = () => { age.n++; age.l.push(1); }; window.twice = f => { grow(); const x = f(); grow(); return x; }; Object.defineProperty(window, "older", { get: () => (grow(), 1), set: grow })');
+  const { age } = w, gw = g.contentWindow, now = () => age.n + ' ' + age.l.length, old = [now()]; gw.pal = age; gw.eval('window.grow = () => { pal.n++; pal.l.push(1); }; Object.defineProperty(window, "older", { get: () => (grow(), 1) })');
+  await run('grow()'); old.push(now()); await run('grow()', g); old.push(now()); ok('not old after a while', old, ['0 0', '1 1', '2 2']);
+  ok('not old after a script', [now(), (w.grow(), now()), (w.older, now()), (w.older = 1, now()), (gw.grow(), now()), (gw.older, now())], ['2 2', '3 3', '4 4', '5 5', '6 6', '7 7']);
+  window.shAge = { n: 0 }; window.shHit = () => { shAge.n++; const n = w.peek(); shAge.n++; return n; }; w.eval('window.peek = () => parent.shAge.n; window.look = () => { const o = parent.shAge; return [o.n, parent.shHit(), o.n].join(); }');
+  ok('not old in between', [now(), w.twice(now), now(), w.look()], ['7 7', '8 8', '9 9', '0,1,2']);
+  // Each stays what it is when it goes to and fro.
+  const mine = { x: 1, l: [1] }; w.mine = mine; w.eval('window.keep = []; window.add = (o, l) => { keep.push(o); o.n = (o.n || 0) + 1; l.push(o); return keep; }; mine.x = 5; mine.l.push(2)'); const l = [], k = w.add(mine, l), m = new Map([[w.keep, 1]]);
+  ok('the same ones', [w.mine === mine, mine.x, mine.l, w.eval('(o => o)')(mine) === mine, l[0] === mine, mine.n, k === w.keep, k[0] === mine, m.get(w.keep), new WeakSet([k]).has(w.keep)], [true, 5, [1, 2], true, true, 1, true, true, 1, true]);
+  // They look like any other, but are of the classes of their window.
+  w.eval('window.arr = [3, 1, 2]; arr.more = "n"; window.holes = [1, , 3]; window.rec = { a: 1, b: { c: [1] } }'); const a = w.arr, r = w.rec;
+  ok('how they look', [Array.isArray(a), a.length, a, [...a], [].concat(a), a.more, String(a), Object.prototype.toString.call(a), Object.keys(a), a.map(x => x * 2), a.indexOf(1), Math.max(...a), 1 in a, 5 in a, 1 in w.holes, w.holes.length, r, { ...r }, 'a' in r, 'z' in r, Object.entries(r).length, String(r), Object.getOwnPropertyDescriptor(r, 'a')],
+    [true, 3, [3, 1, 2], [3, 1, 2], [3, 1, 2], 'n', '3,1,2', '[object Array]', ['0', '1', '2', 'more'], [6, 2, 4], 1, 3, true, false, false, 3, { a: 1, b: { c: [1] } }, { a: 1, b: { c: [1] } }, true, false, 2, '[object Object]', { value: 1, writable: true, enumerable: true, configurable: true }]);
+  ok('their classes', [a instanceof Array, a instanceof w.Array, a.constructor === w.Array, r instanceof Object, r instanceof w.Object, Object.getPrototypeOf(r) === w.Object.prototype, a.push === [].push], [false, true, true, false, true, true, false]);
+  ok('functions of the language', [a.sort().join(), a === w.arr.reverse(), w.eval('arr.join()'), Array.prototype.push.call(a, 7), a.splice(0, 1), w.eval('arr.join()'), (a.length = 1, w.eval('arr.length')), w.Array.prototype.push.call(l, 1), l.length], ['1,2,3', true, '3,2,1', 4, [3], '2,1,7', 1, 2, 2]);
+  w.eval('window.ice = [1, { a: 1 }, [2]]; window.still = { a: 1, b: 2 }'); Object.freeze(w.ice); Object.preventExtensions(w.still); ok('frozen', [w.eval('Object.isFrozen(ice) + "," + Object.isExtensible(still)'), Object.isFrozen(w.ice), failsWith(() => { 'use strict'; w.ice.push(1); }), Reflect.set(w.still, 'c', 1), delete w.still.a, w.still, w.ice], ['true,false', true, 'TypeError', false, true, { b: 2 }, [1, { a: 1 }, [2]]]);
+  ok('copies of them', [structuredClone(w.ice), structuredClone({ in: r }), await new Promise(d => { const c = new MessageChannel(); c.port1.onmessage = e => { c.port1.close(); d(e.data); }; c.port2.postMessage([r, w.ice]); })], [[1, { a: 1 }, [2]], { in: { a: 1, b: { c: [1] } } }, [{ a: 1, b: { c: [1] } }, [1, { a: 1 }, [2]]]]);
+  // Ordinary ones are copied by the engine in one go, and all of these are not quite that.
+  w.eval(`window.odd = { wide: Object.fromEntries(Array.from({ length: 20 }, (_, i) => ['k' + i, i])), own: JSON.parse('{"__proto__":1,"b":[2]}'), vals: [NaN, -0, Infinity, 1n, undefined, null, true], gone: { a: 1, b: 2, c: 3 }, sym: { [Symbol()]: 1, a: 1 }, digits: { 2: 'b', x: 'c', 1: 'a' },
+    more: { a: 7, f() { return this.a; }, d: new Date(5), m: new Map([[1, { a: 2 }]]), s: Symbol.iterator, l: [] }, self: {}, bare: Object.assign(Object.create(null), { a: [1] }), of: new (class Own { a = 1; })(), get g() { return [this.gone.a]; }, end: Object.freeze([1, 'two']), long: Object.assign([1, 2], { name: 'n' }), short: [1, 2] }; delete odd.gone.b; odd.self.me = odd.self; odd.self.l = [odd.self]; odd.short.length = 4`);
+  for (const when of ['at once', 'later']) { const { odd } = w, { more, self } = odd; ok('odd ones ' + when, [Object.keys(odd.wide).length, odd.wide.k19, Object.keys(odd.own), Object.getOwnPropertyDescriptor(odd.own, '__proto__')?.value, odd.own.b, odd.vals.map(x => Object.is(x, -0) ? '-0' : String(x)), odd.gone, Object.getOwnPropertySymbols(odd.sym).length < 2, JSON.stringify(odd.digits), more.f(), more.d.getTime(), more.m.get(1).a, more.s === Symbol.iterator, more.l, self.me === self, self.l[0] === self, odd.self === self, Object.getPrototypeOf(odd.bare), odd.bare.a, odd.of.a, odd.of instanceof w.Object, odd.g, Object.isFrozen(odd.end), odd.end, odd.long.name, odd.short.length, 3 in odd.short],
+    [20, 19, ['__proto__', 'b'], 1, [2], ['NaN', '-0', 'Infinity', '1', 'undefined', 'null', 'true'], { a: 1, c: 3 }, true, '{"1":"a","2":"b","x":"c"}', 7, 5, 2, true, [], true, true, true, null, [1], 1, true, [1], true, [1, 'two'], 'n', 4, false]); await 0; }
+  // The functions that lists have over there can be replaced.
+  const { put } = w.eval('window.put = []; ({ put })'); put.push(1); await 0; w.put.push(2); w.eval('window.had = Array.prototype.push; Array.prototype.push = function (...a) { return had.call(this, ...a, "x"); }'); w.put.push(3); await 0; w.put.push(4);
+  w.eval('Object.defineProperty(Array.prototype, "push", { get: () => had, set(v) { Object.defineProperty(this, "push", { value: v, writable: true, enumerable: this !== Array.prototype, configurable: true }); }, configurable: true })'); w.put.push(5); await 0; w.put.push(6); w.eval('Array.prototype.push = had; Array.prototype.twice = function () { return this.length * 2; }'); await 0; ok('replaced functions', [w.put.push(7), w.put, w.put.twice(), put === w.put], [9, [1, 2, 3, 'x', 4, 'x', 5, 6, 7], 18, true]);
+  // Two windows have things that are in each other.
+  w.eval('window.loop = { a: 1 }'); w.loop.l = []; w.loop.l[1] = w.loop; ok('in a circle', [w.loop.l[1] === w.loop, await run('return [Object.keys(loop.l), loop.l[1] === loop].join()'), await run('for (let i = 0; parent.frames[i]; i++) try { const { loop } = parent.frames[i]; if (loop) return [Object.keys(loop.l), loop.l[1].l[1] === loop, loop.l === loop.l[1].l].join(); } catch { }', g)], [true, '1,true', '1,true,true']);
+  // Long ones come in parts, and not one by one.
+  w.eval('window.rows = Array.from({ length: 3000 }, (_, i) => ({ id: i, name: "row " + i }))'); const { rows } = w; let sum = 0, back = 0, at = Infinity; for (const x of rows) sum += x.id; for (let i = rows.length; i--;) back += rows[i].id;
+  for (let i = 0; i < 5; i++) { await 0; const from = performance.now(); JSON.stringify(w.rows); at = Math.min(at, performance.now() - from); }
+  ok('long ones', [sum, back, rows[2500].name, rows.push({ id: 7 }), rows[3000].id, w.eval('rows.length'), rows.filter(x => x.id % 1000 === 7).length, at < 150 || `${at} ms`], [4498500, 4498500, 'row 2500', 3001, 7, 3001, 4, true]);
+  // Those that frames have sent one by one come many at a time, and so do those of a third window in a list. They are as new as if each
+  // had been asked for.
+  window.shSent = []; const many = by => `for (let i = 0; i < 60; i++) parent.shSent.push({ i: i + ${by}, l: [i] })`, all = 'let n = 0; for (const x of parent.shSent) n += x.i + x.l.length; '; await run(many(0)); await run(many(60), g); let first = 0; for (const x of shSent) first += x.i + x.l.length; await 0;
+  await run('const l = [...parent.shSent].slice(0, 60); for (const x of l) { x.i *= 2; x.l.push("f"); } Object.setPrototypeOf(l[30], {})'); let then = 0; for (const x of shSent) then += x.i + x.l.length;
+  ok('sent one by one', [first, then, shSent[30].i, await run(all + 'const x = parent.shSent[3]; x.i = 1000; return [n, x === parent.shSent[3], x.l.join(), parent.shSent[70].l.join()].join("|")', g), shSent[3].i, await run(all + 'return String(n)')], [7260, 9090, 60, '9090|true|3,f|10', 1000, '10084']);
+  // The database of this page takes them, as values and as keys, but no other proxies.
+  { const db = await new Promise((d, no) => { const q = indexedDB.open('shared things'); q.onupgradeneeded = () => q.result.createObjectStore('s'); q.onsuccess = () => d(q.result); q.onerror = no; }), store = () => db.transaction('s', 'readwrite').objectStore('s'), done = q => new Promise(d => q.onsuccess = q.onerror = () => d(q.error ? q.error.name : q.result));
+    w.eval('window.toKeep = { l: [1, , { a: 2 }], k: ["k", [1]], n: null }; toKeep.me = toKeep; toKeep.two = [toKeep.l, toKeep.l]'); const { toKeep } = w, key = await done(store().put({ mine: toKeep }, toKeep.k)), { mine: got } = await done(store().get(['k', [1]]));
+    ok('in the database', [key, got.l.length, 1 in got.l, got.l[2], got.n, got.me === got, got.two[0] === got.l && got.two[1] === got.l, indexedDB.cmp(toKeep.k, ['k', [1]]), await done(store().getKey(IDBKeyRange.only(toKeep.k)))], [['k', [1]], 3, false, { a: 2 }, null, true, true, 0, ['k', [1]]]);
+    ok('other proxies in the database', [failsWith(() => store().put(new Proxy([1], {}), 1)), failsWith(() => store().put([new Proxy({}, {})], 1)), failsWith(() => store().put(1, new Proxy([1], {}))), failsWith(() => store().put(1, [new Proxy([1], { pid: 1, list: true })]))], ['DataCloneError', 'DataCloneError', 'DataError', 'DataError']); db.close(); indexedDB.deleteDatabase('shared things'); }
+  // Its window goes, and what was in there last is still here. A thing that is in several others is still the same one in all of them, in
+  // whatever order they are looked at.
+  w.eval('window.twins = [0, 1].map(() => { const o = { x: 1 }; return { l: ["a"], o, back: [o] }; })'); const twins = [...w.twins], inner = twins.map(x => ({ ...x }));
+  const { still } = w; w.eval('window.last = { a: 1, l: [1, { b: 2 }] }'); const { last } = w, deep = last.l; w.eval('last.a = 2; last.l.push(3)'); f.srcdoc = '<p>next'; await new Promise(d => f.onload = d);
+  ok('after its window', [JSON.stringify(last), still, deep === last.l, (last.a = 5, last.l.push(4)), last, Array.isArray(deep)], ['{"a":2,"l":[1,{"b":2},3]}', { b: 2 }, true, 4, { a: 5, l: [1, { b: 2 }, 3, 4] }, true]);
+  JSON.stringify(twins[1]); for (const { l, o } of inner) { l.push('later'); o.x = 2; } ok('the same after its window', twins.map((x, i) => [x, x.l === inner[i].l, x.o === inner[i].o, x.back === inner[i].back, x.back[0] === x.o]), Array(2).fill([{ l: ['a', 'later'], o: { x: 2 }, back: [{ x: 2 }] }, true, true, true, true]));
+  for (const k of ['shList', 'shLayer', 'shLate', 'shAge', 'shHit', 'shSent']) delete window[k]; f.remove(); g.remove();
+};
+// The same things are done, by chance, to an object that three windows have and to one that only this one has.
+const sharedByChance = async () => {
+  if (!near) return;
+  const show = v => { const l = []; const go = v => { if (typeof v !== 'object' || v === null) return String(v); if (l.includes(v)) return '#' + l.indexOf(v); l.push(v); return (Array.isArray(v) ? v.length : '') + (Object.isExtensible(v) ? '{' : '<') + Object.keys(v).map(k => k + ':' + go(v[k])).join() + '}'; }; return go(v); };
+  const src = root => `<body><script>window.show = ${show}; window.go = code => { try { return show(new Function("o", code)(${root})); } catch (e) { return e.name; } }; window.see = () => show(${root});<\/script>`;
+  const f = await loadedFrame({ srcdoc: src('window.obj') }); f.contentWindow.mark = 'has it'; const g = await loadedFrame({ srcdoc: src('(() => { for (let i = 0, x; x = parent.frames[i]; i++) try { if (x.mark === "has it") return x.obj; } catch { } })()') }), w = f.contentWindow;
+  let seed = 5, o; const rnd = n => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed >> 8) % n; }, one = l => l[rnd(l.length)], key = () => one(['"a"', '"b"', '"l"', 0, 1, 2, 4]), at = () => 'o' + one(['', '.l', '.l', '.b', `[${key()}]`, `.l[${key()}]`]), val = () => one([1, 7, '"s"', 'null', '[]', '{}', '[5, { a: 1 }]', '{ a: 2, l: [3] }']);
+  const does = [() => `t[${key()}] = ${val()}`, () => `t[${key()}] = ${at()}`, () => `delete t[${key()}]`, () => `t.push(${val()}, ${val()})`, () => 't.pop()', () => 't.shift()', () => `t.unshift(${val()})`, () => `t.splice(${rnd(4)}, ${rnd(3)}, ${val()})`, () => 't.reverse()', () => 't.sort()', () => `t.length = ${rnd(5)}`, () => `t === ${at()}`, () => 't.slice(1)', () => `Object.assign(t, { a: ${val()} })`, () => rnd(4) ? '0' : `Object.${one(['freeze', 'seal', 'preventExtensions'])}(t)`];
+  const wins = [{ go: code => { try { return show(new Function('o', code)(w.obj)); } catch (e) { return e.name; } }, see: () => show(w.obj) }, w, g.contentWindow], bad = [], start = '({ a: 1, b: [1, { c: 3 }], l: [[1], { a: 1 }, 3] })';
+  for (let i = 0; i < 400 && !bad.length; i++) {
+    if (i % 20 === 0) { o = (0, eval)(start); w.eval('window.obj = ' + start); }
+    const code = `const t = ${at()}; return ${does[rnd(does.length)]()}`; let want; try { want = show(new Function('o', code)(o)); } catch (e) { want = e.name; }
+    const n = rnd(3), got = wins[n].go(code), all = wins.map(x => x.see()); if (got !== want || all.some(x => x !== show(o))) bad.push([i, n, code, want, got, show(o), ...all]); if (rnd(2)) await 0;
+  }
+  ok('all see the same', bad, []); f.remove(); g.remove();
 };
 test('the rest of WebGL 2', async () => {
   const c = document.createElement('canvas'); c.width = c.height = 4; const g = c.getContext('webgl2'); if (!g) return; const no = f => { try { f(); return 'none'; } catch (e) { return e.name; } };
@@ -2309,7 +2418,7 @@ test('pictures of text from right to left', () => {
   const d = put('<svg width=200 height=80><text x=100 y=20>אבג</text><text x=100 y=40 direction=rtl>אבג</text><text x=100 y=60 style="direction:rtl;text-anchor:end">אבג</text></svg>'); ok('svg', [...d.querySelectorAll('text')].map(t => { const b = t.getBBox(); return b.x > 98 ? 'r' : b.x + b.width < 102 ? 'l' : '?'; }), ['r', 'l', 'r']); d.remove();
 });
 window.addEventListener('load', async e => {
-  test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
+  test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); test('windows share lists and objects', sharedThings); await Promise.all(P); test('windows share whatever is done', sharedByChance); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');
 });
 </script></body></html>

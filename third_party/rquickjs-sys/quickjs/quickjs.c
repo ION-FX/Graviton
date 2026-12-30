@@ -365,6 +365,7 @@ struct JSRuntime {
     JSMallocState malloc_state;
     JSHeap heap;
     const char *rt_info;
+    JSValue called_on; /* graviton: see JS_CalledOn() */
 
     int atom_hash_size; /* power of two */
     int atom_count;
@@ -7588,6 +7589,214 @@ void JS_SetFunctionCalls(JSValueConst func, int how)
         p->u.func.function_bytecode->guard = JS_GUARD_CLASS;
     else
         p->u.func.function_bytecode->rejects = true;
+}
+
+/* graviton: what a function of the kind JS_CFUNC_constructor_or_func_magic has
+   been called on. It only gets undefined, to know that there was no 'new'.
+   Borrowed, and only good until something else is called. */
+JSValue JS_CalledOn(JSContext *ctx)
+{
+    return ctx->rt->called_on;
+}
+
+/* graviton: what kind of properties an object has, as the sum of JS_HAS_x, so
+   that nobody has to ask for each of them. Runs no script. */
+int JS_PropertyKinds(JSContext *ctx, JSValueConst obj)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSObject *p;
+    uint32_t count, idx;
+    int i, how, flags;
+    bool list, odd, all_fixed, some_odd;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return 0;
+    p = JS_VALUE_GET_OBJ(obj);
+    if (p->class_id == JS_CLASS_PROXY)
+        return JS_HAS_TRAPS;
+    list = p->class_id == JS_CLASS_ARRAY;
+    how = p->extensible ? 0 : JS_HAS_END;
+    count = list && p->fast_array ? p->array_count : 0;
+    all_fixed = !(list && p->fast_array);
+    some_odd = false;
+    pr = p->prop;
+    for (i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++, pr++) {
+        if (prs->atom == JS_ATOM_NULL)
+            continue;
+        flags = prs->flags;
+        if (list && prs->atom == JS_ATOM_length) {
+            if (!(flags & JS_PROP_WRITABLE))
+                how |= JS_HAS_UNUSUAL;
+            continue;
+        }
+        switch (JS_AtomGetKind(ctx, prs->atom)) {
+        case JS_ATOM_KIND_PRIVATE:
+            continue;
+        case JS_ATOM_KIND_SYMBOL:
+            how |= JS_HAS_HIDDEN;
+            continue;
+        default:
+            break;
+        }
+        odd = (flags & JS_PROP_TMASK) == JS_PROP_GETSET || (flags & JS_PROP_C_W_E) != JS_PROP_C_W_E;
+        if (odd)
+            how |= JS_HAS_UNUSUAL;
+        if (!list) {
+            if (!(flags & JS_PROP_ENUMERABLE))
+                how |= JS_HAS_HIDDEN;
+        } else if (JS_AtomIsArrayIndex(ctx, &idx, prs->atom)) {
+            count++;
+            if (odd)
+                some_odd = true;
+            if ((flags & JS_PROP_TMASK) == JS_PROP_GETSET ||
+                (flags & JS_PROP_C_W_E) != JS_PROP_ENUMERABLE)
+                all_fixed = false;
+        } else {
+            how |= JS_HAS_NAMES;
+        }
+    }
+    if (list) {
+        /* The length comes first, and is always there. */
+        JSValue len = p->prop[0].u.value;
+        if (JS_VALUE_GET_TAG(len) != JS_TAG_INT || (uint32_t)JS_VALUE_GET_INT(len) != count ||
+            (some_odd && !(all_fixed && !p->extensible)))
+            how |= JS_HAS_HOLES;
+    }
+    return how;
+}
+
+/* graviton: what goes to another window of a list or a record 'obj' of this
+   one, if all of it is as usual: [how many values, 0, what it is, a copy, the
+   names of those in it that are more than numbers, strings and the like]. The
+   last one is only there if there are any, and a list never has any. Undefined
+   if somebody has to look closer, or if it has more than 'most' values. Runs no
+   script. */
+JSValue JS_PlainPart(JSContext *ctx, JSValueConst obj, double most)
+{
+    JSValue part[5], ret, name;
+    JSShapeProperty *prs;
+    JSObject *p;
+    JSShape *sh;
+    int i, count = 0, names = 0;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
+        return JS_UNDEFINED;
+    p = JS_VALUE_GET_OBJ(obj);
+    sh = p->shape;
+    if (!p->extensible || !sh->proto ||
+        (p->class_id != JS_CLASS_OBJECT && p->class_id != JS_CLASS_ARRAY) ||
+        sh->proto != JS_VALUE_GET_OBJ(ctx->class_proto[p->class_id]))
+        return JS_UNDEFINED;
+    if (p->class_id == JS_CLASS_ARRAY) {
+        /* Nothing but its elements, and none of them missing. */
+        if (!p->fast_array || sh->prop_count != 1 || p->array_count > most ||
+            !(get_shape_prop(sh)->flags & JS_PROP_WRITABLE) ||
+            JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT ||
+            (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) != p->array_count)
+            return JS_UNDEFINED;
+        count = p->array_count;
+        for (i = 0; i < count; i++) {
+            int tag = JS_VALUE_GET_TAG(p->u.array.u.values[i]);
+            if (tag == JS_TAG_OBJECT || tag == JS_TAG_SYMBOL)
+                return JS_UNDEFINED;
+        }
+        part[2] = js_int32(JS_PART_LIST | JS_PART_EASY);
+        part[3] = js_create_array(ctx, count, vc(p->u.array.u.values));
+        if (JS_IsException(part[3]))
+            return JS_EXCEPTION;
+    } else {
+        if (p->is_exotic || !sh->is_hashed || sh->deleted_prop_count != 0 ||
+            sh->prop_count > most)
+            return JS_UNDEFINED;
+        count = sh->prop_count;
+        for (i = 0, prs = get_shape_prop(sh); i < count; i++, prs++) {
+            int tag = JS_VALUE_GET_TAG(p->prop[i].u.value);
+            if ((prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E)) != JS_PROP_C_W_E ||
+                prs->atom == JS_ATOM___proto__ ||
+                JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING)
+                return JS_UNDEFINED;
+            if (tag == JS_TAG_OBJECT || tag == JS_TAG_SYMBOL)
+                names++;
+        }
+        part[2] = js_int32(JS_PART_EASY);
+        if (count <= JS_MAX_INLINE_PROPS) {
+            part[3] = js_new_object_with_room(ctx, js_dup_shape(sh), count);
+            if (JS_IsException(part[3]))
+                return JS_EXCEPTION;
+            for (i = 0; i < count; i++)
+                JS_VALUE_GET_OBJ(part[3])->prop[i].u.value = js_dup(p->prop[i].u.value);
+        } else {
+            JSProperty *props = js_malloc(ctx, sizeof(props[0]) * count);
+            if (!props)
+                return JS_EXCEPTION;
+            for (i = 0; i < count; i++)
+                props[i].u.value = js_dup(p->prop[i].u.value);
+            part[3] = JS_NewObjectFromShape(ctx, js_dup_shape(sh), JS_CLASS_OBJECT, props);
+            js_free(ctx, props);
+            if (JS_IsException(part[3]))
+                return JS_EXCEPTION;
+        }
+    }
+    part[0] = js_int32(count);
+    part[1] = js_int32(0);
+    if (names) {
+        part[4] = JS_NewArray(ctx);
+        if (JS_IsException(part[4]))
+            goto fail;
+        for (i = 0, names = 0; i < count; i++) {
+            int tag = JS_VALUE_GET_TAG(p->prop[i].u.value);
+            if (tag != JS_TAG_OBJECT && tag != JS_TAG_SYMBOL)
+                continue;
+            name = JS_AtomToString(ctx, get_shape_prop(sh)[i].atom);
+            if (JS_IsException(name) ||
+                JS_DefinePropertyValueUint32(ctx, part[4], names++, name, JS_PROP_C_W_E) < 0) {
+                JS_FreeValue(ctx, part[4]);
+                goto fail;
+            }
+        }
+    }
+    ret = js_create_array(ctx, names ? 5 : 4, vc(part));
+    if (names)
+        JS_FreeValue(ctx, part[4]);
+    JS_FreeValue(ctx, part[3]);
+    return ret;
+ fail:
+    JS_FreeValue(ctx, part[3]);
+    return JS_EXCEPTION;
+}
+
+/* graviton: whether nothing runs when somebody reads the property 'prop' of
+   'obj', a string: there is no proxy on the way to it, and no getter. Says no
+   as well for the few kinds of objects where that takes longer to find out. */
+bool JS_ReadsQuietly(JSContext *ctx, JSValueConst obj, JSValueConst prop)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSObject *p;
+    JSAtom atom;
+    bool quiet = true;
+
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT || !JS_IsString(prop))
+        return false;
+    atom = JS_ValueToAtom(ctx, prop);
+    if (atom == JS_ATOM_NULL) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return false;
+    }
+    for (p = JS_VALUE_GET_OBJ(obj); p; p = p->shape->proto) {
+        if (p->is_exotic && p->class_id != JS_CLASS_ARRAY) {
+            quiet = false;
+            break;
+        }
+        prs = find_own_property(&pr, p, atom);
+        if (prs) {
+            quiet = (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET;
+            break;
+        }
+    }
+    JS_FreeAtom(ctx, atom);
+    return quiet;
 }
 
 /* graviton: the functions that 'obj' has are only called with as many arguments
@@ -20244,6 +20453,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
             if (cproto == JS_CFUNC_constructor_magic) {
                 goto not_a_constructor;
             } else {
+                rt->called_on = unsafe_unconst(this_obj);
                 this_obj = JS_UNDEFINED;
             }
         }

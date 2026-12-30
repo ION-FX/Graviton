@@ -518,6 +518,18 @@ mod tests {
             "early,pagehide,load,own,late", "late,undefined,undefined,/late",
         ]);
     }
+    /// Lists and objects that windows share stay the same while a page comes into a window that has been used before. If it
+    /// is of another origin, those of the empty page are left to whoever has them, and nobody else can change them.
+    #[test]
+    fn frames_that_wait_and_share_objects() {
+        let (l, _) = under("", &(LATE.to_string() + "<script type=module>
+            const src = late(code('self.had = [theirs, own].map(l => l.push(2)).join(); theirs[0].b = own; self.same = parent.own === own')), f = frame(src), g = frame('/later?http://localhost:{port}' + src), l = [f, g].map(f => { const w = f.contentWindow, own = w.eval('[1]'), theirs = [{ a: 1 }]; w.own = own; w.theirs = theirs; return { w, own, theirs }; });
+            self.own = l[0].own; await say(l.map(x => [x.w.own === x.own, x.w.theirs === x.theirs, x.w.eval('theirs[0].a++, own.length'), x.theirs[0].a].join()).join('; '));
+            await say(await go()); await say([l[0].w.had, l[0].w.same, l[0].own.join(), l[0].w.own === l[0].own, l[0].theirs.length, l[0].theirs[0].b === l[0].own].join('; '));
+            l[1].own.push(3); await say([l[1].own.join(), l[1].theirs.length, no(() => l[1].w.own)].join('; ')); say('end');
+        </script>"));
+        assert_eq!(l, ["true,true,1,2; true,true,1,2", "at once", "2,2; true; 1,2; true; 2; true", "1,3; 1; SecurityError"]);
+    }
     /// However fast the server of a frame is, its page does not come while the script that has made it is still busy, or
     /// before one that is right behind it.
     #[test]

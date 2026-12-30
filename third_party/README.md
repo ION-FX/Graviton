@@ -42,6 +42,12 @@ Changes to the C code are marked with `graviton:`:
 - `for (k in o)` ends when `o` cannot be made an object, for example for want of memory, instead of reading through nothing.
 - `JS_NewPlainOrder` makes the function that sorts plain text by the places that the browser gives its characters.
 - `JS_IsOwnProxy` tells proxies of the browser's own scripts from those of a page, which are no nodes.
+- `JS_CalledOn` tells functions that can also be used with `new` what they have been called on, so that the methods
+  of an object in another window know that object.
+- `JS_PropertyKinds` tells whether an object has hidden properties, accessors and the like, for objects that
+  windows share: to ask for each property took longer than to send them all.
+- `JS_PlainPart` copies an ordinary list or record in one go for another window. Most of what windows share is of that kind.
+- `JS_ReadsQuietly` tells whether a script runs when a property is read, for those who wait in another window.
 - `Object.assign` and `{...x}` look at each property only when it is its turn whether it is enumerable, as
   a getter may change that for the rest.
 - What is only made when it is first used, like most built-in functions, is made the next time if there was
