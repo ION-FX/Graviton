@@ -112,6 +112,8 @@ pub struct Kid {
     referenced: bool,
     size: (f32, f32, f32),
     seen: bool,
+    /// It has not been told yet that its page can come.
+    fresh: bool,
     /// The same as in its `Within`.
     dark: bool,
     loading: bool,
@@ -324,9 +326,11 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
     d.flush();
     let (r, z) = place(&d, n).unwrap_or((Rect::default(), 1.));
     let (win, gen, tx) = (NEXT.fetch_add(1, Ordering::Relaxed), d.gen, d.tx.clone());
+    let ups = above.iter().map(|a| a.0).collect();
     let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark: dark.into(), csp: d.csp.clone() };
     let cfg = Config { w: r.w / z, h: r.h / z, scale: d.scale, look: fr.look.clone(), visible: d.visible, screen: h.screen, outer: h.outer.get(), privileged: false, headless: h.headless, within: Some(Arc::new(w)), around: (0, 0), sessions: Default::default() };
     let up = fr.held_up.clone();
+    super::frame_doc::expect(win, ups, if let Source::At(u) = &src { u.is_http().then(|| u.origin()) } else { None });
     let handle = tab::spawn(cfg, Arc::new(move |ev| {
         if !(matches!(ev, Out::Frame(_)) && (up.load(Ordering::SeqCst) == 2 || up.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok())) {
             let _ = tx.send(Msg::Kid { gen, node: n, win, ev });
@@ -339,7 +343,7 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
     }
     handle.send(Cmd::Open(Box::new(o)));
     d.imgs.frames.insert(n, Arc::new(Bitmap::new(0, 0)));
-    fr.kids.insert(n, Kid { handle, win, referenced: false, size: (r.w / z, r.h / z, d.scale), seen: true, dark, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false, allow });
+    fr.kids.insert(n, Kid { handle, win, referenced: false, size: (r.w / z, r.h / z, d.scale), seen: true, fresh: true, dark, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false, allow });
     win
 }
 /// What `sandbox` on the element of a frame leaves it, and what this page is left itself.
@@ -480,6 +484,12 @@ pub fn look(h: &Host) {
         h.frames.borrow().kids.keys().copied().filter(|n| d.d.el(*n).is_none() || !d.d.connected(*n)).collect()
     };
     gone.into_iter().for_each(|n| drop_kid(h, n));
+    // A script right behind a frame gets to it first.
+    let on = h.goes_on();
+    for k in h.frames.borrow_mut().kids.values_mut().filter(|k| k.fresh && !on) {
+        k.fresh = false;
+        k.handle.send(Cmd::Come);
+    }
     let d = h.doc.borrow();
     if d.need_layout || d.wants_frame() && d.visible {
         // The next frame knows better.

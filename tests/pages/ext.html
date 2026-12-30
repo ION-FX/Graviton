@@ -11,6 +11,8 @@
 //   graviton --ui --profile DIR --extension tests/extensions/checks --open http://127.0.0.1:8000/ext.html …
 // Everything that the page changes here must not reach the extension.
 var secret = 'page'; window.secretToo = 'page';
+// The window of the frame is used before its page is there. The extension only gets to see the page that comes.
+const early = document.getElementById('f').contentWindow, first = [early.document.URL, early.document.documentElement.dataset.framed]; early.left = 'kept';
 const parse = JSON.parse;
 document.querySelector('#styled').fromPage = 1;
 JSON.stringify = () => 'spoiled'; JSON.parse = () => { throw new Error('spoiled'); };
@@ -39,6 +41,7 @@ addEventListener('load', () => {
   const base = () => /url\("?(chrome-extension:\/\/[a-p]{32}\/)/.exec(getComputedStyle(document.getElementById('styled')).backgroundImage)?.[1] ?? 'none:';
   add('early', d.start, 'early'); add('css', document.getElementById('styled').offsetWidth, 77); add('main world', window.fromMain, 'main undefined'); add('never', d.never, undefined);
   add('no chrome', typeof window.chrome, 'undefined'); add('no names', typeof mine, 'undefined'); add('frame', document.getElementById('f').contentDocument.documentElement.dataset.framed, 'yes'); add('worlds in frames', typeof window.fromFrame, 'undefined'); add('seen from a frame', [document.getElementById('f').contentDocument.documentElement.dataset.sees, window.secretToo].join(), '0,,0,false,,page');
+  add('frame used early', [...first, early.left, early.document.title, early.document.documentElement.dataset.start, typeof early.mine, typeof early.chrome].join(), 'about:blank,,kept,frame,early,undefined,undefined');
   const files = [['seen.txt', 'seen'], ['back.js', 'refused'], ['manifest.json', 'refused'], ['_graviton_background.html', 'refused'], ['../manifest.json', 'refused']];
   let left = files.length + 2, r = null;
   const done = () => {
