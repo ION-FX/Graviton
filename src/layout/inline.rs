@@ -1,7 +1,9 @@
 //! Inline formatting: whitespace, tokens, line breaking and vertical alignment.
+use super::bidi::Row;
 use super::block::Bfc;
 use super::*;
-use crate::gfx::font::Metrics;
+use crate::gfx::font::{FontSet, Metrics};
+use crate::gfx::shape::{cursive, is_mark};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TK {
@@ -17,7 +19,7 @@ pub enum TK {
 
 #[derive(Clone, Debug)]
 pub struct Tok {
-    k: TK,
+    pub(super) k: TK,
     b: BoxId,
     s: u32,
     e: u32,
@@ -25,12 +27,55 @@ pub struct Tok {
     w: f32,
     /// How far apart the tab stops are for a tab, and the hyphen's width for a word that shows one
     /// if the line ends after it.
-    x: f32,
+    pub(super) x: f32,
     /// A line may end right after this token.
     brk: bool,
     done: bool,
+    /// Its level, see `bidi`. Glyphs of words with an odd one are in the order they are seen, with their spacing.
+    pub(super) lv: u8,
 }
 impl Tok {
+    fn rtl(&self) -> bool {
+        self.lv & 1 != 0
+    }
+    /// The space after each glyph that is not part of its advance yet.
+    fn spacing(&self, s: &Style) -> f32 {
+        if self.k == TK::Word && self.rtl() { 0. } else { s.letter_spacing }
+    }
+    /// How many glyphs fit into `room`, counted from the first letter.
+    fn fitting(&self, s: &Style, room: f32) -> usize {
+        let (mut n, mut acc, ls) = (0, 0., self.spacing(s));
+        if !self.rtl() {
+            while n < self.g.len() && acc + self.g[n].adv + ls <= room {
+                acc += self.g[n].adv + ls;
+                n += 1;
+            }
+            return n;
+        }
+        for q in self.g.chunk_by(|a, b| a.cl == b.cl).rev() {
+            acc += q.iter().map(|q| q.adv).sum::<f32>();
+            if acc > room {
+                break;
+            }
+            n += q.len();
+        }
+        n
+    }
+    /// Ends the token after its first `n` glyphs, and returns the rest.
+    fn split(&mut self, n: usize, s: &Style) -> Tok {
+        let (a, b, cl): (Rc<[Glyph]>, _, _) = if self.rtl() {
+            let n = self.g.len() - n;
+            (self.g[n..].into(), &self.g[..n], self.g[n - 1].cl)
+        } else {
+            (self.g[..n].into(), &self.g[n..], self.g[n].cl)
+        };
+        let b: Rc<[Glyph]> = b.iter().map(|g| Glyph { cl: g.cl - cl, ..*g }).collect();
+        let (mid, ls) = (self.s + cl, self.spacing(s));
+        let tail = Tok { s: mid, w: Lx::glyph_w(&b, ls), g: b, ..self.clone() };
+        (self.e, self.w, self.g, self.x, self.brk) = (mid, Lx::glyph_w(&a, ls), a, 0., true);
+        tail
+    }
+
     /// Puts what comes next elsewhere.
     fn nudge(&mut self, d: f32) {
         if d != 0. && !self.g.is_empty() {
@@ -50,6 +95,10 @@ fn no_start(c: char) -> bool {
 fn no_end(c: char) -> bool {
     "「『（【〔〈《([{$".contains(c)
 }
+/// Letters and digits of the languages that are written from right to left.
+fn eastern(c: char) -> bool {
+    matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefc) && c.is_alphanumeric()
+}
 /// Break opportunity between two adjacent non-space characters. `keep` is `word-break: keep-all`.
 pub(super) fn may_break(p: Option<char>, a: char, b: char, keep: bool) -> bool {
     match a {
@@ -57,6 +106,10 @@ pub(super) fn may_break(p: Option<char>, a: char, b: char, keep: bool) -> bool {
         '-' | '\u{2010}' if b == '-' => true,
         '?' if b == '-' => true,
         _ if no_start(b) || no_end(a) || a == '\u{200d}' || crate::gfx::font::invisible(b) || crate::gfx::emoji::is_skin(b) => false,
+        // A number stays with the word that it is joined to in Hebrew and Arabic, and a hyphen with the word that it begins.
+        '-' | '\u{2010}' | '\u{2013}' if b.is_numeric() && p.is_some_and(eastern) => false,
+        '-' | '\u{2010}' if p.is_none() && eastern(b) => false,
+        '؟' | '؛' => b.is_alphanumeric(),
         '-' | '\u{2010}' => !b.is_ascii_digit() || p.is_some_and(|p| p.is_alphanumeric()),
         '\u{2013}' | '\u{2014}' | '…' | '?' => (a, b) != ('\u{2014}', '\u{2014}'),
         '!'..='~' if matches!(b, '(' | '[' | '{' | '<') => !a.is_alphanumeric() && !"'$/<@^_`".contains(a),
@@ -96,6 +149,7 @@ impl Lx<'_> {
         }
         inl.text.shrink_to_fit();
         inl.items.shrink_to_fit();
+        inl.order = self.order(b, &inl);
         self.b[b as usize].inl = Some(Box::new(inl));
     }
 
@@ -184,25 +238,51 @@ impl Lx<'_> {
         })
     }
 
-    fn glyph_w(g: &[Glyph], st: &Style) -> f32 {
-        g.iter().map(|g| g.adv).sum::<f32>() + st.letter_spacing * g.len() as f32
+    fn glyph_w(g: &[Glyph], spacing: f32) -> f32 {
+        g.iter().map(|g| g.adv).sum::<f32>() + spacing * g.len() as f32
+    }
+    /// Puts space between the letters of a word that runs from right to left. Those that join stay together.
+    fn spaced(g: Rc<[Glyph]>, t: &str, spacing: f32) -> Rc<[Glyph]> {
+        if spacing == 0. || t.contains(cursive) {
+            return g;
+        }
+        let mut g = g.to_vec();
+        g.chunk_by_mut(|a, b| a.cl == b.cl).for_each(|q| q.last_mut().unwrap().adv += spacing);
+        g.into()
+    }
+    /// The letters around a part of the text that those in it join with: for one that starts or ends at `at`.
+    fn joins(text: &str, at: usize, back: bool) -> &str {
+        let (a, z) = (&text[..at], &text[at..]);
+        let on = |c: char| is_mark(c) || c == '\u{200d}';
+        if !z.starts_with(|c| cursive(c) || on(c)) || !a.trim_end_matches(on).ends_with(cursive) && !a.ends_with('\u{200d}') {
+            return "";
+        }
+        if back {
+            &a[a.char_indices().rev().take(5).take_while(|c| !c.1.is_whitespace()).last().map_or(at, |c| c.0)..]
+        } else {
+            &z[..z.char_indices().take(5).take_while(|c| !c.1.is_whitespace()).last().map_or(0, |c| c.0 + c.1.len_utf8())]
+        }
     }
 
     fn make_toks(&mut self, b: BoxId) -> Vec<Tok> {
         let inl = self.b[b as usize].inl.as_ref().unwrap();
         let (text, items) = (inl.text.clone(), inl.items.clone());
+        // Taken out for as long as this takes.
+        let order = self.b[b as usize].inl.as_mut().unwrap().order.take();
+        let item = |i: usize| order.as_ref().map_or(0, |o| o.item(i));
+        let level = |at: usize| order.as_ref().map_or(0, |o| o.at(at as u32));
         let none: Rc<[Glyph]> = Vec::new().into();
         let mut out: Vec<Tok> = Vec::with_capacity(items.len() * 2);
-        let simple = |k: TK, b: BoxId| Tok { k, b, s: 0, e: 0, g: none.clone(), w: 0., x: 0., brk: false, done: false };
+        let simple = |k: TK, b: BoxId, i: usize| Tok { k, b, s: 0, e: 0, g: none.clone(), w: 0., x: 0., brk: false, done: false, lv: item(i) };
         // The last characters, if nothing that separates words came after them.
         let (mut p2, mut p1): (Option<char>, Option<char>) = (None, None);
-        for it in items {
+        for (no, it) in items.iter().copied().enumerate() {
             if let Item::Atom(_) | Item::Br(_) = it {
                 (p2, p1) = (None, None);
             }
             match it {
-                Item::Open(b) => out.push(simple(TK::Open, b)),
-                Item::Close(b) => out.push(simple(TK::Close, b)),
+                Item::Open(b) => out.push(simple(TK::Open, b, no)),
+                Item::Close(b) => out.push(simple(TK::Close, b, no)),
                 Item::Atom(k) => {
                     let wrap = self.b[self.b[k as usize].parent as usize].style.ws_wrap;
                     // Replaced and inline-block boxes allow a break on either side.
@@ -211,26 +291,36 @@ impl Lx<'_> {
                             p.brk |= matches!(p.k, TK::Word | TK::Atom);
                         }
                     }
-                    out.push(Tok { brk: wrap, ..simple(TK::Atom, k) });
+                    out.push(Tok { brk: wrap, ..simple(TK::Atom, k, no) });
                 }
-                Item::Float(b) => out.push(simple(TK::Float, b)),
-                Item::Abs(b) => out.push(simple(TK::Abs, b)),
-                Item::Br(b) => out.push(simple(TK::Br, b)),
+                Item::Float(b) => out.push(simple(TK::Float, b, no)),
+                Item::Abs(b) => out.push(simple(TK::Abs, b, no)),
+                Item::Br(b) => out.push(simple(TK::Br, b, no)),
                 Item::Text { b, s, e } => {
                     let st = self.b[b as usize].style.clone();
                     let set = self.fonts.set(&st.font_family, st.font_weight, st.italic, &st.ink.forms, st.letter_spacing != 0.);
                     let t = &text[s as usize..e as usize];
                     // `<wbr>` works where nothing else may break.
                     let wbr = t == "\u{200b}" && self.d.is_html(self.b[self.b[b as usize].parent as usize].node, "wbr");
+                    // Whether the letters next to the text are those next to it in the context.
+                    let before = p1.is_some();
+                    let after = order.is_some() && matches!(items[no + 1..].iter().find(|i| !matches!(i, Item::Open(_) | Item::Close(_))), Some(Item::Text { .. }));
                     let word = |me: &mut Self, a: usize, z: usize, brk: bool, out: &mut Vec<Tok>| {
-                        let g = me.fonts.shape(&set, st.font_size, &t[a..z]);
-                        let w = Self::glyph_w(&g, &st);
-                        if let Some(p) = out.last_mut().filter(|p| p.k == TK::Space && p.b == b) {
+                        let lv = level(s as usize + a);
+                        let g = if order.is_some() {
+                            let near = |at: usize, back: bool, on: bool| if on { Self::joins(&text, s as usize + at, back) } else { "" };
+                            let g = me.fonts.shape_run(&set, st.font_size, lv & 1 != 0, near(a, true, a > 0 || before), &t[a..z], near(z, false, z < t.len() || after));
+                            if lv & 1 != 0 { Self::spaced(g, &t[a..z], st.letter_spacing) } else { g }
+                        } else {
+                            me.fonts.shape(&set, st.font_size, &t[a..z])
+                        };
+                        let w = Self::glyph_w(&g, if lv & 1 != 0 { 0. } else { st.letter_spacing });
+                        if let Some(p) = out.last_mut().filter(|p| p.k == TK::Space && p.b == b && (p.lv | lv) & 1 == 0) {
                             let d = me.fonts.kern(&set, st.font_size, p.g.last(), g.first());
                             p.nudge(d);
                         }
-                        let x = if t[a..z].ends_with('\u{ad}') { Self::glyph_w(&me.fonts.shape(&set, st.font_size, "-"), &st) } else { 0. };
-                        out.push(Tok { k: TK::Word, b, s: s + a as u32, e: s + z as u32, g, w, x, brk: brk && st.ws_wrap || wbr, done: false });
+                        let x = if t[a..z].ends_with('\u{ad}') { Self::glyph_w(&me.fonts.shape(&set, st.font_size, "-"), st.letter_spacing) } else { 0. };
+                        out.push(Tok { k: TK::Word, b, s: s + a as u32, e: s + z as u32, g, w, x, brk: brk && st.ws_wrap || wbr, done: false, lv });
                     };
                     let keep = st.word_break == WordBreak::KeepAll;
                     let all = |c: char| st.word_break == WordBreak::BreakAll && !no_start(c);
@@ -244,6 +334,7 @@ impl Lx<'_> {
                         }
                     }
                     let mut st_w: Option<usize> = None;
+                    let mut lv = level(s as usize);
                     let mut it = t.char_indices().peekable();
                     while let Some((i, c)) = it.next() {
                         if matches!(c, ' ' | '\t' | '\n') {
@@ -251,7 +342,7 @@ impl Lx<'_> {
                                 word(self, a, i, false, &mut out);
                             }
                             if c == '\n' {
-                                out.push(Tok { k: TK::Br, b, s: s + i as u32, e: s + i as u32 + 1, g: none.clone(), w: 0., x: 0., brk: false, done: false });
+                                out.push(Tok { k: TK::Br, b, s: s + i as u32, e: s + i as u32 + 1, g: none.clone(), w: 0., x: 0., brk: false, done: false, lv: level(s as usize + i) });
                             } else {
                                 let mut z = i + 1;
                                 if c == ' ' {
@@ -260,13 +351,14 @@ impl Lx<'_> {
                                     }
                                 }
                                 let g = self.fonts.shape(&set, st.font_size, if c == ' ' { &t[i..z] } else { " " });
-                                let w = Self::glyph_w(&g, &st) + st.word_spacing * g.len() as f32;
+                                let w = Self::glyph_w(&g, st.letter_spacing) + st.word_spacing * g.len() as f32;
                                 let x = if c == '\t' { w * st.ink.tab_size } else { 0. };
+                                let lv = level(s as usize + i);
                                 let d = match out.last() {
-                                    Some(p) if c == ' ' && p.k == TK::Word && p.b == b => self.fonts.kern(&set, st.font_size, p.g.last(), g.first()),
+                                    Some(p) if c == ' ' && p.k == TK::Word && p.b == b && (p.lv | lv) & 1 == 0 => self.fonts.kern(&set, st.font_size, p.g.last(), g.first()),
                                     _ => 0.,
                                 };
-                                out.push(Tok { k: TK::Space, b, s: s + i as u32, e: s + z as u32, g: if c == ' ' { g } else { none.clone() }, w: if x > 0. { x } else { w }, x, brk: st.ws_wrap, done: false });
+                                out.push(Tok { k: TK::Space, b, s: s + i as u32, e: s + z as u32, g: if c == ' ' { g } else { none.clone() }, w: if x > 0. { x } else { w }, x, brk: st.ws_wrap, done: false, lv });
                                 out.last_mut().unwrap().nudge(d);
                             }
                             (p2, p1) = (None, None);
@@ -278,6 +370,15 @@ impl Lx<'_> {
                                 st_w = Some(i);
                             }
                         }
+                        if order.is_some() {
+                            // Text that runs the other way is a word of its own.
+                            let now = level(s as usize + i);
+                            if let Some(a) = st_w.filter(|a| now != lv && *a < i) {
+                                word(self, a, i, false, &mut out);
+                                st_w = Some(i);
+                            }
+                            lv = now;
+                        }
                         st_w = st_w.or(Some(i));
                         (p2, p1) = (p1, Some(c));
                     }
@@ -287,6 +388,7 @@ impl Lx<'_> {
                 }
             }
         }
+        self.b[b as usize].inl.as_mut().unwrap().order = order;
         out
     }
 
@@ -297,8 +399,10 @@ impl Lx<'_> {
         }
     }
 
-    fn edge(&self, b: BoxId, left: bool) -> f32 {
-        let (x, i) = (&self.b[b as usize], if left { 3 } else { 1 });
+    /// What a box takes at its start or its end.
+    fn edge(&self, b: BoxId, start: bool) -> f32 {
+        let x = &self.b[b as usize];
+        let i = if start != x.style.rtl { 3 } else { 1 };
         x.bw[i] + x.pad[i] + x.m[i]
     }
 
@@ -369,7 +473,7 @@ impl Lx<'_> {
             let s = &self.b[t.b as usize].style;
             if (s.overflow_wrap == OverflowWrap::Anywhere || s.word_break == WordBreak::BreakWord) && s.ws_wrap {
                 // A line may be as narrow as a letter.
-                mn = mn.max(chunk + t.g.iter().map(|g| g.adv + s.letter_spacing).fold(0., f32::max));
+                mn = mn.max(chunk + t.g.iter().map(|g| g.adv + t.spacing(s)).fold(0., f32::max));
                 (chunk, glue) = (0., 0.);
                 continue;
             }
@@ -570,25 +674,16 @@ impl Lx<'_> {
                             }
                             let s = &self.b[t.b as usize].style;
                             if t.k == TK::Word && (s.overflow_wrap != OverflowWrap::Normal || s.word_break == WordBreak::BreakWord) && s.ws_wrap && t.g.len() > 1 {
-                                let (mut n, mut acc) = (0, w);
-                                while n < t.g.len() && acc + t.g[n].adv + s.letter_spacing <= r - l + 0.02 {
-                                    acc += t.g[n].adv + s.letter_spacing;
-                                    n += 1;
-                                }
+                                let mut n = t.fitting(s, r - l + 0.02 - w);
                                 if n == 0 && !any {
-                                    n = 1;
+                                    n = if t.rtl() { t.g.iter().rev().take_while(|q| q.cl == t.g[t.g.len() - 1].cl).count() } else { 1 };
                                 }
                                 if n == 0 {
                                     break j;
                                 }
                                 if n < t.g.len() {
-                                    let mid = t.s + t.g[n].cl;
-                                    let ga: Rc<[Glyph]> = t.g[..n].into();
-                                    let gb: Rc<[Glyph]> = t.g[n..].iter().map(|g| Glyph { cl: g.cl - (mid - t.s), ..*g }).collect();
-                                    let (wa, wb) = (Self::glyph_w(&ga, s), Self::glyph_w(&gb, s));
-                                    let tail = Tok { s: mid, g: gb, w: wb, ..t.clone() };
-                                    let t = &mut toks[j];
-                                    (t.e, t.g, t.w, t.x, t.brk) = (mid, ga, wa, 0., true);
+                                    let s = s.clone();
+                                    let tail = toks[j].split(n, &s);
                                     toks.insert(j + 1, tail);
                                     cut = true;
                                     break j + 1;
@@ -624,27 +719,33 @@ impl Lx<'_> {
                 }
                 break;
             }
-            let mut line = self.build_line(b, &toks[i..end], &mut open, &root, indent);
             let clamped = lines.len() + 1 == clamp && !last;
+            let hyphen = toks[i..end].iter().rfind(|t| !matches!(t.k, TK::Close | TK::Abs)).filter(|t| t.k == TK::Word && t.x > 0. && !last && !clamped).map(|t| (t.b, t.x));
+            let row = self.b[b as usize].inl.as_ref().unwrap().order.is_some().then(|| Row::new(&toks[i..end]));
+            // Of plain text each paragraph has a direction of its own.
+            let (rtl, ordered) = (row.as_ref().is_some_and(|r| r.rtl), row.is_some());
+            let mut line = self.build_line(b, &toks[i..end], &mut open, &root, indent, row.map(|r| (r, hyphen)));
             let avail = r - l;
             // What was too long starts at the edge, however much room the ellipsis leaves.
             let mut free = avail - line.w;
             if clamped || (ellipsis && line.w > avail + 0.5) {
-                self.truncate(b, &mut line, avail);
-            } else if let Some(t) = toks[i..end].iter().rfind(|t| !matches!(t.k, TK::Close | TK::Abs)).filter(|t| t.k == TK::Word && t.x > 0. && !last) {
-                self.hyphen(t.b, t.x, &mut line);
+                let edge = if rtl { line.w - avail + indent } else { avail };
+                self.truncate(b, &mut line, edge, rtl);
+            } else if let Some((b, w)) = hyphen.filter(|_| !ordered) {
+                self.hyphen(b, w, &mut line);
             }
             free = free.min(avail - line.w);
             let align = match st.text_align {
-                TextAlign::Start | TextAlign::Justify if st.rtl => TextAlign::Right,
-                TextAlign::End => if st.rtl { TextAlign::Left } else { TextAlign::Right },
+                TextAlign::Justify if rtl && (last || forced || free <= 0.) => TextAlign::Right,
+                TextAlign::Start if rtl => TextAlign::Right,
+                TextAlign::End => if rtl { TextAlign::Left } else { TextAlign::Right },
                 a => a,
             };
             // The first line of a paragraph starts on the other side, too.
-            let mut dx = l - ox - if st.rtl { indent } else { 0. };
+            let mut dx = l - ox - if rtl { indent } else { 0. };
             match align {
                 TextAlign::Center => dx += (free / 2.).max(0.),
-                TextAlign::Right => dx += if st.rtl { free } else { free.max(0.) },
+                TextAlign::Right => dx += if rtl { free } else { free.max(0.) },
                 TextAlign::Justify if !last && !forced && free > 0. => justify(&mut line, free, &self.b[b as usize].inl.as_ref().unwrap().text),
                 _ => {}
             }
@@ -693,8 +794,10 @@ impl Lx<'_> {
         y
     }
 
-    /// Positions tokens on one line. Coordinates start at (0, 0) = line's top-left.
-    fn build_line(&mut self, ifc: BoxId, toks: &[Tok], open: &mut Vec<Open>, root: &Vm, indent: f32) -> Line {
+    /// Positions tokens on one line. Coordinates start at (0, 0) = line's top-left. If not all of it runs from left to
+    /// right, there is a `Row`, with the hyphen that the line ends with.
+    fn build_line(&mut self, ifc: BoxId, toks: &[Tok], open: &mut Vec<Open>, root: &Vm, indent: f32, row: Option<(Row, Option<(BoxId, f32)>)>) -> Line {
+        let (mut row, hyphen) = row.map_or((None, None), |r| (Some(r.0), r.1));
         let mut frags: Vec<Frag> = vec![];
         let mut x = indent;
         // Extents above and below the root baseline.
@@ -714,6 +817,7 @@ impl Lx<'_> {
             up = up.max(v.top - o.shift);
             down = down.max(v.bot + o.shift);
             o.f = frags.len();
+            row.iter_mut().for_each(|r| r.open(o.b, o.f, o.rel.0, false));
             let e = &self.b[o.b as usize];
             let (t, bt) = (e.bw[0] + e.pad[0], e.bw[2] + e.pad[2]);
             frags.push(Frag { b: o.b, layer: o.layer, k: FragKind::Box { first: false, last: false }, x: x + o.rel.0, y: o.shift - v.m.asc - t + o.rel.1, w: 0., h: v.m.asc + v.m.desc + t + bt });
@@ -762,12 +866,14 @@ impl Lx<'_> {
                     up = up.max(v.top - sh);
                     down = down.max(v.bot + sh);
                     x += e.m[3];
+                    row.iter_mut().for_each(|r| r.open(t.b, frags.len(), rel.0, true));
                     open.push(Open { b: t.b, f: frags.len(), shift: sh, rel, layer });
                     frags.push(Frag { b: t.b, layer, k: FragKind::Box { first: true, last: false }, x: x + rel.0, y: sh - v.m.asc - pt + rel.1, w: 0., h: v.m.asc + v.m.desc + pt + pb });
                     x += e.bw[3] + e.pad[3];
                 }
                 TK::Close => {
                     let e = &self.b[t.b as usize];
+                    row.iter_mut().for_each(|r| r.close(r.level(n)));
                     x += e.bw[1] + e.pad[1];
                     if let Some(o) = open.pop() {
                         let f = &mut frags[o.f];
@@ -793,14 +899,22 @@ impl Lx<'_> {
                         vms.push((t.b, v));
                     }
                     let v = &vms.iter().find(|v| v.0 == t.b).unwrap().1;
-                    let merge = matches!(frags.last(), Some(f) if f.b == t.b && matches!(f.k, FragKind::Text { e, .. } if e == t.s));
+                    let lv = row.as_ref().map_or(0, |r| r.level(n));
+                    let merge = matches!(frags.last(), Some(f) if f.b == t.b && matches!(f.k, FragKind::Text { e, .. } if e == t.s)) && row.as_ref().is_none_or(|r| r.same(lv));
+                    match &mut row {
+                        Some(r) if merge => r.wider(t.w),
+                        Some(r) => r.leaf(Some(frags.len()), lv, t.w, rel.0),
+                        None => {}
+                    }
                     if !merge {
-                        frags.push(Frag { b: t.b, layer, k: FragKind::Text { s: t.s, e: t.s, g: vec![], base: shift + rel.1 }, x: x + rel.0, y: shift - v.m.asc + rel.1, w: 0., h: v.m.asc + v.m.desc });
+                        frags.push(Frag { b: t.b, layer, k: FragKind::Text { s: t.s, e: t.s, g: vec![], base: shift + rel.1, rtl: lv & 1 != 0 }, x: x + rel.0, y: shift - v.m.asc + rel.1, w: 0., h: v.m.asc + v.m.desc });
                     }
                     let f = frags.last_mut().unwrap();
-                    if let FragKind::Text { s, e, g, .. } = &mut f.k {
-                        let extra = st.letter_spacing + if t.k == TK::Space { st.word_spacing } else { 0. };
-                        g.extend(t.g.iter().map(|q| Glyph { cl: q.cl + t.s - *s, adv: q.adv + extra, ..*q }));
+                    if let FragKind::Text { s, e, g, rtl, .. } = &mut f.k {
+                        let extra = t.spacing(&st) + if t.k == TK::Space { st.word_spacing } else { 0. };
+                        let own = t.g.iter().map(|q| Glyph { cl: q.cl + t.s - *s, adv: q.adv + extra, ..*q });
+                        // Turned around as a whole once all of it is there. Spaces come from left to right.
+                        if *rtl && t.k == TK::Word { g.extend(own.rev()) } else { g.extend(own) }
                         *e = t.e;
                         if t.g.is_empty() && t.w > 0. {
                             // Tab: an advance without a glyph.
@@ -847,11 +961,13 @@ impl Lx<'_> {
                             sh - asc
                         }
                     };
+                    row.iter_mut().for_each(|r| r.leaf(Some(frags.len()), r.level(n), t.w, e.m[3] + rel.0));
                     frags.push(Frag { b: t.b, layer, k: FragKind::Atom, x: x + e.m[3] + rel.0, y: top + e.m[0] + rel.1, w: e.w, h: e.h });
                     x += t.w;
                 }
                 TK::Abs => {
                     // Static position; made relative to the container in `shift_line`.
+                    row.iter_mut().for_each(|r| r.leaf(Some(frags.len()), r.level(n), 0., 0.));
                     frags.push(Frag { b: t.b, layer: u32::MAX, k: FragKind::Atom, x, y: 0., w: 0., h: 0. });
                 }
                 TK::Float | TK::Br => {}
@@ -883,6 +999,20 @@ impl Lx<'_> {
             let m = self.b[frags[i].b as usize].m;
             let f = &mut frags[i];
             f.y += if top { -up } else { down - f.h - m[2] - m[0] };
+        }
+        if let Some(mut r) = row {
+            if let (Some((b, w)), Some(at)) = (hyphen, frags.iter().rposition(|f| matches!(f.k, FragKind::Text { .. }))) {
+                let st = self.b[b as usize].style.clone();
+                let set = self.fonts.set(&st.font_family, st.font_weight, st.italic, &st.ink.forms, st.letter_spacing != 0.);
+                let hy = self.fonts.shape(&set, st.font_size, "-");
+                if let FragKind::Text { s, e, g, .. } = &mut frags[at].k {
+                    g.extend(hy.iter().map(|q| Glyph { cl: *e - *s - 2, adv: w, ..*q }));
+                }
+                frags[at].w += w;
+                r.wider(w);
+            }
+            frags.iter_mut().for_each(|f| if let FragKind::Text { g, rtl: true, .. } = &mut f.k { g.reverse() });
+            x = r.arrange(&self.b, &mut frags, indent);
         }
         // Most of these stay as they are for as long as the page does.
         frags.iter_mut().for_each(|f| if let FragKind::Text { g, .. } = &mut f.k { g.shrink_to_fit() });
@@ -956,12 +1086,16 @@ impl Lx<'_> {
         (l.x, l.y, l.base) = (l.x + dx, dy, base);
     }
 
-    /// Cuts the line at `avail`, counted like the places in it, and appends an ellipsis.
-    pub(super) fn truncate(&mut self, b: BoxId, l: &mut Line, avail: f32) {
+    /// Cuts the line at `avail`, counted like the places in it, and appends an ellipsis. Lines that run from right to
+    /// left end on the left, so there it is the left edge.
+    pub(super) fn truncate(&mut self, b: BoxId, l: &mut Line, avail: f32, rtl: bool) {
         let st = self.b[b as usize].style.clone();
         let set = self.fonts.set(&st.font_family, st.font_weight, st.italic, &st.ink.forms, st.letter_spacing != 0.);
         let dots = self.fonts.shape(&set, st.font_size, "…");
         let ew: f32 = dots.iter().map(|g| g.adv).sum();
+        if rtl {
+            return self.truncate_left(b, l, avail, &set, &dots);
+        }
         let lim = (avail - ew).max(0.);
         let mut cut = None;
         for (i, f) in l.frags.iter_mut().enumerate() {
@@ -969,18 +1103,14 @@ impl Lx<'_> {
                 continue;
             }
             match &mut f.k {
-                FragKind::Text { s, e, g, .. } => {
+                FragKind::Text { g, .. } => {
                     if f.x + f.w > lim + 0.01 {
                         let mut x = f.x;
                         let n = g.iter().take_while(|q| {
                             x += q.adv;
                             x <= lim + 0.01
                         }).count();
-                        if n < g.len() {
-                            *e = *s + g[n].cl;
-                            g.truncate(n);
-                        }
-                        f.w = g.iter().map(|q| q.adv).sum();
+                        f.keep_left(n);
                         cut = Some((i, f.x + f.w));
                         break;
                     }
@@ -1010,8 +1140,48 @@ impl Lx<'_> {
         let m = self.fonts.metrics(&set, st.font_size);
         let owner = l.frags.iter().rev().find(|f| matches!(f.k, FragKind::Text { .. })).map(|f| (f.b, f.y, f.h, f.layer, if let FragKind::Text { base, e, .. } = f.k { (base, e) } else { (0., 0) }));
         let (fb, y, h, layer, (base, e)) = owner.unwrap_or((b, -m.asc, m.asc + m.desc, 0, (0., 0)));
-        l.frags.push(Frag { b: fb, layer, k: FragKind::Text { s: e, e, g: dots.to_vec(), base }, x: at, y, w: ew, h });
+        l.frags.push(Frag { b: fb, layer, k: FragKind::Text { s: e, e, g: dots.to_vec(), base, rtl: false }, x: at, y, w: ew, h });
         l.w = at + ew - l.x;
+    }
+    fn truncate_left(&mut self, b: BoxId, l: &mut Line, edge: f32, set: &FontSet, dots: &[Glyph]) {
+        let ew: f32 = dots.iter().map(|g| g.adv).sum();
+        let right = l.x + l.w;
+        let lim = (edge + ew).min(right);
+        // Of what is past the edge, only the part of a text that still fits stays.
+        let mut at = right;
+        l.frags.retain_mut(|f| {
+            if f.layer == u32::MAX || matches!(f.k, FragKind::Box { .. }) {
+                return true;
+            }
+            if f.x < lim - 0.01 {
+                let FragKind::Text { g, .. } = &f.k else { return false };
+                let mut x = f.x;
+                let n = g.iter().take_while(|q| {
+                    let past = x < lim - 0.01;
+                    x += if past { q.adv } else { 0. };
+                    past
+                }).count();
+                f.keep_right(n);
+                if !matches!(&f.k, FragKind::Text { g, .. } if !g.is_empty()) {
+                    return false;
+                }
+            }
+            at = at.min(f.x);
+            true
+        });
+        l.frags.retain_mut(|f| {
+            if !matches!(f.k, FragKind::Box { .. }) {
+                return true;
+            }
+            let end = f.x + f.w;
+            f.x = f.x.max(at - ew);
+            f.w = end - f.x;
+            f.w > 0.
+        });
+        let m = self.fonts.metrics(set, self.b[b as usize].style.font_size);
+        let owner = l.frags.iter().find(|f| matches!(f.k, FragKind::Text { .. })).map(|f| (f.b, f.y, f.h, f.layer, if let FragKind::Text { base, e, .. } = f.k { (base, e) } else { (0., 0) }));
+        let (fb, y, h, layer, (base, e)) = owner.unwrap_or((b, -m.asc, m.asc + m.desc, 0, (0., 0)));
+        l.frags.push(Frag { b: fb, layer, k: FragKind::Text { s: e, e, g: dots.to_vec(), base, rtl: false }, x: at - ew, y, w: ew, h });
     }
 }
 

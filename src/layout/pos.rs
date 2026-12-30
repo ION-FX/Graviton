@@ -150,8 +150,8 @@ impl Lx<'_> {
         let par = self.b[b as usize].parent;
         let pk = self.b[par as usize].kind.clone();
         let far = l.is_none() && r.is_none() && self.b[p0 as usize].style.rtl;
-        if far && matches!(self.b[p0 as usize].kind, Kind::Block | Kind::Cell { .. } | Kind::Caption) && self.b[p0 as usize].inl.as_ref().map_or(true, |i| i.lines.is_empty()) {
-            // Without a line around it, it starts on the right.
+        if far && matches!(self.b[p0 as usize].kind, Kind::Block | Kind::Cell { .. } | Kind::Caption) {
+            // It starts on the right, or ends where it would start in a line.
             let had = if s.was_inline { 0. } else { self.b[p0 as usize].w - self.pbw(p0) };
             x += had - w - m[1] - m[3];
         }

@@ -44,7 +44,7 @@ impl Lx<'_> {
     /// (is row, reversed main axis, wrap)
     pub(super) fn flex_axes(&self, s: &Style) -> (bool, bool, Wrap) {
         if s.display == Display::WebkitBox {
-            return (s.flex_dir == FlexDir::Row, false, Wrap::No);
+            return (s.flex_dir == FlexDir::Row, s.flex_dir == FlexDir::Row && s.rtl, Wrap::No);
         }
         let rev = matches!(s.flex_dir, FlexDir::RowRev | FlexDir::ColRev);
         let row = matches!(s.flex_dir, FlexDir::Row | FlexDir::RowRev);
@@ -297,7 +297,9 @@ impl Lx<'_> {
                 let st = self.b[k as usize].style.clone();
                 let m = self.b[k as usize].m;
                 let al = self.self_align(k, &s);
-                let (c0, c1) = if row { (0, 2) } else { (3, 1) };
+                // Columns start on the side where lines do.
+                let turned = !row && s.rtl;
+                let (c0, c1) = if row { (0, 2) } else if turned { (1, 3) } else { (3, 1) };
                 let auto_c = (st.margin[c0].is_auto(), st.margin[c1].is_auto());
                 let mut cross = it.cross;
                 let mut placed = !row;
@@ -350,7 +352,8 @@ impl Lx<'_> {
                 if row {
                     self.put(k, left + mpos + m[3], top + cpos + co + m[0]);
                 } else {
-                    self.put(k, left + cpos + co + m[3], top + mpos + m[0]);
+                    let x = if turned { cross_box - cpos - co - cross - it.mc } else { cpos + co };
+                    self.put(k, left + x + m[3], top + mpos + m[0]);
                 }
                 let own = row && al == Align::Baseline;
                 if li == 0 && !sure && (own || i == 0) {

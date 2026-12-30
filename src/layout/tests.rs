@@ -730,3 +730,27 @@ fn size_far_down() {
         assert_eq!((b.w, b.h), (300., 150.), "{y}");
     }
 }
+
+#[test]
+fn text_in_both_directions() {
+    // Each letter is 6 pixels wide.
+    let p = page("p{margin:0}i,u{font-style:normal}", "<p dir=rtl><i id=a>ab</i> <i id=b>cd</i><u id=c>!</u></p><p><bdo dir=rtl><i id=d>ab</i><i id=e>cd</i></bdo></p>");
+    assert_eq!(["a", "b", "c", "d", "e"].map(|i| r(&p, i)).map(|b| (b[0], b[2])), [(770, 12), (788, 12), (764, 6), (12, 12), (0, 12)]);
+    // Boxes stand in the same order as letters would.
+    let p = page("b{display:inline-block;height:9px;width:30px}#a{width:40px}#f{direction:rtl;display:flex;flex-direction:column;width:100px}#f b{display:block}", "<div dir=rtl><b id=a></b><b id=b></b></div><div><b id=c></b><bdo dir=rtl><b id=d></b><b id=e></b></bdo></div><div id=f><b id=g></b></div>");
+    assert_eq!(["a", "b", "c", "d", "e", "g"].map(|i| r(&p, i)[0]), [760, 730, 0, 60, 30, 70]);
+    // Padding is on the side where an element starts.
+    let p = page("i{padding-inline-start:10px;padding-inline-end:4px}", "<p dir=rtl>x<i id=a>ab<b id=b>c</b></i></p>");
+    assert_eq!((r(&p, "a")[2], r(&p, "b")[0] - r(&p, "a")[0]), (32, 16));
+}
+
+#[test]
+fn lines_break_between_words() {
+    let at = |t: &str| {
+        let c: Vec<char> = t.chars().collect();
+        (1..c.len()).filter(|&i| inline::may_break(i.checked_sub(2).map(|p| c[p]), c[i - 1], c[i], false)).collect::<Vec<_>>()
+    };
+    // A number stays with the word before it, and a hyphen with the word that it begins.
+    assert_eq!((at("ה-13"), at("ה–13"), at("-אב"), at("-اب")), (vec![], vec![], vec![], vec![]));
+    assert_eq!((at("אב-גד"), at("ab-cd"), at("a-1"), at("مه؟اب")), (vec![3], vec![3], vec![2], vec![3]));
+}

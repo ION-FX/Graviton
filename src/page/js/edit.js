@@ -186,7 +186,7 @@ class Selection {
   selectAllChildren(n) { spot(n, 0); if (choosable(n)) this._pick(n[I], 0, n[I], n.childNodes.length); }
   containsNode(n, part = false) { if (!this.rangeCount) return false; const r = this.getRangeAt(); return part ? r.intersectsNode(n) : !!n.parentNode && r.comparePoint(n.parentNode, indexOf(n)) === 0 && r.comparePoint(n.parentNode, indexOf(n) + 1) === 0; }
   modify(alter, dir, by) {
-    const s = this._s; if (!s.length) return; const back = dir === 'backward' || dir === 'left';
+    const s = this._s; if (!s.length) return; const back = dir === 'backward' || (dir === 'left' || dir === 'right') && (dir === 'left') !== N.turned(s[2], s[3]);
     const how = { character: back ? 'left' : 'right', word: back ? 'wordLeft' : 'wordRight', line: back ? 'up' : 'down', lineboundary: back ? 'lineStart' : 'lineEnd', documentboundary: back ? 'start' : 'end' }[by];
     if (how) { const [n, o] = N.step(s[2], s[3], how); alter === 'extend' ? N.selSet(s[0], s[1], n, o) : N.selSet(n, o, n, o); }
   }
