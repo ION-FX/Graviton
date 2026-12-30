@@ -1535,6 +1535,11 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
             let p = caret::step(&d, host, (n, off), &how.0, None);
             vec![p.0, p.1]
         };
+        turned |n: u32, off: u32| {
+            let mut d = h.doc.borrow_mut();
+            d.flush();
+            caret::turned(&d, (n, off))
+        };
         placeAt |x: f64, y: f64| {
             let mut d = h.doc.borrow_mut();
             d.flush();
@@ -2019,12 +2024,12 @@ fn canvas<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         cvFont |f: S| Nul(canvas2d::font_text(&f.0));
         cvFilter |f: S| !canvas2d::filter_ops(&f.0).is_empty();
         cvMeasure |f: S, l: S, w: S, b: S, t: S| {
-            let x = Line::new(&mut h.doc.borrow_mut().fonts, &f.0, &l.0, &w.0, &b.0, &t.0);
+            let x = Line::new(&mut h.doc.borrow_mut().fonts, &f.0, &l.0, &w.0, &b.0, &t.0, false);
             [x.w, x.asc, x.desc, x.down].map(|v| v as f64).to_vec()
         };
-        cvInk |f: S, l: S, w: S, b: S, _a: S, _d: S, t: S| {
+        cvInk |f: S, l: S, w: S, b: S, _a: S, d: S, t: S| {
             let fonts = &mut h.doc.borrow_mut().fonts;
-            Line::new(fonts, &f.0, &l.0, &w.0, &b.0, &t.0).ink(fonts).map(|v| v as f64).to_vec()
+            Line::new(fonts, &f.0, &l.0, &w.0, &b.0, &t.0, &*d.0 == "rtl").ink(fonts).map(|v| v as f64).to_vec()
         };
         cvGet |n: u32, x: i32, y: i32, w: i32, k: i32| Nul(h.s.borrow().canvases.get(&n).filter(|c| !c.tainted && (w as i64 * k as i64) < 64 << 20).map(|c| Buf(c.get(x, y, w, k))));
         cvPut |n: u32, b: Buf, w: i32, r: Vec<f64>| if let (Some(c), Ok(r)) = (h.s.borrow_mut().canvases.get_mut(&n), <[f64; 6]>::try_from(r)) { c.put(&b.0, w, r.map(|v| v as i32)) };

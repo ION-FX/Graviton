@@ -1991,6 +1991,53 @@ test('changing a style while going through it', () => {
   for (let i = 0; i < s.length; i++) s.setProperty(s[i], s.getPropertyValue(s[i]), 'important');
   ok('all of them', [[...s].join() === was, [...s].filter(n => s.getPropertyPriority(n) !== 'important'), getComputedStyle(d.lastChild).position], [true, [], 'relative']); d.remove();
 });
+test('text from right to left', () => {
+  // The letters of an element as they are seen, from left to right.
+  const seen = e => { const l = [], r = document.createRange(), w = document.createTreeWalker(e, 4); for (let t; t = w.nextNode();) [...t.data].forEach((c, i) => { r.setStart(t, i); r.setEnd(t, i + 1); const b = r.getBoundingClientRect(); if (b.width) l.push([b.x, c]); }); return l.sort((a, b) => a[0] - b[0]).map(p => p[1]).join(''); };
+  const see = (html, css = '') => { const d = put(html, 'width:600px;' + css), s = seen(d); d.remove(); return s; };
+  ok('mixed', [see('abc אבג def'), see('<p dir=rtl>אבג 123 abc</p>'), see('<p dir=rtl>אב (גד) ה!</p>'), see('a אב 12, 34 גד b')], ['abc גבא def', 'abc 123 גבא', '!ה )דג( בא', 'a דג 34 ,12 בא b']);
+  ok('over the edges of elements', [see('a אב<b>גד</b> <i>ה</i> b'), see('<p dir=rtl>אב <a>cd</a> ef</p>')], ['a ה דגבא b', 'cd ef בא']);
+  ok('kept apart', [see('x אב: 3'), see('x <bdi>אב</bdi>: 3'), see('x <span dir=rtl>אב</span>: 3'), see('x <span style="unicode-bidi:isolate">אב</span>: 3')], ['x 3 :בא', 'x בא: 3', 'x בא: 3', 'x בא: 3']);
+  ok('put in order', [see('<bdo dir=rtl>abc</bdo>'), see('x <bdo dir=ltr>אבג</bdo>'), see('x \u202eabc\u202c d'), see('<span style="unicode-bidi:bidi-override;direction:rtl">ab<b>cd</b></span>'), see('<span style="unicode-bidi:embed;direction:rtl">a b! ג</span>')], ['cba', 'x אבג', 'x cba d', 'dcba', 'ג !a b']);
+  ok('by what is in it', [see('<p dir=auto>אב a!</p>'), see('<p dir=auto>a אב!</p>'), see('<p dir=auto>1. <bdi>ab</bdi> א!</p>'), see('אב a!\nab ג!', 'white-space:pre;unicode-bidi:plaintext;width:auto').length], ['!a בא', 'a בא!', '!א ab .1', 10]);
+  const d = put('<p dir=auto>12 <b>אב</b></p><p dir=auto>ab</p><bdi>א</bdi><bdo dir=rtl>x</bdo><textarea dir=auto>אב</textarea><input dir=auto value="אב"><input type=search dir=auto value=a>'), g = e => { const c = getComputedStyle(e); return c.direction + ' ' + c.unicodeBidi; };
+  ok('styles', [...d.children].map(g), ['rtl isolate', 'ltr isolate', 'rtl isolate', 'rtl isolate-override', 'rtl plaintext', 'rtl isolate', 'ltr plaintext']);
+  d.firstChild.firstChild.data = 'x '; ok('changed', [g(d.firstChild), d.firstChild.matches(':dir(ltr)')], ['ltr isolate', true]); d.remove();
+});
+test('Arabic letters join', () => {
+  const d = put('<span>ععع</span><br><span>ع\u200cع\u200cع</span><br><span>ع<b style="font-weight:400">ع</b>ع</span><br><span>ع</span>', 'width:400px;font-size:40px'), w = [...d.querySelectorAll('br')].map(b => b.previousSibling.getBoundingClientRect().width), one = d.lastChild.getBoundingClientRect().width;
+  ok('narrower than alone', [w[0] < w[1] - 1, Math.abs(w[1] - 3 * one) < 1, Math.abs(w[2] - w[0]) < 1], [true, true, true]); d.remove();
+});
+test('places in text from right to left', () => {
+  const d = put('<p>abcd</p><p dir=rtl>אבגד</p><p>ab אבג cd</p>', 'width:300px;font-size:30px;line-height:40px'), r = document.createRange(), out = [];
+  // Each half of a letter, by the place that a click there gives.
+  for (const p of d.children) { const t = p.firstChild; out.push([...t.data].map((c, i) => { r.setStart(t, i); r.setEnd(t, i + 1); const b = r.getBoundingClientRect(), at = x => { const q = document.caretRangeFromPoint(x, b.y + 20); return q.startContainer === t ? q.startOffset : -1; }; return c === ' ' ? '' : at(b.x + 2) + ':' + at(b.right - 2); }).join(' ')); }
+  ok('clicks', out, ['0:1 1:2 2:3 3:4', '1:0 2:1 3:2 4:3', '0:1 1:2  4:3 5:4 6:5  7:8 8:9']);
+  const [a, b] = d.children, s = getSelection(), go = (p, i, ...m) => { s.collapse(p.firstChild, i); s.modify('move', ...m); return s.focusOffset; };
+  ok('sideways', [go(a, 2, 'left', 'character'), go(a, 2, 'right', 'character'), go(b, 2, 'left', 'character'), go(b, 2, 'right', 'character'), go(b, 2, 'forward', 'character')], [1, 3, 3, 1, 3]);
+  ok('ends of a line', [go(b, 2, 'left', 'lineboundary'), go(b, 2, 'right', 'lineboundary'), go(b, 2, 'forward', 'lineboundary')], [4, 0, 4]);
+  s.collapse(b.firstChild, 1); s.modify('extend', 'left', 'character'); ok('selected', s.toString(), 'ב');
+  const q = b.firstChild; r.setStart(q, 1); r.setEnd(q, 3); const m = r.getBoundingClientRect(); r.setStart(q, 0); r.setEnd(q, 4); const all = r.getBoundingClientRect(); ok('a part', [m.x > all.x + 5, m.right < all.right - 5, Math.abs(all.right - 300) < 1], [true, true, true]); d.remove();
+  const e = put('<p>ab<br>cd</p>'), [x, , y] = e.firstChild.childNodes; s.collapse(x, 2); s.modify('move', 'backward', 'lineboundary'); ok('the end before a new line', [s.focusNode === x, s.focusOffset], [true, 0]); s.removeAllRanges(); e.remove();
+});
+test('boxes in lines from right to left', () => {
+  const d = put(`<style>.bl{direction:rtl;width:200px}.bl i{display:block;width:40px;height:10px}</style><div class=bl style="display:flex;flex-direction:column"><i></i><i style="align-self:flex-end"></i><i style="margin-inline-start:auto"></i></div><div class=bl><i style="float:inline-start"></i><i style="float:inline-end"></i></div><div class=bl style="position:relative;clear:both"><i style="position:absolute"></i></div><div class=bl><i style="display:inline-block"></i> <i style="display:inline-block;width:30px"></i></div><div class=bl style="direction:ltr;clear:both"><i style="float:inline-start"></i><i style="float:inline-end"></i></div>`);
+  const x = [...d.querySelectorAll('i')].map(e => Math.round(e.getBoundingClientRect().x)); x[7] = x[7] < 130 && x[7] > 110; ok('places', x, [160, 0, 0, 160, 0, 160, 160, true, 0, 160]);
+  const t = put('<p dir=rtl style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis">אבגד אבגד אבגד אבגד אבגד אבגד אבגד אבגד</p><p dir=rtl style="text-align:justify">אב גד אב גד אב גד אב גד אב גד אב גד אב גד אב</p>'), r = document.createRange(), b = (n, i) => { r.setStart(n, i); r.setEnd(n, i + 1); return r.getBoundingClientRect(); };
+  const [p, q] = t.children, l = q.getClientRects()[0], n = q.firstChild, first = b(n, 0), row = [...n.data].map((c, i) => [c, b(n, i)]).filter(([c, k]) => c !== ' ' && k.y === first.y), at = Math.min(...row.map(k => k[1].x));
+  ok('starts on the right', [Math.round(b(p.firstChild, 0).right), Math.round(first.right)], [200, 200]); ok('reaches the other side', [row.length < n.data.length - 14, Math.abs(at) < 1], [true, true]); t.remove(); d.remove();
+  ok('what is known', [CSS.supports('float', 'inline-start'), CSS.supports('unicode-bidi', 'plaintext'), CSS.supports('unicode-bidi', 'x'), CSS.supports('animation-timeline', 'view()') && !('ViewTimeline' in window)], [true, true, false, false]);
+});
+test('where lines of Hebrew break', () => {
+  const lines = (t, w) => { const d = put(`<p dir=rtl style="margin:0;width:${w}">${t}</p>`), n = d.firstChild.firstChild, r = document.createRange(), o = []; let y; [...n.data].forEach((c, i) => { r.setStart(n, i); r.setEnd(n, i + 1); const b = r.getBoundingClientRect(); if (c === ' ') return; if (b.y !== y) o.push(''); y = b.y; o[o.length - 1] += c; }); d.remove(); return o; };
+  ok('numbers stay', [lines('אב ה-13 גד', '1px'), lines('אב-גד', '1px'), lines('מה؟אב', '1px')], [['אב', 'ה-13', 'גד'], ['אב-', 'גד'], ['מה؟', 'אב']]);
+});
+test('pictures of text from right to left', () => {
+  const c = document.createElement('canvas'); c.width = 200; c.height = 40; const g = c.getContext('2d'), side = f => { g.clearRect(0, 0, 200, 40); f(); const p = g.getImageData(0, 0, 200, 40).data; let l = 0, r = 0; for (let i = 3; i < p.length; i += 4) if (p[i] > 99) (i >> 2) % 200 < 100 ? l++ : r++; return (l > 9 ? 'l' : '') + (r > 9 ? 'r' : ''); }; g.font = '20px sans-serif';
+  const say = (dir, align, t) => side(() => { g.direction = dir; g.textAlign = align; g.fillText(t, 100, 25); });
+  ok('canvas', [say('ltr', 'start', 'אבג'), say('rtl', 'start', 'אבג'), say('rtl', 'end', 'אבג'), say('rtl', 'left', 'אבג'), say('rtl', 'start', 'abc')], ['r', 'l', 'r', 'r', 'l']);
+  const d = put('<svg width=200 height=80><text x=100 y=20>אבג</text><text x=100 y=40 direction=rtl>אבג</text><text x=100 y=60 style="direction:rtl;text-anchor:end">אבג</text></svg>'); ok('svg', [...d.querySelectorAll('text')].map(t => { const b = t.getBBox(); return b.x > 98 ? 'r' : b.x + b.width < 102 ? 'l' : '?'; }), ['r', 'l', 'r']); d.remove();
+});
 window.addEventListener('load', async e => {
   test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');

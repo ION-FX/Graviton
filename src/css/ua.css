@@ -95,7 +95,9 @@ symbol, marker, pattern { overflow: hidden }
 :focus-visible { outline: auto 1px #4c8dff; outline-offset: 0 }
 :is(html, body, embed, iframe, object):focus-visible { outline: none }
 :is(input, textarea, select):focus-visible { outline-offset: -1px }
-bdi, output { unicode-bidi: isolate }
+address, article, aside, bdi, blockquote, caption, center, col, colgroup, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, li, listing, main, menu, nav, ol, output, p, plaintext, pre, search, section, summary, table, tbody, td, tfoot, th, thead, tr, ul, xmp, [dir=ltr i], [dir=rtl i], [dir=auto i] { unicode-bidi: isolate }
+bdo, bdo[dir] { unicode-bidi: isolate-override }
+input:is([type=search i], [type=tel i], [type=url i], [type=email i])[dir=auto i], :is(textarea, pre)[dir=auto i] { unicode-bidi: plaintext }
 rt { font-size: 50% }
 q::before { content: open-quote }
 q::after { content: close-quote }

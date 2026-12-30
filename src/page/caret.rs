@@ -105,14 +105,14 @@ pub fn shown(d: &Doc, n: NodeId, off: u32) -> u32 {
     out
 }
 pub fn written(d: &Doc, n: NodeId, byte: u32) -> Place {
-    let mut out = 0;
+    let (mut out, mut there) = (0, false);
     if let Some((raw, text, pre)) = words(d, n) {
         along(raw, text, pre, |at, j, c| {
-            // Spaces at the start that do not show are not worth a place.
-            if j < byte || j == byte && (out == 0 || byte == 0 && c.is_some()) {
-                out = at;
+            // Spaces that do not show are not worth a place, but if nothing comes after them it is before them.
+            if j < byte || !there || c.is_some() {
+                (out, there) = (at, j >= byte);
             }
-            j < byte || byte == 0 && c.is_none()
+            j < byte || c.is_none()
         });
     }
     (n, out)
@@ -160,8 +160,8 @@ fn look(d: &Doc, (n, off): Place, depth: u8) -> Option<Rect> {
     }
     let view = |b: BoxId, x: f32, y: f32, h: f32| d.l.to_view(&d.d, b).map_rect(&Rect::new(x, y, 0., h));
     if d.d.text_of(n).is_some() {
-        let Some((_, c, s, _)) = text_box(&d.l, n) else { return look(d, (d.d.n(n).parent, index(&d.d, n)), depth + 1) };
-        let (x, y, h) = d.l.caret(c, s + shown(d, n, off));
+        let Some((b, c, s, _)) = text_box(&d.l, n) else { return look(d, (d.d.n(n).parent, index(&d.d, n)), depth + 1) };
+        let (x, y, h) = d.l.caret_in(c, s + shown(d, n, off), b);
         return Some(view(c, x, y, h));
     }
     let boxed = |n: NodeId| d.l.box_of(n);
@@ -176,7 +176,7 @@ fn look(d: &Doc, (n, off): Place, depth: u8) -> Option<Rect> {
             Kind::Br => {
                 let c = d.l.b[b as usize].cp;
                 let l = d.l.b[c as usize].inl.as_ref()?.lines.iter().find(|l| l.br == b)?;
-                Some(view(c, l.frags.last().map_or(l.x, |f| f.x + f.w), l.y, l.h))
+                Some(view(c, d.l.sides(c, l).1, l.y, l.h))
             }
             _ if atom(d, k) => {
                 let r = d.l.bounding(&d.d, k);
@@ -198,7 +198,7 @@ fn look(d: &Doc, (n, off): Place, depth: u8) -> Option<Rect> {
             let l = &d.l.b[c as usize].inl.as_ref()?.lines;
             let i = l.iter().position(|l| l.br == boxed(k))?;
             let l = l.get(i + 1).unwrap_or(&l[i]);
-            return Some(view(c, l.x, l.y, l.h));
+            return Some(view(c, d.l.sides(c, l).0, l.y, l.h));
         }
         if atom(d, k) {
             let r = d.l.bounding(&d.d, k);
@@ -294,13 +294,25 @@ pub fn joined(ch: impl Fn(usize) -> char, i: usize) -> bool {
     // Flags are made of two letters each.
     flag(ch(i)) && (0..i).rev().take_while(|&k| flag(ch(k))).count() % 2 == 1
         || ch(i - 1) == '\u{200d}'
-        || matches!(ch(i) as u32, 0x300..=0x36f | 0x200d | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0x1f3fb..=0x1f3ff | 0xe0020..=0xe007f)
+        || crate::gfx::shape::is_mark(ch(i))
+        || matches!(ch(i) as u32, 0x200d | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0x1f3fb..=0x1f3ff | 0xe0020..=0xe007f)
 }
 
 fn level(a: &Rect, b: &Rect) -> bool {
     (a.y + a.h / 2. - b.y - b.h / 2.).abs() < a.h.min(b.h).max(2.) / 2.
 }
 
+/// Whether the text around a place runs from right to left, so that the next letter is on the left.
+pub fn turned(d: &Doc, p: Place) -> bool {
+    if let Some((_, c, s, _)) = text_box(&d.l, p.0) {
+        return d.l.back(c, s + shown(d, p.0, p.1));
+    }
+    let mut n = p.0;
+    while n != 0 && d.l.box_of(n) == 0 {
+        n = d.d.n(n).parent;
+    }
+    d.l.rtl(d.l.box_of(n))
+}
 /// Where a step leads from `p`. `goal` is the horizontal position that up and down keep to.
 pub fn step(d: &Doc, host: NodeId, p: Place, how: &str, goal: Option<f32>) -> Place {
     let l = stops(d, host);

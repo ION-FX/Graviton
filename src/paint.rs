@@ -5,6 +5,7 @@ use crate::css::style::*;
 use crate::css::values::*;
 use crate::dom::*;
 use crate::gfx::font::{Fonts, Glyph, GlyphBm, Metrics};
+use crate::gfx::shape::places;
 use crate::gfx::*;
 use crate::layout::{Kind, *};
 use crate::page::media::Film;
@@ -721,7 +722,7 @@ impl<'a> Painter<'a> {
                             }
                         }
                     }
-                    FragKind::Text { s, g, base, .. } => self.text(f, *s, g, fx, y + base, &inl.text),
+                    FragKind::Text { s, g, base, .. } => self.text(f, *s, g, fx, y + base),
                 }
             }
         }
@@ -737,12 +738,7 @@ impl<'a> Painter<'a> {
         let (rtl, fs, color) = (e.style.rtl, s.font_size, s.color);
         let set = self.fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
         if !sign(m) {
-            // `3. ` is the other way round there.
-            let t = match m.strip_suffix(". ") {
-                Some(n) if rtl => format!(" .{n}"),
-                _ => m.to_string(),
-            };
-            let g = self.fonts.shape(&set, fs, &t);
+            let g = self.fonts.line(&set, fs, m, rtl);
             let w: f32 = g.iter().map(|g| g.adv).sum();
             return self.glyphs(&g, if rtl { x + right } else { x - w }, base, fs, &self.ink(color));
         }
@@ -751,6 +747,7 @@ impl<'a> Painter<'a> {
         let arrow = m >= "\u{4}";
         let (gap, own, top) = if arrow { (fs * 0.4, 0., base - w) } else { (third + 7., if inside { 1. } else if rtl { 2. } else { 0. }, (base - asc + (3. * (asc - third) / 2.).floor()).round()) };
         let left = match (inside, rtl) {
+            (true, true) => x + right - w - 2. * own,
             (true, _) => x,
             (_, true) => x + right + gap - if arrow { 0. } else { all },
             _ => x - gap - if arrow { all } else { 0. },
@@ -787,7 +784,8 @@ impl<'a> Painter<'a> {
         let m = self.c.m;
         let k = m.0[0];
         if m.axis_aligned() && (m.0[3] - k).abs() < 1e-4 && size * k < 200. {
-            let by = m.apply(0., base).1.round() as i32;
+            let line = m.apply(0., base).1.round() as i32;
+            let mut by = line;
             let mut run = Vec::with_capacity(g.len());
             let (mut key, mut x0) = (size.to_bits() as u64 ^ (k.to_bits() as u64) << 32, None);
             for q in g {
@@ -805,35 +803,37 @@ impl<'a> Painter<'a> {
                         key = damage::mix(key, (q.face as u64) << 48 | (q.id as u64) << 32 | (at as u32 as u64) << 2 | sub as u64);
                         run.push((bm, px, by));
                     }
+                } else if q.face != 0 || by != line {
+                    // Marks are above or below the letters.
+                    by = m.apply(0., base + q.down()).1.round() as i32;
+                    key = damage::mix(key, (by - line) as u32 as u64);
                 }
                 x += q.adv;
             }
             return self.c.glyphs(run, key, paint);
         }
-        for q in g {
-            if let Some(i) = self.fonts.insts.get(q.face as usize).filter(|_| q.id != u16::MAX) {
+        places(g, |_| 0., |q, dx, dy| {
+            if let Some(i) = self.fonts.insts.get(q.face as usize) {
                 let p = i.outline(q.id, size);
-                let polys = p.flatten(&m.mul(&Mat::translate(x, base)));
+                let polys = p.flatten(&m.mul(&Mat::translate(x + dx, base + dy)));
                 self.c.fill_polys(polys, false, paint);
             }
-            x += q.adv;
-        }
+        });
     }
 
     /// The outlines of glyphs, for `-webkit-text-stroke`.
-    fn glyph_lines(&mut self, g: &[Glyph], mut x: f32, base: f32, s: &Style) {
+    fn glyph_lines(&mut self, g: &[Glyph], x: f32, base: f32, s: &Style) {
         let paint = self.ink(s.ink.text_line_c.unwrap_or(s.color));
         let pen = Stroke { miter: 4., ..Stroke::new(s.ink.text_line) };
-        for q in g {
-            if let Some(i) = self.fonts.insts.get(q.face as usize).filter(|_| q.id != u16::MAX) {
-                let p = i.outline(q.id, s.font_size).transform(&Mat::translate(x, base));
+        places(g, |_| 0., |q, dx, dy| {
+            if let Some(i) = self.fonts.insts.get(q.face as usize) {
+                let p = i.outline(q.id, s.font_size).transform(&Mat::translate(x + dx, base + dy));
                 self.c.fill_polys(stroke(&p, &pen, &self.c.m), false, &paint);
             }
-            x += q.adv;
-        }
+        });
     }
 
-    fn text(&mut self, f: &Frag, start: u32, g: &[Glyph], x: f32, base: f32, _text: &str) {
+    fn text(&mut self, f: &Frag, start: u32, g: &[Glyph], x: f32, base: f32) {
         let s = self.l.b[f.b as usize].style.clone();
         if !s.visible || s.font_size < 0.5 {
             return;
@@ -961,6 +961,8 @@ impl<'a> Painter<'a> {
         let (cx, cy, ch) = self.l.caret(b, z);
         if a == z {
             if self.caret.1 {
+                // At the start of a line on the right there is no room behind it.
+                let cx = if s.rtl { cx.min(self.l.b[b as usize].w - 1.) } else { cx };
                 self.c.fill_rect(&Rect::new((x + cx).round(), y + cy, 1., ch), &self.ink(self.l.b[p as usize].style.color));
             }
         } else {
@@ -969,19 +971,15 @@ impl<'a> Painter<'a> {
             let Some(inl) = &self.l.b[b as usize].inl else { return };
             for ln in &inl.lines {
                 for f in &ln.frags {
-                    if let FragKind::Text { s, g, .. } = &f.k {
-                        let mut cx = f.x;
-                        for q in g {
-                            if s + q.cl >= a && s + q.cl < z {
-                                self.c.fill_rect(&Rect::new(x + cx, y + ln.y, q.adv, ln.h), &sel);
-                            }
-                            cx += q.adv;
+                    if let FragKind::Text { s, e, .. } = &f.k {
+                        let (x0, x1) = (f.x_of(&inl.text, a.max(*s)), f.x_of(&inl.text, z.min(*e)));
+                        if a.max(*s) < z.min(*e) {
+                            self.c.fill_rect(&Rect::new(x + f.x + x0.min(x1), y + ln.y, (x1 - x0).abs(), ln.h), &sel);
                         }
                     }
                 }
             }
         }
-        let _ = s;
     }
 
     // ---------------------------------------------------------------- boxes
@@ -1614,11 +1612,12 @@ impl<'a> Painter<'a> {
         let blank = if s.dark { Paint::color(Rgba::u8(43, 43, 43, 1.)) } else { self.ground(Rgba::WHITE) };
         let num = |a: &str, d: f32| self.d.attr(n, a).and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
         let on = crate::css::select::is_checked(self.d, n);
-        let bar = |me: &mut Self, r: &Rect, f: f32, c: Rgba| {
+        let bar = |me: &mut Self, r: &Rect, f: f32, c: Rgba, back: bool| {
             let k = (r.h / 2., r.h / 2.);
             me.c.fill_rrect(r, [k; 4], &Paint::color(Rgba::u8(128, 128, 128, 0.35)));
             if f > 0. {
-                me.c.fill_rrect(&Rect { w: r.w * f.min(1.), ..*r }, [k; 4], &Paint::color(c));
+                let w = r.w * f.min(1.);
+                me.c.fill_rrect(&Rect { x: if back { r.right() - w } else { r.x }, w, ..*r }, [k; 4], &Paint::color(c));
             }
         };
         match (self.d.tag(n), ty.as_str()) {
@@ -1659,7 +1658,7 @@ impl<'a> Painter<'a> {
                 let f = if hi > lo { ((v - lo) / (hi - lo)).clamp(0., 1.) } else { 0. };
                 let th = (r.h * 0.9).min(16.);
                 let cy = r.y + r.h / 2.;
-                bar(self, &Rect::new(r.x, cy - 2.5, r.w, 5.), (th / 2. + f * (r.w - th)) / r.w, accent);
+                bar(self, &Rect::new(r.x, cy - 2.5, r.w, 5.), (th / 2. + f * (r.w - th)) / r.w, accent, false);
                 let cx = r.x + f * (r.w - th);
                 self.c.fill_rrect(&Rect::new(cx, cy - th / 2., th, th), [(th / 2., th / 2.); 4], &Paint::color(accent));
             }
@@ -1672,7 +1671,7 @@ impl<'a> Painter<'a> {
             _ => {
                 let mx = num("max", 1.);
                 let v = self.d.attr(n, "value").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.);
-                bar(self, &Rect::new(r.x, r.y + r.h * 0.25, r.w, r.h * 0.5), v / mx.max(1e-6), accent);
+                bar(self, &Rect::new(r.x, r.y + r.h * 0.25, r.w, r.h * 0.5), v / mx.max(1e-6), accent, s.rtl);
             }
         }
     }

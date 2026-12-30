@@ -1340,7 +1340,7 @@ impl Stylist {
             let look = style.appearance;
             style.as_control(tag, look);
         }
-        style.finish(is_root, parent.map_or(Display::Block, |p| p.outer));
+        style.finish(is_root, parent.map_or(Display::Block, |p| p.outer), parent.is_some_and(|p| p.rtl));
         style.top = top && matches!(style.position, Position::Fixed | Position::Absolute);
         style.settle();
         if style.takes {
@@ -2041,7 +2041,7 @@ impl Stylist {
             let same = out.last().is_some_and(|l| l.at == f.at);
             let start = if same { out.last().unwrap().style.clone() } else { base.clone() };
             let mut s = self.build(&seq, par, vars, false, Some(&start), &|_, _| vec![]);
-            s.finish(false, par.outer);
+            s.finish(false, par.outer, par.rtl);
             let ease = f.decls.iter().find(|d| d.prop.as_str() == "animation-timing-function").and_then(|_| s.animation.first().map(|a| a.ease.clone()));
             let props: Vec<Atom> = seq.iter().flat_map(|d| expand(d.prop)).collect();
             if same {
@@ -2261,7 +2261,7 @@ fn font_face(d: &[Decl]) -> Option<FontFace> {
 const SVG_PRES: &[&str] = &[
     "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "fill-opacity", "stroke-opacity", "fill-rule", "opacity", "color", "display", "visibility", "stop-color",
     "stop-opacity", "text-anchor", "font-size", "font-family", "font-weight", "clip-path", "filter", "letter-spacing",
-    "font-style", "clip-rule", "paint-order", "dominant-baseline", "alignment-baseline", "vector-effect", "overflow", "transform-origin", "pointer-events", "cursor",
+    "font-style", "clip-rule", "paint-order", "dominant-baseline", "alignment-baseline", "vector-effect", "overflow", "transform-origin", "pointer-events", "cursor", "direction", "unicode-bidi",
 ];
 
 type Hints = Vec<(&'static str, String)>;
@@ -2369,7 +2369,6 @@ fn presentational(d: &Dom, id: NodeId) -> Hints {
                 ("border", "img") => add("border", &format!("{}px solid", v.parse::<u32>().unwrap_or(0))),
                 ("frameborder", "iframe") if &**v == "0" || v.eq_ignore_ascii_case("no") => add("border-width", "0"),
                 ("cellspacing", "table") => add("border-spacing", &format!("{}px", v.parse::<u32>().unwrap_or(2))),
-                ("dir", _) if !v.eq_ignore_ascii_case("auto") => add("direction", v),
                 _ => {}
             }
         }
@@ -2384,6 +2383,13 @@ fn presentational(d: &Dom, id: NodeId) -> Hints {
             if d.attr(t, "border").is_some_and(|b| b != "0") {
                 add("border", "1px inset black");
             }
+        }
+        if let Some(rtl) = super::select::own_dir(d, id) {
+            add("direction", if rtl { "rtl" } else { "ltr" });
+        }
+        if let Some(l) = d.attr(id, "lang") {
+            let l = l.split('-').next().unwrap_or("");
+            add("-webkit-locale", if !l.is_empty() && l.chars().all(|c| c.is_ascii_alphabetic()) { l } else { "auto" });
         }
         // width/height attributes double as an aspect-ratio hint until the image loads.
         if matches!(tag, "img" | "video") {

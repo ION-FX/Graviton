@@ -7,6 +7,7 @@ use crate::css::style::Style;
 use crate::css::values::Rgba;
 use crate::dom::*;
 use crate::gfx::font::Fonts;
+use crate::gfx::shape::places;
 use crate::gfx::*;
 use std::rc::Rc;
 use std::time::Instant;
@@ -164,16 +165,17 @@ impl Popup {
                 c.fill_rrect(&Rect::new(self.rect.x + 4., y, self.rect.w - 8., self.row), [(4., 4.); 4], &Paint::color(Rgba::u8(90, 120, 230, 0.35)));
             }
             let paint = Paint::color(if it.disabled && !it.head { ink.mul_alpha(0.45) } else { ink });
-            let g = fonts.shape(if it.head { &bold } else { &set }, size, &it.text);
-            let mut x = self.rect.x + if it.indent { 24. } else { 12. };
+            let rtl = self.style.rtl;
+            let g = fonts.line(if it.head { &bold } else { &set }, size, &it.text, rtl);
+            let (w, side) = (g.iter().map(|g| g.adv).sum::<f32>(), if it.indent { 24. } else { 12. });
+            let x = if rtl { self.rect.right() - side - w } else { self.rect.x + side };
             let base = y + (self.row + m.asc - m.desc) / 2.;
             let mut p = Path::new();
-            for q in g.iter() {
+            places(&g, |_| 0., |q, dx, dy| {
                 if let Some(f) = fonts.insts.get(q.face as usize) {
-                    p.extend(&f.outline(q.id, size).transform(&Mat::translate(x, base)));
+                    p.extend(&f.outline(q.id, size).transform(&Mat::translate(x + dx, base + dy)));
                 }
-                x += q.adv;
-            }
+            });
             c.fill_path(&p, false, &paint);
         }
         c.restore();

@@ -893,6 +893,81 @@ pub fn control_value(d: &Dom, id: NodeId) -> String {
     }
 }
 
+/// Whether the direction of `id` follows from its text: `dir=auto`, and `<bdi>` on its own.
+fn dir_is_auto(d: &Dom, id: NodeId) -> bool {
+    match d.attr(id, "dir") {
+        Some(v) if v.eq_ignore_ascii_case("auto") => d.el(id).is_some_and(|e| e.ns == Ns::Html),
+        Some(v) if v.eq_ignore_ascii_case("ltr") || v.eq_ignore_ascii_case("rtl") => false,
+        _ => d.is_html(id, "bdi"),
+    }
+}
+/// The direction of the text in `id`: that of the first letter which has one.
+fn text_dir(d: &Dom, id: NodeId) -> bool {
+    use crate::gfx::shape::first_strong;
+    if matches!(d.tag(id), "input" | "textarea") {
+        return first_strong(&control_value(d, id)).unwrap_or(false);
+    }
+    let mut n = d.next_in(id, id);
+    while n != 0 {
+        if let Data::Text(t) = &d.n(n).data {
+            if let Some(rtl) = first_strong(t) {
+                return rtl;
+            }
+        }
+        // What has a direction of its own says nothing about the text around it.
+        let apart = matches!(d.tag(n), "bdi" | "script" | "style" | "textarea" | "input") || d.attr(n, "dir").is_some_and(|v| ["ltr", "rtl", "auto"].iter().any(|k| v.eq_ignore_ascii_case(k)));
+        n = if apart { d.next_skip(n, id) } else { d.next_in(n, id) };
+    }
+    false
+}
+/// The direction that `id` sets itself: whether it is from right to left.
+pub fn own_dir(d: &Dom, id: NodeId) -> Option<bool> {
+    if dir_is_auto(d, id) {
+        let rtl = text_dir(d, id);
+        d.autos.borrow_mut().insert(id, rtl);
+        return Some(rtl);
+    }
+    match d.attr(id, "dir") {
+        Some(v) if v.eq_ignore_ascii_case("rtl") => Some(true),
+        Some(v) if v.eq_ignore_ascii_case("ltr") => Some(false),
+        // Phone numbers are the same everywhere.
+        _ => (d.is_html(id, "input") && d.attr(id, "type").is_some_and(|t| t.eq_ignore_ascii_case("tel"))).then_some(false),
+    }
+}
+fn is_rtl(d: &Dom, id: NodeId) -> bool {
+    let mut n = id;
+    while n != 0 {
+        if let Some(rtl) = own_dir(d, n) {
+            return rtl;
+        }
+        n = match (d.n(n).parent, &d.n(n).data) {
+            (0, Data::Shadow { host }) => *host,
+            (p, _) => p,
+        };
+    }
+    false
+}
+impl Dom {
+    /// The text in `id` is another. What takes its direction from it may have to turn around.
+    pub(crate) fn text_turned(&mut self, id: NodeId) {
+        if self.autos.borrow().is_empty() || self.full_restyle {
+            return;
+        }
+        let mut n = id;
+        while n != 0 {
+            let was = self.autos.borrow().get(&n).copied();
+            if let Some(was) = was {
+                if !dir_is_auto(self, n) {
+                    self.autos.borrow_mut().remove(&n);
+                } else if text_dir(self, n) != was {
+                    self.restyle_below(n);
+                }
+            }
+            n = self.n(n).parent;
+        }
+    }
+}
+
 impl Simple {
     pub(super) fn matches(&self, d: &Dom, id: NodeId, cx: Ctx) -> bool {
         let Some(e) = d.el(id) else { return false };
@@ -1018,16 +1093,7 @@ impl Simple {
                 }
                 false
             }
-            Simple::Dir(rtl) => {
-                let mut n = id;
-                while n != 0 {
-                    if let Some(v) = d.attr(n, "dir") {
-                        return v.eq_ignore_ascii_case("rtl") == *rtl;
-                    }
-                    n = d.n(n).parent;
-                }
-                !rtl
-            }
+            Simple::Dir(rtl) => is_rtl(d, id) == *rtl,
             Simple::Marked(_) => true,
             Simple::Never | Simple::Left(_) => false,
             Simple::State(s) => match s {

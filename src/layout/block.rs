@@ -804,8 +804,9 @@ impl Lx<'_> {
         let rest = i.lines.split_off(*left);
         let mut l = i.lines.pop()?;
         i.rects.set(None);
-        let end = x.w - x.bw[1] - x.pad[1];
-        self.truncate(b, &mut l, end);
+        let rtl = x.style.rtl;
+        let end = if rtl { x.bw[3] + x.pad[3] } else { x.w - x.bw[1] - x.pad[1] };
+        self.truncate(b, &mut l, end, rtl);
         let e = l.y + l.h;
         let gone: Vec<BoxId> = rest.iter().flat_map(|l| &l.frags).map(|f| f.b).filter(|&k| k != b && !matches!(self.b[k as usize].kind, Kind::Rep(_)) && self.b[k as usize].inl.is_none()).collect();
         let i = self.b[b as usize].inl.as_mut().unwrap();

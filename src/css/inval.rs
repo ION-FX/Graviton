@@ -496,6 +496,7 @@ impl Dom {
         if self.full_restyle || !self.connected(parent) {
             return;
         }
+        self.text_turned(parent);
         if let Data::Shadow { host } = self.n(self.root_of(parent, false)).data {
             let mut n = id;
             while n != 0 && !self.is_html(n, "slot") {

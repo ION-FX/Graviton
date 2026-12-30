@@ -1,8 +1,8 @@
 //! Font discovery, matching, simple shaping and glyph rasterisation.
 //!
 //! System fonts are memory-mapped once per process, so only touched pages count.
-//! Shaping covers cmap mapping, GPOS/kern pair kerning and most substitutions (see `forms`);
-//! scripts that need contextual reordering are not supported.
+//! Shaping covers cmap mapping, GPOS/kern pair kerning and most substitutions (see `forms`), and `shape` has what is
+//! written from right to left. Other scripts that need contextual reordering are not supported.
 use super::canvas::{rasterize, Bitmap, IRect, Mask};
 use super::emoji::{self, As};
 use super::forms::{self, Forms, Name};
@@ -17,7 +17,7 @@ use ttf_parser::{gpos, Face, GlyphId, Tag};
 
 pub struct SysFont {
     path: std::path::PathBuf,
-    index: u32,
+    pub(super) index: u32,
     pub family: String,
     /// What programs call it that know no more than four faces of a family: `Arial Black`.
     also: String,
@@ -27,7 +27,7 @@ pub struct SysFont {
 }
 
 impl SysFont {
-    fn data(&self) -> &'static [u8] {
+    pub(super) fn data(&self) -> &'static [u8] {
         // Kept for good.
         self.data.get_or_init(|| crate::util::Bytes::map(&self.path).or_else(|| self.lent()).map_or(&[], |b| Box::leak(Box::new(b))))
     }
@@ -231,8 +231,16 @@ fn fonts_of(t: &str) -> Option<Vec<SysFont>> {
     t.lines().map(font).collect()
 }
 
-/// Preference lists for generic names and common proprietary families.
-fn aliases(f: &str) -> &'static [&'static str] {
+/// Preference lists for generic names and common proprietary families. `arabic`: for a language with those letters.
+fn aliases(f: &str, arabic: bool) -> &'static [&'static str] {
+    #[cfg(windows)]
+    match f {
+        "sans-serif" if arabic => return &["Segoe UI", "Tahoma", "Arial"],
+        "monospace" if arabic => return &["Courier New", "Consolas"],
+        _ => {}
+    }
+    #[cfg(not(windows))]
+    let _ = arabic;
     #[cfg(windows)]
     match f {
         "serif" | "ui-serif" | "times" => return &["Times New Roman", "Georgia", "Cambria"],
@@ -267,9 +275,13 @@ fn aliases(f: &str) -> &'static [&'static str] {
 
 /// A face at one weight, ready to draw.
 pub struct Inst {
-    face: Face<'static>,
+    /// See `shape`. Made when it is first needed.
+    pub(super) ruled: std::cell::OnceCell<Option<Box<rustybuzz::Face<'static>>>>,
+    /// How often its rules took far too long.
+    pub(super) strikes: std::cell::Cell<u8>,
+    pub(super) face: Face<'static>,
     _own: Option<Arc<Vec<u8>>>,
-    upem: f32,
+    pub(super) upem: f32,
     asc: f32,
     desc: f32,
     gap: f32,
@@ -337,6 +349,8 @@ impl Inst {
             kern,
             sizes,
             firsts: RefCell::default(),
+            ruled: Default::default(),
+            strikes: Default::default(),
             face,
             _own: own,
         })
@@ -471,18 +485,18 @@ pub enum WebState {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Cand {
+pub(super) enum Cand {
     Sys(usize),
     Web(usize),
 }
 
 /// Resolved font stack for one (families, weight, style).
 pub struct FontSet {
-    id: u32,
-    cands: Vec<Cand>,
+    pub(super) id: u32,
+    pub(super) cands: Vec<Cand>,
     look: Look,
     /// What it asks of its fonts.
-    feats: Vec<(Name, u32)>,
+    pub(super) feats: Vec<(Name, u32)>,
     pub first: u16,
 }
 impl FontSet {
@@ -533,11 +547,16 @@ pub struct Fonts {
     /// See `kern`: by face and both letters.
     gaps: HashMap<(u16, u16, u16), f32>,
     /// By set and size. Words come from the network, so their hash must not be easy to foresee.
-    words: HashMap<(u32, u32), std::collections::HashMap<Box<str>, Rc<[Glyph]>>>,
+    pub(super) words: HashMap<(u32, u32), std::collections::HashMap<Box<str>, Rc<[Glyph]>>>,
+    /// What the rules of a font come to for a set, a script and a direction.
+    pub(super) plans: HashMap<(u32, u16, u32, bool), Rc<rustybuzz::ShapePlan>>,
     word_bytes: usize,
     glyphs: HashMap<GlyphKey, Arc<GlyphBm>>,
     glyph_bytes: usize,
-    fallback: HashMap<(char, bool, bool), Option<usize>>,
+    /// By the letter, and whether it is bold, slanted and a picture.
+    fallback: HashMap<(char, bool, bool, bool), Option<usize>>,
+    /// Upright fonts of the same family as a slanted one.
+    upright: HashMap<usize, Option<usize>>,
     /// Web fonts that text asked for and that still need loading.
     pub wanted: Vec<usize>,
 }
@@ -557,7 +576,7 @@ fn match_score(have: (u16, u16), italic: bool, want: u16, want_it: bool) -> i32 
 
 /// Characters that take no space and draw nothing.
 pub fn invisible(c: char) -> bool {
-    matches!(c as u32, 0..=0x1f | 0x7f..=0x9f | 0xad | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x2064 | 0xfe00..=0xfe0f | 0xfeff)
+    matches!(c as u32, 0..=0x1f | 0x7f..=0x9f | 0xad | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfe00..=0xfe0f | 0xfeff)
 }
 
 impl Fonts {
@@ -599,10 +618,18 @@ impl Fonts {
         r
     }
 
+    /// The web fonts have new places. `to` has them for the old ones, if they still are there.
+    pub fn moved(&mut self, to: &[Option<usize>]) {
+        if !to.iter().enumerate().all(|(i, t)| *t == Some(i)) {
+            let old = std::mem::take(&mut self.inst_ix);
+            self.inst_ix = old.into_iter().filter_map(|(k, i)| if k.web { Some((InstKey { at: (*to.get(k.at)?)?, ..k }, i)) } else { Some((k, i)) }).collect();
+        }
+    }
     /// Drops resolution caches after the set of web fonts changed.
     pub fn invalidate(&mut self) {
         self.sets.clear();
         self.looks.clear();
+        self.plans.clear();
         self.words.clear();
         self.word_bytes = 0;
     }
@@ -654,10 +681,10 @@ impl Fonts {
                 continue;
             }
             let l = f.to_ascii_lowercase();
-            cands.extend(aliases(&l).iter().find_map(|a| best_sys(a)));
+            cands.extend(aliases(&l, forms.arabic).iter().find_map(|a| best_sys(a)));
         }
         if !cands.iter().any(|c| matches!(c, Cand::Sys(_))) {
-            cands.extend(aliases("sans-serif").iter().find_map(|a| best_sys(a)).or(if sys.is_empty() { None } else { Some(Cand::Sys(0)) }));
+            cands.extend(aliases("sans-serif", forms.arabic).iter().find_map(|a| best_sys(a)).or(if sys.is_empty() { None } else { Some(Cand::Sys(0)) }));
         }
         let first = cands.clone().into_iter().find_map(|c| self.inst(c, &key.1, 0.)).unwrap_or(0);
         self.next_set += 1;
@@ -698,7 +725,7 @@ impl Fonts {
     }
 
     /// The font for a letter, and its number in that. `known` has what is found for the fonts of the set on the way.
-    fn face_for(&mut self, set: &FontSet, size: f32, c: char, how: Option<As>, known: &mut [Option<Option<u16>>]) -> Option<(u16, u16)> {
+    pub(super) fn face_for(&mut self, set: &FontSet, size: f32, c: char, how: Option<As>, known: &mut [Option<Option<u16>>]) -> Option<(u16, u16)> {
         // First what looks as it should, then what there is.
         for strict in [true, false] {
             if !strict && !matches!(how, Some(As::Picture | As::Never)) {
@@ -741,12 +768,38 @@ impl Fonts {
     fn fallback_for(&mut self, set: &FontSet, size: f32, c: char, picture: bool) -> Option<(u16, u16)> {
         let bold = set.look.weight >= 600;
         let sys = system_fonts();
-        let f = *self.fallback.entry((c, bold, picture)).or_insert_with(|| {
+        // Letters that are written from right to left are missing in many slanted fonts, where the upright ones have them.
+        let back = matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefc);
+        let slanted = back && set.look.italic;
+        if slanted {
+            for cd in &set.cands {
+                let Cand::Sys(i) = *cd else { continue };
+                let own = &sys[i];
+                let up = *self.upright.entry(i).or_insert_with(|| {
+                    let all = sys.iter().enumerate().filter(|(_, s)| own.italic && !s.italic && s.family == own.family);
+                    all.min_by_key(|(_, s)| match_score(s.weight, false, own.weight.0, false)).map(|(k, _)| k)
+                });
+                if let Some(k) = up.and_then(|u| self.inst(Cand::Sys(u), &set.look, size)) {
+                    if let Some(g) = self.insts[k as usize].face.glyph_index(c) {
+                        return Some((k, g.0));
+                    }
+                }
+            }
+        }
+        let f = *self.fallback.entry((c, bold, slanted, picture)).or_insert_with(|| {
             let has = |i: &usize| Face::parse(sys[*i].data(), sys[*i].index).is_ok_and(|f| f.glyph_index(c).is_some());
             let mut order: Vec<usize> = (0..sys.len()).collect();
             // Signs have a font of their own on Windows.
             let signs = matches!(c as u32, 0x2010..=0x2bff | 0x1f000..=0x1fbff);
-            order.sort_by_key(|&i| (sys[i].family.contains("Emoji") != picture, signs && sys[i].family != "Segoe UI Symbol", sys[i].family.contains("Mono"), match_score(sys[i].weight, sys[i].italic, if bold { 700 } else { 400 }, false)));
+            // These have the letters that are written from right to left in the shapes that people know.
+            let usual: &[&str] = match c as u32 {
+                0x590..=0x5ff | 0xfb1d..=0xfb4f => &["Times New Roman", "Segoe UI", "Arial Hebrew", "Noto Sans Hebrew", "DejaVu Sans"],
+                0x600..=0x8ff | 0xfb50..=0xfdff | 0xfe70..=0xfeff if !slanted => &["Times New Roman", "Tahoma", "Segoe UI", "Geeza Pro", "Noto Sans Arabic", "Noto Naskh Arabic", "DejaVu Sans"],
+                0x600..=0x8ff | 0xfb50..=0xfdff | 0xfe70..=0xfeff => &["Tahoma", "Segoe UI", "Geeza Pro", "Noto Sans Arabic", "Noto Naskh Arabic", "DejaVu Sans"],
+                _ => &[],
+            };
+            let place = |i: usize| usual.iter().position(|u| *u == sys[i].family).unwrap_or(usual.len());
+            order.sort_by_key(|&i| (sys[i].family.contains("Emoji") != picture, place(i), signs && sys[i].family != "Segoe UI Symbol", sys[i].family.contains("Mono"), match_score(sys[i].weight, sys[i].italic, if bold { 700 } else { 400 }, slanted)));
             order.into_iter().find(has)
         });
         let k = self.inst(Cand::Sys(f?), &set.look, size)?;
@@ -821,13 +874,17 @@ impl Fonts {
             out[k].adv = a * size;
         }
         let r: Rc<[Glyph]> = out.into();
+        self.keep(key, text, &r);
+        r
+    }
+    pub(super) fn keep(&mut self, key: (u32, u32), text: impl Into<Box<str>>, r: &Rc<[Glyph]>) {
+        let text = text.into();
         self.word_bytes += text.len() + r.len() * 12 + 80;
         if self.word_bytes > 2 << 20 {
             self.words.clear();
             self.word_bytes = 0;
         }
-        self.words.entry(key).or_default().insert(text.into(), r.clone());
-        r
+        self.words.entry(key).or_default().insert(text, r.clone());
     }
 
     /// How much closer a letter and a space are than they would be. Words and spaces are shaped apart.
@@ -944,5 +1001,34 @@ mod tests {
         let b = f.set(&fam, 700, false, &Forms::default(), false);
         let wb: f32 = f.shape(&b, 16., "Hello").iter().map(|g| g.adv).sum();
         assert!(wb >= w);
+    }
+    #[test]
+    fn web_fonts_that_move() {
+        let mut f = Fonts::default();
+        let key = |web: bool, at: usize| InstKey { web, at, weight: 400, italic: false, axes: None, wide: 0, size: 0 };
+        for (k, i) in [(key(true, 0), 7), (key(true, 1), 8), (key(false, 1), 9)] {
+            f.inst_ix.insert(k, Some(i));
+        }
+        // The first one is gone, and the second one has its place.
+        f.moved(&[None, Some(0)]);
+        assert_eq!((f.inst_ix.len(), f.inst_ix.get(&key(true, 0)), f.inst_ix.get(&key(false, 1))), (2, Some(&Some(8)), Some(&Some(9))));
+    }
+    #[test]
+    fn fonts_for_hebrew_and_arabic() {
+        let have = |n: &str| system_fonts().iter().any(|s| s.family == n);
+        if !cfg!(windows) || !have("Arial") || !have("Segoe UI") {
+            return;
+        }
+        let mut f = Fonts::default();
+        let mut name = |fam: &str, italic: bool, arabic: bool, c: char| {
+            let s = f.set(&vec![fam.into()].into(), 400, italic, &Forms { arabic, ..Forms::default() }, false);
+            let g = f.shape(&s, 20., &c.to_string())[0];
+            let k = f.inst_ix.iter().find(|(_, i)| **i == Some(g.face)).unwrap().0;
+            system_fonts()[k.at].family.clone()
+        };
+        // The slanted font lacks the letter, but the upright one of the same family has it.
+        assert_eq!(name("Arial", true, false, 'א'), "Arial");
+        // What a general name stands for depends on the language.
+        assert_eq!((name("sans-serif", false, false, 'a'), name("sans-serif", false, true, 'a')), ("Arial".into(), "Segoe UI".into()));
     }
 }

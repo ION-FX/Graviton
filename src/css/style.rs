@@ -31,8 +31,8 @@ kw!(Display {
     WebkitBox = "-webkit-box" | "-webkit-inline-box", Ruby = "ruby" | "ruby-base" | "ruby-text",
 });
 kw!(Position { Static = "static", Relative = "relative", Absolute = "absolute", Fixed = "fixed", Sticky = "sticky" | "-webkit-sticky" });
-kw!(Float { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end" });
-kw!(Clear { None = "none", Left = "left" | "inline-start", Right = "right" | "inline-end", Both = "both" });
+kw!(Float { None = "none", Left = "left", Right = "right", Start = "inline-start", End = "inline-end" });
+kw!(Clear { None = "none", Left = "left", Right = "right", Both = "both", Start = "inline-start", End = "inline-end" });
 kw!(Overflow { Visible = "visible", Hidden = "hidden", Clip = "clip", Scroll = "scroll", Auto = "auto" | "overlay" });
 kw!(Align {
     Normal = "normal" | "auto", Stretch = "stretch", Start = "start" | "self-start" | "left", End = "end" | "self-end" | "right", FlexStart = "flex-start", FlexEnd = "flex-end",
@@ -55,6 +55,8 @@ kw!(Cursor {
 });
 kw!(ListStyle { None = "none", Disc = "disc", Circle = "circle", Square = "square", Decimal = "decimal", Zero = "decimal-leading-zero", Shut = "disclosure-closed", Open = "disclosure-open", LowerAlpha = "lower-alpha" | "lower-latin", UpperAlpha = "upper-alpha" | "upper-latin", LowerRoman = "lower-roman", UpperRoman = "upper-roman", Greek = "lower-greek" });
 kw!(WordBreak { Normal = "normal" | "auto-phrase", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word" });
+// `unicode-bidi`: how a box takes part in the order of the text around it.
+kw!(Bidi { Normal = "normal", Embed = "embed", Isolate = "isolate" | "-webkit-isolate", Override = "bidi-override", IsolateOverride = "isolate-override" | "-webkit-isolate-override", Plaintext = "plaintext" | "-webkit-plaintext" });
 kw!(OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere" });
 kw!(VAlign { Baseline = "baseline", Top = "top", Middle = "middle", Bottom = "bottom", TextTop = "text-top", TextBottom = "text-bottom", Sub = "sub", Super = "super" });
 kw!(Blend { Normal = "normal" | "plus-lighter" | "plus-darker", Multiply = "multiply", Screen = "screen", Overlay = "overlay", Darken = "darken", Lighten = "lighten", Difference = "difference", Exclusion = "exclusion", SoftLight = "soft-light", HardLight = "hard-light", ColorDodge = "color-dodge", ColorBurn = "color-burn", Hue = "hue", Saturation = "saturation", Color = "color", Luminosity = "luminosity" });
@@ -267,6 +269,7 @@ pub struct Style {
     pub was_inline: bool,
     /// The display that children see around them: with `display: contents`, that of the parent.
     pub outer: Display,
+    pub bidi: Bidi,
     pub position: Position,
     pub float: Float,
     pub clear: Clear,
@@ -524,6 +527,7 @@ impl Style {
             display: Display::Inline,
             was_inline: true,
             outer: Display::Inline,
+            bidi: Bidi::Normal,
             position: Position::Static,
             float: Float::None,
             clear: Clear::None,
@@ -692,13 +696,13 @@ prop_table!(
     "font" => [font_family, font_size, fs_abs, font_weight, italic, line_height, ink.forms],
     "font-variant" => [ink.forms.ligatures, ink.forms.caps, ink.forms.numeric, ink.forms.east_asian, ink.forms.place], "font-variant-ligatures" => [ink.forms.ligatures], "font-variant-caps" => [ink.forms.caps],
     "font-variant-numeric" => [ink.forms.numeric], "font-variant-east-asian" => [ink.forms.east_asian], "font-variant-position" => [ink.forms.place], "font-feature-settings" | "-webkit-font-feature-settings" => [ink.forms.feats],
-    "font-variation-settings" => [ink.forms.axes], "font-stretch" => [ink.forms.wide], "font-kerning" => [ink.forms.no_kern], "font-optical-sizing" => [ink.forms.no_size],
+    "font-variation-settings" => [ink.forms.axes], "font-stretch" => [ink.forms.wide], "font-kerning" => [ink.forms.no_kern], "font-optical-sizing" => [ink.forms.no_size], "-webkit-locale" => [ink.forms.arabic],
      "line-height" => [line_height], "letter-spacing" => [letter_spacing], "word-spacing" => [word_spacing],
     "text-align" => [text_align, align_kids], "text-indent" => [text_indent], "text-transform" => [text_transform], "white-space" => [ws_pre, ws_lines, ws_wrap],
     "white-space-collapse" => [ws_pre, ws_lines], "text-wrap" => [ws_wrap, balance], "text-wrap-mode" => [ws_wrap], "text-wrap-style" => [balance], "word-break" => [word_break], "overflow-wrap" | "word-wrap" => [overflow_wrap],
     "visibility" => [visible], "cursor" => [cursor], "list-style-type" => [list_style, ink.mark], "quotes" => [ink.quotes], "list-style-position" => [list_inside], "list-style" => [list_style, ink.mark, list_inside],
     "pointer-events" => [pointer_events], "user-select" | "-webkit-user-select" => [user_select], "border-collapse" => [border_collapse], "caption-side" => [caption_bottom], "border-spacing" => [ink.border_spacing],
-    "direction" => [rtl], "text-shadow" => [ink.text_shadow], "tab-size" => [ink.tab_size], "fill" => [ink.fill], "stroke" => [ink.stroke], "stroke-width" => [ink.stroke_width],
+    "direction" => [rtl], "unicode-bidi" => [bidi], "text-shadow" => [ink.text_shadow], "tab-size" => [ink.tab_size], "fill" => [ink.fill], "stroke" => [ink.stroke], "stroke-width" => [ink.stroke_width],
     "stroke-linecap" => [ink.stroke_cap], "stroke-linejoin" => [ink.stroke_join], "stroke-miterlimit" => [ink.stroke_miter], "stroke-dasharray" => [ink.stroke_dash], "stroke-dashoffset" => [ink.stroke_offset],
     "fill-opacity" => [ink.fill_opacity], "stroke-opacity" => [ink.stroke_opacity], "fill-rule" => [ink.fill_evenodd], "text-anchor" => [ink.text_anchor], "-webkit-text-fill-color" => [ink.text_fill], "-webkit-text-stroke" => [ink.text_line, ink.text_line_c],
     "-webkit-text-stroke-width" => [ink.text_line], "-webkit-text-stroke-color" => [ink.text_line_c], "paint-order" => [ink.line_first], "accent-color" => [ink.accent], "color-scheme" => [dark],
@@ -748,7 +752,7 @@ pub fn is_inherited(p: &str) -> bool {
     matches!(
         p,
         "color" | "font-family" | "font-size" | "font-weight" | "font-style" | "font" | "font-variant" | "font-variant-ligatures" | "font-variant-caps" | "font-variant-numeric" | "font-variant-east-asian" | "font-variant-position"
-            | "font-feature-settings" | "-webkit-font-feature-settings" | "font-variation-settings" | "font-stretch" | "font-kerning" | "font-optical-sizing" | "line-height" | "letter-spacing" | "word-spacing" | "text-align" | "text-indent" | "text-transform" | "white-space" | "white-space-collapse"
+            | "font-feature-settings" | "-webkit-font-feature-settings" | "font-variation-settings" | "font-stretch" | "font-kerning" | "font-optical-sizing" | "-webkit-locale" | "line-height" | "letter-spacing" | "word-spacing" | "text-align" | "text-indent" | "text-transform" | "white-space" | "white-space-collapse"
             | "text-wrap" | "text-wrap-mode" | "text-wrap-style" | "word-break" | "overflow-wrap" | "word-wrap" | "visibility" | "cursor" | "list-style-type" | "list-style-position" | "list-style" | "pointer-events" | "border-collapse"
             | "border-spacing" | "direction" | "text-shadow" | "tab-size" | "quotes" | "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset"
             | "fill-opacity" | "stroke-opacity" | "fill-rule" | "text-anchor" | "-webkit-text-fill-color" | "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color" | "paint-order" | "accent-color" | "color-scheme" | "user-select" | "-webkit-user-select"
@@ -765,7 +769,7 @@ pub fn is_ignored(p: &str) -> bool {
             | "scroll-behavior" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scroll-margin" | "scroll-margin-top" | "scroll-margin-bottom" | "scroll-padding" | "scroll-padding-top"
             | "scrollbar-color" | "scrollbar-gutter" | "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overflow-anchor" | "perspective-origin"
             | "transform-box" | "hyphens" | "orphans" | "widows" | "page-break-inside" | "break-inside" | "break-after" | "break-before" | "forced-color-adjust" | "print-color-adjust" | "-webkit-print-color-adjust"
-            | "image-rendering" | "caret-color" | "text-decoration-skip-ink" | "text-underline-position" | "text-size" | "writing-mode" | "unicode-bidi" | "speak" | "all" | "empty-cells" | "text-align-last" | "text-justify" | "line-break"
+            | "image-rendering" | "caret-color" | "text-decoration-skip-ink" | "text-underline-position" | "text-size" | "writing-mode" | "speak" | "all" | "empty-cells" | "text-align-last" | "text-justify" | "line-break"
             | "column-rule" | "column-fill" | "column-span" | "-webkit-box-pack" | "-webkit-box-align" | "vector-effect" | "shape-rendering" | "color-interpolation-filters" | "clip-rule" | "interpolate-size" | "field-sizing"
             | "view-transition-name" | "transition-behavior" | "text-emphasis" | "mask-type" | "mask-mode" | "dominant-baseline" | "alignment-baseline" | "baseline-shift"
             | "background-blend-mode" | "border-image" | "border-image-source" | "border-image-slice" | "border-image-width" | "border-image-repeat" | "border-image-outset" | "shape-outside" | "counter-set" | "math-style" | "-moz-appearance"
@@ -1861,6 +1865,12 @@ impl Style {
                 first_only(single && ["auto", "normal", "none"].iter().any(|k| one.is_ident(k)))?;
                 self.ink.forms.no_kern = one.is_ident("none")
             }
+            // What `lang` says, see `presentational`.
+            P::webkit_locale => {
+                let (Tok::Ident(l) | Tok::Str(l)) = one else { return None };
+                let l = l.split('-').next().unwrap_or("").to_ascii_lowercase();
+                self.ink.forms.arabic = matches!(l.as_str(), "ar" | "arz" | "ary" | "fa" | "ur" | "ps" | "ckb" | "sd" | "ug" | "ks" | "pnb" | "azb");
+            }
             P::font_optical_sizing => {
                 first_only(single && ["auto", "none"].iter().any(|k| one.is_ident(k)))?;
                 self.ink.forms.no_size = one.is_ident("none")
@@ -1972,6 +1982,7 @@ impl Style {
             }
             P::table_layout => self.table_fixed = one.is_ident("fixed"),
             P::direction => self.rtl = one.is_ident("rtl"),
+            P::unicode_bidi => set!(bidi, Bidi::parse(one)),
             P::text_shadow => set!(ink.text_shadow, shadows(t, cx)),
             P::tab_size => self.ink.tab_size = number(one, cx)?,
             P::fill | P::stroke => {
@@ -2301,7 +2312,7 @@ impl Style {
             P::animation_name | P::animation_duration | P::animation_delay | P::animation_timing_function | P::animation_iteration_count | P::animation_direction | P::animation_fill_mode | P::animation_play_state => return self.apply_timing(p, t, cx),
             _ => {
                 let p = prop.as_str();
-                return first_only(is_ignored(p) || p.starts_with("transition-") || p.starts_with("animation-"));
+                return first_only(is_ignored(p) || p.starts_with("transition-") || p.starts_with("animation-") && !p.starts_with("animation-timeline") && !p.starts_with("animation-range"));
             }
         }
         Some(())
@@ -2350,12 +2361,24 @@ impl Style {
     }
 
     fn reset_forms(&mut self) {
-        if self.ink.forms != Forms::default() {
-            self.ink.forms = Forms::default();
+        let plain = Forms { arabic: self.ink.forms.arabic, ..Forms::default() };
+        if self.ink.forms != plain {
+            self.ink.forms = plain;
         }
     }
 
-    pub fn finish(&mut self, is_root: bool, parent_display: Display) {
+    /// `rtl`: lines run from right to left in the parent.
+    pub fn finish(&mut self, is_root: bool, parent_display: Display, rtl: bool) {
+        self.float = match self.float {
+            Float::Start => if rtl { Float::Right } else { Float::Left },
+            Float::End => if rtl { Float::Left } else { Float::Right },
+            f => f,
+        };
+        self.clear = match self.clear {
+            Clear::Start => if rtl { Clear::Right } else { Clear::Left },
+            Clear::End => if rtl { Clear::Left } else { Clear::Right },
+            c => c,
+        };
         for i in 0..4 {
             if matches!(self.border_s[i], BorderStyle::None | BorderStyle::Hidden) {
                 self.border_w[i] = 0.;
@@ -2481,7 +2504,7 @@ impl Style {
             BUILD | BELOW => font_family font_size fs_abs font_weight italic line_height letter_spacing word_spacing text_align align_kids text_indent text_transform ws_pre ws_lines ws_wrap
                 balance word_break overflow_wrap list_style list_inside border_collapse caption_bottom rtl zoom outer;
             PAINT | BELOW => color dark visible cursor pointer_events user_select;
-            BUILD => display was_inline position float overflow_x overflow_y line_clamp container container_high contain skip top;
+            BUILD => display was_inline bidi position float overflow_x overflow_y line_clamp container container_high contain skip top;
             SIZE => clear width height min_w min_h max_w max_h margin padding border_w border_box aspect aspect_by aspect_auto vertical_align valign_len flex_dir flex_wrap grow shrink basis order
                 align_items align_self align_content justify_content justify_items justify_self row_gap col_gap text_overflow table_fixed;
             MOVE => inset;
