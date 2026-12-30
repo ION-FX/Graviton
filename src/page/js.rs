@@ -2,6 +2,7 @@
 //! primitives (`N` in `js/dom.js`) that the DOM classes are built on.
 use super::ask::Kind as Asked;
 use super::bind::{self, T};
+use super::moves::{self, Much};
 use super::nodes::{self, Web};
 use super::{caret, wasm};
 use super::canvas2d::{self, Ctx2d, Line, Params, Source};
@@ -43,6 +44,7 @@ const FILES_JS: &str = include_str!("js/files.js");
 const WINDOWS_JS: &str = include_str!("js/windows.js");
 const GEOMETRY_JS: &str = include_str!("js/geometry.js");
 const SHAPE_JS: &str = include_str!("js/shape.js");
+const MOVES_JS: &str = include_str!("js/moves.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 const HIDE_JS: &str = include_str!("js/hide.js");
 static INTL: Own = OnceLock::new();
@@ -50,8 +52,35 @@ static DOM: Own = OnceLock::new();
 static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
+/// The parts of the browser's own script, where `dom.js` has lines with their names.
+const PARTS: [(&str, &str); 13] = [
+    ("__MEDIA__", MEDIA_JS),
+    ("__CANVAS__", CANVAS_JS),
+    ("__WEBGL__", WEBGL_JS),
+    ("__EDIT__", EDIT_JS),
+    ("__WASM__", WASM_JS),
+    ("__XPATH__", XPATH_JS),
+    ("__CRYPTO__", CRYPTO_JS),
+    ("__IDB__", IDB_JS),
+    ("__FILES__", FILES_JS),
+    ("__WINDOWS__", WINDOWS_JS),
+    ("__GEOMETRY__", GEOMETRY_JS),
+    ("__SHAPE__", SHAPE_JS),
+    ("__MOVES__", MOVES_JS),
+];
 fn dom_text() -> String {
-    DOM_JS.replacen("__MEDIA__", MEDIA_JS, 1).replacen("__CANVAS__", CANVAS_JS, 1).replacen("__WEBGL__", WEBGL_JS, 1).replacen("__EDIT__", EDIT_JS, 1).replacen("__WASM__", WASM_JS, 1).replacen("__XPATH__", XPATH_JS, 1).replacen("__CRYPTO__", CRYPTO_JS, 1).replacen("__IDB__", IDB_JS, 1).replacen("__FILES__", FILES_JS, 1).replacen("__WINDOWS__", WINDOWS_JS, 1).replacen("__GEOMETRY__", GEOMETRY_JS, 1).replacen("__SHAPE__", SHAPE_JS, 1)
+    // In one go, as every copy of a text of this length takes time when the browser starts.
+    let mut out = String::with_capacity(DOM_JS.len() + PARTS.iter().map(|p| p.1.len()).sum::<usize>());
+    for l in DOM_JS.split_inclusive('\n') {
+        match PARTS.iter().find(|p| l.starts_with("__") && l.trim_end() == p.0) {
+            Some(p) => {
+                out.push_str(p.1);
+                out.push_str(&l[p.0.len()..]);
+            }
+            None => out.push_str(l),
+        }
+    }
+    out
 }
 /// Loads the browser's own scripts, as every page needs them.
 pub fn prepare() {
@@ -1308,6 +1337,19 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             h.s.borrow_mut().orphans.push(c);
             c
         };
+        // A tree for another window of this origin, or a copy of it, as bytes and the nodes in it; and the same back
+        // from what has come (`moves`), with those that have handlers as attributes and whether there are shadow trees.
+        pack |c: Ctx<'js>, n: u32| { let (b, l) = moves::pack(&h, n, Much::All); rquickjs::convert::List((Buf(b), l)).into_js(&c) };
+        look |n: u32, all: bool| Buf(moves::pack(&h, n, if all { Much::All } else { Much::Top }).0);
+        copyOf |n: u32, deep: bool| Buf(moves::copy(&h, n, deep));
+        unpack |c: Ctx<'js>, b: Buf| moves::unpack(&h, &b.0).map(|l| rquickjs::convert::List(l).into_js(&c)).transpose().map(Nul);
+        // The same as `same` and `wrong` for a node that is only there as such bytes.
+        sameAs |n: u32, b: Buf| moves::with(&h, &b.0, |d, m| d.same(n, m)).unwrap_or(false);
+        wrongAs |p: u32, b: Buf, before: u32, old: u32| moves::with(&h, &b.0, |d, m| nodes::wrong(d, p, m, before, old)).unwrap_or(1);
+        // Whether the frame of a window, or one around it, is in a tree.
+        frameIn |n: u32, win: u32| moves::frame_within(&h, n, win);
+        // The element has come from a window where there is a class for its name.
+        customToo |t: T| { let (mut d, t) = (h.doc.borrow_mut(), Atom::new(t.0)); if !d.d.defined.contains(&t) { d.d.define(t) } };
         insert |p: u32, l: Vec<u32>, before: u32| {
             {
                 let mut d = h.doc.borrow_mut();

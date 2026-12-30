@@ -51,7 +51,7 @@ extern "C" {
     pub fn JS_SetFunctionCalls(func: JSValue, how: c_int);
     pub fn JS_IsOwnProxy(ctx: *mut JSContext, val: JSValue) -> bool;
     pub fn JS_NewPlainOrder(ctx: *mut JSContext, places: *const u8) -> JSValue;
-    pub fn JS_SetBrands(ctx: *mut JSContext, a: JSValue, b: JSValue);
+    pub fn JS_SetBrands(ctx: *mut JSContext, a: JSValue, b: JSValue, c: JSValue, func: JSValue);
     pub fn JS_InnerName(ctx: *mut JSContext, name: JSValue) -> JSValue;
     pub fn JS_DefineKept(ctx: *mut JSContext, obj: JSValue, name: JSValue, setter: JSValue) -> c_int;
     pub fn JS_SetFunctionLength(ctx: *mut JSContext, func: JSValue, length: c_int) -> c_int;

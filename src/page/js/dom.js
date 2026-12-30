@@ -6,6 +6,8 @@
 // never hand one of them, or `wrap`, to a function that a page can replace.
 const { secret } = N, { hasOwn, defineProperty, assign: assignTo } = Object;
 const I = secret('id'), L = secret('listeners'), S = secret('state'), CH = secret('children'), CL = secret('classes'), CN = secret('nodes'), OBS = secret('observed'), ST = secret('style');
+// For what is in another window, see `moves.js`: where that is, the same for a proxy, and where the class of a custom element is.
+const TO = secret('to'), ME = secret('proxy'), BY = secret('class');
 // The wrappers by the numbers of their nodes, without holes.
 const W = [];
 const F = N.F;
@@ -19,11 +21,14 @@ const { hide, def, prop } = F;
 const kept = (C, l, to) => { for (const k of l.split(' ')) { const s = F.inner(k); F.kept(C.prototype, k, to && Object.getOwnPropertyDescriptor({ set [k](v) { this[s] = to(v); } }, k).set); } };
 const tagProto = Object.create(null);
 const defined = new Map(), tagOf = new Map(), upgrading = [];
+// Whether there can be custom elements: some have been defined here, or have come from another window.
+let living = false;
 const str = v => v === null ? 'null' : String(v);
 
 const wrap = id => id ? W[id] ?? make(id) : null;
 const keep = (id, w) => { for (let i = W.length; i < id; i++) W[i] = undefined; W[id] = w; };
-function make(id) {
+const make = id => born(id, protoOf(id));
+function protoOf(id) {
   let p;
   switch (N.type(id)) {
     case 1: {
@@ -39,7 +44,7 @@ function make(id) {
     case 10: p = DocumentType.prototype; break;
     default: p = N.host(id) ? ShadowRoot.prototype : DocumentFragment.prototype;
   }
-  return born(id, p);
+  return p;
 }
 const htmlProto = t => (tagProto[t] || (t.includes('-') ? HTMLElement : HTMLUnknownElement)).prototype;
 function born(id, p) {
@@ -113,7 +118,7 @@ const real = (v, k, name) => { v = +v; if (!Number.isFinite(v)) throw new TypeEr
 const typed = { number: (v, k, name) => name !== 'CustomEvent' && WHOLE.test(k) ? v | 0 : real(v, k, name), string: v => String(v), boolean: v => !!v };
 const isWin = v => v === G || typeof v === 'object' && v !== null && !!(brRefs.get(v) || {}).win;
 const evClass = (name, base, fields, extra) => {
-  const ks = Object.keys(fields), at = ks.map(k => '$' + k), as = ks.map(k => k === 'view' || k === 'relatedTarget' ? (v, k) => { if (v !== null && !(k === 'view' ? isWin(v) : v instanceof EventTarget || isWin(v))) throw new TypeError(`Failed to construct '${name}': Failed to read the '${k}' property: it is not of the right type.`); return v; } : k === 'code' && name === 'KeyboardEvent' ? typed.string : typed[typeof fields[k]]);
+  const ks = Object.keys(fields), at = ks.map(k => '$' + k), as = ks.map(k => k === 'view' || k === 'relatedTarget' ? (v, k) => { if (v !== null && !(k === 'view' ? isWin(v) : v instanceof EventTarget || isWin(v) || foreign(v))) throw new TypeError(`Failed to construct '${name}': Failed to read the '${k}' property: it is not of the right type.`); return v; } : k === 'code' && name === 'KeyboardEvent' ? typed.string : typed[typeof fields[k]]);
   const C = { [name]: class extends base {
     constructor(t, o = undefined) { super(t, o); o = o || {}; const s = this[S]; for (let i = 0; i < ks.length; i++) { const k = ks[i], v = o[k]; s[at[i]] = v === undefined ? fields[k] : as[i] ? as[i](v, k, name) : v; } }
   } }[name];
@@ -294,9 +299,13 @@ const oldNames = { animationstart: 'webkitAnimationStart', animationiteration: '
 for (const k in oldNames) { newNames[oldNames[k]] = k; mixed[oldNames[k].toLowerCase()] = oldNames[k]; }
 // Listeners at the top of the page do not hold up scrolling unless they say so.
 const swift = (t, type) => (type === 'wheel' || type === 'mousewheel' || type === 'touchstart' || type === 'touchmove') && (t === G || t === document || t === document.documentElement || t === document.body);
+// How many events are on their way through the tree. A node that goes to another window meanwhile stays on the way.
+// `left` has the objects of such nodes by their old numbers, and the listeners that they had: they still get it.
+let ways = 0, left = null;
+const heardBy = t => left === null ? t[L] : t[L] ?? left.get(t), wasAt = id => left === null ? wrap(id) : left.get(id)?.w || wrap(id);
 function fire(t, ev, cap, both) {
-  const s = ev[S], type = s.type; let l = t[L] && t[L][type];
-  if (s.trusted && type in oldNames && (!l || !l.some(e => !e.gone && e.fn !== noop && (both || e.cap === cap)))) { l = t[L] && t[L][oldNames[type]]; if (!l) return; s.type = oldNames[type]; try { fireAt(t, ev, cap, both, l); } finally { s.type = type; } return; }
+  const s = ev[S], type = s.type; let l = left === null ? t[L] && t[L][type] : heardBy(t)?.[type];
+  if (s.trusted && type in oldNames && (!l || !l.some(e => !e.gone && e.fn !== noop && (both || e.cap === cap)))) { l = heardBy(t)?.[oldNames[type]]; if (!l) return; s.type = oldNames[type]; try { fireAt(t, ev, cap, both, l); } finally { s.type = type; } return; }
   if (l) fireAt(t, ev, cap, both, l);
 }
 function fireAt(t, ev, cap, both, l) {
@@ -335,10 +344,10 @@ function dispatch(t, ev) {
   // Pairs of a node and the target as seen from there, and the window at the end.
   const way = N.path(id, s.composed, rel), n = way.length / 2, win = way[2 * n - 2] === N.doc && type !== 'load', end = win ? n + 1 : n;
   if (n === 0) return !s.prevented;
-  const node = i => i === 0 ? t : i < n ? W[way[2 * i]] : G, seen = i => wrap(way[2 * (i < n ? i : n - 1) + 1]);
+  const node = i => i === 0 ? t : i < n ? W[way[2 * i]] ?? left?.get(way[2 * i])?.w : G, seen = i => wasAt(way[2 * (i < n ? i : n - 1) + 1]);
   const tell = (i, cap) => { if (rel !== 0) s.$relatedTarget = wrap(N.seenFrom(rel, i < n ? way[2 * i] : N.doc)); s.target = seen(i); fire(node(i), ev, cap); };
-  const hears = i => { const w = node(i), m = w && w[L]; return !!m && !none(m[type]); };
-  let at = added, has = [];
+  const hears = i => { const w = node(i), m = w && (left === null ? w[L] : heardBy(w)); return !!m && !none(m[type]); };
+  let at = added, has = []; ways++;
   for (let i = 0; i < end; i++) has.push(hears(i));
   const now = i => at === added ? has[i] : hears(i);
   s.path = way; s.win = win;
@@ -349,7 +358,7 @@ function dispatch(t, ev) {
     if (!self && !s.bubbles) continue;
     s.phase = self ? 2 : 3; tell(i, false);
   }
-  s.target = seen(end - 1); forget(s, way[2 * n - 1], rel);
+  s.target = seen(end - 1); if (--ways === 0) left = null; forget(s, way[2 * n - 1], rel);
   s.cur = null; s.phase = 0; s.path = null; s.stop = s.now = false;
   return !s.prevented;
 }
@@ -381,7 +390,7 @@ function dispatchAll(t, ev, worlds) {
   const s = ev[S], type = s.type, id = t[I], alone = id === undefined;
   const rel = besides(s), way = alone ? NIL : N.path(id, s.composed, rel), n = way.length / 2, win = alone || way[2 * n - 2] === N.doc && type !== 'load', end = win ? n + 1 : n;
   if (!alone && n === 0) return !s.prevented;
-  const no = farNo = after(farNo), far = []; let fields = null;
+  const no = farNo = after(farNo), far = []; let fields = null; ways++;
   for (const w of worlds) {
     const at = N.far(w, 'hears', [type, way, win]);
     if (!at) continue;
@@ -392,9 +401,9 @@ function dispatchAll(t, ev, worlds) {
   s.path = way; s.win = win;
   const own = i => alone || i < n && way[2 * i] === way[2 * i + 1];
   const step = (i, cap, both) => {
-    s.phase = own(i) ? 2 : cap ? 1 : 3; s.target = alone ? s.about || t : wrap(way[2 * (i < n ? i : n - 1) + 1]);
+    s.phase = own(i) ? 2 : cap ? 1 : 3; s.target = alone ? s.about || t : wasAt(way[2 * (i < n ? i : n - 1) + 1]);
     const near = rel === 0 ? 0 : N.seenFrom(rel, i < n ? way[2 * i] : N.doc); if (near !== 0) s.$relatedTarget = wrap(near);
-    const here = () => fire(i === 0 ? t : i < n ? wrap(way[2 * i]) : G, ev, cap, both);
+    const here = () => fire(i === 0 ? t : i < n ? wasAt(way[2 * i]) : G, ev, cap, both);
     // Extensions come before the page, which could keep the event from them.
     if (away) here();
     for (let k = 0; k < far.length && !s.now; k += 2) if (far[k + 1].has(i)) {
@@ -405,7 +414,7 @@ function dispatchAll(t, ev, worlds) {
   };
   for (let i = end - 1; i >= 0 && !s.stop; i--) step(i, true, false);
   for (let i = 0; i < end && !s.stop; i++) if (s.bubbles || own(i)) step(i, false, false);
-  s.target = alone ? s.about || t : wrap(way[2 * n - 1]); if (!alone) forget(s, way[2 * n - 1], rel);
+  s.target = alone ? s.about || t : wasAt(way[2 * n - 1]); if (--ways === 0) left = null; if (!alone) forget(s, way[2 * n - 1], rel);
   for (let k = 0; k < far.length; k += 2) N.far(far[k], 'shut', [no, s.target === null]);
   s.cur = null; s.phase = 0; s.path = null; s.stop = s.now = false;
   return !s.prevented;
@@ -473,13 +482,8 @@ function record(l, what, id, added, removed, prev, next, name, old) {
   }
   const t = wrap(id), type = what === KIDS ? 'childList' : what === ATTRS ? 'attributes' : 'characterData', a = N.nodes(added), d = N.nodes(removed);
   for (let i = 0; i < l.length; i += 2) {
-    const o = l[i + 1], r = Object.create(MutationRecord.prototype);
-    r.type = type; r.target = t;
-    r.addedNodes = a; r.removedNodes = d;
-    r.previousSibling = prev; r.nextSibling = next;
-    r.attributeName = name; r.attributeNamespace = null;
-    r.oldValue = (what === ATTRS ? o.attributeOldValue : o.characterDataOldValue) ? old : null;
-    l[i]._q.push(r);
+    const o = l[i + 1];
+    l[i]._q.push(moRecord(type, t, a, d, prev, next, name, null, (what === ATTRS ? o.attributeOldValue : o.characterDataOldValue) ? old : null));
   }
   if (!moQueued) { moQueued = true; queueMicrotask(flushMO); }
 }
@@ -506,18 +510,27 @@ function flushMO() {
   for (const mo of [...MOs]) if (mo._q.length) { const q = mo.takeRecords(); try { mo._cb.call(mo, q, mo); } catch (e) { report(e); } }
 }
 class MutationRecord {}
+function moRecord(type, target, added, removed, prev, next, name, ns, old) {
+  const r = Object.create(MutationRecord.prototype);
+  r.type = type; r.target = target;
+  r.addedNodes = brIsArray(added) ? mkList(added) : added; r.removedNodes = brIsArray(removed) ? mkList(removed) : removed;
+  r.previousSibling = prev; r.nextSibling = next;
+  r.attributeName = name; r.attributeNamespace = ns;
+  r.oldValue = old; return r;
+}
 class MutationObserver {
   constructor(cb) { hide(this, '_cb', cb); hide(this, '_t', new Set()); hide(this, '_q', []); }
   observe(n, o) {
-    const id = ids(n), l = regs.get(id) || [], i = l.indexOf(this); o = { ...o };
+    const to = foreign(n); if (!to) ids(n); o = { ...o };
     if (o.attributes === undefined && (o.attributeFilter !== undefined || o.attributeOldValue !== undefined)) o.attributes = true;
     if (o.characterData === undefined && o.characterDataOldValue !== undefined) o.characterData = true;
     if (!o.childList && !o.attributes && !o.characterData) throw new TypeError("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.");
     if (!o.attributes && (o.attributeOldValue || o.attributeFilter !== undefined) || !o.characterData && o.characterDataOldValue) throw new TypeError("Failed to execute 'observe' on 'MutationObserver': The options object asks for more about something than whether it changes.");
+    if (to) return farWatch(this, 'mo', to, o); const id = n[I], l = regs.get(id) || [], i = l.indexOf(this);
     if (i < 0) l.push(this, o); else { count(l[i + 1], -1); l[i + 1] = o; }
     count(o, 1); regsAt(id, l); this._t.add(n); MOs.add(this);
   }
-  disconnect() { for (const n of this._t) { const l = regs.get(n[I]); count(l.splice(l.indexOf(this), 2)[1], -1); regsAt(n[I], l); } this._t.clear(); this._q.length = 0; MOs.delete(this); }
+  disconnect() { farRest(this); for (const n of this._t) { const l = regs.get(n[I]); count(l.splice(l.indexOf(this), 2)[1], -1); regsAt(n[I], l); } this._t.clear(); this._q.length = 0; MOs.delete(this); }
   takeRecords() { return this._q.splice(0); }
 }
 
@@ -562,7 +575,7 @@ const collect = (e, k, get) => e[k] ?? hide(e, k, live(HTMLCollection.prototype,
 function live(proto, get) {
   // `own`: whether a script gave it properties.
   let at = -1, own = false, l;
-  const cur = () => { if (N.epoch() !== at) { l = get(); at = N.epoch(); } return l; }, names = proto.namedItem;
+  const cur = () => { if (N.epoch() !== at) { l = get(); at = l === farLast ? -1 : N.epoch(); } return l; }, names = proto.namedItem;
   // Whether `k` is the number of a place, and what has the name `k`.
   const place = k => typeof k === 'string' && /^(0|[1-9]\d{0,9})$/.test(k), called = k => names && typeof k === 'string' && k && !(k in proto) && names.call(cur(), k) || null;
   return new Proxy(Object.create(proto), {
@@ -608,6 +621,8 @@ function end(was) {
       const r = q.shift();
       if (typeof r === 'function') { if (w[S] !== 'custom') upgrade(w, r, q); }
       else if (w[S] !== 'custom') continue;
+      else if (w[BY] !== undefined) relay(w, r);
+      else if (r.k !== undefined) { if (typeof w[r.k] === 'function') try { w[r.k](...r.a); } catch (e) { report(e); } }
       else if (typeof r !== 'string') attrCall(w, ...r);
       else if (typeof w[r] === 'function') try { w[r](); } catch (e) { report(e); }
     }
@@ -615,35 +630,39 @@ function end(was) {
   }
 }
 // One operation made of several.
-function whole(f) { if (!defined.size) return f(); const was = begin(); try { return f(); } finally { end(was); } }
+function whole(f) { if (!living) return f(); const was = begin(); try { return f(); } finally { end(was); } }
 function removeNode(id) { if (away) return change('remove', id); const o = begin(); removeNodeIn(id); end(o); }
 function removeNodeIn(id) {
   const p = N.parent(id);
   if (!p) return;
   const l = askers(KIDS, p), a = l && N.prev(id), b = l && N.next(id);
-  const was = defined.size && N.connected(id);
+  const was = living && N.connected(id);
   N.remove(id);
   if (l) record(l, KIDS, p, NIL, [id], wrap(a), wrap(b), null, null);
   if (was) for (const c of N.customs(id)) { const w = wrap(c); if (w[S] === 'custom') react(w, 'disconnectedCallback'); }
 }
 const parseDoc = (h, ...x) => { N.others(); return N.parseDoc(h, ...x); };
-function customIn(id) { return defined.size ? N.customs(id) : []; }
+function customIn(id) { return living ? N.customs(id) : []; }
 // What came out of text: a fragment whose custom elements will be upgraded in this operation.
 // `shades`: whether templates in it can be shadow trees.
-function parsed(id, s, shades = false) { if (shades && /shadowrootmode/i.test(s)) shadows = true; const f = N.parse(id, s, shades), r = defined.size ? N.rootOf(id, true) : 0; if (r && (r === N.doc || N.type(r) !== 9)) for (const c of N.customs(f)) react(wrap(c), defined.get(N.tag(c))); return wrap(f); }
+function parsed(id, s, shades = false) { if (shades && /shadowrootmode/i.test(s)) shadows = true; const f = N.parse(id, s, shades), r = living ? N.rootOf(id, true) : 0; if (r && (r === N.doc || N.type(r) !== 9)) for (const c of N.customs(f)) { const D = defined.get(N.tag(c)); if (D) react(wrap(c), D); } return wrap(f); }
 function connect(id) {
   const w = wrap(id);
   if (w[S] === 'custom') react(w, 'connectedCallback'); else { const D = defined.get(N.tag(id)); if (D) react(w, D); }
 }
 // Throws if `n` cannot be in `p`, before `b` or in the place of `old`.
 function fits(p, n, b, old) {
-  const no = N.wrong(p, n, b, old); if (no === 0) return;
+  const no = N.wrong(p, n, b, old); if (no !== 0) fitted(no);
+}
+function fitted(no) {
+  if (no === 0) return;
   throw no === 1 ? new DOMException('The new child cannot be there.', 'HierarchyRequestError') : new DOMException('The node before which the new node is to be inserted is not a child of this node.', 'NotFoundError');
 }
 // The node that is to be a child, by its number.
 const kidId = (p, n) => { if (n != null && n[I] !== undefined) return n[I]; if (n instanceof Attr) fits(p, p, 0, 0); return ids(n); };
 function insert(parent, node, before) {
-  const p = parent[I], n = kidId(p, node), b = before ? ids(before) : 0;
+  if (node?.[I] === undefined && foreign(node)) { const o = begin(); try { insert(parent, bringIn(ids(parent), node, before ? idHere(before) : 0, 0), before); } finally { end(o); } return node; }
+  const p = parent[I], n = kidId(p, node), b = before ? before[I] ?? idHere(before) : 0;
   if (away) {
     fits(p, n, b, 0);
     change('insert', p, n, b);
@@ -662,7 +681,7 @@ function insert(parent, node, before) {
   const frag = N.type(n) === 11;
   const list = frag ? N.kids(n) : [n];
   if (!list.length) return node;
-  const o = defined.size ? begin() : 0;
+  const o = living ? begin() : 0;
   if (!frag) removeNodeIn(n);
   const from = frag ? askers(KIDS, n) : null, to = askers(KIDS, p), prev = to && wrap(b ? N.prev(b) : N.last(p));
   const flags = N.insert(p, list, b);
@@ -673,7 +692,10 @@ function insert(parent, node, before) {
   if (flags & SPECIAL) N.runInserted();
   return node;
 }
-const toNode = x => x instanceof Node ? x : document.createTextNode(str(x));
+// The children of one that is in another window now, for lists that scripts have had since it was here. Not kept.
+let farLast;
+const farList = (n, all) => farLast = N.list([...farAsk(n, all ? 'childNodes' : 'children', 0)], (all ? NodeList : HTMLCollection).prototype);
+const toNode = x => typeof x === 'object' && (x instanceof Node || isNode(x)) ? x : document.createTextNode(str(x));
 function toFrag(a) {
   if (a.length === 1) return toNode(a[0]);
   const f = document.createDocumentFragment();
@@ -686,7 +708,7 @@ class Node extends EventTarget {
   constructor() { super(); if (unmade.has(new.target)) throw new TypeError('Illegal constructor'); }
   get nodeName() { const t = N.type(this[I]); return t === 1 ? this.tagName : { 3: '#text', 4: '#cdata-section', 8: '#comment', 9: '#document', 11: '#document-fragment' }[t] || this.target || this.name; }
   set nodeValue(v) { if (isText(this)) this.data = v ?? ''; }
-  get childNodes() { if (this[I] === undefined) throw new TypeError('Illegal invocation'); return this[CN] || (hide(this, CN, live(NodeList.prototype, () => N.childList(this[I], true, NodeList.prototype))), this[CN]); }
+  get childNodes() { if (this[I] === undefined) throw new TypeError('Illegal invocation'); return this[CN] || (hide(this, CN, live(NodeList.prototype, () => this[I] === undefined ? farList(this, true) : N.childList(this[I], true, NodeList.prototype))), this[CN]); }
   get baseURI() { const d = N.docOf(ids(this)); return d === N.doc ? N.baseUrl() : N.docKind(d, true); }
   set textContent(v) {
     v = v == null ? '' : String(v);
@@ -698,12 +720,14 @@ class Node extends EventTarget {
   appendChild(n) { return insert(this, n, null); }
   insertBefore(n, b) { if (b === undefined && arguments.length < 2) throw new TypeError("Failed to execute 'insertBefore' on 'Node': 2 arguments required, but only " + arguments.length + ' present.'); return insert(this, n, b ?? null); }
   removeChild(n) {
-    if (N.parent(ids(n)) !== ids(this)) throw new DOMException('The node to be removed is not a child of this node.', 'NotFoundError');
+    const id = ids(this); if (N.parent(idHere(n)) !== id) throw new DOMException('The node to be removed is not a child of this node.', 'NotFoundError');
     removeNode(n[I]);
     return n;
   }
   replaceChild(n, o) {
-    const p = ids(this), id = kidId(p, n), old = ids(o); fits(p, id, 0, old);
+    const p = ids(this), old = idHere(o);
+    if (foreign(n)) { const was = begin(); try { this.replaceChild(bringIn(p, n, 0, old), o); } finally { end(was); } return o; }
+    const id = kidId(p, n); fits(p, id, 0, old);
     // It goes away before anything else happens, and that is told by itself.
     if (n === o) { const next = o.nextSibling; whole(() => { removeNode(old); insert(this, n, next); }); return o; }
     swap(this, old, N.type(id) === 11 ? N.kids(id) : [id], n); return o;
@@ -711,10 +735,10 @@ class Node extends EventTarget {
   cloneNode(deep = false) {
     const id = ids(this); if (N.type(id) === 11 && N.host(id)) throw new DOMException('A shadow tree cannot be copied.', 'NotSupportedError');
     const n = N.clone(id, !!deep), t = N.type(id); if (t === 9) N.docIs(n, this.contentType, this.URL); else { const d = N.docOf(id); if (d !== N.doc) N.home(n, d); }
-    const c = wrap(n); if (defined.size) customElements.upgrade(c); return c;
+    const c = wrap(n); if (living) customElements.upgrade(c); return c;
   }
   compareDocumentPosition(n) {
-    if (n === this) return 0;
+    if (n === this) return 0; const to = foreign(n); if (to) return 33 | (N.win < to.win ? 4 : 2);
     const x = n instanceof Attr ? n : null, y = this instanceof Attr ? this : null, e = x ? x.ownerElement : n, f = y ? y.ownerElement : this;
     if (e && e === f && x && y) return 32 | (N.attrs(e[I]).indexOf(x.name) < N.attrs(e[I]).indexOf(y.name) ? 2 : 4);
     const a = f ? ids(f) : 0, b = e ? ids(e) : 0;
@@ -723,8 +747,8 @@ class Node extends EventTarget {
     if (a !== b ? N.contains(b, a) : y !== null) return 10;
     return N.order(a, b) < 0 ? 4 : 2;
   }
-  isSameNode(n) { if (n != null) ids(n); return n === (ids(this), this); }
-  isEqualNode(n) { const id = ids(this); return n != null && N.same(id, ids(n)); }
+  isSameNode(n) { if (n != null && !foreign(n)) ids(n); return n === (ids(this), this); }
+  isEqualNode(n) { const id = ids(this); return n != null && (foreign(n) ? N.sameAs(id, lookOf(n, true)) : N.same(id, ids(n))); }
   getRootNode(o = undefined) { return wrap(N.rootOf(ids(this), !!(o && o.composed))); }
   normalize() {
     ids(this); for (let c = this.firstChild, n; c; c = n) {
@@ -761,9 +785,9 @@ native(Node.prototype, 'nodeType nodeValue parentNode parentElement firstChild l
 // Puts `list`, the children of the fragment `node` or itself, in the place of a child: one change for those who observe it.
 function swap(parent, old, list, node) {
   const p = parent[I]; if (away) { const next = N.next(old) === node[I] ? node.nextSibling : wrap(N.next(old)); change('remove', old); insert(parent, node, next); return; }
-  const o = defined.size ? begin() : 0, frag = N.type(node[I]) === 11; let b = N.next(old); if (b === node[I]) b = N.next(b);
+  const o = living ? begin() : 0, frag = N.type(node[I]) === 11; let b = N.next(old); if (b === node[I]) b = N.next(b);
   if (!frag) removeNodeIn(node[I]);
-  const l = askers(KIDS, p), from = frag && list.length ? askers(KIDS, node[I]) : null, prev = l && wrap(N.prev(old)), was = defined.size && N.connected(old);
+  const l = askers(KIDS, p), from = frag && list.length ? askers(KIDS, node[I]) : null, prev = l && wrap(N.prev(old)), was = living && N.connected(old);
   N.remove(old); if (was) for (const c of N.customs(old)) { const w = wrap(c); if (w[S] === 'custom') react(w, 'disconnectedCallback'); }
   const flags = list.length ? N.insert(p, list, b) : 0;
   if (from) record(from, KIDS, node[I], NIL, list, null, null, null, null);
@@ -774,9 +798,9 @@ function swap(parent, old, list, node) {
 // Takes all children out, and puts `node` in, or what is in it if that is a fragment.
 function clear(p, node = null) {
   if (away) { change('clear', p[I]); if (node) insert(p, node, null); return; }
-  const id = p[I], o = defined.size ? begin() : 0, frag = node !== null && N.type(node[I]) === 11, list = node === null ? NIL : frag ? N.kids(node[I]) : [node[I]];
+  const id = p[I], o = living ? begin() : 0, frag = node !== null && N.type(node[I]) === 11, list = node === null ? NIL : frag ? N.kids(node[I]) : [node[I]];
   if (node !== null && !frag && N.parent(node[I]) !== id) removeNodeIn(node[I]);
-  const l = askers(KIDS, id), gone = l ? N.kids(id) : NIL, c = defined.size && N.connected(id) ? N.customs(id, true) : NIL;
+  const l = askers(KIDS, id), gone = l ? N.kids(id) : NIL, c = living && N.connected(id) ? N.customs(id, true) : NIL;
   N.clear(id); for (const x of c) { const w = wrap(x); if (w[S] === 'custom') react(w, 'disconnectedCallback'); }
   const from = frag && list.length ? askers(KIDS, node[I]) : null, flags = list.length ? N.insert(id, list, 0) : 0;
   if (from) record(from, KIDS, node[I], NIL, list, null, null, null, null);
@@ -797,14 +821,19 @@ const parentLike = o => { def(o, parentMixin); native(o, 'firstElementChild last
 const parentMixin = {
   append(...a) { if (a.length) insert(this, toFrag(a), null); },
   prepend(...a) { if (a.length) insert(this, toFrag(a), this.firstChild); },
-  replaceChildren(...a) { const f = a.length ? toFrag(a) : null; if (f) fits(ids(this), kidId(this[I], f), 0, 0); clear(this, f); },
+  replaceChildren(...a) {
+    const f = a.length ? toFrag(a) : null;
+    if (foreign(f)) { const o = begin(); try { this.replaceChildren(bringIn(ids(this), f, 0, 0)); } finally { end(o); } return; }
+    if (f) fits(ids(this), kidId(this[I], f), 0, 0); clear(this, f);
+  },
   moveBefore(n, b) {
     if (arguments.length < 2) throw new TypeError(`Failed to execute 'moveBefore' on 'Node': 2 arguments required, but only ${arguments.length} present.`);
-    const p = ids(this), id = kidId(p, n), at = b == null ? 0 : ids(b), t = N.type(id); if (N.rootOf(p, true) !== N.rootOf(id, true)) throw new DOMException('The node is not in the same tree as its new parent.', 'HierarchyRequestError');
+    const p = ids(this), at = b == null ? 0 : idHere(b); if (foreign(n)) throw new DOMException('The node is not in the same tree as its new parent.', 'HierarchyRequestError');
+    const id = kidId(p, n), t = N.type(id); if (N.rootOf(p, true) !== N.rootOf(id, true)) throw new DOMException('The node is not in the same tree as its new parent.', 'HierarchyRequestError');
     fits(p, id, at, 0); if (t !== 1 && !isText(n) || t === 3 && N.type(p) === 9) throw new DOMException('This node cannot be moved.', 'HierarchyRequestError');
     if (n !== b) insert(this, n, b ?? null);
   },
-  get children() { return this[CH] || (hide(this, CH, live(HTMLCollection.prototype, () => N.childList(this[I], false, HTMLCollection.prototype))), this[CH]); },
+  get children() { return this[CH] || (hide(this, CH, live(HTMLCollection.prototype, () => this[I] === undefined ? farList(this, false) : N.childList(this[I], false, HTMLCollection.prototype))), this[CH]); },
 };
 const byMixin = {
   // A name with a prefix is looked for as it is written, and one with capital letters may be of SVG or XML.
@@ -991,8 +1020,8 @@ const dropAttr = (e, n) => {
   freeAttr(e, n, old); if (l) attrNews(l, id, n, old);
   if (e[S] === 'custom') attrCb(e, n, old, null);
 };
-const attrCall = (e, n, o, v) => { if (observes(e, n)) try { e.attributeChangedCallback(n, o, v, null); } catch (x) { report(x); } };
-const observes = (e, n) => { const D = e.constructor[OBS]; return D && D.includes(n) && e.attributeChangedCallback; };
+const attrCall = (e, n, o, v) => { if (e[BY] !== undefined) return relay(e, [n, o, v]); if (observes(e, n)) try { e.attributeChangedCallback(n, o, v, null); } catch (x) { report(x); } };
+const observes = (e, n) => { if (e[BY] !== undefined) return brIncludes(e[BY].obs, n); const D = e.constructor[OBS]; return D && D.includes(n) && e.attributeChangedCallback; };
 // An attribute that the element doesn't observe leaves its waiting callbacks alone.
 const attrCb = (e, n, o, v) => { if (!queues.has(e)) return attrCall(e, n, o, v); if (!observes(e, n)) return; const was = begin(); react(e, [n, o, v]); end(was); };
 // How HTML reads a whole number and any other one in an attribute: what is before it can only be blank, what follows is
@@ -1094,7 +1123,7 @@ class Element extends Node {
       default: throw new DOMException(`The value provided ('${w}') is not one of 'beforebegin', 'afterbegin', 'beforeend', or 'afterend'.`, 'SyntaxError');
     }
   }
-  insertAdjacentElement(w, e) { if (N.type(ids(e)) !== 1) throw new TypeError('parameter 2 is not of type \'Element\''); return this._adj(String(w).toLowerCase(), e) === null ? null : e; }
+  insertAdjacentElement(w, e) { if (typeOf(e) !== 1) throw new TypeError('parameter 2 is not of type \'Element\''); return this._adj(String(w).toLowerCase(), e) === null ? null : e; }
   insertAdjacentText(w, t) { this._adj(String(w).toLowerCase(), document.createTextNode(t)); }
   webkitMatchesSelector(s) { return this.matches(s); }
   getBoundingClientRect() { return mkRect(N.rect(this[I])); }
@@ -1167,7 +1196,7 @@ class Element extends Node {
 native(Element.prototype, 'tagName localName prefix namespaceURI id className', 'getAttribute hasAttribute setAttribute matches closest');
 N.link(I, W, make, s => { throw badSel(s); }, (e, n, v) => {
   okAttr(n); setAttr(e, n, v);
-}, NodeList.prototype);
+}, NodeList.prototype, farAsk);
 childLike(Element.prototype); parentLike(Element.prototype); def(Element.prototype, byMixin);
 const ariaNames = [];
 for (const a of ['role', 'ariaLabel', 'ariaHidden', 'ariaExpanded', 'ariaSelected', 'ariaChecked', 'ariaDisabled', 'ariaCurrent', 'ariaPressed', 'ariaModal', 'ariaLive', 'ariaValueNow', 'ariaValueText',
@@ -1224,11 +1253,12 @@ function setAdopted(root, l) { l = [...l]; adopted(root); root._raw.splice(0, In
 
 // `onclick`-style handlers, as attributes and properties.
 const H = secret('handlers');
-function setHandler(t, type, fn) {
+// `code`: it is from an attribute.
+function setHandler(t, type, fn, code = false) {
   const m = t[H] || (hide(t, H, {}), t[H]);
   const ok = typeof fn === 'function' || fn && typeof fn === 'object';
   // A new one takes the turn of the old one.
-  if (ok && m[type]) { m[type].fn = fn; return; }
+  if (ok && m[type]) { m[type].fn = fn; m[type].code = code; return; }
   const event = mixed[type] || type;
   if (m[type]) t.removeEventListener(event, m[type].wrap);
   delete m[type];
@@ -1238,7 +1268,7 @@ function setHandler(t, type, fn) {
     const r = type === 'error' && t === G && ev instanceof ErrorEvent ? fn.call(t, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : typeof fn === 'function' ? fn.call(this, ev) : fn.handleEvent(ev);
     if (type === 'beforeunload' && ev instanceof BeforeUnloadEvent) { if (r != null) { ev.preventDefault(); ev.returnValue ||= r; } } else if (r === false || (type === 'error' && t === G && r === true)) ev.preventDefault();
   };
-  const own = m[type] = { fn, wrap: w };
+  const own = m[type] = { fn, wrap: w, code };
   EventTarget.prototype.addEventListener.call(t, event, w);
 }
 // Handlers that the body has for the window.
@@ -1251,8 +1281,9 @@ function attrHandler(e, n, code) {
   setHandler(t, n.slice(2), function (event) {
     if (!f) try { f = new Function('event', 'with(document){with(this){' + code + '\n}}'); } catch (x) { return report(x); }
     return f.call(this, event);
-  });
+  }, true);
 }
+const handlersOf = l => { for (const id of l) { const e = wrap(id), a = N.attrs(id); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('on')) attrHandler(e, a[i], a[i + 1]); } };
 const handlers = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend wheel'.split(' ');
 const onProps = Object.create(null);
 // Three may be asked for on a prototype too, see `JS_GuardProperties()`: then they are nothing.
@@ -1587,12 +1618,13 @@ const HTMLFormElement = html('HTMLFormElement', 'form', { name: 's', target: 's'
 const FormProto = HTMLFormElement.prototype, SelectProto = HTMLSelectElement.prototype;
 for (const p of [FormProto, SelectProto]) hide(p, Symbol.iterator, Array.prototype[Symbol.iterator]);
 const placed = k => typeof k === 'string' && /^(0|[1-9]\d{0,9})$/.test(k);
+// One whose node is in another window has nothing itself but what a page has given it, and the rest is there.
 const parts = (at, size, called, sets, more) => ({
-  get(t, k, r) { return placed(k) ? at(r, k) : typeof k !== 'string' || k in t ? Reflect.get(t, k, r) : called(r, k); },
-  has(t, k) { return placed(k) ? +k < size(wrap(t[I])) : k in t || typeof k === 'string' && called(wrap(t[I]), k) !== undefined; },
-  ownKeys(t) { return [...Array.from({ length: size(wrap(t[I])) }, (_, i) => String(i)), ...Reflect.ownKeys(t)]; },
+  get(t, k, r) { return t[I] === undefined && typeof k === 'string' && !(k in t) ? farAsk(t, k, 0) : placed(k) ? at(r, k) : typeof k !== 'string' || k in t ? Reflect.get(t, k, r) : called(r, k); },
+  has(t, k) { return t[I] === undefined ? k in t : placed(k) ? +k < size(wrap(t[I])) : k in t || typeof k === 'string' && called(wrap(t[I]), k) !== undefined; },
+  ownKeys(t) { return t[I] === undefined ? Reflect.ownKeys(t) : [...Array.from({ length: size(wrap(t[I])) }, (_, i) => String(i)), ...Reflect.ownKeys(t)]; },
   getOwnPropertyDescriptor(t, k) {
-    const d = Reflect.getOwnPropertyDescriptor(t, k); if (d || typeof k !== 'string') return d;
+    const d = Reflect.getOwnPropertyDescriptor(t, k); if (d || typeof k !== 'string' || t[I] === undefined) return d;
     const n = placed(k), v = n ? at(wrap(t[I]), k) : k in t ? undefined : called(wrap(t[I]), k); return v === undefined ? undefined : { value: v, writable: n && sets, enumerable: n, configurable: true };
   },
   ...more,
@@ -1722,14 +1754,19 @@ class Document extends Node {
   createEvent(t) { need('Document', 'createEvent', arguments, 1); const C = oldEvents[low(String(t))]; if (!C) throw new DOMException(`The provided event type ('${t}') is invalid.`, 'NotSupportedError'); const e = C === TextEvent ? new C(S) : new C(''); e[S].raw = true; return e; }
   static parseHTMLUnsafe(h) { h = String(h); if (/shadowrootmode/i.test(h)) shadows = true; return newDoc(parseDoc(h, true, true), 'text/html', 'about:blank'); }
   createRange() { const r = new Range(); if (this !== document) r[S].put([this, 0, this, 0]); return r; }
-  createTreeWalker(r, w, f) { need('Document', 'createTreeWalker', arguments, 1); return new TreeWalker(S, r, w, f); }
-  createNodeIterator(r, w, f) { need('Document', 'createNodeIterator', arguments, 1); return new NodeIterator(S, r, w, f); }
+  createTreeWalker(r, w, f) { need('Document', 'createTreeWalker', arguments, 1); if (foreign(r)) return r.ownerDocument.createTreeWalker(r, w, f); return new TreeWalker(S, r, w, f); }
+  createNodeIterator(r, w, f) { need('Document', 'createNodeIterator', arguments, 1); if (foreign(r)) return r.ownerDocument.createNodeIterator(r, w, f); return new NodeIterator(S, r, w, f); }
   importNode(n, d = false) {
-    need('Document', 'importNode', arguments, 1); if (n instanceof Attr) return n.cloneNode(); const t = N.type(ids(n)); if (t === 9 || t === 11 && N.host(n[I])) throw new DOMException('This node cannot be copied into a document.', 'NotSupportedError');
-    if (typeof d === 'object' && d !== null) d = !d.selfOnly; const c = n.cloneNode(d); N.home(c[I], ids(this)); if (this === document && defined.size) customElements.upgrade(c); return c;
+    need('Document', 'importNode', arguments, 1); if (n instanceof Attr) return n.cloneNode();
+    if (foreign(n)) {
+      ids(this); const b = askFor(foreign(n), 'copy', { deep: typeof d === 'object' && d !== null ? !d.selfOnly : !!d }), [l, on, s] = N.unpack(b); if (s) shadows = true;
+      if (this !== document) N.home(l[0], this[I]); if (on.length) handlersOf(on); const c = wrap(l[0]); if (this === document && living) customElements.upgrade(c); return c;
+    }
+    const t = N.type(ids(n)); if (t === 9 || t === 11 && N.host(n[I])) throw new DOMException('This node cannot be copied into a document.', 'NotSupportedError');
+    if (typeof d === 'object' && d !== null) d = !d.selfOnly; const c = n.cloneNode(d); N.home(c[I], ids(this)); if (this === document && living) customElements.upgrade(c); return c;
   }
   adoptNode(n) {
-    need('Document', 'adoptNode', arguments, 1); if (n instanceof Attr) { const e = n.ownerElement; if (e) e.removeAttributeNode(n); return n; } const id = ids(n), t = N.type(id); if (t === 9) throw new DOMException('A document cannot be adopted.', 'NotSupportedError');
+    need('Document', 'adoptNode', arguments, 1); if (n instanceof Attr) { const e = n.ownerElement; if (e) e.removeAttributeNode(n); return n; } if (foreign(n)) { ids(this); const o = begin(); try { come(n, 2, this); } finally { end(o); } return n; } const id = ids(n), t = N.type(id); if (t === 9) throw new DOMException('A document cannot be adopted.', 'NotSupportedError');
     if (t === 11 && N.host(id)) throw new DOMException('A shadow tree cannot be adopted.', 'HierarchyRequestError'); if (n.parentNode) removeNode(id); N.home(id, ids(this)); return n;
   }
   getElementsByName(n) { const s = `[name="${CSS.escape(n)}"]`; return live(NodeList.prototype, () => N.found(this[I], s, NodeList.prototype)); }
@@ -1792,7 +1829,7 @@ class DOMParser {
     return newDoc(t === 'text/html' ? parseDoc(String(s)) : parseDoc(String(s), true), t, document.URL);
   }
 }
-class XMLSerializer { serializeToString(n) { return N.xml(n[I]); } }
+class XMLSerializer { serializeToString(n) { if (foreign(n) && typeOf(n) !== 9) { const [l] = N.unpack(lookOf(n, true)); return N.xml(l[0]); } return N.xml(n[I]); } }
 
 const { NodeFilter } = { NodeFilter() { throw new TypeError('Illegal constructor'); } }; def(NodeFilter, { FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3, SHOW_ALL: 0xffffffff, SHOW_ELEMENT: 1, SHOW_TEXT: 4, SHOW_ATTRIBUTE: 2, SHOW_CDATA_SECTION: 8, SHOW_ENTITY_REFERENCE: 16, SHOW_ENTITY: 32, SHOW_PROCESSING_INSTRUCTION: 64, SHOW_COMMENT: 128, SHOW_DOCUMENT: 256, SHOW_DOCUMENT_TYPE: 512, SHOW_DOCUMENT_FRAGMENT: 1024, SHOW_NOTATION: 2048 });
 class TreeWalker {
@@ -1896,7 +1933,7 @@ class CustomElementRegistry {
     if (typeof C !== 'function') throw new TypeError('parameter 2 is not of type \'Function\'');
     const o = C.observedAttributes;
     hide(C, OBS, o ? [...o].map(String) : []); const off = C.disabledFeatures; if (off !== undefined && [...off].map(String).includes('shadow')) N.noShade(n);
-    defined.set(n, C); if (!tagOf.has(C)) tagOf.set(C, n); const l = N.define(n, shadows) || N.customs(N.doc).filter(e => N.tag(e) === n);
+    defined.set(n, C); living = true; if (!tagOf.has(C)) tagOf.set(C, n); const l = N.define(n, shadows) || N.customs(N.doc).filter(e => N.tag(e) === n);
     if (l.length) whole(() => { for (const e of l) { const w = wrap(e); if (w[S] !== 'custom') react(w, C); } });
     const p = whenDef.get(n); if (p) { p.ok(C); whenDef.delete(n); }
   }
@@ -2019,6 +2056,7 @@ class CSSStyleSheet {
 const CSS = { escape(s) { s = String(s); let o = ''; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c === 0) o += '\ufffd'; else if (c < 32 || c === 127 || (i === 0 && c >= 48 && c <= 57) || (i === 1 && c >= 48 && c <= 57 && s[0] === '-')) o += '\\' + c.toString(16) + ' '; else if (c >= 128 || c === 45 && s.length > 1 || c === 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) o += s[i]; else o += '\\' + s[i]; } return o; }, supports(a, b) { return b === undefined ? N.cssSupports(String(a)) || N.cssSupports(`(${a})`) : N.cssSupports(`(${a}:${b})`); }, px: v => ({ value: v, unit: 'px', toString: () => v + 'px' }), registerProperty(d) { if (d === null || typeof d !== 'object') throw new TypeError("Failed to execute 'registerProperty' on 'CSS': The provided value is not of type 'PropertyDefinition'."); const { inherits, initialValue, name, syntax = '*' } = d; if (inherits === undefined || name === undefined) throw new TypeError(`Failed to execute 'registerProperty' on 'CSS': Failed to read the '${inherits === undefined ? 'inherits' : 'name'}' property from 'PropertyDefinition': Required member is undefined.`); const n = String(name); if (!/^--./.test(n)) throw new DOMException('Custom property names must start with \'--\'.', 'SyntaxError'); const r = N.cssRegister(n, String(syntax), !!inherits, initialValue !== undefined, initialValue === undefined ? '' : String(initialValue)); if (r) throw new DOMException(r === 2 ? 'The name provided has already been registered.' : 'The initial value provided does not parse for the given syntax.', r === 2 ? 'InvalidModificationError' : 'SyntaxError'); }, highlights };
 const nothing = () => { }, allNames = () => N.cssNames();
 function getComputedStyle(e, ps) {
+  const to = foreign(e); if (to) return brVal(brAsk(to.win, { op: 'call', t: 'win', k: 'getComputedStyle', args: [brPack(e, to.win), ps] }));
   const id = ids(e); ps = ps ? String(ps) : '';
   return mkStyle(e, p => N.computed(id, ps, p), nothing, allNames, true);
 }
@@ -2120,7 +2158,7 @@ class Animation_ extends EventTarget {
     if (this._rate < 0) at = this._end - at;
     // Of elements that are not shown the engine tells nothing.
     if (this._st === 'running' && this._rate && this._end - at < 2e9) this._tm = setTimeout(() => { if (this._st === 'running') this.finish(); }, (this._end - at) / r + 200);
-    if (o.pseudoElement) return;
+    if (o.pseudoElement || this._el[I] === undefined) return;
     this._n = N.animate(this._el[I], css, this._dur / r / 1000, ((+o.delay || 0) - at) / r / 1000, o.easing || 'linear', o.iterations ?? 1, (o.direction || 'normal') + (this._rate < 0 ? ' reverse' : '') + (this._hold !== null ? ' paused' : ''), o.fill || 'none', old); anims.set(this._n, this);
   }
   _from(at) {
@@ -2147,7 +2185,7 @@ class Animation_ extends EventTarget {
   get startTime() { return this._t0; }
   set startTime(v) { if (v === null) return this.pause(); this._hold = null; this._from((performance.now() - v) * this._rate); this._t0 = +v; }
   commitStyles() { const c = getComputedStyle(this._el); for (const f of this._effect ? this._effect._kf : []) for (const k in f) if (!['offset', 'easing', 'composite'].includes(k)) { const p = kebab(k === 'cssOffset' ? 'offset' : k); this._el.style.setProperty(p, c.getPropertyValue(p)); } }
-  _drop(e) { anims.delete(this._n); clearTimeout(this._tm); const l = this._el._an, i = l.indexOf(this); if (i >= 0 && !/forwards|both/.test(this._d.o.fill || '')) { l.splice(i, 1); } if (!/forwards|both/.test(this._d.o.fill || '') || e === 'cancel') N.cancelAnim(this._el[I], this._n); }
+  _drop(e) { anims.delete(this._n); clearTimeout(this._tm); const l = this._el._an, i = l.indexOf(this); if (i >= 0 && !/forwards|both/.test(this._d.o.fill || '')) { l.splice(i, 1); } if (!/forwards|both/.test(this._d.o.fill || '') || e === 'cancel') if (this._el[I] !== undefined) N.cancelAnim(this._el[I], this._n); }
   // `done` if the engine has got to the end by itself.
   finish(done) { if (this._st === 'finished' || this._st === 'idle') return; this._hold = null; if (!done && /forwards|both/.test(this._d.o.fill || '')) this._run(this._rate < 0 ? 0 : this._end); this._st = 'finished'; this._hold = this._rate < 0 ? 0 : this._end; this._drop('finish'); this._ok(this); this._tell('finish', this._hold); }
   _tell(t, at) { queueMicrotask(() => queueMicrotask(() => deliver(this, new AnimationPlaybackEvent(t, { currentTime: at, timelineTime: performance.now() })))); }
@@ -2163,12 +2201,12 @@ class ResizeObserverSize { get inlineSize() { return this._w; } get blockSize() 
 const boxSize = (w, h) => { const s = Object.create(ResizeObserverSize.prototype); hide(s, '_w', w); hide(s, '_h', h); return Object.freeze([s]); };
 class ResizeObserver {
   constructor(cb) { hide(this, '_cb', cb); hide(this, '_t', new Map()); }
-  observe(e) { ids(e); hide(this, '_f', null); this._t.set(e, NIL); ROs.add(this); N.watch(); } unobserve(e) { hide(this, '_f', null); this._t.delete(e); if (!this._t.size) ROs.delete(this); } disconnect() { hide(this, '_f', null); this._t.clear(); ROs.delete(this); }
+  observe(e) { const to = foreign(e); if (to) return farWatch(this, 'ro', to); ids(e); hide(this, '_f', null); this._t.set(e, NIL); ROs.add(this); N.watch(); } unobserve(e) { const to = foreign(e); if (to) return farUnwatch(this, to); hide(this, '_f', null); this._t.delete(e); if (!this._t.size) ROs.delete(this); } disconnect() { farRest(this); hide(this, '_f', null); this._t.clear(); ROs.delete(this); }
 }
 class IntersectionObserverEntry {}
 class IntersectionObserver {
   constructor(cb, o = {}) { hide(this, '_cb', cb); hide(this, '_t', new Map()); this._root = o.root || null; this._rootMargin = o.rootMargin || '0px 0px 0px 0px'; this._thresholds = [].concat(o.threshold ?? 0).map(Number).sort((a, b) => a - b); if (!this._thresholds.length) this._thresholds.push(0); const m = this._rootMargin.trim().split(/\s+/); hide(this, '_m', [m[0], m[1] ?? m[0], m[2] ?? m[0], m[3] ?? m[1] ?? m[0]].map(s => [parseFloat(s) || 0, s.endsWith('%')])); hide(this, '_q', []); }
-  observe(e) { ids(e); if (!this._t.has(e)) { this._t.set(e, -1); hide(this, '_f', null); } IOs.add(this); N.watch(); } unobserve(e) { hide(this, '_f', null); this._t.delete(e); if (!this._t.size) IOs.delete(this); } disconnect() { hide(this, '_f', null); this._t.clear(); IOs.delete(this); } takeRecords() { return this._q.splice(0); }
+  observe(e) { const to = foreign(e); if (to) return farWatch(this, 'io', to, aimOf(this)); ids(e); if (!this._t.has(e)) { this._t.set(e, -1); hide(this, '_f', null); } IOs.add(this); N.watch(); } unobserve(e) { const to = foreign(e); if (to) return farUnwatch(this, to); hide(this, '_f', null); this._t.delete(e); if (!this._t.size) IOs.delete(this); } disconnect() { farRest(this); hide(this, '_f', null); this._t.clear(); IOs.delete(this); } takeRecords() { return this._q.splice(0); }
 }
 const POs = new Set(), byStart = (a, b) => a.startTime - b.startTime;
 class PerformanceObserverEntryList { getEntries() { return this._l.slice(); } getEntriesByName(n, t) { return this._l.filter(e => e.name === String(n) && (t === undefined || e.entryType === t)); } getEntriesByType(t) { return this._l.filter(e => e.entryType === String(t)); } }
@@ -2196,6 +2234,8 @@ class ReportingObserver { observe() { } disconnect() { } takeRecords() { return 
 // What an observer looks at, for the native side: elements, their numbers and what they were
 // like at the last look. Kept until the observer gets other targets.
 const looking = o => { if (!o._f) { const e = [...o._t.keys()]; hide(o, '_f', { e, n: e.map(e => e[I]), was: [...o._t.values()] }); } return o._f; };
+const roEntry = (target, x, y, w, h, bw, bh, dw, dh) => assignTo(Object.create(ResizeObserverEntry.prototype), { target, contentRect: new DOMRectReadOnly(x, y, w, h), contentBoxSize: boxSize(w, h), borderBoxSize: boxSize(bw, bh), devicePixelContentBoxSize: boxSize(dw, dh) });
+const ioEntry = (target, isIntersecting, intersectionRatio, box, part, root) => assignTo(Object.create(IntersectionObserverEntry.prototype), { target, isIntersecting, intersectionRatio, boundingClientRect: new DOMRectReadOnly(...box), intersectionRect: new DOMRectReadOnly(...part), rootBounds: new DOMRectReadOnly(...root), time: performance.now() });
 function observe() {
   let any = false;
   for (const ro of [...ROs]) {
@@ -2203,9 +2243,7 @@ function observe() {
     for (let i = 0; i < r.length; i += 7) {
       const e = f.e[r[i]], w = r[i + 1], h = r[i + 2], bw = r[i + 3], bh = r[i + 4];
       ro._t.set(e, f.was[r[i]] = [w, h]);
-      const en = Object.create(ResizeObserverEntry.prototype), dpr = G.devicePixelRatio;
-      assignTo(en, { target: e, contentRect: new DOMRectReadOnly(r[i + 5], r[i + 6], w, h), contentBoxSize: boxSize(w, h), borderBoxSize: boxSize(bw, bh), devicePixelContentBoxSize: boxSize(w * dpr, h * dpr) });
-      out.push(en);
+      const dpr = G.devicePixelRatio; out.push(roEntry(e, r[i + 5], r[i + 6], w, h, bw, bh, w * dpr, h * dpr));
     }
     if (out.length) { any = true; try { ro._cb.call(ro, out, ro); } catch (x) { report(x); } }
   }
@@ -2217,7 +2255,7 @@ function observe() {
     for (let i = 0; i < r.length; i += 11) {
       const e = f.e[r[i]], st = r[i + 1], shown = st > 0, ratio = r[i + 2], [x, y, w, h, l, t, rr, b] = r.slice(i + 3, i + 11);
       io._t.set(e, f.was[r[i]] = st);
-      const en = Object.create(IntersectionObserverEntry.prototype); assignTo(en, { target: e, isIntersecting: shown && (ratio >= io.thresholds[0]), intersectionRatio: ratio, boundingClientRect: new DOMRectReadOnly(x, y, w, h), intersectionRect: shown ? new DOMRectReadOnly(l, t, rr - l, b - t) : new DOMRectReadOnly(), rootBounds: new DOMRectReadOnly(R[0], R[1], R[2] - R[0], R[3] - R[1]), time: performance.now() }); out.push(en);
+      out.push(ioEntry(e, shown && (ratio >= io.thresholds[0]), ratio, [x, y, w, h], shown ? [l, t, rr - l, b - t] : [], [R[0], R[1], R[2] - R[0], R[3] - R[1]]));
     }
     if (out.length) { any = true; try { io._cb.call(io, out, io); } catch (x) { report(x); } }
   }
@@ -2971,7 +3009,9 @@ function blankDoc(d, w) {
 // A page may replace the methods of maps with those of a frame, which are looked up in these maps.
 const brMap = C => { const m = new C(); for (const k of ['get', 'set', 'has', 'delete', 'add', 'keys']) if (C.prototype[k]) hide(m, k, C.prototype[k]); return m; };
 const brRefs = brMap(WeakMap), brWinFns = brMap(Map), brShown = brMap(WeakSet), brDeref = WeakRef.prototype.deref;
-const brObjs = brMap(Map), brIds = brMap(WeakMap), brCbs = brMap(Map), brCbIds = brMap(WeakMap), brWraps = brMap(Map), brStates = brMap(Map);
+const brObjs = brMap(Map), brIds = brMap(WeakMap), brCbs = brMap(Map), brCbIds = brMap(WeakMap), brWraps = brMap(Map), brStates = brMap(Map), brBack = brMap(WeakMap), brMoves = brMap(WeakMap);
+// The window whose question is being answered.
+let brFrom = 0, brMost = 20000;
 // What the language itself brings along is the same in every window, and has to work on the original objects:
 // scripts fetch `push` and the like from an empty frame, to have some that no one has changed. So those run here.
 // Across go only their names, like `Array.prototype.push`; nothing is looked up before somebody asks for one.
@@ -3041,10 +3081,13 @@ function brStore(v) {
   let id = brIds.get(v);
   if (id === undefined) {
     id = brNext++; brIds.set(v, id); brObjs.set(id, v);
-    if (brObjs.size > 20000) { let n = 10000; for (const k of brObjs.keys()) { if (n-- <= 0) break; const o = brObjs.get(k); if (o !== undefined) brIds.delete(o); brObjs.delete(k); } }
+    // The oldest ones go, but nodes that are in the page are known by their numbers over there for as long as they are.
+    if (brObjs.size > brMost) { let n = 10000; for (const k of brObjs.keys()) { if (n-- <= 0) break; const o = brObjs.get(k); brObjs.delete(k); if (o[I] !== undefined && N.connected(o[I])) brObjs.set(k, o); else if (brIds.get(o) === k) brIds.delete(o); } brMost = brObjs.size + 10000; }
   }
   return id;
 }
+// What another window asks for is in use, and so it is one of the last to go.
+const brFind = id => { const o = brObjs.get(id); if (o !== undefined && brObjs.size > 10000) { brObjs.delete(id); brObjs.set(id, o); } return o; };
 const isCtor = f => { try { brConstruct(brFirst.String, [], f); return true; } catch { return false; } };
 const isBigTA = v => typeof v.BYTES_PER_ELEMENT === 'number' && (typeof BigInt64Array !== 'undefined' && v instanceof BigInt64Array || typeof BigUint64Array !== 'undefined' && v instanceof BigUint64Array);
 // Records and namespaces are told apart so Math/JSON/Reflect keep their methods through the bridge: a record has nothing hidden.
@@ -3059,15 +3102,17 @@ const plainRecord = v => {
 // Else `res` is the number of the window that the value goes to: only that one may call the functions in it.
 const brSeen = (l, v) => { for (; l; l = l.up) if (l.v === v) return true; return false; };
 // What the bridge itself writes into what it sends, and reads on the other side.
-const brWords = { __proto__: null }; for (const k of ['__win', '__winRef', '__sym', '__dt', '__re', '__ta', '__map', '__set', '__err', '__fn', '__cb', '__o']) brWords[k] = true;
+const brWords = { __proto__: null }; for (const k of ['__win', '__winRef', '__sym', '__dt', '__re', '__ta', '__map', '__set', '__err', '__fn', '__cb', '__mine', '__o']) brWords[k] = true;
 // The arrays of numbers that are copied across: no other class is made of what the other side names.
 const brArrays = { __proto__: null }; for (const k of ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array']) if (typeof G[k] === 'function') brArrays[k] = G[k];
 function brPack(v, res, seen, depth = 0) {
   if (v === null || v === undefined || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return v;
   if (typeof v === 'symbol') { const k = brSyms.get(v); return k ? { __sym: k } : Symbol.keyFor(v) !== undefined ? { __sym: Symbol.keyFor(v), reg: 1 } : String(v); }
   const tag = brRefs.get(v);
-  if (tag) return tag.id === undefined ? { __winRef: tag.win } : { __o: tag.id, __w: tag.win, __i: tag.inst };
+  if (tag) return tag.id === undefined ? { __winRef: tag.win } : { __o: tag.id, __w: tag.win, __i: tag.inst, m: tag.m };
   if (typeof v === 'function') {
+    // One that is from there anyway.
+    const back = brBack.get(v); if (back && back.win === (res === true ? brFrom : res)) return { __mine: back.cb, __i: back.inst };
     if (res === true) {
       // Include the constructor's own keys, without evaluating getters or walking cycles
       // such as Function.prototype.constructor. The receiver reads each value on demand.
@@ -3089,7 +3134,7 @@ function brPack(v, res, seen, depth = 0) {
   if (v instanceof Date) return { __dt: +v };
   if (v instanceof RegExp) return { __re: [v.source, v.flags] };
   if (typeof v.BYTES_PER_ELEMENT === 'number' && !isBigTA(v) && !(v instanceof DataView)) return v.length <= 262144 ? { __ta: v.constructor.name, d: Array.from(v) } : { __o: brStore(v), __w: N.win, __i: brInst };
-  if (brSeen(seen, v) || depth > 10) return { __o: brStore(v), __w: N.win, __i: brInst, a: brIsArray(v) ? 1 : 0 };
+  if (brSeen(seen, v) || depth > 10) return { __o: brStore(v), __w: N.win, __i: brInst, a: brIsArray(v) ? 1 : 0, m: brMoves.get(v) };
   const s2 = { v, up: seen };
   if (brIsArray(v)) return brEach(v, x => brPack(x, res, s2, depth + 1));
   if (v instanceof Map && v.size <= 4096) return { __map: [...v].map(([k, x]) => [brPack(k, res, s2, depth + 1), brPack(x, res, s2, depth + 1)]) };
@@ -3097,7 +3142,7 @@ function brPack(v, res, seen, depth = 0) {
   if (v instanceof Error) return { __err: [String(v.name || 'Error'), String(v.message || '')] };
   // A record that calls something as the bridge does is not copied, or the other side would take it for what it is not.
   if (plainRecord(v)) { const o = {}, l = brKeys(v); let own = false; for (let i = 0; i < l.length; i++) if (brWords[l[i]] === true) own = true; if (!own) try { for (let i = 0; i < l.length; i++) o[l[i]] = brPack(v[l[i]], res, s2, depth + 1); return o; } catch { return {}; } }
-  return { __o: brStore(v), __w: N.win, __i: brInst, f: 0, a: 0 };
+  return { __o: brStore(v), __w: N.win, __i: brInst, f: 0, a: 0, m: brMoves.get(v) };
 }
 // The other half of brPack, in whichever window received the value.
 function brUnpack(v) {
@@ -3117,7 +3162,7 @@ function brUnpack(v) {
     let f = brLive(brWinFns.get(key));
     if (!f) {
       f = N.frameFn(v.__w, v.__fn, v.name || '', v.len || 0, !!v.ctor, v.__i || '');
-      const st = { win: v.__w, owner: windowOf(v.__w), inst: v.__i, id: v.__fn, ...brKind(v.home), near: v.near ? brHere(v.near) : null };
+      const st = { win: v.__w, owner: windowOf(v.__w), inst: v.__i, id: v.__fn, name: v.name, ...brKind(v.home), near: v.near ? brHere(v.near) : null };
       brRefs.set(f, st);
       if (st.here && v.ctor) brDefine(f, Symbol.hasInstance, { value: function (x) { return brApply(brHas, this === f ? st.here : this, [x]); } });
       for (let i = 0, l = v.keys || []; i < l.length; i++) if (!brOwns(f, l[i]) && l[i] !== 'arguments' && l[i] !== 'caller') brShow(f, l[i]);
@@ -3126,6 +3171,7 @@ function brUnpack(v) {
     }
     return f;
   }
+  if (v.__mine !== undefined) { const c = v.__i === brInst ? brCbs.get(v.__mine) : undefined; return c && c.f; }
   if (v.__cb !== undefined) {
     // The document that it is of goes along: the next one in that window counts its functions from one again.
     const key = v.__w + ':' + v.__i + ':' + v.__cb;
@@ -3133,20 +3179,20 @@ function brUnpack(v) {
     if (!f) {
       const owner = v.__w, cid = v.__cb, inst = v.__i;
       f = function (...a) {
-        const r = N.frameBridge(owner, { op: 'cb', i: inst, cb: cid, self: brPack(this, owner), args: brEach(a, x => brPack(x, owner)) });
+        const r = brAsk(owner, { op: 'cb', i: inst, cb: cid, self: brPack(this, owner), args: brEach(a, x => brPack(x, owner)) });
         return r && r.ok ? brUnpack(r.v) : undefined;
       };
-      brWraps.set(key, f);
+      brWraps.set(key, f); brBack.set(f, { win: owner, inst, cb: cid });
       if (brWraps.size > 8000) brWraps.delete(brWraps.keys().next().value);
     }
     return f;
   }
   if (v.__o !== undefined) {
-    if (v.__w === N.win) return v.__i !== brInst ? undefined : v.__o === 0 ? document : brObjs.get(v.__o);
+    if (v.__w === N.win) return v.__i !== brInst ? undefined : v.__o === 0 ? document : brFind(v.__o);
     const st = brState(v.__w, v.__i);
     if (v.__o === 0) return st.doc;
-    let p = st.objs[v.__o];
-    if (!p) { p = brMakeProxy(st, { o: v.__o }, !!v.a, !!v.f); st.objs[v.__o] = p; }
+    let p = typeof v.__o === 'string' ? brAgain(st, v.__o, v.m) : st.objs[v.__o];
+    if (!p) { p = brMakeProxy(st, { o: v.__o }, !!v.a, !!v.f); st.objs[v.__o] = p; if (v.m !== undefined) brRefs.get(p).m = v.m; }
     return p;
   }
   const o = {}, l = brKeys(v); for (let i = 0; i < l.length; i++) o[l[i]] = brUnpack(v[l[i]]); return o;
@@ -3166,35 +3212,49 @@ function brError(name, msg, calls) {
   if (calls && calls.length) { const l = brLines(e); if (l[0] === calls[calls.length - 1]) calls.length--; let t = `${name}${msg ? ': ' + msg : ''}`; for (let i = 0; i < calls.length; i++) t += '\n' + calls[i]; for (let i = 0; i < l.length; i++) t += '\n' + l[i]; e.stack = t; }
   return e;
 }
-function brVal(r) {
-  if (!r || r.ok !== true) { if (r && r.name) throw brError(r.name, r.message, r.calls); return undefined; }
+// `st`: the window whose function has been called. What it throws is of the class of that window.
+function brVal(r, st) {
+  if (!r || r.ok !== true) {
+    if (!r || !r.name) return undefined;
+    const e = brError(r.name, r.message, r.calls);
+    if (st && e instanceof DOMException) try { if (!st.fails) { const C = windowOf(st.win).DOMException; if (typeof C === 'function') st.fails = Object.create(DOMException.prototype, { constructor: { value: C, writable: true, configurable: true } }); } if (st.fails) Object.setPrototypeOf(e, st.fails); } catch { }
+    throw e;
+  }
   return brUnpack(r.v);
 }
-const brGetProp = (st, spec, k) => brVal(N.frameBridge(st.win, { op: 'get', i: st.inst, t: spec, k }));
+const brGetProp = (st, spec, k) => brVal(brAsk(st.win, { op: 'get', i: st.inst, t: spec, k }));
 function brSetProp(st, spec, k, v) {
-  const r = N.frameBridge(st.win, { op: 'set', i: st.inst, t: spec, k, v: brPack(v, st.win) });
+  const r = brAsk(st.win, { op: 'set', i: st.inst, t: spec, k, v: brPack(v, st.win) });
   if (r && r.name) throw brError(r.name, r.message);
   return true;
 }
+// What stands for something in another window. Once that has come here (`moves.js`), it is an ordinary object: `on` has what
+// its kind does by itself.
+const brPlain = {}, brTraps = {
+  get(t, k, r) {
+    const me = t[ME]; if (me.on !== null) return me.on.get ? me.on.get(t, k, r) : brGet(t, k, r);
+    if (typeof k === 'symbol') {
+      if (k === Symbol.toStringTag) return brVal(brAsk(me.win, { op: 'tag', i: me.inst, t: me.t }));
+      if (k === Symbol.iterator) return function* () { const n = brGetProp(me.st, me.t, 'length') || 0; for (let i = 0; i < n; i++) yield brGetProp(me.st, me.t, String(i)); };
+      return undefined;
+    }
+    if (me.id === 0 && k === 'defaultView') return windowOf(me.win);
+    return brGetProp(me.st, me.t, k);
+  },
+  set(t, k, v, r) { const me = t[ME]; return me.on !== null ? brSet(t, k, v, r) : brSetProp(me.st, me.t, k, v); },
+  has(t, k) { const me = t[ME]; return me.on !== null ? me.on.has ? me.on.has(t, k) : k in t : typeof k === 'string' && !!brVal(brAsk(me.win, { op: 'has', i: me.inst, t: me.t, k })); },
+  ownKeys(t) { const { on } = t[ME]; return on !== null && on.ownKeys ? on.ownKeys(t) : brAllKeys(t); },
+  getOwnPropertyDescriptor(t, k) { const { on } = t[ME]; return on !== null && on.getOwnPropertyDescriptor ? on.getOwnPropertyDescriptor(t, k) : brDesc(t, k); },
+  defineProperty(t, k, d) { const { on } = t[ME]; return on !== null && on.defineProperty ? on.defineProperty(t, k, d) : Reflect.defineProperty(t, k, d); },
+  apply(t, self, args) {
+    const me = t[ME]; if (!me.fn) throw new TypeError('not a function');
+    return brVal(brAsk(me.win, { op: 'callFn', i: me.inst, fn: { __o: me.id, __w: me.win, __i: me.inst }, self: brPack(self, me.win), args: brEach(args, a => brPack(a, me.win)) }));
+  },
+};
 function brMakeProxy(st, spec, isArr, isFn) {
-  const base = isFn ? function () { } : isArr ? [] : {};
-  const p = new Proxy(base, {
-    get(target, k) {
-      if (typeof k === 'symbol') {
-        if (k === Symbol.toStringTag) return brVal(N.frameBridge(st.win, { op: 'tag', i: st.inst, t: spec }));
-        if (k === Symbol.iterator) return function* () { const n = brGetProp(st, spec, 'length') || 0; for (let i = 0; i < n; i++) yield brGetProp(st, spec, String(i)); };
-        return undefined;
-      }
-      if (spec === 'doc' && k === 'defaultView') return windowOf(st.win);
-      return brGetProp(st, spec, k);
-    },
-    set(target, k, v) { return brSetProp(st, spec, k, v); },
-    apply(target, thisArg, args) {
-      if (!isFn) throw new TypeError('not a function');
-      return brVal(N.frameBridge(st.win, { op: 'callFn', i: st.inst, fn: { __o: spec.o, __w: st.win, __i: st.inst }, self: brPack(thisArg, st.win), args: brEach(args, a => brPack(a, st.win)) }));
-    },
-  });
-  brRefs.set(p, { id: spec === 'doc' ? 0 : spec.o, win: st.win, inst: st.inst });
+  const base = isFn ? function () { } : isArr ? [] : {}, me = { id: spec === 'doc' ? 0 : spec.o, win: st.win, inst: st.inst, st, t: spec, on: null, fn: isFn };
+  base[ME] = base[TO] = me; const p = new Proxy(base, brTraps);
+  brRefs.set(p, me);
   return p;
 }
 function brState(win, inst) {
@@ -3228,7 +3288,8 @@ function winFnCall(win, id, isNew, thisVal, argsArr, inst) {
     // Else in the window that the object is from, which has this function as well.
     if (!isNew) to = of;
   } else if (st && st.near && !isNew && (typeof thisVal === 'object' && thisVal !== null || typeof thisVal === 'function') && !brRefs.has(thisVal)) return brApply(st.near, thisVal, argsArr);
-  const r = brVal(N.frameBridge(to.win, { op: 'winFn', i: to.inst || undefined, fn: { o: id }, home: to.win === win ? undefined : st.home, isNew: !!isNew, self: brPack(thisVal, to.win), args: brEach(argsArr, x => brPack(x, to.win)) }));
+  if (st && st.name === 'dispatchEvent' && !isNew && argsArr[0] instanceof Event && foreign(thisVal)) return farSend(thisVal, foreign(thisVal), argsArr[0]);
+  const r = brVal(brAsk(to.win, { op: 'winFn', i: to.inst || undefined, fn: { o: id }, home: to.win === win ? undefined : st.home, isNew: !!isNew, self: brPack(thisVal, to.win), args: brEach(argsArr, x => brPack(x, to.win)) }), isNew ? undefined : brState(to.win, to.inst));
   // What a function has got over there can be seen here as well.
   const f = argsArr[0], k = argsArr[1];
   if (st && typeof f === 'function' && brFar(f) && brIncludes(['Object.defineProperty', 'Reflect.defineProperty', 'Reflect.set', 'Object.defineProperties', 'Object.assign'], st.home))
@@ -3237,15 +3298,17 @@ function winFnCall(win, id, isNew, thisVal, argsArr, inst) {
   return r;
 }
 // What a script on the other side runs. Everything here touches this window's own objects.
-const brTarget = t => t === 'doc' ? document : t === 'win' ? G : t ? brObjs.get(t.o) : undefined;
+const brTarget = t => { if (t === 'doc') return document; if (t === 'win') return G; const o = t ? brFind(t.o) : undefined; return o === undefined || t.p === undefined ? o : o[TO] === undefined ? farParts[t.p](o) : t.p === 'words' ? farAsk(o, 'classList', 0) : farAsk(o, 'getContext', 2, '2d'); };
 // `from` is the number of the window that asks, as the native side knows it.
 function bridgeEntry(req, from) {
+  const was = brFrom; brFrom = from;
   try {
     if (!req || typeof req !== 'object') return { ok: false };
+    if (farOps[req.op] === true) return farEntry(req, from);
     if (req.op === 'info') return { ok: true, v: { i: brInst, url: document.URL, base: document.baseURI, origin: N.origin(), ready: document.readyState } };
     if (req.op === 'winFn') {
       if (req.i !== undefined && req.i !== brInst) return { ok: false };
-      const f = req.home ? brHere(req.home) : brObjs.get(req.fn && req.fn.o);
+      const f = req.home ? brHere(req.home) : brFind(req.fn && req.fn.o);
       if (typeof f !== 'function') return { ok: false, name: 'TypeError', message: 'not a function' };
       const a = brEach(req.args || [], brUnpack), self = brUnpack(req.self);
       const out = req.isNew ? brConstruct(f, a) : brApply(f, self, a);
@@ -3258,9 +3321,11 @@ function bridgeEntry(req, from) {
       return { ok: true, v: f ? brPack(brApply(f, req.self !== undefined ? brUnpack(req.self) : undefined, brEach(req.args || [], brUnpack)), true) : undefined };
     }
     const obj = brTarget(req.t);
-    if (obj === undefined || obj === null) return { ok: false };
+    if (obj === undefined || obj === null) return noObj(req.t);
+    const far = typeof req.k === 'string' && req.op !== 'has' && foreign(obj) && obj[TO] !== undefined;
+    if (far && req.op !== 'get') return { ok: true, v: brPack(farPass(obj, req), true) };
     if (req.op === 'get') {
-      const v = brGet(obj, req.k);
+      const v = far ? farPass(obj, req) : brGet(obj, req.k);
       // Even an empty prototype has identity and a link back to its constructor.
       if (req.k === 'prototype' && typeof obj === 'function' && v && typeof v === 'object') return { ok: true, v: { __o: brStore(v), __w: N.win, __i: brInst, a: brIsArray(v) } };
       const p = brPack(v, true);
@@ -3274,12 +3339,14 @@ function bridgeEntry(req, from) {
     if (req.op === 'callFn') return { ok: true, v: brPack(brApply(brUnpack(req.fn), req.self !== undefined ? brUnpack(req.self) : undefined, brEach(req.args || [], brUnpack)), true) };
     return { ok: false };
   } catch (e) {
+    if (e === brBusy) return { ok: false, again: true };
     // Up to where it came in, and without the call that was made for the other window.
     const l = e instanceof Error ? brLines(e) : [], n = l.findIndex(x => x.includes('(graviton:dom:')), calls = l.slice(0, n < 0 ? 20 : n);
     if (/ at (apply|construct) \(native\)$/.test(calls[calls.length - 1])) calls.pop();
     return { ok: false, name: e && e.name ? String(e.name) : 'Error', message: String(e && e.message !== undefined ? e.message : e), calls };
-  }
+  } finally { brFrom = was; }
 }
+__MOVES__
 // A frame's contentDocument is reachable only if its own origin is non-opaque and matches ours.
 // The script check here avoids waiting on foreign loads; native code decides again on the child.
 function mayOpenDoc(el) {
@@ -3615,7 +3682,7 @@ return {
   // Elements with an id are reachable as globals unless the name is taken.
   named(l) { for (const k of l) if (byName(k) && !(k in document)) Object.defineProperty(document, k, { get: () => byName(k), set(v) { Object.defineProperty(document, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
     for (const k of l) if (!(k in G)) Object.defineProperty(G, k, { get() { const e = document.getElementById(k); if (e && N.tag(e[I]) !== 'iframe') return e; const f = frameNamed(k); return f ? f.contentWindow : e || byName(k); }, set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true }); },
-  handlers(l) { for (const id of l) { const e = wrap(id), a = N.attrs(id); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('on')) attrHandler(e, a[i], a[i + 1]); } },
+  handlers: handlersOf,
   // What the parser has put into the page. Returns whether anybody observes that.
   added(l) { let any = false; for (const id of l) { const p = N.parent(id), a = p ? askers(KIDS, p) : null; if (a) { any = true; record(a, KIDS, p, [id], NIL, wrap(N.prev(id)), null, null, null); } } return any; },
   upgrade(l) { whole(() => { for (const id of l) { const D = defined.get(N.tag(id)), w = wrap(id); if (D && w[S] !== 'custom') react(w, D); } }); },

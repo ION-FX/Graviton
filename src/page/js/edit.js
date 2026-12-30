@@ -73,6 +73,11 @@ class Range extends AbstractRange {
   }
   deleteContents() { contents(this, false, true); rangeMoved(this); } extractContents() { const f = contents(this, true, true); rangeMoved(this); return f; } cloneContents() { return contents(this, true, false); }
   insertNode(n) {
+    if (foreign(n)) {
+      const [c, o] = this[S].ends(), t = c.nodeType, text = t === 3 || t === 4; if (t === 7 || t === 8 || text && !c.parentNode) throw new DOMException('The new node cannot be there.', 'HierarchyRequestError');
+      const next = text ? c : c.childNodes[o] || null, p = text ? c.parentNode : c, was = begin();
+      try { return this.insertNode(bringIn(ids(p), n, next ? next[I] : 0, 0)); } finally { end(was); }
+    }
     const [c, o] = this[S].ends(), t = c.nodeType, text = t === 3 || t === 4; ids(n);
     if (t === 7 || t === 8 || text && !c.parentNode || c === n) throw new DOMException('The new node cannot be there.', 'HierarchyRequestError');
     let next = text ? c : c.childNodes[o] || null; const p = text ? c.parentNode : c; fits(p[I], n[I], next ? next[I] : 0, 0);
@@ -82,7 +87,7 @@ class Range extends AbstractRange {
     insert(p, n, next); if (this.collapsed) { const q = this[S].ends(); this[S].put([q[0], q[1], p, at]); } rangeMoved(this);
   }
   surroundContents(n) {
-    const [a, , b] = this[S].ends(), t = N.type(ids(n)), out = (x, y) => { if (x.nodeType === 3 || x.nodeType === 4) x = x.parentNode; return x && !N.contains(x[I], y[I]); };
+    const [a, , b] = this[S].ends(), t = typeOf(n), out = (x, y) => { if (x.nodeType === 3 || x.nodeType === 4) x = x.parentNode; return x && !N.contains(x[I], y[I]); };
     if (out(a, b) || out(b, a)) throw new DOMException('The range has a part of a node that is not a text.', 'InvalidStateError');
     if (t === 9 || t === 10 || t === 11) throw badNode();
     const f = this.extractContents(); if (n.hasChildNodes()) n.replaceChildren(); this.insertNode(n); n.appendChild(f); this.selectNode(n);

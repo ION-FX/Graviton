@@ -21,6 +21,7 @@ pub mod input;
 pub mod js;
 pub mod media;
 pub mod modules;
+mod moves;
 pub mod moving;
 mod nodes;
 pub mod popup;

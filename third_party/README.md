@@ -32,9 +32,13 @@ Changes to the C code are marked with `graviton:`:
   kept like that.
 - `JS_GuardProperties` makes calls of the browser's own functions a `TypeError` if there are too few
   arguments or `this` is nothing that they are for, unless the call comes from their own script.
-  `JS_SetFunctionLength` says how many arguments they want, `JS_SetBrands` how nodes are known and
+  `JS_SetFunctionLength` says how many arguments they want, `JS_SetBrands` how nodes are known, also those
+  that are in another window by now and whose calls go to a function of the browser instead, and
   `JS_SetFunctionCalls` which ones only the browser constructs or answer with a rejected promise. Accessors
   are called `get x` and `set x`, whatever they were made of.
+- Functions made in C keep their number whole. With 16 bits, a page that asked for more than 32 767 functions of a
+  frame got others instead of them.
+- `for (k in o)` ends when `o` cannot be made an object, for example for want of memory, instead of reading through nothing.
 - `JS_NewPlainOrder` makes the function that sorts plain text by the places that the browser gives its characters.
 - `JS_IsOwnProxy` tells proxies of the browser's own scripts from those of a page, which are no nodes.
 - `Object.assign` and `{...x}` look at each property only when it is its turn whether it is enumerable, as
