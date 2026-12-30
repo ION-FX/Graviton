@@ -22,7 +22,7 @@ const brUsual = value => ({ value, writable: true, enumerable: true, configurabl
 // `to`: which window. `left`: how many more values may come along, `most`: how much of a single thing, and `few`: how much of
 // a list if there are objects in it, which cost more than numbers. `u`: the turn of the one that asks. `f`: where in a list
 // to begin. `up`: the maps and sets that are being looked into. `x`: which messages of other windows are in it, and `far` if
-// this is such a message.
+// this is such a message. `row` and `at`: where in which list it is now. `ahead`: see `brThird`.
 const brShots = brMap(Map), brPids = brMap(WeakMap); let brShotNo = 0, brPid = 0, brAsker = 0, brRoom = 20000;
 // Which functions of `Array.prototype` and `Object.prototype` a window has got. As long as all of these are still there it hears
 // the same number with everything that it gets, so that it need not ask for them again.
@@ -39,14 +39,17 @@ function brHand(to, o, k, f) {
 // How often a window has asked again for what it had got in the same turn, as nobody there has held on to it. What it has
 // got before that counts for nothing.
 const brLost = { __proto__: null }, brTurnOf = to => brAsker === 0 ? 0 : brAsker + (brLost[to] ?? 0) * 4294967296;
-// Windows that are gone cannot say that they have nothing left. Else only a page that never lets go of anything comes here.
+// Windows that are gone cannot say that they have nothing left. Else only a page comes here that never lets go of anything, or
+// one with many things of two windows that have each other in them: neither window can see that nobody else has those. What is
+// let go of here stays in the other window as it is.
+const MANY = 50000;
 function brThin() {
   for (const k of brShots.keys()) if (!N.winAlive(brShots.get(k).to)) brShots.delete(k);
-  if (brShots.size > 200000) { let n = 100000; for (const k of brShots.keys()) { if (n-- <= 0) break; brShots.delete(k); } }
-  brRoom = 2 * brShots.size + 20000;
+  if (brShots.size >= MANY) { let n = brShots.size - MANY / 2; for (const k of brShots.keys()) { if (n-- <= 0) break; brShots.delete(k); } }
+  brRoom = 2 * brShots.size + 20000; if (brRoom > MANY) brRoom = MANY;
 }
 function brShot(res, most = 1024, left = 512) {
-  const to = res === true ? brFrom : res, c = { n: ++brShotNo, to, l: [], most, left, few: left > 512 ? Infinity : 128, u: res === true ? brTurnOf(to) : 0, f: 0, up: null, x: undefined, far: false };
+  const to = res === true ? brFrom : res, c = { n: ++brShotNo, to, l: [], most, left, few: left > 512 ? Infinity : 128, u: res === true ? brTurnOf(to) : 0, f: 0, up: null, x: undefined, far: false, row: undefined, at: 0, ahead: undefined };
   brShots.set(c.n, c); if (brShots.size > brRoom) brThin();
   return c;
 }
@@ -93,7 +96,7 @@ function brInside(v, c, depth, how, q) {
     if (how & HOLES) { const l = brNamesOf(v), k = []; for (let i = 0; i < l.length; i++) if (l[i] !== 'length') k[k.length] = l[i]; const more = { n }; q[2] |= LOOSE; q[3] = brProps(v, k, c, depth, true, more); q[4] = more; }
     else {
       let end = n - from > c.most ? from + c.most : n; const l = []; c.left -= end - from;
-      for (let i = from; i < end; i++) { const x = v[i]; if (typeof x === 'number' || typeof x === 'string') { l[i - from] = x; continue; } l[i - from] = brItem(x, c, depth + 1); if (i - from >= c.few) end = i + 1; }
+      for (let i = from; i < end; i++) { const x = v[i]; if (typeof x === 'number' || typeof x === 'string') { l[i - from] = x; continue; } c.row = v; c.at = i; l[i - from] = brItem(x, c, depth + 1); if (i - from >= c.few) end = i + 1; }
       q[3] = l; if (from > 0 || end < n) q[2] |= PART;
       if (q[2] & PART || how & NAMES) { const more = q[4] = { n }; if (how & NAMES) { const l = brNamesOf(v), k = []; for (let i = 0; i < l.length; i++) if (l[i] !== 'length' && brIndex(l[i]) < 0) k[k.length] = l[i]; more.x = brProps(v, k, c, depth, true, more); } }
     }
@@ -127,8 +130,18 @@ function brItem(x, c, depth) {
 // What goes to the window `to` and is of a third one: that has to know who else has it, so it writes that part itself. If its
 // part is `bare` then nothing of the contents is in it. That of such a part always is, as two windows can have things that are
 // in each other, and would ask one another for ever.
-function brThird(me, to, bare) {
-  const { st } = me, r = brAsk(st.win, { op: 'share', i: st.inst, t: brAt(me), to, bare }); if (r && r.ok) return r.v;
+function brThird(me, to, bare, c) {
+  const { st } = me; let v = c && c.ahead !== undefined ? c.ahead.get(me) : undefined; if (v !== undefined) { c.ahead.delete(me); return v; }
+  // A list often has more of them, and to ask for one after the other takes long.
+  const l = [me], t = [brAt(me)], row = c ? c.row : undefined;
+  if (row !== undefined && brRefs.get(row[c.at]) === me) for (let i = c.at + 1; i < row.length && l.length < c.few && l.length < 1000; i++) {
+    const x = row[i], o = typeof x === 'object' && x !== null ? brRefs.get(x) : undefined; if (o !== undefined && o.pid !== undefined && o.st === st && !o.over) { t[l.length] = brAt(o); l[l.length] = o; }
+  }
+  const r = brAsk(st.win, { op: 'share', i: st.inst, t, to, bare });
+  if (r && r.ok && r.v[0] !== undefined) {
+    if (l.length > 1) { c.ahead ??= brTable(); for (let i = 1; i < l.length; i++) if (l[i] !== me && r.v[i] !== undefined) c.ahead.set(l[i], r.v[i]); }
+    return r.v[0];
+  }
   // It is in trouble, or busy, but still has it.
   if (r && r.name) throw brFail(r); if (!r && N.winAlive(st.win)) throw brError('Error', 'The window of this object does not answer');
   brKeep(me);
@@ -215,7 +228,7 @@ function brTaken(v, shot, held) {
   const s = shot !== undefined && shot.also !== null ? shot.also[v.__w + ':' + v.__p] : undefined; if (s !== undefined) return brStand(st, q, s, false);
   if (held === undefined) {
     // Often that says nothing new.
-    const p = brLive(st.plain.get(q[0])); if (p !== undefined) { const me = brRefs.get(p); if (me.still || me.turn === brTurn) { brWaste(st.win, st.inst, v); return p; } }
+    const p = brLive(st.plain.get(q[0])); if (p !== undefined) { const me = brRefs.get(p); if (me === undefined || me.still || me.turn === brTurn) { brWaste(st.win, st.inst, v); return p; } }
     return brStay(brStand(st, q, brHold(st, v.__p, v.x), false));
   }
   return brStand(st, q, held[v.__w + ':' + v.__p] = brHold(st, v.__p, v.x), false);
@@ -244,7 +257,7 @@ function brStand(st, q, shot, over) {
     if (--st.sweep < 0) { for (const k of st.plain.keys()) if (!brLive(st.plain.get(k))) st.plain.delete(k); st.sweep = st.plain.size + 1000; }
     if (ready) { if (l !== undefined) for (let i = 0; i < l.length; i++) t[l[i]] = brStand(st, t[l[i]], shot, false); return p; }
   } else {
-    me = brRefs.get(p); if (me.still || me.turn === brTurn && !over) return p;
+    me = brRefs.get(p); if (me === undefined || me.still || me.turn === brTurn && !over) return p;
     me.s = shot; me.j = q[1]; if (over) { me.over = true; me.turn = 0; brSetProto(me, brOld); }
   }
   // Something that was on its way when it was changed from here is not news.
@@ -277,15 +290,19 @@ function brFetch(me, f, n, left, k) {
   if (!r && N.winAlive(st.win)) { if (me.next !== undefined) brFill(me, me.next); me.turn = brTurn; if (!me.still) brSetProto(me, brUse()); } else brKeep(me);
   return null;
 }
-// Its window is gone. What that has said last may still be waiting to be heard.
+// Its window is gone. What that has said last may still be waiting to be heard. It is a thing of this window from now on, but
+// stays the one that others from there have in them (`plain`).
+const brOrphans = brMap(WeakMap);
 function brKeep(me) {
   if (!me.gone && !me.over) N.frameHear();
   if (me.gone) return; me.gone = true;
   const { st, t } = me, p = brLive(st.plain.get(me.pid)), q = me.next ?? (st.will !== null ? st.will.get(me.pid) : undefined);
   if (q !== undefined && !me.still) brFill(me, q);
-  me.still = true; brSetProto(me, brFree); st.plain.delete(me.pid); if (p !== undefined) brRefs.delete(p);
+  me.still = true; brSetProto(me, brFree); if (p !== undefined) { brRefs.delete(p); brOrphans.set(p, me); }
   if (me.base === st.objs[LISTS]) brSetProto(t, brLists); else if (me.base === st.objs[RECORDS]) brSetProto(t, brRecords);
 }
+// What a proxy stands for: 1 for a list and 2 for a record, or 0 if it is not one of these.
+function brShared(v) { const me = brRefs.get(v) ?? brOrphans.get(v); return me === undefined || me.pid === undefined ? 0 : me.list ? 1 : 2; }
 // What a window has told about its things before it went.
 function brInherit(req, from) {
   const st = brLive(brStates.get(from)); if (st === undefined || st.inst !== req.i) return;
@@ -524,16 +541,21 @@ function brAnswer(req, from) {
   if (req.i !== brInst) return { ok: false };
   if (req.op === 'added') return { ok: true, v: brAdded() };
   if (req.op === 'blame') { const e = brFaults.get(req.n); if (e === undefined) return { ok: false }; report(e); return { ok: true }; }
+  // Somebody gives these to a third window, which has to know them here.
+  if (req.op === 'share') {
+    const c = brShot(req.to, 1024, req.t.length > 1 ? 4096 : 512); c.far = true; if (req.bare) c.left = 0;
+    const v = brEach(req.t, t => { const o = brTarget(t); return o === undefined ? undefined : brPack(o, req.to, c); }); if (c.l.length === 0) brShots.delete(c.n); return { ok: true, v };
+  }
   const o = brTarget(req.t), how = o === undefined ? 0 : F.shape(o); if (o === undefined) return { ok: false };
-  // Somebody gives it to a third window, which has to know it here.
-  if (req.op === 'share') { const c = brShot(req.to); c.far = true; if (req.bare) c.left = 0; const v = brPack(o, req.to, c); if (c.l.length === 0) brShots.delete(c.n); return { ok: true, v }; }
   const c = brShot(true, req.n, req.left), e = brPids.get(o), l = []; c.f = req.f;
   if (req.f === 0 && req.n === 1024 && req.k === undefined && c.u !== 0 && e.u === c.u && e.to === from) { brLost[from] = ((brLost[from] ?? 0) + 1) % 1000000; c.u = brTurnOf(from); if (c.left > 2048) c.left = 2048; }
   e.u = 0;
   const v = brTuple(o, c, 0, how);
   if (req.k !== undefined && v[2] & PART) { const more = {}; v[3] = brProps(o, brOwns(o, req.k) ? [req.k] : NIL, c, 0, true, more); v[4] = more; }
   // Whoever goes through a list of such things wants the next ones as well, or those before.
-  const s = brShots.get(req.t.s).l, sent = x => { const e = brPids.get(x); return e.u === c.u && e.to === c.to; };
-  if (req.left > 256 && c.u !== 0) for (let j = req.t.j, by = j + 1 < s.length && !sent(s[j + 1]) ? 1 : -1; c.left > 0;) { j += by; if (j < 0 || j >= s.length || sent(s[j])) break; l[l.length] = brItem(s[j], c, 1); }
+  const s = brShots.get(req.t.s).l, sent = x => { const e = brPids.get(x); return e.u === c.u && e.to === c.to; }, also = x => { l[l.length] = brEasy(x, c, 1) ?? brTuple(x, c, 1, F.shape(x)); };
+  if (req.left > 256 && c.u !== 0) for (let j = req.t.j, by = j + 1 < s.length && !sent(s[j + 1]) ? 1 : -1; c.left > 0;) { j += by; if (j < 0 || j >= s.length || sent(s[j])) break; also(s[j]); }
+  // The same if they have gone there one by one.
+  if (req.left > 2048 && c.u !== 0) for (let n = req.t.s + 1, none = 0; n < c.n && none < 100 && c.left > 0; n++) { const m = brShots.get(n); if (m === undefined || m.to !== from) { none++; continue; } for (let i = 0; i < m.l.length && c.left > 0; i++) if (!sent(m.l[i])) also(m.l[i]); }
   return { ok: true, v: { __p: c.n, v, l, x: c.x, g: brSame(from) } };
 }

@@ -26,9 +26,10 @@ const idbForms = {
   key: [v => { const k = idbKeyParts(v); return k && [k]; }, l => typeof newCryptoKey === 'function' ? newCryptoKey(l[0]) : cryptoKey(l[0].type, { name: l[0].name, hash: { name: l[0].hash }, length: l[0].bits }, l[0].ext, l[0].uses, l[0].b)],
   view: [() => null, l => new DataView(l[0], l[1], l[2])],
 };
-// `bad`: the native side knows already that this cannot be stored.
+// `bad`: the native side knows already that this cannot be stored, unless it stands for something of another window.
 let idbWho = '';
 function idbOut(v, bad) {
+  if (bad) { const kind = brShared(v); if (kind !== 0) return kind; }
   if (!bad && (typeof v === 'object' || typeof v === 'bigint')) {
     for (const k in idbForms) { const l = idbForms[k][0](v); if (l) { l.unshift(k); return l; } }
     if (v[I] === undefined && !hasOwn(v, S) && !(v instanceof EventTarget) && !fixed.some(C => v instanceof C)) return undefined;
@@ -225,7 +226,7 @@ function idbMake() {
       if (d.stores.has(name)) throw no(on, 'ConstraintError', 'An object store with the specified name already exists.');
       if (auto && (path === '' || Array.isArray(path))) throw no(on, 'InvalidAccessError', 'The autoIncrement option was set but the keyPath option was empty or an array.');
       const s = { id: d.next++, name, path, auto, xs: new Map(), gone: false };
-      d.stores.set(name, s); tx.made.push(s); N.iAddStore(tx.n, s.id, N.iKey(name), path, auto);
+      d.stores.set(name, s); tx.made.push(s); N.iAddStore(tx.n, s.id, N.iKey(name, brShared), path, auto);
       return storeOf(tx, s);
     }
     deleteObjectStore(name) {
@@ -243,7 +244,7 @@ function idbMake() {
 
   // ---- ranges of keys
   const bare = { l: undefined, u: undefined, how: 0 };
-  const keyOr = (on, v) => { const k = N.iKey(v); if (!k) throw no(on, 'DataError', 'The parameter is not a valid key.'); return k; };
+  const keyOr = (on, v) => { const k = N.iKey(v, brShared); if (!k) throw no(on, 'DataError', 'The parameter is not a valid key.'); return k; };
   class IDBKeyRange {
     constructor() { illegal(); }
     get lower() { const r = this[S]; return 'lv' in r ? r.lv : r.lv = N.iUnkey(r.l); } get upper() { const r = this[S]; return 'uv' in r ? r.uv : r.uv = N.iUnkey(r.u); }
@@ -315,7 +316,7 @@ function idbMake() {
     if (!tx.active) throw bad('TransactionInactiveError', tx.state === 'done' ? 'The transaction has finished.' : 'The transaction is not active.');
     if (name === h.x.name) return;
     if (has(name)) throw bad('ConstraintError', `An ${h.x === h.s ? 'object store' : 'index'} with the specified name already exists.`);
-    set().delete(h.x.name); h.x.name = name; set().set(name, h.x); N.iName(tx.n, h.x.id, h.x !== h.s, N.iKey(name));
+    set().delete(h.x.name); h.x.name = name; set().set(name, h.x); N.iName(tx.n, h.x.id, h.x !== h.s, N.iKey(name, brShared));
   }
   function store(h, on, value, key, add, cur) {
     const { tx, s } = h, inline = s.path !== null;
@@ -369,7 +370,7 @@ function idbMake() {
       if (!goodPath(path)) throw no(on, 'SyntaxError', 'The keyPath argument contains an invalid key path.');
       if (many && Array.isArray(path)) throw no(on, 'InvalidAccessError', 'The keyPath argument was an array and the multiEntry option is true.');
       const x = { id: tx.d.next++, name, path, unique, many, gone: false };
-      s.xs.set(name, x); tx.made.push(x); N.iAddIndex(tx.n, s.id, x.id, N.iKey(name), path, unique, many);
+      s.xs.set(name, x); tx.made.push(x); N.iAddIndex(tx.n, s.id, x.id, N.iKey(name, brShared), path, unique, many);
       return indexOf(h, x);
     }
     deleteIndex(name) {
@@ -467,10 +468,10 @@ function idbMake() {
       const on = ['IDBFactory', 'open']; need(on, arguments, 1); name = `${name}`;
       if (version !== undefined && whole(on, version, Number.MAX_SAFE_INTEGER, 'unsigned long long') === 0) throw new TypeError("Failed to execute 'open' on 'IDBFactory': The version provided must not be 0.");
       start(on); const q = request(IDBOpenDBRequest, null, null); q.name = name;
-      N.iOpen(q.n, N.iKey(name), version === undefined ? undefined : Math.trunc(+version));
+      N.iOpen(q.n, N.iKey(name, brShared), version === undefined ? undefined : Math.trunc(+version));
       return q.r;
     }
-    deleteDatabase(name) { const on = ['IDBFactory', 'deleteDatabase']; need(on, arguments, 1); name = `${name}`; start(on); const q = request(IDBOpenDBRequest, null, null); N.iDelete(q.n, N.iKey(name)); return q.r; }
+    deleteDatabase(name) { const on = ['IDBFactory', 'deleteDatabase']; need(on, arguments, 1); name = `${name}`; start(on); const q = request(IDBOpenDBRequest, null, null); N.iDelete(q.n, N.iKey(name, brShared)); return q.r; }
     async databases() { start(['IDBFactory', 'databases']); return (await question('list')).map(([name, version]) => ({ name, version })); }
     cmp(a, b) { const on = ['IDBFactory', 'cmp']; need(on, arguments, 2); return N.iCmp(keyOr(on, a), keyOr(on, b)); }
   }

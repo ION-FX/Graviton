@@ -3166,7 +3166,7 @@ function brPack(v, res, c, depth = 0) {
     if (!tag.gone) {
       if (to === st.win) return { __p: tag.s.n, __w: st.win, __i: st.inst, j: tag.j };
       // The window that it is of has to know who else has it.
-      const v = brThird(tag, to, c === null || c !== undefined && (c.far || c.left <= 0 || depth > 10)); if (v !== undefined) { if (c) brAlong(c, v); return v; }
+      const v = brThird(tag, to, c === null || c !== undefined && (c.far || c.left <= 0 || depth > 10), c); if (v !== undefined) { if (c) brAlong(c, v); return v; }
     }
   }
   if (v === G) return { __win: N.win };

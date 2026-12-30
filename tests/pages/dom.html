@@ -1445,10 +1445,23 @@ const sharedThings = async () => {
   w.eval('window.rows = Array.from({ length: 3000 }, (_, i) => ({ id: i, name: "row " + i }))'); const { rows } = w; let sum = 0, back = 0, at = Infinity; for (const x of rows) sum += x.id; for (let i = rows.length; i--;) back += rows[i].id;
   for (let i = 0; i < 5; i++) { await 0; const from = performance.now(); JSON.stringify(w.rows); at = Math.min(at, performance.now() - from); }
   ok('long ones', [sum, back, rows[2500].name, rows.push({ id: 7 }), rows[3000].id, w.eval('rows.length'), rows.filter(x => x.id % 1000 === 7).length, at < 150 || `${at} ms`], [4498500, 4498500, 'row 2500', 3001, 7, 3001, 4, true]);
-  // Its window goes, and what was in there last is still here.
+  // Those that frames have sent one by one come many at a time, and so do those of a third window in a list. They are as new as if each
+  // had been asked for.
+  window.shSent = []; const many = by => `for (let i = 0; i < 60; i++) parent.shSent.push({ i: i + ${by}, l: [i] })`, all = 'let n = 0; for (const x of parent.shSent) n += x.i + x.l.length; '; await run(many(0)); await run(many(60), g); let first = 0; for (const x of shSent) first += x.i + x.l.length; await 0;
+  await run('const l = [...parent.shSent].slice(0, 60); for (const x of l) { x.i *= 2; x.l.push("f"); } Object.setPrototypeOf(l[30], {})'); let then = 0; for (const x of shSent) then += x.i + x.l.length;
+  ok('sent one by one', [first, then, shSent[30].i, await run(all + 'const x = parent.shSent[3]; x.i = 1000; return [n, x === parent.shSent[3], x.l.join(), parent.shSent[70].l.join()].join("|")', g), shSent[3].i, await run(all + 'return String(n)')], [7260, 9090, 60, '9090|true|3,f|10', 1000, '10084']);
+  // The database of this page takes them, as values and as keys, but no other proxies.
+  { const db = await new Promise((d, no) => { const q = indexedDB.open('shared things'); q.onupgradeneeded = () => q.result.createObjectStore('s'); q.onsuccess = () => d(q.result); q.onerror = no; }), store = () => db.transaction('s', 'readwrite').objectStore('s'), done = q => new Promise(d => q.onsuccess = q.onerror = () => d(q.error ? q.error.name : q.result));
+    w.eval('window.toKeep = { l: [1, , { a: 2 }], k: ["k", [1]], n: null }; toKeep.me = toKeep; toKeep.two = [toKeep.l, toKeep.l]'); const { toKeep } = w, key = await done(store().put({ mine: toKeep }, toKeep.k)), { mine: got } = await done(store().get(['k', [1]]));
+    ok('in the database', [key, got.l.length, 1 in got.l, got.l[2], got.n, got.me === got, got.two[0] === got.l && got.two[1] === got.l, indexedDB.cmp(toKeep.k, ['k', [1]]), await done(store().getKey(IDBKeyRange.only(toKeep.k)))], [['k', [1]], 3, false, { a: 2 }, null, true, true, 0, ['k', [1]]]);
+    ok('other proxies in the database', [failsWith(() => store().put(new Proxy([1], {}), 1)), failsWith(() => store().put([new Proxy({}, {})], 1)), failsWith(() => store().put(1, new Proxy([1], {}))), failsWith(() => store().put(1, [new Proxy([1], { pid: 1, list: true })]))], ['DataCloneError', 'DataCloneError', 'DataError', 'DataError']); db.close(); indexedDB.deleteDatabase('shared things'); }
+  // Its window goes, and what was in there last is still here. A thing that is in several others is still the same one in all of them, in
+  // whatever order they are looked at.
+  w.eval('window.twins = [0, 1].map(() => { const o = { x: 1 }; return { l: ["a"], o, back: [o] }; })'); const twins = [...w.twins], inner = twins.map(x => ({ ...x }));
   const { still } = w; w.eval('window.last = { a: 1, l: [1, { b: 2 }] }'); const { last } = w, deep = last.l; w.eval('last.a = 2; last.l.push(3)'); f.srcdoc = '<p>next'; await new Promise(d => f.onload = d);
   ok('after its window', [JSON.stringify(last), still, deep === last.l, (last.a = 5, last.l.push(4)), last, Array.isArray(deep)], ['{"a":2,"l":[1,{"b":2},3]}', { b: 2 }, true, 4, { a: 5, l: [1, { b: 2 }, 3, 4] }, true]);
-  for (const k of ['shList', 'shLayer', 'shLate', 'shAge', 'shHit']) delete window[k]; f.remove(); g.remove();
+  JSON.stringify(twins[1]); for (const { l, o } of inner) { l.push('later'); o.x = 2; } ok('the same after its window', twins.map((x, i) => [x, x.l === inner[i].l, x.o === inner[i].o, x.back === inner[i].back, x.back[0] === x.o]), Array(2).fill([{ l: ['a', 'later'], o: { x: 2 }, back: [{ x: 2 }] }, true, true, true, true]));
+  for (const k of ['shList', 'shLayer', 'shLate', 'shAge', 'shHit', 'shSent']) delete window[k]; f.remove(); g.remove();
 };
 // The same things are done, by chance, to an object that three windows have and to one that only this one has.
 const sharedByChance = async () => {
