@@ -1509,6 +1509,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
                         d.d.detach(c);
                         d.d.free(c);
                     }
+                    d.d.fresh.clear();
                     format!("<body><parsererror>This page contains the following errors: {e}</parsererror>")
                 }),
             };
@@ -1523,6 +1524,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             (d.d.root, d.d.ids, d.d.quirks) = (root, ids, quirks);
             // What is in there can come into the page as it is.
             let mut l = std::mem::take(&mut d.d.fresh);
+            l.extend(std::mem::take(&mut d.d.late).iter().map(|x| x.0));
             l.iter().for_each(|&n| d.judge_style(n, false));
             // What can be code is looked for in all of it.
             let mut on = d.d.handlers(r);
