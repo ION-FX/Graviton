@@ -2758,6 +2758,7 @@ function copyOf(v, x, seen = new Map(), l = []) {
     if (typeof v === 'function' || typeof v === 'symbol') throw new DOMException(`${String(v).slice(0, 40)} could not be cloned.`, 'DataCloneError');
     if (typeof v !== 'object' || v === null) return v;
     if (seen.has(v)) return seen.get(v);
+    if (winDocState(farWin(v))) throw new DOMException('Window object could not be cloned.', 'DataCloneError');
     const plain = P => P === null || P === Object.prototype || P === Array.prototype; let o; const keep = x => (seen.set(v, x), x);
     if (plain(Object.getPrototypeOf(v))) { o = keep(Array.isArray(v) ? new Array(v.length) : {}); for (const k of Object.keys(v)) o[k] = go(v[k]); return o; }
     if (v[I] !== undefined) throw new DOMException('Node object could not be cloned.', 'DataCloneError');
@@ -3050,7 +3051,7 @@ const brRoots = 'Array ArrayBuffer BigInt BigInt64Array BigUint64Array Boolean D
 const { apply: brApply, construct: brConstruct, getOwnPropertyDescriptor: brDesc } = Reflect, brText = Function.prototype.toString, brTyped = Object.getPrototypeOf(Int8Array);
 // Pages put functions of their own in the place of others, and those ask a frame for the original. They must not run
 // while that is on its way, or it never ends: the bridge itself uses only what was there from the start.
-const { keys: brKeys, hasOwn: brOwns, defineProperty: brDefine, getPrototypeOf: brProto, getOwnPropertyNames: brNamesOf } = Object, { get: brGet, set: brSet, ownKeys: brAllKeys } = Reflect, brIsArray = Array.isArray;
+const { keys: brKeys, hasOwn: brOwns, defineProperty: brDefine, getPrototypeOf: brProto, getOwnPropertyNames: brNamesOf } = Object, { get: brGet, set: brSet, ownKeys: brAllKeys, defineProperty: brPut, deleteProperty: brDrop } = Reflect, brIsArray = Array.isArray;
 const brOf = f => (o, ...a) => brApply(f, o, a), brCut = brOf(String.prototype.split), brIncludes = brOf(Array.prototype.includes), brExec = brOf(RegExp.prototype.exec), brIs = (re, x) => brExec(re, x) !== null, brLive = r => r && brApply(brDeref, r, []);
 const brEach = (l, f) => { const out = []; for (let i = 0; i < l.length; i++) if (i in l) out[i] = f(l[i]); out.length = l.length; return out; };
 const brSyms = brMap(Map); for (const k of Object.getOwnPropertyNames(Symbol)) if (typeof Symbol[k] === 'symbol') brSyms.set(Symbol[k], k);
@@ -3330,6 +3331,9 @@ function winFnCall(win, id, isNew, thisVal, argsArr, inst) {
 }
 // What a script on the other side runs. Everything here touches this window's own objects.
 const brTarget = t => { if (t === 'doc') return document; if (t === 'win') return G; const o = t ? brFind(t.o) : undefined; return o === undefined || t.p === undefined ? o : o[TO] === undefined ? farParts[t.p](o) : t.p === 'words' ? farAsk(o, 'classList', 0) : farAsk(o, 'getContext', 2, '2d'); };
+// A window has the frames in it under their numbers.
+const brNth = (o, k) => o === G && k in G && brIs(/^(0|[1-9]\d*)$/, k) ? frameAt(k) : undefined;
+const brOwnDescOf = (o, k) => { const d = brDesc(o, k), w = d ? undefined : brNth(o, k); return w ? { value: w, writable: false, enumerable: true, configurable: true } : d; };
 // `from` is the number of the window that asks, as the native side knows it.
 function bridgeEntry(req, from) {
   const was = brFrom; brFrom = from;
@@ -3353,6 +3357,15 @@ function bridgeEntry(req, from) {
     }
     const obj = brTarget(req.t);
     if (obj === undefined || obj === null) return noObj(req.t);
+    if (req.op === 'keys') { const l = []; for (let i = 0; obj === G && i in G && frameAt(i); i++) l[i] = String(i); const all = brAllKeys(obj); for (let i = 0; i < all.length; i++) if (typeof all[i] === 'string' && !brIncludes(l, all[i])) l[l.length] = all[i]; return { ok: true, v: l }; }
+    if (req.op === 'desc') {
+      const d = brOwnDescOf(obj, req.k); if (!d) return { ok: true };
+      // Objects stay here, however deep they are: who only wants to know what there is must not get a copy of it all.
+      const v = {}, l = brKeys(d); for (let i = 0; i < l.length; i++) v[l[i]] = brPack(d[l[i]], true, null, 11);
+      return { ok: true, v: brNamed(v, brDesc, null, [obj, req.k]) };
+    }
+    if (req.op === 'define') return { ok: true, v: !brNth(obj, req.k) && brPut(obj, req.k, brUnpack(req.v)) };
+    if (req.op === 'delete') return { ok: true, v: !brNth(obj, req.k) && brDrop(obj, req.k) };
     const far = typeof req.k === 'string' && req.op !== 'has' && foreign(obj) && obj[TO] !== undefined;
     if (far && req.op !== 'get') return { ok: true, v: brPack(farPass(obj, req), true) };
     if (req.op === 'get') {
@@ -3390,23 +3403,25 @@ function mayOpenDoc(el) {
   if (u.protocol === 'about:') return u.pathname === 'blank';
   return u.origin === N.origin() && u.origin !== 'null';
 }
+// The number of the window that `v` stands for, or 0 if it is something else.
+const farWin = v => { const r = brRefs.get(v); return r !== undefined && r.id === undefined && r.win || 0; };
 // Returns the state of a reachable related window's document, `false` when known foreign/opaque,
 // `null` on a transient bridge failure. Never throws and never hands out a foreign document.
 function winDocState(win) {
   if (!win) return false;
-  const kid = N.kidWin(win);
-  if (!kid && N.above.indexOf(win) < 0) return false;
+  const kid = N.kidWin(win), close = kid || N.above.indexOf(win) >= 0;
   try {
     if (kid) { const n = N.frameNode(win); if (n && !mayOpenDoc(wrap(n))) return false; }
-    const r = N.frameBridge(win, { op: 'info' });
+    const r = brAsk(win, { op: 'info' });
     if (r && r.ok && r.v) return brState(win, r.v.i);
-    return r && r.denied ? false : null;
-  } catch { return null; }
+    // One that is not directly in or around this window may just as well be foreign if nobody knows it.
+    return r && r.denied || !close ? false : null;
+  } catch { return close ? null : false; }
 }
 // Windows of frames and of pages around this one, which run elsewhere. Each has a number, and one
 // object that stands for it here. Cross-origin ones follow cross-origin Window rules; same-origin
-// ones also give their window properties through the bridge, and take what a script sets, wherever
-// they are in the tree. Child frames and pages around this one give their document as well.
+// ones also give their document and window properties through the bridge, and take what a script
+// sets, defines and deletes, wherever they are in the tree.
 const winds = brMap(Map), denied = () => new DOMException(`Blocked a frame with origin "${N.origin()}" from accessing a cross-origin frame.`, 'SecurityError');
 // Documents and functions retain their window. The identity caches themselves must not
 // keep an unused frame's thread alive, or discard a new proxy in an old finalizer.
@@ -3427,24 +3442,19 @@ function windowOf(id) {
   const cached = brLive(nearWins.get(id)); if (cached) return cached;
   const go = u => N.winGo(id, goal(u)), away = f => new Proxy({}, { get: (t, k) => typeof k === 'symbol' || k === 'then' ? undefined : f(k), getPrototypeOf: () => null, getOwnPropertyDescriptor: () => undefined, ownKeys() { throw denied(); }, defineProperty() { throw denied(); }, deleteProperty() { throw denied(); }, setPrototypeOf: () => false, has: (t, k) => { if (typeof k === 'symbol' || k === 'then') return false; throw denied(); }, set(t, k, v) { if (k !== 'href' && k !== 'location') throw denied(); go(v); return true; } });
   const loc = away(k => { if (k === 'replace' || k === 'assign') return go; throw denied(); }), i = N.above.indexOf(id);
-  const own = { postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { if (!N.kidWin(id)) return 0; const st = winDocState(id); return st && st.doc ? brGetProp(st, 'win', 'length') || 0 : 0; } };
+  const own = { postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { const n = N.frameNode(id), l = N.winComing(id) || n && !mayOpenDoc(wrap(n)) ? null : winGet('length'); return l ? l.v : 0; } };
   // Asks the window itself. It only answers one of its own origin, which native code decides over there. The origins of the
   // pages around this one are known and stay the same, so what is meant for one of another origin does not even leave here.
   const askWin = (op, k, v) => i >= 0 && N.ancestors[i] !== N.origin() ? null : brAsk(id, { op, t: 'win', k, v: brPack(v, id) });
-  const winGet = (k) => {
-    const r = askWin('get', k);
-    if (r && r.ok) return { v: brUnpack(r.v) };
-    if (r && r.name) throw brError(r.name, r.message);
-    return null;
-  };
+  // What it says, or null if it does not answer. What was thrown over there is thrown here.
+  const told = (op, k, v) => { const r = askWin(op, k, v); if (r && r.name) throw brError(r.name, r.message); return r && r.ok ? r : null; };
+  const winGet = k => { const r = told('get', k); return r && { v: brUnpack(r.v) }; };
   const wSet = (t, k, v) => {
     if (k === 'href' || k === 'location') { go(v); return true; }
     // Same-origin windows take property writes; cross-origin WindowProxy ignores expando writes.
     if (typeof k !== 'string') return true;
-    const r = askWin('set', k, v);
-    if (r && r.name) throw brError(r.name, r.message);
     // False for what cannot be written, which is an error in strict mode.
-    return !r || r.ok !== true || r.v;
+    const r = told('set', k, v); return r ? r.v : true;
   };
   const w = new Proxy({}, {
     get(t, k) {
@@ -3452,21 +3462,36 @@ function windowOf(id) {
       if (brOwns(own, k)) return own[k]; if (k === 'window' || k === 'self' || k === 'frames') return w; if (k === 'closed') return !N.winAlive(id);
       if (k === 'frameElement') { const n = N.frameNode(id); if (n && !mayOpenDoc(wrap(n))) throw denied(); return n ? wrap(n) : null; }
       if (k === 'document') { const st = winDocState(id); if (st) return st.doc; if (st === false) throw denied(); return null; }
-      if (k === 'location') { if (N.kidWin(id) || N.above.indexOf(id) >= 0) { const l = winGet('location'); if (l && l.v !== undefined) return l.v; } return loc; }
-      if (k === 'top') return N.above.length ? windowOf(N.above[N.above.length - 1]) : G; if (k === 'parent') return i < 0 ? G : windowOf(N.above[Math.min(i + 1, N.above.length - 1)]);
+      if (k === 'location') { const l = winGet('location'); return l && l.v !== undefined ? l.v : loc; }
+      if (k === 'top') return N.above.length ? windowOf(N.above[N.above.length - 1]) : G;
+      if (k === 'parent') { if (i >= 0) return windowOf(N.above[Math.min(i + 1, N.above.length - 1)]); const l = N.kidWin(id) ? null : winGet('parent'); return l ? l.v : G; }
       const l = winGet(k); if (l) return l.v;
       if (/^\d+$/.test(k)) return undefined;
       throw denied();
     },
     set(t, k, v) { return wSet(t, k, v); },
-    defineProperty(t, k, d) { if (d && 'value' in d && typeof k === 'string') wSet(t, k, d.value); return true; },
+    defineProperty(t, k, d) {
+      if (typeof k !== 'string') return true;
+      if ((k === 'href' || k === 'location') && brOwns(d, 'value')) return wSet(t, k, d.value);
+      const r = told('define', k, d); return r ? r.v : true;
+    },
+    deleteProperty(t, k) { const r = typeof k === 'string' ? told('delete', k) : null; return r ? r.v : true; },
     has(t, k) {
       if (typeof k !== 'string') return false;
       try { const r = askWin('has', k); if (r && r.ok) return !!r.v; } catch { }
       return XWIN.includes(k) || !N.kidWin(id) && /^\d+$/.test(k);
     },
-    ownKeys() { return XWIN.slice(); },
-    getOwnPropertyDescriptor(t, k) { if (XWIN.includes(k)) return { configurable: true, enumerable: false, writable: true, value: undefined }; return undefined; },
+    ownKeys() { const r = told('keys'); return r ? r.v : XWIN.slice(); },
+    getOwnPropertyDescriptor(t, k) {
+      const r = typeof k === 'string' ? told('desc', k) : null;
+      if (!r) return XWIN.includes(k) ? { configurable: true, enumerable: false, writable: true, value: undefined } : undefined;
+      const d = brUnpack(r.v); if (d === undefined) return undefined;
+      if (brOwns(own, k) && brOwns(d, 'value')) d.value = own[k];
+      // The engine only lets a proxy say that something cannot be deleted if what is behind it has the same.
+      d.configurable = true; return d;
+    },
+    // Else nothing new could be seen in it from then on.
+    preventExtensions(t) { return !told('has', 'self') && Reflect.preventExtensions(t); },
   });
   if (winds.size > 40) for (const k of [...winds.keys()]) if (!N.winAlive(k)) winds.delete(k);
   N.holdFrame(id, true); frRetire.register(w, id);
@@ -3476,7 +3501,7 @@ function windowOf(id) {
 __WINDOWS__
 const frameNamed = k => { for (const f of document.getElementsByTagName('iframe')) if (f.getAttribute('name') === k) return f; };
 const frameAt = i => { const l = document.getElementsByTagName('iframe')[i]; return l ? l.contentWindow : undefined; };
-const inspect = (v, d = 0) => { if (typeof v === 'string') return d ? JSON.stringify(v) : v; if (typeof v === 'function') return `[Function ${v.name}]`; if (typeof v !== 'object' || v === null) return typeof v === 'bigint' ? v + 'n' : String(v); if (v instanceof Error) return `${v.name}: ${v.message}\n${v.stack || ''}`; if (v[I] !== undefined) { const t = N.type(v[I]); return t === 1 ? `<${N.tag(v[I])}>` : `[${v.nodeName}]`; } if (d > 2) return Array.isArray(v) ? '[…]' : '{…}'; try { if (Array.isArray(v)) return '[' + v.slice(0, 50).map(x => inspect(x, d + 1)).join(', ') + (v.length > 50 ? ', …' : '') + ']'; const k = Object.keys(v).slice(0, 30); return '{' + k.map(x => x + ': ' + inspect(v[x], d + 1)).join(', ') + '}'; } catch { return '[object]'; } };
+const inspect = (v, d = 0) => { if (typeof v === 'string') return d ? JSON.stringify(v) : v; if (typeof v === 'function') return `[Function ${v.name}]`; if (typeof v !== 'object' || v === null) return typeof v === 'bigint' ? v + 'n' : String(v); if (v instanceof Error) return `${v.name}: ${v.message}\n${v.stack || ''}`; if (farWin(v)) return '[object Window]'; if (v[I] !== undefined) { const t = N.type(v[I]); return t === 1 ? `<${N.tag(v[I])}>` : `[${v.nodeName}]`; } if (d > 2) return Array.isArray(v) ? '[…]' : '{…}'; try { if (Array.isArray(v)) return '[' + v.slice(0, 50).map(x => inspect(x, d + 1)).join(', ') + (v.length > 50 ? ', …' : '') + ']'; const k = Object.keys(v).slice(0, 30); return '{' + k.map(x => x + ': ' + inspect(v[x], d + 1)).join(', ') + '}'; } catch { return '[object]'; } };
 const console = {}, prop2 = (k, value) => defineProperty(console, k, { value, writable: true, enumerable: true, configurable: true }); const cnt = {}, tms = {};
 for (const l of ['log', 'info', 'warn', 'error', 'debug', 'trace', 'dir', 'dirxml', 'group', 'groupCollapsed', 'table']) prop2(l, (...a) => { if (typeof a[0] === 'string' && a[0].includes('%')) { let i = 1; const f = a[0].replace(/%[sdifoOc%]/g, m => m === '%%' ? '%' : i < a.length ? (m === '%c' ? (i++, '') : inspect(a[i++])) : m); a = [f, ...a.slice(i)]; } N.log(l, a.map(x => inspect(x)).join(' ')); });
 def(console, { groupEnd() { }, clear() { }, assert(...[c, ...a]) { if (!c) console.error('Assertion failed:', ...a); }, count(k = 'default') { console.log(`${k}: ${cnt[k] = (cnt[k] || 0) + 1}`); }, countReset(k = 'default') { cnt[k] = 0; }, time(k = 'default') { tms[k] = N.now(); }, timeEnd(k = 'default') { console.log(`${k}: ${(N.now() - (tms[k] || 0)).toFixed(2)} ms`); }, timeLog(k = 'default') { console.log(`${k}: ${(N.now() - (tms[k] || 0)).toFixed(2)} ms`); }, timeStamp() { }, profile() { }, profileEnd() { } });

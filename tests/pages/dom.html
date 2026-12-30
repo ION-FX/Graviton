@@ -1249,8 +1249,8 @@ test('scripts in frames set variables of other windows', async () => {
   const f = await loadedFrame({ srcdoc: runs }), g = await loadedFrame({ srcdoc: runs }), w = f.contentWindow, take = k => { const v = window[k]; delete window[k]; return v; };
   g.contentWindow.mark = 'next'; let last; const own = (k, d) => Object.defineProperty(window, k, { configurable: true, ...d });
   own('setFixed', { value: 1 }); own('setThrows', { set() { throw new RangeError('no'); } }); own('setHeard', { set(v) { last = v; } });
-  // The one next to it, by its number in the page around both. Other checks add and remove frames meanwhile.
-  const next = 'let s; for (let i = 0; !s && parent.frames[i]; i++) try { if (parent.frames[i].mark === "next") s = parent.frames[i]; } catch { } ';
+  // The one next to it, by its number in the page around both. Other checks add and remove frames meanwhile, so it can be missed.
+  const next = 'let s; for (let n = 0; !s && n < 50; n++) for (let i = 0; !s && parent.frames[i]; i++) try { if (parent.frames[i].mark === "next") s = parent.frames[i]; } catch { } ';
   for (const mode of ['', '"use strict"; ']) {
     const run = (code, o = f) => runIn(o, mode + code), name = mode ? ' in strict mode' : '';
     ok('set around' + name, [await run('parent.setA = 5; return parent.setA'), take('setA'), await run('top.setB = 6; return [top.setB, "setB" in top, "setC" in top].join()'), take('setB'), await run('return Reflect.set(top, "setD", 1)'), take('setD'), await run('parent.setE = 1; parent.setE += 2; return ++parent.setE'), take('setE'), await run('parent.setF = undefined; return "setF" in parent'), 'setF' in window], [5, 5, '6,true,false', 6, true, 1, 4, 4, true, true]); take('setF');
@@ -1283,6 +1283,59 @@ test('nobody else sets variables of other windows', async () => {
     x.remove();
   }
   delete window.setOpen; f.remove();
+});
+// Two frames next to each other in a frame, so that no other check changes how many there are. What `a` runs is in the middle
+// of all of them: a page around it, one around that, and one next to it.
+test('what a window looks like from a frame', async () => {
+  if (!near) return;
+  const f = await loadedFrame({ srcdoc: '<iframe srcdoc="<p>one"></iframe><iframe srcdoc="<p>two"></iframe>' }), m = f.contentWindow, a = m[0], b = m[1], all = document.getElementsByTagName('iframe');
+  a.eval('window.no = f => { try { return f(); } catch (e) { return e.name; } }; window.s = parent.frames[1];');
+  ok('how many frames', [a.eval('[parent.length, parent.frames.length, s.length, length].join()'), a.eval('top.length') === all.length, m.length, a.length, (b.length = 7, a.eval('s.length')), delete b.length, a.eval('typeof s.length')], ['2,2,0,0', true, 2, 0, 7, true, 'undefined']);
+  ok('the one next to it', a.eval('[s.document.body.textContent, s.location.href, s.location === s.location, s.document === parent.document.querySelectorAll("iframe")[1].contentDocument, s.document.defaultView === s, s.document === s.document].join()'), 'two,about:srcdoc,true,true,true,true');
+  ok('what is around it', a.eval('[s.parent === parent, s.top === top, s.parent.parent === top, s.parent.frames[0] === window, s.parent === window, parent.parent === top].join()'), 'true,true,true,true,false,true');
+  ok('a frame in a frame', [a.parent === m, a.parent.parent === window, a.top === window, a.document.body.textContent, a.location.href, a.document === m.document.querySelector('iframe').contentDocument, a.document.defaultView === a], [true, true, true, 'one', 'about:srcdoc', true, true]);
+  a.eval('s.document.body.append("more"); s.document.body.firstChild.id = "seen"'); ok('its nodes', [b.eval('document.body.textContent'), b.document.getElementById('seen').tagName], ['twomore', 'P']);
+  for (const mode of ['', '"use strict"; ']) {
+    const run = code => a.eval(`(() => { ${mode}${code} })()`), name = mode ? ' in strict mode' : '', no = mode ? 'TypeError' : false;
+    // To the page around both, the one around that, the one next to it, and from here to one that is in a frame.
+    for (const [w, to] of [[m, 'parent'], [window, 'top'], [b, 's']]) {
+      const own = (k, d) => w === window ? Object.defineProperty(w, k, d) : w.Object.defineProperty(w, k, d); w.goes = 1; own('stays', { value: 1, configurable: false });
+      ok(`delete from ${to}${name}`, [run(`return [no(() => delete ${to}.goes), "goes" in ${to}, no(() => delete ${to}.goes), Reflect.deleteProperty(${to}, "stays")].join()`), 'goes' in w, run(`return no(() => delete ${to}.stays)`), run(`return no(() => delete ${to}.document)`), w.stays], ['true,false,true,false', false, no, no, 1]);
+      ok(`getters for ${to}${name}`, [run(`let n = 7; Object.defineProperty(${to}, "got", { get() { return [++n, this === ${to}].join(); }, set(v) { n = v; }, configurable: true }); const x = ${to}.got; ${to}.got = 20; return [x, ${to}.got].join()`), w.got, (w.got = 1, w.got), delete w.got, 'got' in w], ['8,true,21,true', '22,true', '2,true', true, false]);
+      ok(`define in ${to}${name}`, [run(`const w = ${to}, d = Object.defineProperty; return [d(w, "fixed", { value: 5, configurable: true }) === w, no(() => { w.fixed = 6; return "quiet"; }), w.fixed, Object.prototype.propertyIsEnumerable.call(w, "fixed"), d(w, "fixed", { value: 6, writable: true }).fixed, (w.fixed = 7, w.fixed), no(() => d(w, "stays", { value: 2 })), Reflect.defineProperty(w, "stays", { value: 2 }), no(() => d(w, "document", { value: 2 }))].join()`), w.fixed, delete w.fixed], [`true,${mode ? 'TypeError' : 'quiet'},5,false,6,7,TypeError,false,TypeError`, 7, true]);
+      // This looks at everything there is, which takes a moment, and is the same in both modes.
+      if (mode) continue;
+      own('shown', { value: 1, enumerable: true, configurable: true }); own('hidden', { value: 2, configurable: true }); w.whole = { a: [1] }; w.eval('window.was = whole');
+      ok(`what is in ${to}`, run(`const w = ${to}, k = Object.keys(w), n = Object.getOwnPropertyNames(w); return [k, n].map(l => ["shown", "hidden", "nothere"].map(x => l.includes(x)).join()).concat(["shown", "hidden", "nothere", "document"].map(x => Object.hasOwn(w, x)), w.hasOwnProperty("shown"), k.length > 50, new Set(n).size === n.length).join()`), 'true,false,false,true,true,false,true,true,false,true,true,true,true');
+      ok(`descriptions of ${to}`, run(`const w = ${to}, d = Object.getOwnPropertyDescriptor(w, "whole"); return [JSON.stringify(Object.getOwnPropertyDescriptor(w, "hidden")), d.value.a[0], Object.getOwnPropertyDescriptor(w, "nothere"), Object.getOwnPropertyDescriptor(w, "postMessage").value === w.postMessage, Object.defineProperty(w, "whole", d) === w].join()`), '{"value":2,"writable":false,"enumerable":false,"configurable":true},1,,true,true'); ok(`put back as it was in ${to}`, w.eval('whole === was'), true);
+      for (const k of ['shown', 'hidden', 'whole', 'was']) delete w[k];
+    }
+    ok('frames by number' + name, run('const w = parent; return [Object.getOwnPropertyNames(w).slice(0, 2), Object.hasOwn(w, "1"), Object.hasOwn(w, "2"), Object.getOwnPropertyDescriptor(w, "1").value === s, no(() => delete w[1]), delete w[2], Reflect.defineProperty(w, "0", { value: 1 }), w.length].join()'), `0,1,true,false,true,${no},true,false,2`);
+  }
+  ok('not one that can be closed', a.eval('[no(() => Object.freeze(parent)), Reflect.preventExtensions(parent), Object.isExtensible(parent), Object.hasOwn(parent, "0")].join()'), 'TypeError,false,true,true');
+  ok('not one that can be copied', [failsWith(() => structuredClone({ m })), failsWith(() => postMessage([a], '*')), a.eval('no(() => structuredClone(top))')], ['DataCloneError', 'DataCloneError', 'DataCloneError']);
+  delete window.stays; f.remove(); ok('gone', [m.closed, failsWith(() => delete m.x), failsWith(() => a.length)], [true, 'none', 'none']);
+});
+// What there is to see of a window of another origin, from one that calls it `w`.
+const strange = 'const no = f => { try { const v = f(); return typeof v === "object" ? "object" : v; } catch (e) { return e.name; } }, l = []; for (const k in w) l.push(k); return [no(() => w.length), no(() => w.document), no(() => w.location), no(() => w.location.href), w.top === top, delete w.seeOpen, no(() => delete w.closed), Object.defineProperty(w, "seeBad", { get: () => 1, configurable: true }) === w, Reflect.defineProperty(w, "seeBad", { value: 1 }), Object.keys(w).length, Object.getOwnPropertyNames(w).join("+"), Object.hasOwn(w, "seeOpen"), JSON.stringify(Object.getOwnPropertyDescriptor(w, "closed")), Object.hasOwn(w, "0"), l.length, JSON.stringify(structuredClone({ w }))].join()';
+const strangely = '0,SecurityError,object,SecurityError,true,true,true,true,true,0,window+self+location+close+closed+focus+blur+frames+length+top+opener+parent+postMessage,false,{"writable":true,"enumerable":false,"configurable":true},false,0,{"w":{}}';
+test('what a window of another origin looks like', async () => {
+  if (!near) return;
+  const f = await loadedFrame({ srcdoc: runs }), here = location.origin, away = here.replace('127.0.0.1', 'localhost'); window.seeOpen = 1;
+  const kinds = [['sandbox', `sandbox="allow-scripts" srcdoc="${runs.replace(/"/g, '&quot;')}"`], ['data', `src="data:text/html,${encodeURIComponent(runs)}"`]]; if (away !== here) kinds.push(['foreign', `src="${away}/frame_probe.html"`]);
+  for (const [name, how] of kinds) {
+    // One in this page, and one in a frame of this origin.
+    const box = el('div', `<iframe ${how}></iframe>`), x = box.firstChild, h = frameOf({ srcdoc: `<iframe ${how}></iframe>` }); await Promise.all([x, h].map(e => new Promise(r => { e.onload = r; if (e === x) document.body.append(box); })));
+    const w = x.contentWindow, deep = h.contentWindow[0]; w.seeOpen = deep.seeOpen = 1;
+    ok(name + ' from around', new Function('w', strange)(w), strangely); ok(name + ' from further around', [new Function('w', strange)(deep), deep.parent === window], [strangely, true]);
+    ok(name + ' to around', [await runIn(x, 'const w = parent; ' + strange), await runIn(x, 'return parent.parent === parent'), window.seeOpen, 'seeBad' in window], [strangely, true, 1, false]);
+    f.contentWindow.other = w; const heard = frameMsg(x, d => d && 'ran' in d, () => { });
+    ok(name + ' from next to it', await runIn(f, `const w = other; w.postMessage({ run: ${JSON.stringify('const w = e.source; ' + strange)} }, "*"); ` + strange), strangely); ok(name + ' to next to it', [(await heard)?.data.ran, await runIn(f, 'return [other.parent === window, "seeBad" in window].join()'), await runIn(x, 'return "seeBad" in window')], [strangely, 'true,false', false]);
+    // One of this origin within a foreign one sees the page around both, and not what is between them.
+    if (name === 'foreign') { await runIn(x, `const f = document.createElement("iframe"); f.src = "${here}/frame_probe.html#sees"; document.body.append(f)`); ok('through a foreign one', await frameUntil(() => window.seeDeep), '0,SecurityError,true,false,false|true,HTML,true,true,true'); delete window.seeDeep; }
+    box.remove(); h.remove();
+  }
+  delete window.seeOpen; f.remove();
 });
 // Not while others measure times.
 const threeWindows = async () => {

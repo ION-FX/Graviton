@@ -1710,6 +1710,9 @@ impl Tab {
         }
         (self.out)(Out::Loading(true));
         (self.out)(Out::Url(u.to_string()));
+        if self.page.is_none() && u.is_http() {
+            super::frame_doc::is_from(self.win, u.origin(), true);
+        }
         self.load = Some(Load { id, how, kept, post: post.clone(), referrer, asked: u.to_string(), from: from.clone(), base: None, rules: rules.clone(), stop: stop.clone(), early: None });
         let (tx, halt, away) = (self.tx.clone(), self.stop.clone(), self.away.clone());
         let send = move |res| {
@@ -2270,6 +2273,7 @@ impl Tab {
         }
         let foreign = !host.part().is_empty();
         self.calm.packed = 0;
+        super::frame_doc::is_from(self.win, host.origin(), false);
         self.page = Some(Page { js, host, doc, since: Instant::now(), painted: false, title: "\0".into(), icon: None, restore, media: false, resized: false, loaded: None, warned: false.into(), objects: false.into(), foreign, swept: Instant::now(), kept: 0, nodes: 0, sweeping: Duration::ZERO, tidy: false, packing: false, unpacked: (0, Instant::now()) });
         if self.cfg.within.is_none() {
             crate::util::mark(|| "committed".into());
