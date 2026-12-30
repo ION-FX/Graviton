@@ -1803,7 +1803,7 @@ class Document extends Node {
   get activeElement() { let f = N.focus(); while (f) { const r = N.rootOf(f), h = N.host(r); if (!h) break; f = h; } return f ? wrap(f) : this.body; }
   hasFocus() { return N.hasFocus(); }
   get cookie() { return N.cookie(); } set cookie(v) { N.setCookie(String(v)); }
-  get URL() { return ids(this) === N.doc ? location.href : N.docKind(this[I], true) || 'about:blank'; } get documentURI() { return this.URL; } get domain() { return location.hostname; } set domain(v) { } get referrer() { return N.referrer(); }
+  get URL() { return ids(this) === N.doc ? location.href : N.docKind(this[I], true) || 'about:blank'; } get documentURI() { return this.URL; } get domain() { return location.hostname || N.origin() === 'null' ? location.hostname : new URL(N.origin()).hostname; } set domain(v) { } get referrer() { return N.referrer(); }
   get readyState() { return this === document ? N.ready() : 'complete'; } get compatMode() { return (ids(this) === N.doc ? N.quirks() : this.contentType === 'text/html' && !this.doctype) ? 'BackCompat' : 'CSS1Compat'; } get characterSet() { return ids(this) === N.doc ? N.charset() : 'UTF-8'; } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { return ids(this) === N.doc ? 'text/html' : N.docKind(this[I], false) || 'text/html'; } get lastModified() { return new Date().toLocaleString('en-US'); }
   get visibilityState() { return N.visible() ? 'visible' : 'hidden'; } get hidden() { return !N.visible(); } get prerendering() { return false; } get wasDiscarded() { return false; }
   get currentScript() { const id = N.curScript(); return id !== 0 && N.host(N.rootOf(id)) !== 0 ? null : wrap(id); } get defaultView() { return this === document ? G : null; } get location() { return this === document ? location : null; } set location(v) { if (this === document) location.href = v; } get scrollingElement() { return this.documentElement; }
@@ -3442,7 +3442,7 @@ function windowOf(id) {
   const cached = brLive(nearWins.get(id)); if (cached) return cached;
   const go = u => N.winGo(id, goal(u)), away = f => new Proxy({}, { get: (t, k) => typeof k === 'symbol' || k === 'then' ? undefined : f(k), getPrototypeOf: () => null, getOwnPropertyDescriptor: () => undefined, ownKeys() { throw denied(); }, defineProperty() { throw denied(); }, deleteProperty() { throw denied(); }, setPrototypeOf: () => false, has: (t, k) => { if (typeof k === 'symbol' || k === 'then') return false; throw denied(); }, set(t, k, v) { if (k !== 'href' && k !== 'location') throw denied(); go(v); return true; } });
   const loc = away(k => { if (k === 'replace' || k === 'assign') return go; throw denied(); }), i = N.above.indexOf(id);
-  const own = { postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { const n = N.frameNode(id), l = N.winComing(id) || n && !mayOpenDoc(wrap(n)) ? null : winGet('length'); return l ? l.v : 0; } };
+  const own = { postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { const n = N.frameNode(id), l = n && !mayOpenDoc(wrap(n)) ? null : winGet('length'); return l ? l.v : 0; } };
   // Asks the window itself. It only answers one of its own origin, which native code decides over there. The origins of the
   // pages around this one are known and stay the same, so what is meant for one of another origin does not even leave here.
   const askWin = (op, k, v) => i >= 0 && N.ancestors[i] !== N.origin() ? null : brAsk(id, { op, t: 'win', k, v: brPack(v, id) });
@@ -3764,6 +3764,12 @@ return {
   // Detached trees nobody references any more are handed back to be freed.
   sweep(roots, gc) { attrsOf = attrList = null; holdRanges(); const cand = loosen(roots); gc(); return fasten(cand); },
   bridge: bridgeEntry,
+  // Another document comes into this window, and what scripts have put on the one before is not on it.
+  turn() {
+    for (const l of Object.values(document[L] || {})) for (const x of l) x.gone = true;
+    const k = Object.keys(document), l = regs.get(N.doc) || []; for (let i = 0; i < l.length; i += 2) { count(l[i + 1], -1); l[i]._t.delete(document); }
+    regsAt(N.doc, []); delete document[L]; delete document[H]; for (let i = 0; i < k.length; i++) delete document[k[i]]; if (adopted(document).length) setAdopted(document, []);
+  },
   unlocked() { document._plSync(0); },
   winFnCall,
   wrap,

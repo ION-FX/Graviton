@@ -275,6 +275,7 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     /// A sign-in as many sites do it, with both ways to hear of its end: a message, and looking where the window is.
@@ -406,16 +407,17 @@ mod tests {
 
     /// What a page says in the end that was loaded with this policy, and what the server was asked for. Every script
     /// of the page with `nonce=ok` can `say`; `{port}` is that of the server, which `localhost` is another site of.
-    /// `/to?x` leads to `x`, and what is asked for with `csp=` in its address comes with that policy.
+    /// `/to?x` leads to `x`, and what is asked for with `csp=` in its address comes with that policy. `/late?x` is a page with
+    /// `x` in it, and `/later?x` leads to `x`, but both only answer once somebody has asked for `/go`.
     fn under(policy: &str, page: &str) -> (Vec<String>, Vec<String>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (port, said, asked) = (l.local_addr().unwrap().port(), Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
         let start = "<script nonce=ok>const say = t => fetch('/said?' + encodeURIComponent(t)), broken = []; document.addEventListener('securitypolicyviolation', e => broken.push([e.effectiveDirective, e.blockedURI.replace(/^\\w+:\\/\\/[^/]*/, ''), e.disposition, e.target.id || e.target.nodeName].join(' ')));
             const wait = ms => new Promise(r => setTimeout(r, ms)), until = async f => { for (let i = 0; i < 200 && !f(); i++) await wait(10); return !!f(); };</script>";
         let (page, policy) = (format!("<!DOCTYPE html><head>{start}{}", page.replace("{port}", &port.to_string())), policy.replace("{port}", &port.to_string()));
-        let (s, a) = (said.clone(), asked.clone());
+        let (s, a, go) = (said.clone(), asked.clone(), Arc::new(AtomicBool::new(false)));
         std::thread::spawn(move || for c in l.incoming() {
-            let (mut c, s, a, page, policy) = (c.unwrap(), s.clone(), a.clone(), page.clone(), policy.clone());
+            let (mut c, s, a, page, policy, go) = (c.unwrap(), s.clone(), a.clone(), page.clone(), policy.clone(), go.clone());
             std::thread::spawn(move || {
                 let (mut b, mut got) = ([0; 4096], String::new());
                 while !got.contains("\r\n\r\n") {
@@ -430,7 +432,14 @@ mod tests {
                 let rest = String::from_utf8_lossy(&crate::net::url::percent_decode(rest)).into_owned();
                 let mut head = rest.split_once("csp=").map_or(String::new(), |c| format!("Content-Security-Policy: {}\r\n", c.1));
                 let (mut code, mut mime, mut body) = ("200 OK", "text/html", String::new());
+                let start = Instant::now();
+                while what.starts_with("/late") && !go.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
                 match what {
+                    "/go" => go.store(true, Ordering::SeqCst),
+                    "/late" => body = format!("<!DOCTYPE html><title>late</title><body>{}", rest.split("csp=").next().unwrap()),
+                    "/later" => (code, head) = ("302 Found", format!("Location: {rest}\r\n")),
                     "/page" => (head, body) = (policy, page),
                     "/said" => s.lock().unwrap().push(rest.clone()),
                     "/to" => (code, head) = ("302 Found", format!("Location: {rest}\r\n")),
@@ -465,6 +474,96 @@ mod tests {
         assert_eq!(l.pop().as_deref(), Some("end"), "it has not come to its end: {l:?}");
         let asked = asked.lock().unwrap().clone();
         (l, asked)
+    }
+    /// The start of a page with frames that wait for their server, see `/late` above. `tell` says what `f` gives for each of
+    /// them, or the name of what it throws. All that is asked before `go` has to be answered without the server.
+    const LATE: &str = "<body><script nonce=ok>
+        for (const k of ['error', 'unhandledrejection']) addEventListener(k, e => { say('broken: ' + (e.reason || e.message)); say('end'); });
+        const late = (...l) => '/late?' + encodeURIComponent(l.join('')), code = t => `<script nonce=ok>${t}</` + 'script>', all = [], start = performance.now();
+        const frame = (src, set) => { const f = document.createElement('iframe'); f.src = src; f.loads = 0; f.onload = () => f.loads++; if (set) set(f); document.body.append(f); all.push(f); return f; };
+        const no = f => { try { return f(); } catch (e) { return e.name; } }, tell = (f, ...l) => say((l.length ? l : all).map(x => no(() => [f(x.contentWindow, x)].flat().map(String).join())).join('; '));
+        const go = async () => { const t = performance.now() - start; await fetch('/go'); await until(() => all.every(f => f.loads || f.out)); return t < 5000 ? 'at once' : 'after ' + t; };</script>";
+
+    /// Nobody has to wait for the server of a frame that is asked for something. It has an empty page until then, and
+    /// what scripts leave in its window stays there for the page that comes.
+    #[test]
+    fn frames_that_wait_for_their_server() {
+        let page = "<iframe id=x src='/late?<script nonce=ok>self.saw = [typeof kept, self.changed, [].more, name].join(); var changed = \"there\", mine = 1</script>'></iframe><script nonce=ok type=module>
+            const f = document.getElementById('x'), w = f.contentWindow, d = w.document, A = w.Array; f.loads = 0; f.onload = () => f.loads++; all.push(f);
+            await tell(w => [w.document.URL, w.location.href, w.document.readyState, w.document.documentElement.outerHTML, w.document.compatMode, w.document.title === '', w.document.domain, new URL(w.document.baseURI).pathname, w.length, w.nothing, 'nothing' in w, Object.hasOwn(w, 'Array'), w.parent === self, f.contentDocument === w.document, w.eval('document.URL')]);
+            const n = [], put = t => e => n.push(t);
+            w.kept = () => 'kept'; w.changed = 'here'; w.Array.prototype.more = 1; w.name = 'named'; w.gone = 1; delete w.gone; Object.defineProperty(w, 'got', { get: () => 7, configurable: true }); w.eval('var made = 8');
+            w.addEventListener('load', put('load')); w.addEventListener('pagehide', put('pagehide')); w.addEventListener('own', put('own')); d.addEventListener('own', put('own of the document')); d.extra = 1; d.title = 'mine';
+            new w.MutationObserver(put('changed')).observe(d, { childList: true, subtree: true }); await wait(30); n.length = 0;
+            const p = d.createElement('p'); p.textContent = 'made'; const b = d.body; b.append(p); await wait(30); n.length = 0; w.setTimeout(put('early'), 1); await until(() => n.length); w.setTimeout(put('late'), 1500);
+            await tell((w, f) => [w.kept(), w.changed, w.got, w.made, w.document.title, w.document.body.innerHTML, f.loads, n]);
+            // One in a frame, asked from another one next to it.
+            const h = document.createElement('iframe'); h.srcdoc = '<iframe></iframe><iframe src=\"' + late(code('self.saw = self.put')) + '\"></iframe>'; document.body.append(h); await until(() => h.contentWindow.length === 2);
+            await say(h.contentWindow[0].eval('const w = parent.frames[1]; w.put = 5; [w.document.URL, w.put, w.length, w.parent === parent].join()'));
+            await say(await go()); await until(() => h.contentDocument.readyState === 'complete');
+            await tell((w, f) => [w === f.contentWindow, w.document.title, w.document.readyState, w.document.compatMode, w.saw, w.changed, w.mine, w.kept(), w.got, w.made, 'gone' in w, w.Array === A, w.document.extra, w.document.body.textContent.includes('made'), f.loads]);
+            await say([b.isConnected, p.parentNode === b, p.textContent, w.document.body.appendChild(p) === p, p.isConnected].join()); await say(String(h.contentWindow[1].saw));
+            w.dispatchEvent(new w.Event('own')); w.document.dispatchEvent(new w.Event('own')); await until(() => n.includes('late')); await say(n.join());
+            // From now on it is a page like any other: the next one gets another window.
+            f.loads = 0; w.eval('location.href = \"/late?next\"'); await until(() => f.loads); await tell(w => [w.document.title, typeof w.kept, w.got, new URL(w.document.referrer).pathname]); say('end');
+        </script>";
+        let (l, _) = under("", &(LATE.to_string() + page));
+        assert_eq!(l, [
+            "about:blank,about:blank,complete,<html><head></head><body></body></html>,BackCompat,true,127.0.0.1,/page,0,undefined,false,true,true,true,about:blank",
+            "kept,here,7,8,mine,<p>made</p>,0,early",
+            "about:blank,5,0,true",
+            "at once",
+            "true,late,complete,CSS1Compat,function,here,1,named,there,1,kept,7,8,false,true,undefined,false,1",
+            "false,true,made,true,true", "5",
+            "early,pagehide,load,own,late", "late,undefined,undefined,/late",
+        ]);
+    }
+    /// However fast the server of a frame is, its page does not come while the script that has made it is still busy, or
+    /// before one that is right behind it.
+    #[test]
+    fn frames_that_do_not_have_to_wait() {
+        let (l, _) = under("", "<body><p>Something to see<iframe id=x src=/frame></iframe><script>
+            const busy = () => { const t = performance.now(); while (performance.now() - t < 150); }, first = w => { busy(); const l = [w.document.URL, w.document.scripts.length]; w.left = 1; return l; }, a = first(x.contentWindow);
+            onload = async () => { const f = document.createElement('iframe'); f.src = '/frame'; document.body.append(f); const b = first(f.contentWindow); await new Promise(r => f.onload = r);
+                for (const [l, w] of [[a, x.contentWindow], [b, f.contentWindow]]) await say([...l, w.document.URL.replace(/.*\\//, ''), w.document.scripts.length, w.left].join()); say('end'); };
+        </script>");
+        assert_eq!(l, ["about:blank,0,frame,1,1"; 2]);
+    }
+    /// The empty page is only for those who may see the one that is on its way, and nothing of it is left for a page
+    /// that is not of the same origin.
+    #[test]
+    fn frames_that_wait_and_are_not_for_everybody() {
+        let (l, _) = under("", &(LATE.to_string() + "<script type=module>
+            const src = late(code('onmessage = e => e.source.postMessage([typeof kept, self.origin].join(), \"*\")')), away = 'http://localhost:{port}', look = (w, f) => [no(() => w.document.URL), f.contentDocument && f.contentDocument.URL, no(() => w.location.href), w.length, no(() => (w.kept = 1, w.kept))];
+            frame(away + src); frame(src, f => f.sandbox = 'allow-scripts'); frame('data:text/html,' + encodeURIComponent('<p>')); await tell(look);
+            // Also not in the moment in which the frame begins.
+            const quick = new Set(); for (let i = 0; i < 15; i++) { const f = frame(away + src); quick.add(no(() => f.contentWindow.location.href)); f.remove(); all.pop(); await wait(0); } await say([...quick].join());
+            const same = frame(src, f => f.sandbox = 'allow-scripts allow-same-origin'), sent = frame('/later?' + away + src), shut = frame(src + 'csp=sandbox allow-scripts'), less = frame(src + 'csp=sandbox allow-scripts allow-same-origin');
+            await tell(look, same, sent, shut, less); await say(await go()); await tell((w, f) => no(() => [w.document.title, w.kept, f.contentDocument === w.document]));
+            const ask = f => new Promise(r => { onmessage = e => r(e.data); f.contentWindow.postMessage('', '*'); }), got = []; for (const f of all) if (f !== all[2]) got.push((await ask(f)).replace(/:\\d+$/, '')); await say(got.join('; ')); say('end');
+        </script>"));
+        let no = "SecurityError,null,SecurityError,0,SecurityError";
+        let yes = "about:blank,about:blank,about:blank,0,1";
+        assert_eq!(l, [[no; 3].join("; "), "SecurityError".into(), [yes; 4].join("; "), "at once".into(),
+            "SecurityError; SecurityError; SecurityError; late,1,true; SecurityError; SecurityError; late,undefined,true".into(),
+            "undefined,http://localhost; undefined,null; number,http://127.0.0.1; undefined,http://localhost; undefined,null; undefined,http://127.0.0.1".into()]);
+    }
+    /// The page that comes goes by its own policy, also in a window that was there before. And whoever writes a page into
+    /// the empty one keeps that.
+    #[test]
+    fn frames_that_wait_and_what_scripts_do_with_them() {
+        let (l, asked) = under("Content-Security-Policy: script-src 'nonce-ok' 'strict-dynamic' 'unsafe-eval'\r\n", &(LATE.to_string() + "<script nonce=ok type=module>
+            const f = frame(late(code('self.saw = 1'), '<script>self.bad = 1</' + 'script><script src=/script?old></' + 'script>') + encodeURIComponent(\"csp=script-src 'nonce-ok'\")), w = f.contentWindow;
+            const s = w.document.createElement('script'); s.src = '/script?old'; w.document.head.append(s); await until(() => w.ran); await say([w.eval('1 + 1'), w.ran].join());
+            const g = frame(late('never')), d = g.contentDocument; g.out = 1; d.open(); d.write('<title>written</title><p>by hand' + code('self.wrote = 1')); d.close(); await until(() => g.loads);
+            const r = frame(late('removed')), rw = r.contentWindow; rw.left = 1; r.out = 1; r.remove(); await say([rw.left, rw.closed, r.contentWindow].join());
+            const e = frame(late('elsewhere')), ew = e.contentWindow; ew.left = 2; ew.location.href = late('there'); await say(ew.document.URL);
+            const k = frame(late(code(\"Promise.all([fetch('/script?own').then(r => r.status), new Promise(r => indexedDB.open('x').onsuccess = () => r('stored')), new Promise(r => new Worker('/imports?/script?in', { type: 'module' }).onmessage = e => r(e.data)), new Promise(r => { onmessage = e => r(e.data); postMessage('heard', '*'); })]).then(l => self.did = [left, ...l].join())\"))); k.contentWindow.left = 3;
+            await say(await go()); await say([w.saw, w.bad, w.ran, no(() => w.eval('1'))].join()); await wait(200); await say([g.contentDocument.title, g.contentDocument.body.textContent.slice(0, 7), g.contentWindow.wrote, g.loads].join());
+            await say([e.contentDocument.body.textContent, ew.left, e.loads].join()); await until(() => k.contentWindow.did); await say(k.contentWindow.did); say('end');
+        </script>"));
+        assert_eq!(l, ["2,old", "1,true,", "about:blank", "at once", "1,,old,EvalError", "written,by hand,1,1", "there,2,1", "3,200,stored,ran,heard"]);
+        assert_eq!(asked.iter().filter(|a| *a == "/script?old").count(), 1);
     }
     const STRICT: &str = "Content-Security-Policy: script-src 'nonce-ok'; object-src 'none'; base-uri 'none'\r\n";
 

@@ -132,6 +132,8 @@ pub enum Cmd {
     Seen(bool),
     /// For frames: whether the page around it is dark where the frame is.
     Ground(bool),
+    /// For frames: the script that has made it, or comes right behind it, is through, so its first page can come.
+    Come,
     /// For frames: the Tab key has come in, from behind or not.
     TabIn(bool),
     Reload(bool),
