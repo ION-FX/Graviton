@@ -26,6 +26,7 @@ Changes to the C code are marked with `graviton:`:
 - Debugging output needs `JS_ENABLE_DUMPS`; it used to cost 16 bytes in every string.
 - `Date.parse` takes a minus after a time for an offset from UTC instead of skipping it.
 - `JS_SetImportFunction` lets the host answer `import()`.
+- `JS_SetEvalFunction` lets the host say whether a text may become code (`eval`, `new Function`).
 - `JS_ListProperties` makes what classes of the browser have enumerable, and their constants constant.
 - `JS_READ_OBJ_INNER_NAMES` makes private symbols of the names in a script that begin with `_`, so that
   pages do not see what the browser keeps in its objects. `JS_DefineKept` gives a class an attribute that is

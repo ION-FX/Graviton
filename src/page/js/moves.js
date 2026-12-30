@@ -130,7 +130,7 @@ function come(n, how, doc) {
   const st = brState(to.win, to.inst), objs = [];
   for (let i = 0; i < r.held.length; i++) { const h = r.held[i]; objs.push(arrive(l[h.n], h, st, h.n === 0 && !r.f ? as : undefined)); }
   if (N.type(doc[I]) === 9 && doc !== document) N.home(l[0], doc[I]);
-  if (on.length) handlersOf(on);
+  if (on.length) handlersIn(on);
   // Everything has to be in its place by now, as others may ask while this window does. What a page has put on the nodes over
   // there is fetched, as nobody else could find it. Then custom elements are told.
   const top = wrap(l[0]);
@@ -149,6 +149,8 @@ function arrive(id, h, st, w) {
     if (w[ST] && w[ST][S].was) w[ST][S] = w[ST][S].was; if (w[CL]) delete w[CL][TO];
   }
   brObjs.set(h.k, w); brIds.set(w, h.k); brMoves.set(w, h.m);
+  // What it hears is what comes with it, also for an event that was on its way when it left.
+  if (left !== null) left.delete(w);
   for (const x of h.v || NIL) w[x[0]] = brUnpack(x[1]);
   for (const [type, f, as, once, passive] of h.l || NIL) if (typeof as === 'string') setHandler(w, as, brUnpack(f)); else EventTarget.prototype.addEventListener.call(w, type, brUnpack(f), { capture: as, once, passive });
   for (const [what, f, o] of h.w || NIL) watchFor(w, what, brUnpack(f), o);

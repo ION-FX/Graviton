@@ -1174,6 +1174,19 @@ test('what else goes along to a frame', async () => {
   // It stays what it is when the frame goes.
   const last = b.lastChild; b.append(m); f.remove(); await new Promise(r => setTimeout(r, 60)); ok('without the frame', [m.title, m.firstChild === kid, document.body.appendChild(m) === m, m.ownerDocument === document, kid.parentNode === m], ['y', true, true, true, true]); m.remove();
 });
+test('handlers and styles of nodes that move', async () => {
+  if (!near) return;
+  const rule = c => `<meta http-equiv=Content-Security-Policy content="${c}">`, f = frameOf(), g = await loadedFrame({ srcdoc: rule("script-src 'none'; style-src 'none'") + '<body><b onclick="top.hit()"></b><p style="width: 7px"></p>' });
+  const s = await loadedFrame({ sandbox: 'allow-same-origin', srcdoc: '<body><b onclick="top.hit()"></b><script>top.hit()<\/script>' }), b = f.contentDocument.body, c = g.contentDocument.body, n = s.contentDocument.body;
+  window.hits = 0; window.hit = () => hits++; const made = () => el('div', '<b onclick="top.hit()"></b>').firstChild, click = e => { const was = hits; e.dispatchEvent(new Event('click')); return hits - was; }, to = (p, e) => { p.append(e); return click(e); };
+  const own = made(), none = made(); let mine = 0; own.onclick = () => mine++; none.onclick = null;
+  ok('only what is still a handler', [to(b, made()), to(b, own), mine, to(b, none), none.onclick, to(document.body, own), mine, to(document.body, none)], [1, 0, 1, 0, null, 0, 2, 0]);
+  const x = made(), l = () => { b.append(x); x.onclick = null; document.body.append(x); }; el('p').append(x); x.addEventListener('go', l); x.dispatchEvent(new Event('go')); ok('taken away over there while an event is on its way', [x.parentNode === document.body, click(x)], [true, 0]);
+  const y = made(), z = c.querySelector('b'), q = n.querySelector('b'); ok('under a policy', [to(c, y), y.onclick, to(document.body, y), to(document.body, z), z.onclick, to(b, z), to(b, z.cloneNode())], [0, null, 1, 0, null, 0, 0]);
+  const w = made(), t = n.querySelector('script'); ok('without scripts', [to(n, w), to(document.body, w), to(document.body, q), to(b, q.cloneNode())], [0, 1, 0, 0]); const was = hits; document.body.append(t); ok('nor does its script run later', hits - was, 0);
+  const p = c.querySelector('p'), st = el('p'); st.style.width = '7px'; document.body.append(p); c.append(st); ok('styles', [p.getAttribute('style'), p.style.width, getComputedStyle(p).width === '7px', getComputedStyle(st).width], ['width: 7px', '', false, '7px']);
+  for (const e of [own, none, x, y, z, w, q, t, p, f, g, s]) e.remove();
+});
 test('nodes between frames, and who may not have them', async () => {
   if (!near) return;
   const f = frameOf(), g = frameOf(), a = f.contentDocument, b = g.contentDocument, x = el('div', '<i>'), i = x.firstChild; a.body.append(x); b.body.append(x);

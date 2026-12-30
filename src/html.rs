@@ -205,13 +205,19 @@ fn tag(s: &str, p: usize) -> (Tok, usize) {
                 None => {}
             }
         }
-        if !attrs.iter().any(|(n, _)| *n == k) {
+        if attrs.iter().any(|(n, _)| *n == k) {
+            if matches!(name.as_str(), "script" | "style" | "link") && !attrs.iter().any(|a| a.0 == TWICE) {
+                attrs.push((TWICE.into(), String::new()));
+            }
+        } else {
             attrs.push(if k.contains('\0') || v.contains('\0') { (whole(k), whole(v)) } else { (k, v) });
         }
     }
     (if end { Tok::End(name) } else { Tok::Start { name, attrs, self_close } }, i)
 }
 
+/// Stands among the attributes if one of them was there twice, see `Dom::twice`. No name can have a zero in it.
+pub const TWICE: &str = "\0twice";
 /// Elements with nothing but text up to their end tag.
 const RAW: &[&str] = &["script", "style", "title", "textarea", "noscript", "xmp", "iframe", "noembed", "noframes"];
 
@@ -330,7 +336,7 @@ impl Scan {
             let st = 1 + (c == b'/') as usize;
             let n = rest[st..].iter().position(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>')).map_or(rest.len(), |n| n + st);
             let name = s[p + 1..p + n].to_ascii_lowercase();
-            let of_use = matches!(name.as_str(), "link" | "base" | "video" | "template" | "/template" | "svg" | "math") || RAW.contains(&name.as_str());
+            let of_use = matches!(name.as_str(), "link" | "base" | "meta" | "video" | "template" | "/template" | "svg" | "math") || RAW.contains(&name.as_str());
             let (attrs, end, alone) = if of_use {
                 match tag(s, p) {
                     (Tok::Eof, _) => return,
@@ -346,7 +352,7 @@ impl Scan {
             match name.as_str() {
                 "template" => self.depth += 1,
                 "/template" => self.depth = self.depth.saturating_sub(1),
-                "link" | "base" | "video" if self.depth == 0 => f(end, &name, &attrs, ""),
+                "link" | "base" | "meta" | "video" if self.depth == 0 => f(end, &name, &attrs, ""),
                 "svg" | "math" if !alone => self.foreign.push(name.clone()),
                 // Nothing ends `<plaintext>`. And after a `<col>` in a `<template>` the parser leaves tags
                 // out, also those that would have text in them.
@@ -844,6 +850,9 @@ impl Parser {
         let e = dom.el_mut(el).unwrap();
         e.attrs.reserve_exact(attrs.len());
         for (k, v) in &attrs {
+            if k == TWICE {
+                continue;
+            }
             let k = match ns {
                 Ns::Svg => SVG_ATTRS.iter().find(|t| t.eq_ignore_ascii_case(k)).copied().unwrap_or(k),
                 Ns::MathMl if k == "definitionurl" => "definitionURL",
@@ -851,8 +860,11 @@ impl Parser {
             };
             e.give(k, v);
         }
-        if matches!(tag, "img" | "video" | "audio" | "iframe" | "input" | "source" | "style" | "link" | "base" | "meta") || tag.contains('-') || attrs.iter().any(|a| a.0.starts_with("on")) {
+        if matches!(tag, "img" | "video" | "audio" | "iframe" | "object" | "embed" | "input" | "source" | "style" | "link" | "base" | "meta") || tag.contains('-') || attrs.iter().any(|a| a.0.starts_with("on") || matches!(a.0.as_str(), "style" | "nonce")) {
             dom.fresh.push(el);
+        }
+        if attrs.iter().any(|a| a.0 == TWICE) {
+            dom.twice.insert(el, ());
         }
         let (p, b) = self.place(dom, foster);
         dom.insert(p, el, b);
@@ -1683,6 +1695,10 @@ impl Parser {
                         }
                         let target = if n == "html" { self.stack.first().copied() } else { self.stack.get(1).copied() }.unwrap_or(0);
                         if !self.fragment && target != 0 && dom.is_html(target, n) {
+                            // What comes with them is looked at like that of a new element.
+                            if attrs.iter().any(|a| matches!(a.0.as_str(), "style" | "nonce") && dom.attr(target, &a.0).is_none()) {
+                                dom.fresh.push(target);
+                            }
                             for (k, v) in attrs {
                                 if dom.attr(target, &k).is_none() {
                                     dom.set_attr(target, &k, &v);

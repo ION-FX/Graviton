@@ -15,6 +15,8 @@ use crate::gfx::list::List;
 use crate::gfx::*;
 use crate::given::Body;
 use crate::layout::{BoxId, LBox, Layout, Res};
+use super::bind;
+use crate::net::csp::{self, Broken, Csp, Dir, Guard, Live, Trust};
 use crate::net::url::Url;
 use crate::net::{self, Kind, Request, Response};
 use crate::paint::{Icons, Mark, Painter, Tiles};
@@ -41,6 +43,36 @@ pub enum Want {
     Module(String),
     Js(u32),
     Icon,
+}
+
+/// Something that the page's own policy does not allow, for `securitypolicyviolation`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Breach {
+    /// The element that it stands in, or 0.
+    pub node: NodeId,
+    pub dir: &'static str,
+    /// An address, or a word such as `inline`.
+    pub blocked: String,
+    /// The beginning of the text, if the policy wants it.
+    pub sample: String,
+    pub policy: Arc<str>,
+    /// It was only noted, and has not been stopped.
+    pub quiet: bool,
+}
+/// So many of them wait for the page at most: a loop may break a rule in each turn.
+const MAX_BREACHES: usize = 1000;
+
+/// What a request is for, in the words of a policy.
+pub fn dir_of(k: Kind) -> Dir {
+    match k {
+        Kind::Script => Dir::ScriptElem,
+        Kind::Style => Dir::StyleElem,
+        Kind::Image => Dir::Img,
+        Kind::Font => Dir::Font,
+        Kind::Media => Dir::Media,
+        Kind::Fetch => Dir::Connect,
+        Kind::Document | Kind::Frame => Dir::Frame,
+    }
 }
 
 fn hash(t: &(impl Hash + ?Sized)) -> u64 {
@@ -75,6 +107,10 @@ struct Source {
     dirty: bool,
     /// Scripts said `sheet.disabled = true`.
     off: bool,
+    /// The policies that were there when a `<style>` got its text. One that comes later does not go for it.
+    rules_then: Option<Csp>,
+    /// They do not allow it, so there is no sheet.
+    barred: bool,
 }
 
 pub struct Painted {
@@ -158,6 +194,17 @@ pub struct Doc {
     pub gen: u32,
     next: u32,
     pub wants: HashMap<u32, (Want, Arc<AtomicBool>)>,
+    /// What the page has ruled out. The frames in it look at the same.
+    pub csp: Arc<Live>,
+    /// While the module of a worker starts, the policies of the page that has made it: they go for all that it imports
+    /// before it runs, as if the page had asked for that.
+    pub outside: Option<Csp>,
+    /// The number that the server has answered with.
+    pub status: u16,
+    /// What of that goes for requests that are on their way, and the addresses that were asked for.
+    sent: HashMap<u32, (Arc<Guard>, Url)>,
+    /// What scripts have not been told about yet.
+    pub breaches: Vec<Breach>,
     pub blobs: Blobs,
     pub lent: Lent,
     /// What has been asked for before the parser got there.
@@ -298,6 +345,11 @@ impl Doc {
             gen,
             next: 1,
             wants: HashMap::default(),
+            csp: Default::default(),
+            outside: None,
+            status: 200,
+            sent: HashMap::default(),
+            breaches: vec![],
             blobs: Default::default(),
             lent: Default::default(),
             early: None,
@@ -364,9 +416,26 @@ impl Doc {
     }
     /// The same, but `msg` makes a message of the answer, on a thread of the network.
     pub fn request_as(&mut self, mut req: Request, want: Want, msg: impl FnOnce(u32, u32, Result<Response, String>) -> Msg + Send + 'static) {
+        // Nobody has asked for the picture of the tab, so nobody hears that there is none.
+        let icon = matches!(want, Want::Icon);
         let (id, stop) = self.begin(want);
         let (tx, gen) = (self.tx.clone(), self.gen);
         let done = move |res| drop(tx.send(msg(gen, id, res)));
+        let csp = self.csp.get();
+        if csp.upgrades() {
+            req.url = csp::safer(&req.url);
+        }
+        // Whoever knows more about what it is for has asked already.
+        if req.guard.is_none() {
+            let (dir, t) = (dir_of(req.kind), Trust::default());
+            if if icon { csp.stops(&csp.request(dir, &req.url, false, &t)) } else { !self.may_load(dir, &req.url, &t) } {
+                return done(Err(csp::error(&[])));
+            }
+            req.guard = self.guard(dir, t);
+        }
+        if !icon {
+            self.remember(id, &req);
+        }
         match req.url.scheme.as_str() {
             "blob" => {
                 let (b, u) = (self.held(&req.url), req.url);
@@ -381,7 +450,9 @@ impl Doc {
                 if super::fetch::mixed_load(&page, &req.url, kind) {
                     return done(Err("mixed content blocked".into()));
                 }
-                if let Some(stop) = self.early.as_ref().and_then(|e| e.claim(&req, &self.tx, gen, id)) {
+                // A file that is trusted for what is in it is looked at by who has asked here.
+                let summed = req.guard.as_ref().is_some_and(|g| !g.trust.sums.is_empty());
+                if let Some(stop) = self.early.as_ref().filter(|_| !summed).and_then(|e| e.claim(&req, &self.tx, gen, id)) {
                     if let Some(w) = self.wants.get_mut(&id) {
                         w.1 = stop;
                     }
@@ -393,7 +464,18 @@ impl Doc {
         }
     }
     /// The answer to a request by the same rules, for somebody who waits for it.
-    pub fn request_now(&self, req: Request) -> Result<Response, String> {
+    pub fn request_now(&mut self, mut req: Request) -> Result<Response, String> {
+        if self.csp.get().upgrades() {
+            req.url = csp::safer(&req.url);
+        }
+        let (guard, url) = (req.guard.clone(), req.url.clone());
+        let r = self.request_here(req);
+        match guard {
+            Some(g) => self.judged(&g, &url, r, |r| r.redirected.then(|| r.url.clone())),
+            None => r,
+        }
+    }
+    fn request_here(&self, req: Request) -> Result<Response, String> {
         match req.url.scheme.as_str() {
             "blob" => self.blob(&req.url).ok_or("blob not found".into()),
             "file" | "graviton" if self.url.scheme != req.url.scheme => Err("not allowed to load local resource".into()),
@@ -409,7 +491,186 @@ impl Doc {
         self.request(Request::get(u, kind, Some(self.site())), want);
         true
     }
+
+    // ---- the policy of the page
+
+    /// What is asked for goes with the request, for all the places that servers may send it on to.
+    pub fn guard(&self, dir: Dir, trust: Trust) -> Option<Arc<Guard>> {
+        let (rules, dir) = match &self.outside {
+            Some(c) if dir == Dir::ScriptElem => (c.clone(), Dir::Worker),
+            _ => (self.csp.get(), dir),
+        };
+        let upgrade = rules.upgrades();
+        // What an extension does in a page is not the page's doing.
+        let rules = if trust.free || bind::world() != 0 { Csp::default() } else { rules };
+        (upgrade || trust.free || !rules.is_empty()).then(|| Arc::new(Guard { rules, dir, trust, upgrade, also: None }))
+    }
+    /// Why an element may be trusted with what it wants to load. `parsed`: it stands in the text of the page.
+    pub fn trust(&self, n: NodeId, parsed: bool) -> Trust {
+        Trust { nonce: self.key(n).unwrap_or("").into(), parsed, sums: self.d.attr(n, "integrity").unwrap_or("").into(), free: bind::world() != 0 }
+    }
+    /// The nonce of an element, unless it looks as if something before it had swallowed the beginning of its tag.
+    fn key(&self, n: NodeId) -> Option<&str> {
+        let e = self.d.el(n)?;
+        let torn = self.d.twice.contains_key(&n) || e.tag.as_str() == "script" && csp::torn(e.attrs.iter().map(|a| (a.0.as_str(), &*a.1)));
+        Some(self.d.nonce(n)).filter(|k| !k.is_empty() && !torn)
+    }
+    /// Asks the policy of the page whether a file may be loaded. What it does not allow is told to the page.
+    pub fn may_load(&mut self, dir: Dir, u: &Url, t: &Trust) -> bool {
+        let csp = self.csp.get();
+        if csp.is_empty() || t.free || bind::world() != 0 {
+            return true;
+        }
+        let u = if csp.upgrades() { csp::safer(u) } else { u.clone() };
+        let l = csp.request(dir, &u, false, t);
+        !self.broken(&csp, &l, 0, &csp::told_as(&u), "")
+    }
+    /// The same for a script file, whoever wants it.
+    pub fn may_run(&mut self, u: &Url, t: &Trust) -> bool {
+        match self.outside.clone() {
+            Some(c) => t.free || !c.stops(&c.request(Dir::Worker, &if c.upgrades() { csp::safer(u) } else { u.clone() }, false, t)),
+            None => self.may_load(Dir::ScriptElem, u, t),
+        }
+    }
+    /// The same for code or style that is in the page itself.
+    pub fn may_inline(&mut self, dir: Dir, n: NodeId, parsed: bool, text: &str) -> bool {
+        let csp = self.csp.get();
+        if csp.is_empty() || bind::world() != 0 {
+            return true;
+        }
+        self.inline_by(&csp, dir, n, parsed, text)
+    }
+    fn inline_by(&mut self, csp: &Csp, dir: Dir, n: NodeId, parsed: bool, text: &str) -> bool {
+        let l = csp.inline(dir, self.key(n), parsed, text);
+        !self.broken(csp, &l, n, "inline", text)
+    }
+    /// The same for a `javascript:` address.
+    pub fn may_address(&mut self, text: &str) -> bool {
+        // It stands in the page and runs there, also if an extension has clicked on the link.
+        let csp = self.csp.get();
+        let l = csp.address(text);
+        !self.broken(&csp, &l, 0, "inline", text)
+    }
+    /// The same for text that a script makes into code.
+    pub fn may_eval(&mut self, wasm: bool, text: &str) -> bool {
+        if bind::world() != 0 {
+            return true;
+        }
+        let csp = self.csp.get();
+        let l = csp.eval(wasm);
+        !self.broken(&csp, &l, 0, if wasm { "wasm-eval" } else { "eval" }, text)
+    }
+    /// Notes what has been broken. Returns whether one of the policies stops it.
+    pub fn broken(&mut self, csp: &Csp, l: &[Broken], node: NodeId, blocked: &str, text: &str) -> bool {
+        // The page hears of nothing that is not its own.
+        for b in l.iter().filter(|_| self.outside.is_none()) {
+            let Some(p) = csp.policies().get(b.no).filter(|_| self.breaches.len() < MAX_BREACHES) else { continue };
+            let sample = if b.sample { text.chars().take(40).collect() } else { String::new() };
+            self.breaches.push(Breach { node, dir: b.dir.name(), blocked: blocked.into(), sample, policy: p.text.clone(), quiet: p.quiet });
+        }
+        csp.stops(l)
+    }
+    /// What is left of an answer once it is known where it has come from in the end.
+    pub fn judged<T>(&mut self, g: &Guard, asked: &Url, res: Result<T, String>, last: impl FnOnce(&T) -> Option<Url>) -> Result<T, String> {
+        let l = g.end(&res, last);
+        // The page only learns what it has asked for itself, and not where that has led.
+        let stop = self.broken(&g.rules, &l, 0, &csp::told_as(asked), "");
+        if stop && res.is_ok() { Err(csp::error(&l)) } else { res }
+    }
+    /// Takes note of what a request that goes out with a number may do.
+    pub fn remember(&mut self, id: u32, req: &Request) {
+        if let Some(g) = &req.guard {
+            self.sent.insert(id, (g.clone(), req.url.clone()));
+        }
+    }
+    /// Takes note that the answer with a number is there.
+    pub fn answered<T>(&mut self, id: u32, res: Result<T, String>, last: impl FnOnce(&T) -> Option<Url>) -> Result<T, String> {
+        match self.sent.remove(&id) {
+            Some((g, u)) => self.judged(&g, &u, res, last),
+            None => res,
+        }
+    }
+    /// Whether the `style` attribute of an element says anything. `tell`: the page hears of it if not.
+    pub fn judge_style(&mut self, n: NodeId, tell: bool) {
+        let csp = self.csp.get();
+        let text = self.d.attr(n, "style").filter(|_| !csp.is_empty() && bind::world() == 0).map(str::to_string);
+        let ok = text.is_none_or(|t| {
+            let had = self.breaches.len();
+            let ok = self.inline_by(&csp, Dir::StyleAttr, n, true, &t);
+            if !tell {
+                self.breaches.truncate(had);
+            }
+            ok
+        });
+        if ok != !self.d.barred.contains_key(&n) {
+            if ok { self.d.barred.remove(&n) } else { self.d.barred.insert(n, ()) };
+            self.d.full_restyle = true;
+        }
+    }
+    /// Whether an attribute such as `onclick` may be code. `tell`: the page hears of it if not. `k` is its name, or empty
+    /// if it was code in another window: then it can be again, but not here.
+    pub fn may_handle(&mut self, n: NodeId, k: &str, text: &str, tell: bool) -> bool {
+        let had = self.breaches.len();
+        let ok = self.may_inline(Dir::ScriptAttr, n, true, text);
+        if !tell {
+            self.breaches.truncate(had);
+        }
+        if !k.is_empty() {
+            self.mute(n, k, !ok);
+        }
+        ok
+    }
+    /// Takes note of whether such an attribute says nothing, see `Dom::mute`.
+    pub fn mute(&mut self, n: NodeId, k: &str, on: bool) {
+        if on {
+            let (l, k) = (self.d.mute.entry(n).or_default(), Atom::new(k));
+            if !l.contains(&k) {
+                l.push(k);
+            }
+        } else if !self.d.mute.is_empty() {
+            self.d.mute.entry(n).and_modify(|l| l.retain(|x| x.as_str() != k));
+        }
+    }
+    /// The same for all such attributes of an element in a document without scripts, so that nobody else asks. It can
+    /// come to where there are some. `never`: this window has none at all.
+    pub fn judge_handlers(&mut self, n: NodeId, never: bool) {
+        if self.csp.get().is_empty() && !never {
+            return;
+        }
+        let l: Vec<_> = self.d.el(n).map_or(vec![], |e| e.attrs.iter().filter(|a| a.0.as_str().starts_with("on")).map(|(k, v)| (*k, v.to_string())).collect());
+        for (k, v) in l {
+            if never || !self.may_handle(n, k.as_str(), &v, false) {
+                self.mute(n, k.as_str(), true);
+            }
+        }
+    }
+    /// Takes the nonce out of the attribute, where a style could read it bit by bit.
+    pub fn hide_nonce(&mut self, n: NodeId) {
+        if let Some(v) = self.d.attr(n, "nonce").filter(|v| !v.is_empty()).map(Rc::from) {
+            self.d.nonces.entry(n).or_insert(v);
+            self.d.set_attr(n, "nonce", "");
+        }
+    }
+    /// The policies of now go for the text that a `<style>` has now.
+    fn style_begins(&mut self, n: NodeId) {
+        let now = if bind::world() != 0 { Csp::default() } else { self.csp.get() };
+        let s = self.sources.entry(n).or_default();
+        if s.barred || !now.is_empty() && s.edited.is_none() {
+            // It is looked at again.
+            (s.text, s.seen, s.barred) = (0, None, false);
+        }
+        s.rules_then = Some(now);
+    }
+    /// Whether a `<style>` was not allowed.
+    pub fn sheet_barred(&mut self, n: NodeId) -> bool {
+        if self.d.tag(n) == "style" && !self.csp.get().is_empty() && self.sheets_dirty {
+            self.flush_style();
+        }
+        self.sources.get(&n).is_some_and(|s| s.barred)
+    }
+
     pub fn cancel_all(&mut self) {
+        self.sent.clear();
         for (_, (_, c)) in self.wants.drain() {
             c.store(true, Ordering::Relaxed);
         }
@@ -510,7 +771,16 @@ impl Doc {
                     kids.into_iter().for_each(|k| self.image_changed(k));
                 }
             }
-            "style" => self.sheets_dirty |= self.d.connected(n),
+            "style" if self.d.connected(n) => {
+                self.style_begins(n);
+                self.sheets_dirty = true;
+            }
+            // Only where a page says such things about itself, and not wherever somebody can write.
+            "meta" if self.d.attr(n, "http-equiv").is_some_and(|k| k.trim().eq_ignore_ascii_case("content-security-policy")) && self.d.connected(n) && self.d.tag(self.d.n(n).parent) == "head" => {
+                let (mut c, own) = (self.csp.get(), self.site());
+                c.meta(self.d.attr(n, "content").unwrap_or(""), &own);
+                self.csp.set(c);
+            }
             "meta" if self.d.attr(n, "name").is_some_and(|k| k.eq_ignore_ascii_case("color-scheme")) && self.d.connected(n) => {
                 let v = self.d.attr(n, "content").unwrap_or("").to_ascii_lowercase();
                 let has = |k: &str| v.split_ascii_whitespace().any(|x| x == k);
@@ -525,11 +795,23 @@ impl Doc {
                 self.refresh_from(&v);
             }
             "link" => self.link_changed(n),
+            // Nothing is loaded for them here, but a page that has ruled them out hears of it as in other browsers.
+            t @ ("object" | "embed") if !self.csp.get().is_empty() && self.d.connected(n) => {
+                let u = self.d.attr(n, if t == "object" { "data" } else { "src" }).map(str::to_string);
+                if u.is_some() || self.d.attr(n, "type").is_some() {
+                    let u = u.and_then(|u| self.resolve(&u)).unwrap_or_else(|| self.site());
+                    self.may_load(Dir::Object, &u, &Trust::default());
+                }
+            }
             // Not one of a document that a script has parsed.
             "base" if self.d.connected(n) => {
                 if let Some(u) = self.base_says("href").and_then(|h| self.url.join(&h)) {
-                    self.imgs.base = u.clone();
-                    self.base = u;
+                    let csp = self.csp.get();
+                    let l = if bind::world() != 0 { vec![] } else { csp.request(Dir::Base, &u, false, &Trust::default()) };
+                    if !self.broken(&csp, &l, 0, &csp::told_as(&u), "") {
+                        self.imgs.base = u.clone();
+                        self.base = u;
+                    }
                 }
             }
             _ => {}
@@ -570,6 +852,8 @@ impl Doc {
                 self.link_changed(n);
                 self.sheets_dirty |= self.d.connected(n);
             }
+            // A policy that a page has given itself stays as it was.
+            ("meta", "content") if self.d.attr(n, "http-equiv").is_some_and(|k| k.trim().eq_ignore_ascii_case("content-security-policy")) => {}
             ("style", "media" | "type") | ("base", "href") | ("meta", "content" | "name") => self.discover_one(n),
             _ => {}
         }
@@ -749,9 +1033,14 @@ impl Doc {
             self.loose.insert(n);
         }
         let late = self.loose.contains(&n);
+        let t = self.trust(n, self.parsing);
+        if !self.may_load(Dir::StyleElem, &u, &t) {
+            return self.sheet_events.push((n, false));
+        }
+        let guard = self.guard(Dir::StyleElem, t);
         let how = self.d.attr(n, "crossorigin");
         let (r, how) = (style_request(u, how, self.site()), how.map(Arc::from));
-        self.request(Request { late, ..r }, Want::Sheet(n, how));
+        self.request(Request { late, guard, ..r }, Want::Sheet(n, how));
     }
 
     /// Whether an answer may be read as a style sheet, going by what the server calls it: the rules that
@@ -846,6 +1135,9 @@ impl Doc {
             if self.sources.get(&n).is_some_and(|s| s.off || s.edited.is_some()) {
                 self.sources.remove(&n);
             }
+            if self.d.connected(n) {
+                self.style_begins(n);
+            }
             self.style_texts += 1;
             self.sheets_dirty = true;
         }
@@ -904,7 +1196,13 @@ impl Doc {
             };
             if let Some(t) = text {
                 let base = self.base.clone();
-                let rules = parse_sheet_at(&t, Some(&base), &mut self.st.layers, None);
+                let csp = self.sources.get(&n).and_then(|s| s.rules_then.clone()).unwrap_or_else(|| self.csp.get());
+                let barred = !csp.is_empty() && !self.inline_by(&csp, Dir::StyleElem, n, true, &t);
+                if barred {
+                    self.sheet_events.push((n, false));
+                }
+                self.sources.entry(n).or_default().barred = barred;
+                let rules = if barred { vec![] } else { parse_sheet_at(&t, Some(&base), &mut self.st.layers, None) };
                 self.find_imports(&rules);
                 let s = self.sources.entry(n).or_default();
                 s.rules = Some(Rc::new(rules));
@@ -1018,6 +1316,8 @@ impl Doc {
     // ---------------------------------------------------------------- style, layout, paint
 
     pub fn flush_style(&mut self) {
+        // Whoever wants to know how the page looks, what it loads for that is its own doing.
+        let _page = bind::acting(0);
         if self.st.look() || self.sheets_dirty {
             timed("sheets", || self.rebuild());
         }
@@ -1118,6 +1418,7 @@ impl Doc {
             return;
         }
         self.layouts += 1;
+        let _page = bind::acting(0);
         self.load_fonts();
         self.load_visible();
         self.show_caret();

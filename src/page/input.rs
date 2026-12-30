@@ -705,6 +705,9 @@ pub fn run_address(cx: &Ctx, h: &Host, href: &str) {
         return;
     }
     let code = String::from_utf8_lossy(&crate::net::url::percent_decode(href.trim().split_once(':').map_or("", |x| x.1))).into_owned();
+    if !h.doc.borrow_mut().may_address(href.trim()) {
+        return h.log("error", format!("The Content Security Policy of the page does not allow this address: {href:.100}"));
+    }
     // It is a script of the page, also if one of an extension has clicked on the link.
     eval(&h.worlds.at(cx, 0), h, &code, "javascript:");
 }

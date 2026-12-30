@@ -94,7 +94,7 @@ pub fn mask_of(d: &Dom, n: NodeId, s: &Style) -> NodeId {
 }
 /// Whether the brightness of a `<mask>` counts, and not only what is there.
 pub fn mask_by(d: &Dom, mask: NodeId) -> By {
-    let css = d.attr(mask, "style").unwrap_or("").split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim() == "mask-type").map(|p| p.1.trim());
+    let css = d.style(mask).unwrap_or("").split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim() == "mask-type").map(|p| p.1.trim());
     if css.or(d.attr(mask, "mask-type")) == Some("alpha") { By::Alpha } else { By::Light }
 }
 /// Draws the contents of a `<mask>` for something with the bounds `r`.
@@ -1068,7 +1068,7 @@ impl Prim {
 fn filter(d: &Dom, f: NodeId, k: f32) -> (list::Custom, i32) {
     const ATTRS: [&str; 17] = ["in", "in2", "result", "stdDeviation", "dx", "dy", "flood-color", "flood-opacity", "values", "type", "operator", "k1", "k2", "k3", "k4", "mode", "x"];
     let space = |n: NodeId| {
-        let css = d.attr(n, "style").unwrap_or("").split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim() == "color-interpolation-filters").map(|p| p.1.trim());
+        let css = d.style(n).unwrap_or("").split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim() == "color-interpolation-filters").map(|p| p.1.trim());
         css.or(d.attr(n, "color-interpolation-filters"))
     };
     let table = |p: NodeId, tag: &str| -> Vec<u8> {

@@ -19,7 +19,7 @@ pub struct Rest {
 }
 impl Rest {
     pub fn new(url: &str, title: &str, scroll: (f32, f32), film: &str) -> Rest {
-        Rest { hist: vec![Entry { url: url.into(), title: title.into(), state: "null".into(), doc: 0, scroll, post: None }], film: film.into(), ..Default::default() }
+        Rest { hist: vec![Entry { url: url.into(), title: title.into(), state: "null".into(), doc: 0, scroll, post: None, rules: Default::default() }], film: film.into(), ..Default::default() }
     }
     fn entry(&self) -> Option<&Entry> {
         self.hist.get(self.at)
@@ -90,6 +90,6 @@ impl Tab {
         let kept = if r.back { Kept::Recent } else { Kept::Fresh };
         *self.sessions.lock().unwrap() = r.sessions;
         (self.hist, self.at, self.film) = (r.hist, r.at, r.film);
-        self.start(u, super::tab::How::To(self.at), None, String::new(), None, kept);
+        self.start(u, super::tab::How::To(self.at), None, String::new(), None, kept, (self.hist[self.at].rules.clone(), false));
     }
 }

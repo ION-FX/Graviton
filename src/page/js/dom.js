@@ -126,7 +126,6 @@ const evClass = (name, base, fields, extra) => {
   if (extra) def(C.prototype, extra);
   return C;
 };
-// Pages make these themselves: what a page forbids itself with a policy is not enforced yet.
 const SecurityPolicyViolationEvent = evClass('SecurityPolicyViolationEvent', Event, { documentURI: '', referrer: '', blockedURI: '', violatedDirective: '', effectiveDirective: '', originalPolicy: '', sourceFile: '', sample: '', disposition: 'enforce', statusCode: 0, lineNumber: 0, columnNumber: 0 });
 const FormDataEvent = evClass('FormDataEvent', Event, { formData: null });
 const CustomEvent = evClass('CustomEvent', Event, { detail: null }, { initCustomEvent(t, b = false, c = false, d = null) { this.initEvent(t, b, c); if (this[S].phase === 0) this[S].$detail = d; } });
@@ -631,12 +630,13 @@ function end(was) {
 }
 // One operation made of several.
 function whole(f) { if (!living) return f(); const was = begin(); try { return f(); } finally { end(was); } }
-function removeNode(id) { if (away) return change('remove', id); const o = begin(); removeNodeIn(id); end(o); }
-function removeNodeIn(id) {
+function removeNode(id, by) { if (away) return change('remove', id); const o = begin(); removeNodeIn(id, by); end(o); }
+function removeNodeIn(id, by) {
   const p = N.parent(id);
   if (!p) return;
   const l = askers(KIDS, p), a = l && N.prev(id), b = l && N.next(id);
   const was = living && N.connected(id);
+  if (by) N.actFor(by);
   N.remove(id);
   if (l) record(l, KIDS, p, NIL, [id], wrap(a), wrap(b), null, null);
   if (was) for (const c of N.customs(id)) { const w = wrap(c); if (w[S] === 'custom') react(w, 'disconnectedCallback'); }
@@ -660,8 +660,9 @@ function fitted(no) {
 }
 // The node that is to be a child, by its number.
 const kidId = (p, n) => { if (n != null && n[I] !== undefined) return n[I]; if (n instanceof Attr) fits(p, p, 0, 0); return ids(n); };
-function insert(parent, node, before) {
-  if (node?.[I] === undefined && foreign(node)) { const o = begin(); try { insert(parent, bringIn(ids(parent), node, before ? idHere(before) : 0, 0), before); } finally { end(o); } return node; }
+// `by`: the world of the extension that wants it, if one does. Only the call that makes the change counts as its own.
+function insert(parent, node, before, by) {
+  if (node?.[I] === undefined && foreign(node)) { const o = begin(); try { insert(parent, bringIn(ids(parent), node, before ? idHere(before) : 0, 0), before, by); } finally { end(o); } return node; }
   const p = parent[I], n = kidId(p, node), b = before ? before[I] ?? idHere(before) : 0;
   if (away) {
     fits(p, n, b, 0);
@@ -669,6 +670,7 @@ function insert(parent, node, before) {
     return node;
   }
   // How it went: whether scripts are among what came, and the custom elements.
+  if (by) N.actFor(by);
   const r = N.put(p, n, b);
   if (r === 0) return node;
   if (r !== -1) {
@@ -684,6 +686,7 @@ function insert(parent, node, before) {
   const o = living ? begin() : 0;
   if (!frag) removeNodeIn(n);
   const from = frag ? askers(KIDS, n) : null, to = askers(KIDS, p), prev = to && wrap(b ? N.prev(b) : N.last(p));
+  if (by) N.actFor(by);
   const flags = N.insert(p, list, b);
   if (from) record(from, KIDS, n, NIL, list, null, null, null, null);
   if (to) record(to, KIDS, p, list, NIL, prev, before || null, null, null);
@@ -796,11 +799,12 @@ function swap(parent, old, list, node) {
   if (o !== 0) end(o); if (flags & SPECIAL) N.runInserted();
 }
 // Takes all children out, and puts `node` in, or what is in it if that is a fragment.
-function clear(p, node = null) {
+function clear(p, node = null, by) {
   if (away) { change('clear', p[I]); if (node) insert(p, node, null); return; }
   const id = p[I], o = living ? begin() : 0, frag = node !== null && N.type(node[I]) === 11, list = node === null ? NIL : frag ? N.kids(node[I]) : [node[I]];
   if (node !== null && !frag && N.parent(node[I]) !== id) removeNodeIn(node[I]);
   const l = askers(KIDS, id), gone = l ? N.kids(id) : NIL, c = living && N.connected(id) ? N.customs(id, true) : NIL;
+  if (by) N.actFor(by);
   N.clear(id); for (const x of c) { const w = wrap(x); if (w[S] === 'custom') react(w, 'disconnectedCallback'); }
   const from = frag && list.length ? askers(KIDS, node[I]) : null, flags = list.length ? N.insert(id, list, 0) : 0;
   if (from) record(from, KIDS, node[I], NIL, list, null, null, null, null);
@@ -843,7 +847,7 @@ const byMixin = {
 };
 
 // The text of a node becomes `v`, where `come` characters are in the place of `gone` at `at`.
-const putData = (id, v, at, gone, come) => { if (away) return change('data', id, v, at, gone, come); const l = askers(TEXT, id), o = l && N.data(id); N.setData(id, v, at, gone, come); if (l) record(l, TEXT, id, NIL, NIL, null, null, null, o); };
+const putData = (id, v, at, gone, come, by) => { if (away) return change('data', id, v, at, gone, come); const l = askers(TEXT, id), o = l && N.data(id); if (by) N.actFor(by); N.setData(id, v, at, gone, come); if (l) record(l, TEXT, id, NIL, NIL, null, null, null, o); };
 class CharacterData extends Node {
   set data(v) { v = v === null ? '' : String(v); putData(ids(this), v, 0, this.data.length, v.length); }
   get length() { return this.data.length; }
@@ -962,8 +966,8 @@ def(CSSStyleDeclaration.prototype, {
   removeProperty(p) { const s = this[S], o = s.get(p = String(p)); if (!s.ro) s.set(p, '', false); return o; },
   item(i) { return this[S].names()[i] || ''; },
   get length() { return this[S].names().length; },
-  get cssText() { const s = this[S]; return s.ro ? '' : N.styleText(N.attr(s.e[I], 'style') || ''); },
-  set cssText(v) { const s = this[S]; if (s.ro) return; s.e.setAttribute('style', N.styleText(v === null ? '' : '' + v)); if (s.save) s.save(); },
+  get cssText() { const s = this[S]; return s.ro ? '' : N.styleText(N.css(s.e[I])); },
+  set cssText(v) { const s = this[S]; if (s.ro) return; setAttr(s.e, 'style', N.styleText(v === null ? '' : '' + v), true); if (s.save) s.save(); },
   get parentRule() { return this[S].rule; },
   [Symbol.iterator]() { return this[S].names()[Symbol.iterator](); },
 });
@@ -996,24 +1000,27 @@ class DOMRectReadOnly {
 }
 class DOMRect extends DOMRectReadOnly {}
 
-const setAttr = (e, n, v) => {
+// `own`: a style that a script sets as such, which no policy of the page forbids. `by` as in `insert`.
+const setAttr = (e, n, v, own = false, by = 0) => {
   if (away) return change('attr', e[I], n, v);
   const id = e[I], custom = e[S] === 'custom', l = askers(ATTRS, id, n), old = l || custom ? N.attr(id, n) : null;
-  const opens = n === 'open' && N.tag(id) === 'details' && N.attr(id, n) === null, flags = N.setAttr(id, n, v);
+  const opens = n === 'open' && N.tag(id) === 'details' && N.attr(id, n) === null;
+  if (by !== 0) N.actFor(by);
+  const flags = own ? N.setCss(id, v) : N.setAttr(id, n, v);
   if (opens) unfold(e, true);
-  if (n.charCodeAt(0) === 111 && n.charCodeAt(1) === 110 && n !== 'onreadystatechange') attrHandler(e, n, v);
+  if (n.charCodeAt(0) === 111 && n.charCodeAt(1) === 110 && n !== 'onreadystatechange') attrHandler(e, n, v, by);
   if (l) attrNews(l, id, n, old);
   if (custom) attrCb(e, n, old, v);
   if (flags) N.runInserted();
   // A canvas starts anew, whoever sets its size.
   if ((n === 'width' || n === 'height') && e._cx) e._sz();
-  if (n === 'nonce' && e._nc !== undefined) e._nc = undefined;
 };
-const dropAttr = (e, n) => {
+const dropAttr = (e, n, by) => {
   const id = e[I], old = N.attr(id, n);
   if (old === null) return;
   if (away) return change('bare', id, n);
   const l = askers(ATTRS, id, n);
+  if (by) N.actFor(by);
   N.removeAttr(id, n);
   if (n === 'open' && N.tag(id) === 'details') unfold(e, false);
   if (n.startsWith('on')) attrHandler(e, n, null);
@@ -1257,6 +1264,7 @@ const H = secret('handlers');
 function setHandler(t, type, fn, code = false) {
   const m = t[H] || (hide(t, H, {}), t[H]);
   const ok = typeof fn === 'function' || fn && typeof fn === 'object';
+  if (!code && m[type] && m[type].code && t[I] !== undefined) N.mute(t[I], 'on' + type);
   // A new one takes the turn of the old one.
   if (ok && m[type]) { m[type].fn = fn; m[type].code = code; return; }
   const event = mixed[type] || type;
@@ -1273,17 +1281,32 @@ function setHandler(t, type, fn, code = false) {
 }
 // Handlers that the body has for the window.
 const ofWindow = 'load scroll resize error blur focus hashchange popstate beforeunload unload message messageerror pagehide pageshow storage online offline languagechange beforeprint afterprint unhandledrejection rejectionhandled'.split(' ');
-function attrHandler(e, n, code) {
+// Makes a text into code that the policy of the page has been asked about in another way. Not what belongs to an
+// extension: `chrome.js` has taken `Function` away there.
+const Func = Function;
+let texts = true;
+const compile = (a, b) => {
+  if (!texts) throw new EvalError("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not allowed in extensions.");
+  // What is let through must not be left over for the page, if this fails before it is asked for.
+  N.passEval(true); try { return b === undefined ? new Func(a) : new Func(a, b); } finally { N.passEval(false); }
+};
+// `came`: it was a handler in another window, and stays one in case that the element goes on to where it may be.
+function attrHandler(e, n, code, by, came = false) {
   const t = ((e instanceof HTMLBodyElement || e instanceof G.HTMLFrameSetElement) && ofWindow.includes(n.slice(2))) ? e.ownerDocument === document ? G : null : e;
   if (!t) return;
   if (code === null) return setHandler(t, n.slice(2), null);
+  const id = e[I], known = n in e;
+  if (by) N.actFor(by);
+  if (!N.mayHandle(id, came ? '' : n, code, known)) return;
   let f;
   setHandler(t, n.slice(2), function (event) {
-    if (!f) try { f = new Function('event', 'with(document){with(this){' + code + '\n}}'); } catch (x) { return report(x); }
+    if (!f) try { f = compile('event', 'with(document){with(this){' + code + '\n}}'); } catch (x) { return report(x); }
     return f.call(this, event);
   }, true);
 }
 const handlersOf = l => { for (const id of l) { const e = wrap(id), a = N.attrs(id); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('on')) attrHandler(e, a[i], a[i + 1]); } };
+// The same for nodes that have come from another window, with the names of those that said something there. Whether they do here as well is up to the policy of this page.
+const handlersIn = l => { for (const [id, n] of l) attrHandler(wrap(id), n, N.attr(id, n), 0, true); };
 const handlers = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend wheel'.split(' ');
 const onProps = Object.create(null);
 // Three may be asked for on a prototype too, see `JS_GuardProperties()`: then they are nothing.
@@ -1294,7 +1317,7 @@ const addHandlers = (proto, list) => { for (const h of list) { const [g, s] = on
 const putStyle = (id, p, v, i) => { if (away) return change('style', id, p, v, i); const l = askers(ATTRS, id, 'style'), o = l && N.attr(id, 'style'); if (N.styleSet(id, p, v, i) && l) attrNews(l, id, 'style', o); };
 const elemMixin = {
   get style() { return this[ST] || (hide(this, ST, mkStyle(this, p => N.styleGet(this[I], p), (p, v, i) => putStyle(this[I], p, v, i), () => N.styleNames(this[I]), false)), this[ST]); },
-  set style(v) { this.setAttribute('style', v); },
+  set style(v) { setAttr(this, 'style', '' + v, true); },
   get dataset() {
     const e = this, k = p => 'data-' + p.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
     return this._ds || (hide(this, '_ds', new Proxy(Object.create(DOMStringMap.prototype), {
@@ -1314,7 +1337,7 @@ const elemMixin = {
   },
   blur() { if (N.focus() === this[I]) N.setFocus(0, false); },
   // Setting it does not change the attribute, which another value of comes before it again.
-  get nonce() { return this._nc ?? (this.getAttribute('nonce') || ''); }, set nonce(v) { hide(this, '_nc', String(v)); },
+  get nonce() { return N.nonce(this[I]); }, set nonce(v) { N.setNonce(this[I], '' + v); },
   get autofocus() { return this.hasAttribute('autofocus'); }, set autofocus(v) { this.toggleAttribute('autofocus', !!v); },
 };
 class ElementInternals {
@@ -1394,7 +1417,7 @@ for (const t of 'section article aside nav main header footer address b strong i
 html('HTMLTitleElement', 'title', null, { get text() { return this.textContent; }, set text(v) { this.textContent = v; } });
 html('HTMLBaseElement', 'base', { href: 'u', target: 's' });
 html('HTMLMetaElement', 'meta', { name: 's', content: 's', httpEquiv: ['s', 'http-equiv'], media: 's' });
-const sheetOf = { get sheet() { return N.connected(this[I]) ? this._sh || (hide(this, '_sh', new CSSStyleSheet(KEY, this)), this._sh) : null; } };
+const sheetOf = { get sheet() { return N.connected(this[I]) && !N.sheetBarred(this[I]) ? this._sh || (hide(this, '_sh', new CSSStyleSheet(KEY, this)), this._sh) : null; } };
 def(html('HTMLStyleElement', 'style', { media: 's', type: 's' }, { get disabled() { return !!this.sheet?.disabled; }, set disabled(v) { if (this.sheet) this.sheet.disabled = v; } }).prototype, sheetOf);
 def(html('HTMLLinkElement', 'link', { href: 'u', rel: 's', media: 's', type: 's', as: ['e', 'as', '', 'fetch audio audioworklet document embed font frame iframe image json manifest object paintworklet report script serviceworker sharedworker style track video worker xslt'], integrity: 's', disabled: 'b', fetchPriority: priorityOf, hreflang: 's', referrerPolicy: policyOf, imageSrcset: 's', imageSizes: 's' }, { set relList(v) { this.rel = v; }, get relList() { const l = new DOMTokenList(this, 'rel', S); hide(l, 'supports', t => ['stylesheet', 'preload', 'modulepreload', 'icon', 'prefetch', 'preconnect'].includes(String(t).toLowerCase())); return l; }, get sizes() { return new DOMTokenList(this, 'sizes', S); }, set sizes(v) { this.setAttribute('sizes', v); } }).prototype, sheetOf);
 const HTMLScriptElement = html('HTMLScriptElement', 'script', { src: 'u', type: 's', defer: 'b', noModule: 'b', integrity: 's', charset: 's', referrerPolicy: policyOf, fetchPriority: priorityOf, htmlFor: ['s', 'for'], event: 's' }, { get text() { return this.textContent; }, set text(v) { this.textContent = v; }, get async() { return this.hasAttribute('async') || N.dynScript(this[I]); }, set async(v) { this.toggleAttribute('async', !!v); N.setAsync(this[I], !!v); } });
@@ -1640,7 +1663,7 @@ function submitForm(f, b) {
   // The button can say otherwise than the form.
   const own = (k, a) => (b && b.getAttribute('form' + a) || f.getAttribute(a) || k).toLowerCase(), method = own('get', 'method'), type = own('', 'enctype');
   const base = document.querySelector('base[target]'), target = b && b.getAttribute('formtarget') || f.getAttribute('target') || base && base.getAttribute('target') || '';
-  if (/^javascript:/i.test(action)) return runAddress(action);
+  if (/^javascript:/i.test(action)) return N.maySend(action) ? runAddress(action) : undefined;
   if (method === 'dialog') { const d = f.closest('dialog'); if (d) d.close(b ? b.value : undefined); return; }
   const crlf = v => v.replace(/\r\n?|\n/g, '\r\n'), l = fd._l.map(([k, v]) => [crlf(k), typeof v === 'string' ? crlf(v) : v]), q = new URLSearchParams(l.map(([k, v]) => [k, typeof v === 'string' ? v : v.name]));
   if (method === 'post') {
@@ -1760,7 +1783,7 @@ class Document extends Node {
     need('Document', 'importNode', arguments, 1); if (n instanceof Attr) return n.cloneNode();
     if (foreign(n)) {
       ids(this); const b = askFor(foreign(n), 'copy', { deep: typeof d === 'object' && d !== null ? !d.selfOnly : !!d }), [l, on, s] = N.unpack(b); if (s) shadows = true;
-      if (this !== document) N.home(l[0], this[I]); if (on.length) handlersOf(on); const c = wrap(l[0]); if (this === document && living) customElements.upgrade(c); return c;
+      if (this !== document) N.home(l[0], this[I]); if (on.length) handlersIn(on); const c = wrap(l[0]); if (this === document && living) customElements.upgrade(c); return c;
     }
     const t = N.type(ids(n)); if (t === 9 || t === 11 && N.host(n[I])) throw new DOMException('This node cannot be copied into a document.', 'NotSupportedError');
     if (typeof d === 'object' && d !== null) d = !d.selfOnly; const c = n.cloneNode(d); N.home(c[I], ids(this)); if (this === document && living) customElements.upgrade(c); return c;
@@ -1960,7 +1983,7 @@ class CSSRule {
 const ruleStyle = { get style() {
   if (this._st) return this._st;
   // The names hold until something changes: loops ask for all of them each time.
-  let names = null; const e = document.createElement('i'), save = () => { names = null; this._edit(`${this._pre} { ${N.attr(e[I], 'style') || ''} }`); }; N.setAttr(e[I], 'style', this._body);
+  let names = null; const e = document.createElement('i'), save = () => { names = null; this._edit(`${this._pre} { ${N.attr(e[I], 'style') || ''} }`); }; N.setCss(e[I], this._body);
   const st = mkStyle(e, p => N.styleGet(e[I], p), (p, v, i) => { if (N.styleSet(e[I], p, v, i)) save(); }, () => names || (names = N.styleNames(e[I])), false, save, this);
   hide(this, '_st', st); return st;
 }, set style(v) { this.style.cssText = v; } };
@@ -2897,7 +2920,10 @@ class EventSource extends EventTarget {
 
 // ---------------------------------------------------------------- window
 const timers = new Map();
-const mkTimer = rep => (f, ms, ...a) => { const id = N.timer(Math.max(0, ms | 0), rep); timers.set(id, { f: typeof f === 'function' ? f : new Function(String(f)), a, rep }); return id; };
+const mkTimer = rep => (f, ms, ...a) => {
+  if (typeof f !== 'function') { f = '' + f; if (!N.mayEval(f)) return 0; f = compile(f); }
+  const id = N.timer(Math.max(0, ms | 0), rep); timers.set(id, { f, a, rep }); return id;
+};
 const setTimeout = mkTimer(false), setInterval = mkTimer(true);
 // A task without a time, such as a message: these never have to wait as timers do.
 const soon = f => { timers.set(N.timer(-1, false), { f, a: [], rep: false }); };
@@ -3639,19 +3665,19 @@ return {
   mediaDo(id, what, v) { const el = wrap(id); mActs[what](el, med(el), v); },
   report, reportFar, farTrace,
   // For extensions, which may look into what a page has closed.
-  shadowed() { shadows = true; }, shade(e) { return e instanceof Element ? wrap(N.shadow(e[I])) : null; },
+  noTexts() { texts = false; }, shadowed() { shadows = true; }, shade(e) { return e instanceof Element ? wrap(N.shadow(e[I])) : null; },
   // ---- between worlds
   apart() { apart = true; mended(); }, farAsks(bits) { farAsks = bits; },
   hears: l => fromEvents.hears(l), open: l => fromEvents.open(l), step: l => fromEvents.step(l), shut: l => fromEvents.shut(l),
   changed([what, id, added, removed, prev, next, name, old]) { const l = askers(what, id, name); if (l) record(l, what, id, added, removed, wrap(prev), wrap(next), name, old); },
-  change([what, id, a, b, c, d]) {
+  change([what, id, a, b, c, d], by) {
     switch (what) {
-      case 'insert': insert(wrap(id), wrap(a), wrap(b)); break;
-      case 'remove': removeNode(id); break;
-      case 'clear': clear(wrap(id)); break;
-      case 'data': putData(id, a, b, c, d); break;
-      case 'attr': setAttr(wrap(id), a, b); break;
-      case 'bare': dropAttr(wrap(id), a); break;
+      case 'insert': insert(wrap(id), wrap(a), wrap(b), by); break;
+      case 'remove': removeNode(id, by); break;
+      case 'clear': clear(wrap(id), null, by); break;
+      case 'data': putData(id, a, b, c, d, by); break;
+      case 'attr': setAttr(wrap(id), a, b, false, by); break;
+      case 'bare': dropAttr(wrap(id), a, by); break;
       case 'style': putStyle(id, a, b, c); break;
       case 'shadows': shadows = true; break;
     }
@@ -3695,6 +3721,12 @@ return {
   fullLost() { const l = fsList.filter(e => N.connected(e[0][I])); if (l.length) fsSet(l); else { fsSet([]); mTask(() => fsFire(document, 'change', '')); N.fullAsk(false); } },
   // What `import()` does: the page fetches all files of the module before it runs.
   import: bring,
+  mayEval: N.mayEval,
+  // Something has gone against the policy of the page, at an element or none.
+  breach(id, [documentURI, blockedURI, effectiveDirective, originalPolicy, sample], quiet, statusCode) {
+    const about = N.inWorker !== null ? G : id ? wrap(id) : document;
+    deliver(about, new SecurityPolicyViolationEvent('securitypolicyviolation', { bubbles: true, composed: true, documentURI, referrer: about === G ? '' : document.referrer, blockedURI, violatedDirective: effectiveDirective, effectiveDirective, originalPolicy, sample, disposition: quiet ? 'report' : 'enforce', statusCode }));
+  },
   // Detached trees nobody references any more are handed back to be freed.
   sweep(roots, gc) { attrsOf = attrList = null; holdRanges(); const cand = loosen(roots); gc(); return fasten(cand); },
   bridge: bridgeEntry,

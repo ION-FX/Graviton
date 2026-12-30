@@ -75,7 +75,12 @@ fn write(d: &Dom, root: NodeId, much: Much, started: impl Fn(NodeId) -> bool) ->
                 o.0.push(ELEMENT);
                 o.text(e.tag.as_str());
                 o.0.push(e.ns as u8);
-                o.0.push(started(n) as u8);
+                // What the policy of the page has said about it holds over there as well.
+                let (nonce, mute) = (d.nonces.get(&n), d.mute.get(&n).map_or(&[][..], |l| l));
+                o.0.push(started(n) as u8 | (d.barred.contains_key(&n) as u8) << 1 | (d.twice.contains_key(&n) as u8) << 2 | (nonce.is_some() as u8) << 3);
+                nonce.into_iter().for_each(|t| o.text(t));
+                o.num(mute.len() as u32);
+                mute.iter().for_each(|k| o.text(k.as_str()));
                 o.0.push(e.checked.map_or(2, |c| c as u8));
                 match d.odd.get(&n) {
                     Some(Odd::Name { space, prefix }) => {
@@ -143,8 +148,8 @@ struct Came {
     /// All of them, the topmost one first.
     ids: Vec<NodeId>,
     started: Vec<NodeId>,
-    /// Those with handlers as attributes, like `onclick`.
-    on: Vec<NodeId>,
+    /// Handlers that are attributes, like `onclick`, and say something.
+    on: Vec<(NodeId, String)>,
 }
 
 /// Makes what `write` has written down, in no document yet. `None` if that is nothing of the kind: then nothing of it stays.
@@ -216,7 +221,12 @@ fn read_all(d: &mut Dom, i: &mut In, c: &mut Came) -> Option<()> {
 fn element(d: &mut Dom, i: &mut In, c: &mut Came) -> Option<NodeId> {
     let tag = i.text()?;
     let ns = *[Ns::Html, Ns::Svg, Ns::MathMl, Ns::Other].get(i.byte()? as usize)?;
-    let started = i.byte()? != 0;
+    let marks = i.byte()?;
+    let nonce = if marks & 8 != 0 { Some(i.text()?) } else { None };
+    let mut mute = vec![];
+    for _ in 0..i.num()? {
+        mute.push(Atom::new(i.text()?));
+    }
     let checked = [Some(false), Some(true), None].get(i.byte()? as usize).copied()?;
     let name = if i.byte()? != 0 { Some((i.text()?, i.text()?)) } else { None };
     let mut attrs = vec![];
@@ -231,11 +241,20 @@ fn element(d: &mut Dom, i: &mut In, c: &mut Came) -> Option<NodeId> {
     let (sel, scroll) = ((i.num()? as usize, i.num()? as usize), (f32::from_bits(i.num()?), f32::from_bits(i.num()?)));
 
     let n = d.element(tag, ns);
-    if started {
+    if marks & 1 != 0 {
         c.started.push(n);
     }
-    if attrs.iter().any(|a| a.0.starts_with("on")) {
-        c.on.push(n);
+    c.on.extend(attrs.iter().filter(|a| a.0.starts_with("on") && !mute.iter().any(|m| m.as_str() == a.0)).map(|a| (n, a.0.to_string())));
+    for (bit, l) in [(2, &mut d.barred), (4, &mut d.twice)] {
+        if marks & bit != 0 {
+            l.insert(n, ());
+        }
+    }
+    if let Some(t) = nonce {
+        d.nonces.insert(n, t.into());
+    }
+    if !mute.is_empty() {
+        d.mute.insert(n, mute);
     }
     let e = d.el_mut(n)?;
     e.checked = checked;
@@ -257,9 +276,9 @@ pub fn pack(h: &Host, root: NodeId, much: Much) -> (Vec<u8>, Vec<NodeId>) {
     let s = h.s.borrow();
     write(&h.doc.borrow().d, root, much, |n| s.started.contains(&n))
 }
-/// Makes the nodes of `pack` here: all of them, the topmost one first, and which of them have handlers as attributes.
+/// Makes the nodes of `pack` here: all of them, the topmost one first, and which attributes of them are handlers.
 /// Then whether there are shadow trees among them.
-pub fn unpack(h: &Host, b: &[u8]) -> Option<(Vec<NodeId>, Vec<NodeId>, bool)> {
+pub fn unpack(h: &Host, b: &[u8]) -> Option<(Vec<NodeId>, Vec<(NodeId, String)>, bool)> {
     let c = read(&mut h.doc.borrow_mut().d, b)?;
     let shades = h.shaded();
     let mut s = h.s.borrow_mut();
@@ -336,7 +355,7 @@ mod tests {
         assert_eq!((ids[0], ids.len()), (f, c.ids.len()));
         assert_eq!(text(&b, c.ids[0]), text(&a, f));
         let p2 = b.n(c.ids[0]).first;
-        assert_eq!((c.started, c.on), (vec![p2], vec![p2]));
+        assert_eq!((c.started, c.on), (vec![p2], vec![(p2, "onclick".into())]));
         let e = b.el(b.n(c.ids[0]).last).unwrap();
         assert_eq!((e.value.as_deref(), e.checked, e.sel), (Some("ö"), Some(true), (1, 1)));
         let s2 = b.el(p2).unwrap().shadow;
@@ -348,6 +367,29 @@ mod tests {
         }
         let t = b.el(ids.iter().zip(&c.ids).find(|x| a.tag(*x.0) == "template").map(|x| *x.1).unwrap()).unwrap().content;
         assert_eq!(b.text_content(t), "t");
+    }
+
+    /// What a policy has said about a node goes with it: the style that does not count, the torn tag, the nonce, and the
+    /// handlers that say nothing. What is cut off anywhere is nothing at all.
+    #[test]
+    fn what_a_policy_has_said() {
+        let (mut a, mut b) = (Dom::new(), Dom::new());
+        let f = parsed(&mut a, "<p onclick=\"x()\" onkeyup=\"y()\" style=\"color: red\"></p><b onclick=\"z()\"></b>");
+        let (p, q) = (a.n(f).first, a.n(f).last);
+        a.barred.insert(p, ());
+        a.nonces.insert(p, "ö".into());
+        a.mute.insert(p, vec![Atom::new("onclick")]);
+        a.twice.insert(q, ());
+        let bytes = write(&a, f, Much::All, |_| false).0;
+        let c = read(&mut b, &bytes).unwrap();
+        let (p, q) = (b.n(c.ids[0]).first, b.n(c.ids[0]).last);
+        assert_eq!(c.on, [(p, "onkeyup".to_string()), (q, "onclick".into())]);
+        assert_eq!((b.barred.contains_key(&p), b.barred.contains_key(&q), b.twice.contains_key(&p), b.twice.contains_key(&q)), (true, false, false, true));
+        assert_eq!((b.nonces.get(&p).map(|t| &t[..]), b.nonces.get(&q).is_some()), (Some("ö"), false));
+        assert_eq!((b.mute.get(&p), b.mute.get(&q)), (Some(&vec![Atom::new("onclick")]), None));
+        for n in 0..bytes.len() {
+            assert!(read(&mut b, &bytes[..n]).is_none(), "{n}");
+        }
     }
 
     #[test]

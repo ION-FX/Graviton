@@ -1201,7 +1201,7 @@ impl Stylist {
     }
 
     fn inline_decls(&mut self, d: &Dom, id: NodeId) -> Option<Rc<[Decl]>> {
-        let s = d.attr(id, "style")?;
+        let s = d.style(id)?;
         if let Some(v) = self.inline.get(s) {
             return Some(v.clone());
         }

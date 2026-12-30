@@ -10,6 +10,7 @@ use crate::dom::*;
 use crate::ext::manifest::At;
 use crate::html::{Parser, Step};
 use crate::given::Body;
+use crate::net::csp::{self, Csp, Dir, Trust};
 use crate::net::url::Url;
 use crate::util::timed;
 use crate::net::{Kind, Request};
@@ -30,6 +31,10 @@ pub struct Nav {
     /// Content type and body of a POST.
     pub post: Option<(String, Body)>,
     pub target: String,
+    /// The policies of the page that wants it. What has no server of its own inherits them.
+    pub rules: Csp,
+    /// It is a form, for which they say where it may go.
+    pub form: bool,
 }
 
 /// A new place in the history for the same page.
@@ -126,12 +131,17 @@ pub struct State {
     /// Dynamic scripts whose `async` was switched off.
     force_sync: HashSet<NodeId>,
     parser_scripts: HashSet<NodeId>,
-    pub inserted: Vec<NodeId>,
+    /// By which world, too: an extension may do more than the page.
+    pub inserted: Vec<(NodeId, u32)>,
     jobs: Vec<Job>,
     src: HashMap<String, Src>,
     imports: super::importmap::ImportMap,
     /// What imports of a script are relative to, if that is not its name.
     bases: HashMap<String, String>,
+    /// Why scripts are trusted, by their names: what they import is for the same reason.
+    trust: HashMap<String, Trust>,
+    /// Those that a policy has stopped. Somebody else may still be allowed to have them.
+    barred: HashSet<String>,
     inline_no: u32,
     /// Bumped by changes that did not come from script.
     pub epoch: u32,
@@ -220,6 +230,8 @@ pub struct Host {
     pub start: Instant,
     /// Script called into native code that dispatches events.
     pub nested: Cell<bool>,
+    /// The next text that becomes code is the browser's own doing.
+    pub passes: Cell<bool>,
     /// The page has had the chance to be shown.
     shown: Cell<bool>,
     /// The click or key that already opened a tab, and whether the user was told about a blocked one.
@@ -303,6 +315,8 @@ impl Host {
                 src: HashMap::new(),
                 imports: Default::default(),
                 bases: HashMap::new(),
+                trust: HashMap::new(),
+                barred: HashSet::new(),
                 inline_no: 0,
                 epoch: 0,
                 orphans: vec![],
@@ -354,6 +368,7 @@ impl Host {
             ears: Default::default(),
             allow: Cell::new(None),
             nested: Cell::new(false),
+            passes: Cell::new(false),
             stop,
             alive: Default::default(),
             deadline: Cell::new(None),
@@ -417,6 +432,7 @@ impl Host {
             _ => false,
         };
         let old = self.doc.borrow().url.clone();
+        let n = Nav { rules: self.doc.borrow().csp.get(), ..n };
         let Some(u) = Url::parse(&n.url).filter(|u| own && n.post.is_none() && u.fragment.is_some() && u.without_fragment() == old.without_fragment()) else {
             self.s.borrow_mut().nav = Some(n);
             return;
@@ -571,7 +587,40 @@ impl Host {
         let site = self.site();
         !super::ext::at_home(self) || Url::parse(url).is_some_and(|u| u.is_ext() && u.host == site.host)
     }
-    fn want_src(&self, url: &str, module: bool) {
+    /// Asks for a script that another one needs, unless the policy of the page does not want it.
+    fn want_src(&self, url: &str, module: bool, t: &Trust) {
+        if self.s.borrow().src.get(url).is_none_or(|s| matches!(s, Src::Ready { module: false, open: false, .. })) && !self.may_run(url, t) {
+            self.log("error", format!("The Content Security Policy of the page does not allow the script {url:.300}"));
+            let s = &mut *self.s.borrow_mut();
+            s.barred.insert(url.into());
+            let old = s.src.remove(url);
+            s.src.insert(url.into(), if let Some(Src::Ready { text, .. }) = old { Src::Again { text, lost: true } } else { Src::Failed });
+            return;
+        }
+        self.get_src(url, module, t);
+    }
+    /// Whether a script may come from there. What has no address that means anything fails by itself.
+    fn may_run(&self, url: &str, t: &Trust) -> bool {
+        url.starts_with("invalid:") || Url::parse(url).is_none_or(|u| self.doc.borrow_mut().may_run(&u, t))
+    }
+    /// Why something is trusted that the script with this name imports.
+    fn trust_in(&self, name: &str) -> Trust {
+        let s = self.s.borrow();
+        let t = s.trust.get(name).or_else(|| s.trust.get(name.split("#inline").next()?)).cloned().unwrap_or_default();
+        // The sum was that of the script itself.
+        Trust { sums: String::new(), ..t }
+    }
+    /// The same as `want_src` once it is known that the policy allows it.
+    fn get_src(&self, url: &str, module: bool, t: &Trust) {
+        {
+            let s = &mut *self.s.borrow_mut();
+            if s.barred.remove(url) {
+                s.src.remove(url);
+            }
+            if !s.src.contains_key(url) {
+                s.trust.insert(url.into(), t.clone());
+            }
+        }
         let (imported, shut) = match self.s.borrow().src.get(url) {
             None => (None, None),
             // It came without the leave of its origin, and maybe with cookies: a module needs an answer of its own.
@@ -585,7 +634,8 @@ impl Host {
             if let Some(Src::Ready { deps, module, .. }) = self.s.borrow_mut().src.get_mut(url) {
                 (*deps, *module) = (new.clone(), true);
             }
-            return new.iter().for_each(|d| self.want_src(d, true));
+            let t = self.trust_in(url);
+            return new.iter().for_each(|d| self.want_src(d, true, &t));
         }
         self.s.borrow_mut().src.insert(url.into(), shut.map_or(Src::Loading, |text| Src::Again { text, lost: false }));
         let (site, name, from) = (self.site(), url.to_string(), self.origin());
@@ -593,7 +643,14 @@ impl Host {
             self.s.borrow_mut().src.insert(url.into(), Src::Failed);
             return;
         };
-        self.doc.borrow_mut().request_as(script_request(u, module, &site), Want::Module(url.into()), move |gen, id, r| Msg::Script { gen, id, res: Loaded::new(r, &name, module, &from).map(Box::new) });
+        let mut d = self.doc.borrow_mut();
+        // With a policy, the sum of a file can be the reason why it may run, so the file has to have it.
+        let sums = if d.csp.get().by_sum(Dir::ScriptElem, &u, t) { t.sums.clone() } else { String::new() };
+        let guard = d.guard(Dir::ScriptElem, Trust { sums: sums.clone(), ..t.clone() });
+        d.request_as(Request { guard, ..script_request(u, module, &site) }, Want::Module(url.into()), move |gen, id, r| {
+            let r = r.and_then(|r| if csp::holds(&sums, &r.body) { Ok(r) } else { Err("the file is not the one that `integrity` stands for".into()) });
+            Msg::Script { gen, id, res: Loaded::new(r, &name, module, &from).map(Box::new) }
+        });
     }
     /// What imports of a script are relative to.
     fn base_of(&self, url: &str) -> String {
@@ -623,9 +680,10 @@ impl Host {
         };
         // Fetch dependencies right away instead of waiting for the graph walk.
         let deps = if let Src::Ready { deps, .. } = &src { deps.clone() } else { vec![] };
+        let t = self.trust_in(&url);
         self.s.borrow_mut().src.insert(url, src);
         for d in deps {
-            self.want_src(&d, true);
+            self.want_src(&d, true, &t);
         }
     }
 
@@ -635,14 +693,14 @@ impl Host {
     /// Whether a module and everything it imports statically has arrived, and whether some of it cannot be had.
     fn graph(&self, url: &str) -> (bool, bool) {
         let mut seen = HashSet::new();
-        let mut stack = vec![url.to_string()];
+        let mut stack = vec![(url.to_string(), url.to_string())];
         let (mut ok, mut lost) = (true, false);
-        while let Some(u) = stack.pop() {
+        while let Some((u, by)) = stack.pop() {
             if !seen.insert(u.clone()) {
                 continue;
             }
             if matches!(self.s.borrow().src.get(&u), Some(Src::Ready { module: false, json: false, .. } | Src::Ready { module: false, open: false, .. })) {
-                self.want_src(&u, true);
+                self.want_src(&u, true, &self.trust_in(&by));
             }
             let next = match self.s.borrow().src.get(&u) {
                 None => None,
@@ -658,10 +716,10 @@ impl Host {
             };
             match next {
                 None => {
-                    self.want_src(&u, true);
+                    self.want_src(&u, true, &self.trust_in(&by));
                     ok = false;
                 }
-                Some(d) => stack.extend(d),
+                Some(d) => stack.extend(d.into_iter().map(|d| (d, u.clone()))),
             }
         }
         (ok, lost)
@@ -683,8 +741,12 @@ impl Host {
     pub fn fetch_module(&self, url: &str) -> Option<Arc<String>> {
         if !self.s.borrow().src.contains_key(url) {
             let u = Url::parse(url).filter(|_| self.trusts(url))?;
-            let (site, from) = (self.site(), self.origin());
-            let r = self.doc.borrow().request_now(Request { late: false, ..script_request(u, true, &site) });
+            let (site, from, t) = (self.site(), self.origin(), self.trust_in(url));
+            if !self.may_run(url, &t) {
+                return None;
+            }
+            let guard = self.doc.borrow().guard(Dir::ScriptElem, t);
+            let r = self.doc.borrow_mut().request_now(Request { late: false, guard, ..script_request(u, true, &site) });
             self.src_done(url.into(), Loaded::new(r, url, true, &from).map(Box::new));
         }
         self.take_module(url)
@@ -692,6 +754,18 @@ impl Host {
 
     pub fn start_import(&self, id: u32, base: &str, spec: &str) -> Result<(), String> {
         let u = self.module_name(base, spec).ok_or_else(|| format!("Failed to resolve module specifier '{spec}'"))?;
+        // It is no part of the text of the page, whatever wants it. What an extension imports is its own affair.
+        let t = Trust { parsed: false, free: id / super::worlds::EACH != 0, ..self.trust_in(base) };
+        {
+            // Whether it may run is asked again each time.
+            let s = &mut *self.s.borrow_mut();
+            if s.barred.remove(&u) {
+                s.src.remove(&u);
+            }
+        }
+        if !self.s.borrow().src.contains_key(&u) {
+            self.want_src(&u, true, &t);
+        }
         self.s.borrow_mut().jobs.push(Job { node: 0, order: Order::Async, what: What::Import(id, u.clone()) });
         if self.graph_ready(&u) {
             // Nothing else may come that wakes up the loop, which runs the job.
@@ -713,7 +787,7 @@ impl Host {
                 if d.d.tag(n) == "script" {
                     s.started.insert(n);
                 }
-                trees.extend(d.d.el(n).map(|e| e.shadow).filter(|s| *s != 0));
+                trees.extend(d.d.el(n).into_iter().flat_map(|e| [e.shadow, e.content]).filter(|s| *s != 0));
                 n = d.d.next_in(n, root);
             }
         }
@@ -734,8 +808,8 @@ impl Host {
                 if s.started.contains(&a) {
                     s.started.insert(b);
                 }
-                let tree = |n| d.d.el(n).map_or(0, |e| e.shadow);
-                trees.extend(Some((tree(a), tree(b))).filter(|t| t.0 != 0 && t.1 != 0));
+                let in_it = |n| d.d.el(n).map_or([0; 2], |e| [e.shadow, e.content]);
+                trees.extend(in_it(a).into_iter().zip(in_it(b)).filter(|t| t.0 != 0 && t.1 != 0));
                 (a, b) = (d.d.next_in(a, from), d.d.next_in(b, to));
             }
         }
@@ -755,7 +829,7 @@ impl Host {
 
     /// Turns a script element into a job, or nothing if it must not run.
     fn prepare(&self, n: NodeId, by_parser: bool) -> Option<Job> {
-        if self.is_started(n) || !self.allowed(|a| a.scripts) {
+        if self.is_started(n) {
             return None;
         }
         let d = self.doc.borrow();
@@ -779,11 +853,27 @@ impl Host {
                 s.bases.insert(page.clone(), base.clone());
             }
         }
-        if ty == "importmap" {
-            self.import_map(&text, &base);
+        // Not here, and not later either if it goes to a window with scripts.
+        if !self.allowed(|a| a.scripts) {
             return None;
         }
-        if !module && !classic || classic && nomodule {
+        let map = ty == "importmap";
+        if !map && !module && !classic || classic && nomodule {
+            return None;
+        }
+        // There are none in files, and the text next to an address would get past the policy.
+        if map && src.is_some() {
+            self.log("error", "An import map has to be in the page itself, not in a file".into());
+            self.doc.borrow_mut().sheet_events.push((n, false));
+            return None;
+        }
+        // Whoever has slipped something into the page has no nonce for it, and nobody has written down its sum.
+        if src.is_none() && !self.doc.borrow_mut().may_inline(Dir::ScriptElem, n, by_parser, &text) {
+            self.log("error", format!("The Content Security Policy of the page does not allow this script: {:.80}", text.trim()));
+            return None;
+        }
+        if map {
+            self.import_map(&text, &base);
             return None;
         }
         // Pages of extensions only run files of the extension, as Chrome's own rules for them say.
@@ -795,6 +885,14 @@ impl Host {
             self.s.borrow_mut().parser_scripts.insert(n);
         }
         let dynamic = !by_parser && self.dyn_script(n);
+        let trust = self.doc.borrow().trust(n, by_parser);
+        if let Some(Some(u)) = &full {
+            if !self.may_run(u, &trust) {
+                self.log("error", format!("The Content Security Policy of the page does not allow the script {u:.300}"));
+                self.doc.borrow_mut().sheet_events.push((n, false));
+                return None;
+            }
+        }
         let (what, file) = match (full, module) {
             (Some(None), _) => {
                 self.log("error", "Invalid script URL".into());
@@ -820,14 +918,23 @@ impl Host {
             Order::Block
         };
         match &what {
-            What::File(u) => self.want_src(u, false),
+            What::File(u) => self.get_src(u, false, &trust),
             What::Module { url, inline: None } => {
+                self.get_src(url, true, &trust);
                 self.graph_ready(url);
             }
             What::Module { url, inline: Some(t) } => {
                 let deps = self.needs(&modules::imports(t), &base);
+                self.s.borrow_mut().trust.insert(url.clone(), trust);
                 self.s.borrow_mut().src.insert(url.clone(), Src::Ready { text: t.clone(), deps, json: false, module: true, open: true });
                 self.graph_ready(url);
+            }
+            // All of these have the name of the page. One without a nonce takes none from the others.
+            What::Inline(_) => {
+                let mut s = self.s.borrow_mut();
+                if !trust.nonce.is_empty() || !s.trust.contains_key(&page) {
+                    s.trust.insert(page, trust);
+                }
             }
             _ => {}
         }
@@ -947,6 +1054,8 @@ impl Host {
             }
             What::Import(id, url) => {
                 let cx = &self.worlds.whose(cx, id);
+                // From here on a worker goes by its own policy.
+                self.doc.borrow_mut().outside = None;
                 let none = Value::new_null(cx.clone());
                 if self.graph(&url).1 {
                     call::<_, ()>(cx, self, "imported", (id, none, format!("Failed to fetch dynamically imported module: {url}")));
@@ -974,7 +1083,11 @@ impl Host {
             let left = if s.parser_scripts.contains(&node) { s.parser.as_mut().map(|p| p.script_starts()) } else { None };
             (std::mem::replace(&mut s.cur_script, node), left)
         };
-        js::eval(cx, self, text, name);
+        {
+            // Whoever has put it there, what it does is the page's own doing.
+            let _page = super::bind::acting(0);
+            js::eval(cx, self, text, name);
+        }
         let mut s = self.s.borrow_mut();
         s.cur_script = old;
         if let (Some(p), Some(n)) = (&mut s.parser, left) {
@@ -1069,8 +1182,12 @@ impl Host {
         let l = std::mem::take(&mut self.s.borrow_mut().inserted);
         // Whoever puts a script into the page, it is one of the page.
         let cx = &self.worlds.at(cx, 0);
-        for n in l {
-            let Some(j) = self.prepare(n, false) else { continue };
+        for (n, by) in l {
+            let j = {
+                let _by = super::bind::acting(by);
+                self.prepare(n, false)
+            };
+            let Some(j) = j else { continue };
             if let What::Inline(t) = &j.what {
                 let name = self.doc.borrow().url.to_string();
                 let was = self.nested.replace(true);
@@ -1088,12 +1205,31 @@ impl Host {
     fn look_ahead(&self) {
         let Some(at) = self.s.borrow().parser.as_ref().map(|p| p.at()) else { return };
         let Some(l) = self.doc.borrow().early.as_ref().map(|e| e.scripts(at)) else { return };
-        // The files may arrive before the parser gets to the map.
-        let (maps, files): (Vec<_>, Vec<_>) = l.into_iter().partition(|f| matches!(f, Found::Map(..)));
-        for f in maps.into_iter().chain(files) {
+        // The files may arrive before the parser gets to the map. Policies go for what comes after them.
+        let first = self.doc.borrow().csp.get();
+        let mut c = first.clone();
+        for f in &l {
             match f {
-                Found::Map(t, base) => self.import_map(&t, &base.to_string()),
-                Found::Script(u, module) => self.want_src(&u, module),
+                Found::Map(t, base, nonce) => {
+                    if !c.stops(&c.inline(Dir::ScriptElem, Some(nonce.as_str()).filter(|k| !k.is_empty()), true, t)) {
+                        self.import_map(t, &base.to_string());
+                    }
+                }
+                Found::Rules(t, own) => c.meta(t, own),
+                Found::Script(..) => {}
+            }
+        }
+        c = first;
+        for f in l {
+            match f {
+                Found::Map(..) => {}
+                Found::Rules(t, own) => c.meta(&t, &own),
+                // Whether it may run is asked when it is its turn, and nobody hears of it before.
+                Found::Script(u, module, t) => {
+                    if Url::parse(&u).is_some_and(|u| !c.stops(&c.request(Dir::ScriptElem, &u, false, &t))) {
+                        self.get_src(&u, module, &t);
+                    }
+                }
             }
         }
     }
@@ -1330,21 +1466,32 @@ impl Host {
                 if d.d.is_custom(e) {
                     up.push(n);
                 }
+                let has = |k: &str| e.attrs.iter().any(|a| a.0.as_str() == k);
+                let (style, nonce) = (has("style"), has("nonce"));
                 if tag.as_str() == "link" && d.d.attr(n, "rel").is_some_and(|r| r.eq_ignore_ascii_case("modulepreload")) {
-                    pre.extend(d.d.attr(n, "href").and_then(|h| d.resolve(h)).map(|u| u.to_string()));
+                    pre.extend(d.d.attr(n, "href").and_then(|h| d.resolve(h)).map(|u| (u.to_string(), d.trust(n, true))));
                 }
                 if e.attrs.iter().any(|a| a.0.as_str() == "autofocus") && self.s.borrow().auto == 0 {
                     self.s.borrow_mut().auto = n;
                 }
+                if style {
+                    d.judge_style(n, true);
+                }
                 d.discover_one(n);
+                if nonce && d.csp.get().hides() {
+                    d.hide_nonce(n);
+                }
             }
             d.parsing = false;
         }
-        for u in pre {
-            self.want_src(&u, true);
+        for (u, t) in pre {
+            self.want_src(&u, true, &t);
         }
         if !on.is_empty() && self.allowed(|a| a.scripts) {
             call::<_, ()>(cx, self, "handlers", (on,));
+        } else {
+            let mut d = self.doc.borrow_mut();
+            on.into_iter().for_each(|n| d.judge_handlers(n, true));
         }
         if !up.is_empty() {
             call::<_, ()>(cx, self, "upgrade", (up,));
@@ -1364,6 +1511,7 @@ impl Host {
     }
     /// Image and stylesheet load events, animation and scroll events collected by the document.
     pub fn deliver(&self, cx: &Ctx) {
+        self.tell_breaches(cx);
         let (i, s, m) = {
             let mut d = self.doc.borrow_mut();
             (std::mem::take(&mut d.img_events), std::mem::take(&mut d.sheet_events), std::mem::take(&mut d.media))
@@ -1377,6 +1525,29 @@ impl Host {
             if self.doc.borrow().d.el(n).is_some() {
                 fire(cx, self, n as i64, "Event", if ok { "load" } else { "error" }, false, false, None);
             }
+        }
+    }
+
+    /// Whether something has gone against the policy of the page that its scripts have not heard of.
+    pub fn breached(&self) -> bool {
+        !self.doc.borrow().breaches.is_empty()
+    }
+    /// `securitypolicyviolation`, at the element that it is about or else at the document.
+    pub fn tell_breaches(&self, cx: &Ctx) {
+        let (l, doc, status) = {
+            let mut d = self.doc.borrow_mut();
+            for (c, l, blocked) in d.csp.news() {
+                d.broken(&c, &l, 0, &blocked, "");
+            }
+            (std::mem::take(&mut d.breaches), csp::told_as(&d.url), d.status)
+        };
+        for b in l {
+            self.arm();
+            let how = if b.quiet { "would not allow" } else { "does not allow" };
+            self.log(if b.quiet { "warn" } else { "error" }, format!("The Content Security Policy of the page {how} {:.300} ({}): {:.300}", b.blocked, b.dir, b.policy));
+            let n = if b.node != 0 && self.doc.borrow().d.connected(b.node) { b.node } else { 0 };
+            call::<_, ()>(cx, self, "breach", (n, vec![doc.clone(), b.blocked, b.dir.into(), b.policy.to_string(), b.sample], b.quiet, status));
+            js::checkpoint(cx, self);
         }
     }
 
@@ -1434,6 +1605,7 @@ impl Host {
                 super::webgl::drop_node(n);
                 s.players.remove(&n);
                 st.extend(d.d.children(n));
+                st.extend(d.d.el(n).into_iter().flat_map(|e| [e.shadow, e.content]).filter(|s| *s != 0));
             }
             d.free(r);
         }

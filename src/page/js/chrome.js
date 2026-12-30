@@ -387,5 +387,6 @@ for (const f of [function () { }, async function () { }, function* () { }, async
   Object.defineProperty(p, 'constructor', { value, writable: false, configurable: false }); if (C === G.Function) G.Function = value;
 }
 G.eval = { eval() { no(); } }.eval;
+N.noTexts();
 return news;
 })

@@ -13,6 +13,7 @@ use crate::gfx::{Bitmap, IRect};
 use crate::idb;
 use crate::given::{self, Gone};
 use crate::media::sound;
+use crate::net::csp::Dir;
 use crate::net::login::Asker;
 use crate::net::pieces::{Piece as Bit, Pieces, Sink as _, Took};
 use crate::net::url::Url;
@@ -647,7 +648,9 @@ impl Kid {
     /// Another process gets the page of this request.
     fn away(&self, r: Request, n: usize) {
         let post = (r.method == "POST").then(|| (r.headers.iter().find(|h| h.0.eq_ignore_ascii_case("content-type")).map_or(String::new(), |h| h.1.clone()), r.body));
-        let nav = Nav { url: r.url.to_string(), replace: r.replace, post, target: String::new() };
+        // The page that has sent the form stays asked where it may end up.
+        let (rules, form) = r.guard.filter(|g| g.dir == Dir::Form).map(|g| (g.rules.clone(), true)).unwrap_or_default();
+        let nav = Nav { url: r.url.to_string(), replace: r.replace, post, target: String::new(), rules, form };
         let from = self.sender(r.initiator, &nav.url);
         // See `LONG_URL`.
         if nav.url.len() <= LONG_URL {

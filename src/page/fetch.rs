@@ -5,6 +5,7 @@ use super::js::{call, Buf};
 use super::Msg;
 use crate::given::{Body, Gone, PIECE};
 use crate::ext::pattern::Pattern;
+use crate::net::csp::{self, Dir, Trust};
 use crate::net::url::Url;
 use crate::net::ws::{Ev, Ws};
 use crate::net::pieces::{Piece, Pieces};
@@ -148,6 +149,12 @@ pub fn nosniff(r: &Response) -> bool {
 fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
     let page = h.site();
     let u = Url::parse(&c.url).ok_or("invalid URL")?;
+    let u = if h.doc.borrow().csp.get().upgrades() { csp::safer(&u) } else { u };
+    // An extension asks for itself, and not for the page that it is in.
+    let t = Trust { free: super::bind::world() != 0, ..Default::default() };
+    if !h.doc.borrow_mut().may_load(Dir::Connect, &u, &t) {
+        return Err(csp::error(&[]));
+    }
     if mixed(&page, &u) {
         return Err("mixed content blocked".into());
     }
@@ -165,6 +172,7 @@ fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
     }
     let include = c.credentials == "include";
     let mut r = Request::get(u.clone(), Kind::Fetch, Some(page.clone()));
+    r.guard = h.doc.borrow().guard(Dir::Connect, t);
     r.method = c.method.clone();
     r.headers = c.headers.chunks_exact(2).map(|h| (h[0].clone(), h[1].clone())).filter(|(k, _)| word(k) && !forbidden(&k.to_ascii_lowercase())).collect();
     r.body = c.body.clone();
@@ -253,6 +261,9 @@ fn turn(mut q: Request, r: &Response, info: &Info, hops: u8) -> Result<Request, 
         return Err(format!("{} blocked by CORS policy (redirect)", q.url));
     }
     let mut next = r.header("location").and_then(|l| q.url.join(l)).filter(|u| u.is_http() || u.is_ext()).ok_or("redirect to a wrong address")?;
+    if let Some(g) = &q.guard {
+        next = g.turn(&next)?;
+    }
     if hops >= 20 {
         return Err("too many redirects".into());
     }
@@ -310,6 +321,7 @@ pub fn start(h: &Host, c: Call) {
                 return;
             }
             let (want, stop) = d.begin(Want::Js(id));
+            d.remember(want, &req);
             let (tx, gen) = (d.tx.clone(), d.gen);
             req.cancel = Some(stop);
             send(req, info, 0, Box::new(move |res| drop(tx.send(Msg::Net { gen, id: want, res }))));
@@ -400,6 +412,7 @@ pub fn sync(h: &Host, c: Call) -> Done {
         Ok(v) => v,
         Err(e) => return Done::fail(e),
     };
+    let (guard, asked) = (req.guard.clone(), req.url.clone());
     let r = if req.url.scheme == "blob" {
         h.doc.borrow().blob(&req.url).ok_or("blob not found".to_string())
     } else if req.url.is_http() || req.url.is_ext() || req.url.scheme == "data" {
@@ -408,6 +421,10 @@ pub fn sync(h: &Host, c: Call) -> Done {
         rx.recv().unwrap_or_else(|e| Err(e.to_string()))
     } else {
         super::local(&req.url)
+    };
+    let r = match guard {
+        Some(g) => h.doc.borrow_mut().judged(&g, &asked, r, |r| r.redirected.then(|| r.url.clone())),
+        None => r,
     };
     match r {
         Ok(r) => check(r, &info),
@@ -423,7 +440,12 @@ pub fn open_socket(h: &Host, id: u32, url: &str, protocols: Vec<String>) {
     };
     let say = move |ev| drop(tx.send(Msg::Socket { gen, id, ev }));
     let mut l = h.sockets.borrow_mut();
-    let w = Url::parse(url).filter(|_| l.len() < MAX_SOCKETS).map(|u| Ws::open(net(), u, Some(page), protocols, (None, crate::ext::traffic::me()), say.clone()));
+    let mut d = h.doc.borrow_mut();
+    let up = d.csp.get().upgrades();
+    let u = Url::parse(url).map(|u| if up { csp::safer(&u) } else { u });
+    let u = u.filter(|u| d.may_load(Dir::Connect, u, &Trust { free: super::bind::world() != 0, ..Default::default() }));
+    drop(d);
+    let w = u.filter(|_| l.len() < MAX_SOCKETS).map(|u| Ws::open(net(), u, Some(page), protocols, (None, crate::ext::traffic::me()), say.clone()));
     match w {
         Some(Ok(w)) => drop(l.insert(id, w)),
         _ => say(Ev::Closed { code: 1006, reason: String::new(), clean: false }),

@@ -234,7 +234,8 @@ impl Worlds {
         if name == "open" && l.len() > 12 {
             self.vouch(&there, &mut l)?;
         }
-        match call::<_, Value>(&there, h, name, (l,)) {
+        // Whoever wants a change is told as well, as other rules go for an extension than for the page.
+        match call::<_, Value>(&there, h, name, (l, me)) {
             Some(v) => carry(v, cx),
             None => Ok(nothing),
         }
@@ -439,6 +440,39 @@ pub mod tests {
                 ("a", "try { theirs.append(theirs) } catch (e) { e.name }", "HierarchyRequestError"),
                 ("a", "customElements === null && typeof indexedDB + typeof caches", "objectundefined"),
             ]);
+        });
+    }
+
+    /// An extension may do what the policy of the page forbids the page. The page's own scripts may not, also not while
+    /// they react to what the extension does.
+    #[test]
+    fn the_policy_of_the_page_is_not_for_extensions() {
+        page("<meta http-equiv=content-security-policy content=\"script-src 'unsafe-inline'; style-src 'none'\"><body><div id=d></div><script>
+            var log = [], watch = false; const code = String.prototype.charCodeAt, bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+            const react = t => { const p = document.createElement('p'); p.setAttribute('style', 'width: 1px'); log.push(t + p.style.length); };
+            String.prototype.charCodeAt = function (i) { if (watch) { watch = false; react('patched'); } return code.call(this, i); };
+            customElements.define('x-a', class extends HTMLElement { static observedAttributes = ['class']; attributeChangedCallback() { react('attr'); } connectedCallback() { react('in'); } disconnectedCallback() { react('out'); } });
+        </script>", |js, _| {
+            let wasm = "try { typeof new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) } catch (e) { e.name }";
+            all(js, &[
+                ("", "d.setAttribute('style', 'height: 5px'); d.style.length + d.style.cssText", "0"),
+                ("a", "var d = document.getElementById('d'); d.setAttribute('style', 'height: 5px'); d.style.length + d.style.cssText", "1height: 5px;"),
+                ("a", "var x = document.createElement('x-a'); d.append(x); x.className = 'y'; x.removeAttribute('class'); x.remove(); d.append(x); d.textContent = ''", ""),
+                ("", "log.splice(0) + ''", "in0,attr0,attr0,out0,in0,out0"),
+                ("", "watch = true", "true"),
+                ("a", "d.setAttribute('title', 'x')", ""),
+                ("", "log.splice(0) + ''", "patched0"),
+                ("", wasm, "CompileError"),
+                ("a", wasm, "object"),
+                ("", "try { eval('1') } catch (e) { e.name }", "EvalError"),
+            ]);
+        });
+        // A link in the page is of the page, whoever clicks on it.
+        page("<meta http-equiv=content-security-policy content=\"script-src 'nonce-a'\"><body><a id=l href='javascript:void(self.ran = 1)'>x</a>", |js, _| {
+            all(js, &[("a", "document.getElementById('l').click()", ""), ("", "typeof ran", "undefined")]);
+        });
+        page("<body><a id=l href='javascript:void(self.ran = 1)'>x</a>", |js, _| {
+            all(js, &[("a", "document.getElementById('l').click()", ""), ("", "typeof ran", "number")]);
         });
     }
 
