@@ -40,16 +40,13 @@ impl Drop for BridgeMsg {
 /// One side of a window's bridge: the inbox of its script engine, and a way to wake its thread.
 #[derive(Clone)]
 struct Peer {
-    tx: Sender<BridgeMsg>,
-    wake: Sender<Msg>,
-    /// For when it waits for an answer itself, and not for a `Msg`.
-    thread: Thread,
+    /// The inbox, what tells its thread of a `Msg`, and that thread for when it waits for an answer itself. None of that if it
+    /// has only just been made.
+    door: Option<(Sender<BridgeMsg>, Sender<Msg>, Thread)>,
     /// Windows above the one owning this inbox, closest first.
     above: Vec<u32>,
     /// The origin of its page, or of the one that it is about to get if it has none yet.
     origin: Option<String>,
-    /// Whether it still waits for that page.
-    coming: bool,
 }
 
 static PEERS: Mutex<Option<HashMap<u32, Peer>>> = Mutex::new(None);
@@ -61,20 +58,22 @@ fn peers<R>(f: impl FnOnce(&mut HashMap<u32, Peer>) -> R) -> R {
 /// Gives a window's bridge inbox to the windows of this process; called on the thread of that window. One per tab thread, shared by
 /// every document that window has while it lives, so messages never land in a retired engine.
 pub fn register(win: u32, above: Vec<u32>, tx: &Sender<BridgeMsg>, wake: &Sender<Msg>) {
-    peers(|p| p.insert(win, Peer { tx: tx.clone(), wake: wake.clone(), thread: thread::current(), above, origin: None, coming: false }));
+    let door = Some((tx.clone(), wake.clone(), thread::current()));
+    peers(|p| p.entry(win).or_insert(Peer { door: None, above, origin: None }).door = door);
+}
+/// Says that there is going to be a window, before its thread has begun: from now on it can be asked, and it is known of which
+/// origin its page will be, if that has an address.
+pub fn expect(win: u32, above: Vec<u32>, origin: Option<String>) {
+    peers(|p| p.insert(win, Peer { door: None, above, origin }));
 }
 
 /// Says of which origin the page of a window is, or will be if nothing leads it somewhere else on its way. A page must
 /// not stand still until another server has sent a frame that will not answer it anyway.
-pub fn is_from(win: u32, origin: String, coming: bool) {
-    peers(|p| p.get_mut(&win).map(|p| (p.origin, p.coming) = (Some(origin), coming)));
-}
-/// Whether a window has no page yet because a server has not sent it. Then there is nothing in it.
-pub fn is_coming(win: u32) -> bool {
-    peers(|p| p.get(&win).is_some_and(|p| p.coming))
+pub fn is_from(win: u32, origin: String) {
+    peers(|p| p.get_mut(&win).map(|p| p.origin = Some(origin)));
 }
 /// Whether a window is known to be of another origin than `own`.
-fn foreign(win: u32, own: &str) -> bool {
+pub fn foreign(win: u32, own: &str) -> bool {
     peers(|p| p.get(&win).and_then(|p| p.origin.as_deref()).is_some_and(|o| !same_origin(o, own)))
 }
 
@@ -170,12 +169,12 @@ pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquick
     let start = Instant::now();
     let mut sent = false;
     // A frame just made may still be starting its engine. Give its inbox a moment to appear.
-    while start.elapsed() < Duration::from_secs(4) && !h.stop.load(Ordering::Relaxed) {
+    while start.elapsed() < Duration::from_secs(4) && !h.stop.load(Ordering::Relaxed) && kin(target) {
         let peer = peers(|p| p.get(&target).cloned());
-        if let Some(p) = peer {
-            if p.tx.send(BridgeMsg { req: bytes.clone(), reply: Some(tx.clone()), asker: thread::current() }).is_ok() {
-                let _ = p.wake.send(Msg::Bridge);
-                p.thread.unpark();
+        if let Some((inbox, wake, thread)) = peer.and_then(|p| p.door) {
+            if inbox.send(BridgeMsg { req: bytes.clone(), reply: Some(tx.clone()), asker: thread::current() }).is_ok() {
+                let _ = wake.send(Msg::Bridge);
+                thread.unpark();
                 sent = true;
                 break;
             }
@@ -225,13 +224,15 @@ pub fn tell<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquic
     if foreign(target, &own) {
         return Ok(true);
     }
+    // One that has only just been made has nothing of anybody yet, and nobody has anything of it.
+    let Some((inbox, wake, thread)) = p.door else { return Ok(true) };
     let env = Object::new(cx.clone())?;
     env.set("req", req)?;
     env.set("fromOrigin", own.as_str())?;
     env.set("fromWin", h.win)?;
-    let sent = p.tx.send(BridgeMsg { req: worker::pack(&env.into_value())?, reply: None, asker: thread::current() }).is_ok();
-    let _ = p.wake.send(Msg::Bridge);
-    p.thread.unpark();
+    let sent = inbox.send(BridgeMsg { req: worker::pack(&env.into_value())?, reply: None, asker: thread::current() }).is_ok();
+    let _ = wake.send(Msg::Bridge);
+    thread.unpark();
     Ok(sent)
 }
 
@@ -333,7 +334,7 @@ mod tests {
                 // Nobody looks into the inbox: whoever waits for an answer does so for 15 seconds.
                 let start = Instant::now();
                 for other in ["https://elsewhere.example", "http://shop.example", "https://shop.example:8443", "null"] {
-                    is_from(win, other.into(), true);
+                    is_from(win, other.into());
                     assert!(denied(), "{other}");
                 }
                 assert!(start.elapsed() < Duration::from_secs(5) && inbox.borrow().try_recv().is_err());
@@ -341,7 +342,7 @@ mod tests {
                 peers(|p| p.get_mut(&win).unwrap().origin = None);
                 let late = thread::spawn(move || {
                     thread::sleep(Duration::from_millis(100));
-                    is_from(win, "https://elsewhere.example".into(), true);
+                    is_from(win, "https://elsewhere.example".into());
                 });
                 assert!(denied() && start.elapsed() < Duration::from_secs(5));
                 late.join().unwrap();
@@ -349,11 +350,7 @@ mod tests {
                 // Being of the same origin is not enough: the window itself has to say so.
                 let (tx, rx) = channel::<BridgeMsg>();
                 register(win, vec![h.win], &tx, &wake);
-                assert!(!is_coming(win));
-                is_from(win, h.origin(), true);
-                assert!(is_coming(win));
-                is_from(win, h.origin(), false);
-                assert!(!is_coming(win));
+                is_from(win, h.origin());
                 let there = thread::spawn(move || drop(rx.recv().unwrap()));
                 assert!(ask(&cx, h, win, Value::new_null(cx.clone())).unwrap().is_none());
                 there.join().unwrap();

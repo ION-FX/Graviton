@@ -166,10 +166,18 @@ pub struct Load {
     stop: Arc<AtomicBool>,
     early: Option<Arc<Early>>,
 }
+impl Load {
+    /// Whether a server has to be asked for it. All else is there in a moment.
+    fn is_http(&self) -> bool {
+        Url::parse(&self.asked).is_some_and(|u| u.is_http())
+    }
+}
 pub struct Page {
     pub js: Js,
     pub host: Rc<Host>,
     doc: u32,
+    /// It is empty, and only stands in for one that a server has not sent yet, see `stand_in`.
+    first: bool,
     since: Instant,
     painted: bool,
     title: String,
@@ -229,6 +237,10 @@ pub struct Tab {
     pub at: usize,
     pub page: Option<Page>,
     pub load: Option<Load>,
+    /// This is a frame, and the script that has made it, or comes right behind it, may still be busy with it. What the server says until
+    /// then waits here.
+    fresh: bool,
+    held: Option<Msg>,
     /// The first address, if the user did not wait for it.
     asked: Option<String>,
     /// Where a video was before the page was put to sleep, for the document that comes next.
@@ -378,6 +390,23 @@ fn stands(l: &Load, framed: bool) -> bool {
     Url::parse(&l.asked).is_some_and(|u| u.is_http() || matches!(u.scheme.as_str(), "about" | "blob") || if u.scheme == "data" { framed } else { u.scheme == f.scheme })
 }
 
+impl Page {
+    fn new(js: Js, doc: u32) -> Page {
+        let host = js.host.clone();
+        let foreign = !host.part().is_empty();
+        Page { js, host, doc, first: false, since: Instant::now(), painted: false, title: "\0".into(), icon: None, restore: None, media: false, resized: false, loaded: None, warned: false.into(), objects: false.into(), foreign, swept: Instant::now(), kept: 0, nodes: 0, sweeping: Duration::ZERO, tidy: false, packing: false, unpacked: (0, Instant::now()) }
+    }
+    /// Puts another document in the place of the empty one, in the same window.
+    fn turn(self, d: Doc) -> Js {
+        let h = &self.host;
+        self.js.cx.with(|cx| call::<_, ()>(&cx, h, "turn", ()));
+        h.turn(d);
+        h.asks.mute.set(false);
+        h.deadline.set(None);
+        self.js
+    }
+}
+
 impl Tab {
     fn new(cfg: Config, out: Sink, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>, away: Arc<AtomicU64>) -> Tab {
         let (win, sessions) = cfg.within.as_ref().map_or_else(|| (frames::new_window(&tx), cfg.sessions.clone()), |w| (w.win, w.sessions.clone()));
@@ -386,7 +415,7 @@ impl Tab {
         super::frame_doc::register(win, above, &bridge_tx, &tx);
         let focused = cfg.within.is_none();
         let calm = Calm { since: Instant::now(), ran: (0, 0), hold: Instant::now(), pause: Instant::now(), spent: Duration::ZERO, packed: 0 };
-        Tab { win, bridge_rx, bridge_tx, calm, seen: true, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), fit: None, bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![], cert: None, agreed: false }
+        Tab { win, bridge_rx, bridge_tx, calm, seen: true, fresh: cfg.within.is_some(), held: None, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), fit: None, bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![], cert: None, agreed: false }
     }
 
     fn run(mut self) {
@@ -715,7 +744,7 @@ impl Tab {
 
     /// Whether the page's own scripts have run.
     fn listening(&self) -> bool {
-        self.page.as_ref().is_some_and(|p| p.host.s.borrow().ready >= 2)
+        self.page.as_ref().is_some_and(|p| !p.first && p.host.s.borrow().ready >= 2)
     }
 
     /// Navigation and history changes requested by script or default actions.
@@ -1140,8 +1169,11 @@ impl Tab {
     fn message(&mut self, m: Msg) {
         match m {
             Msg::Cmd(c) => self.command(c),
+            // Whoever asks until then gets the empty page, however fast the server is, see `stand_in`.
+            Msg::Net { gen: 0, id, .. } if self.fresh && self.load.as_ref().is_some_and(|l| l.id == id && l.is_http()) => self.held = Some(m),
             Msg::Net { gen: 0, id, res } => {
                 let _ = self.away.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst);
+                self.taken();
                 if self.load.as_ref().is_some_and(|l| l.id == id) {
                     let l = self.load.take().unwrap();
                     if let Some(saved) = res.as_ref().err().filter(|e| *e == ELSEWHERE || *e == SAVED).map(|e| e == SAVED) {
@@ -1201,6 +1233,7 @@ impl Tab {
             Msg::Post(_) => {}
             Msg::Detached => self.detached = true,
             Msg::Bridge => {
+                self.stand_in();
                 if let Some(p) = &self.page {
                     p.js.cx.with(|cx| {
                         p.host.arm();
@@ -1208,6 +1241,7 @@ impl Tab {
                         js::checkpoint(&cx, &p.host);
                     });
                 }
+                self.taken();
             }
             Msg::Kid { gen, node, win, ev } => {
                 // Who has asked, if a frame wants this page to go somewhere: one for each such message, see `SENDERS`.
@@ -1290,7 +1324,7 @@ impl Tab {
             return super::ext::pass(end, text);
         }
         if let Cmd::Inject(s) = c {
-            return match &self.page {
+            return match self.page.as_ref().filter(|p| !p.first) {
                 Some(p) => super::ext::inject(&p.js, *s),
                 None => (self.out)(Out::Ran { no: s.no, frame: 0, kids: 0, what: None }),
             };
@@ -1316,6 +1350,10 @@ impl Tab {
             Cmd::Navigate(url) => return self.navigate(Nav { url, ..Default::default() }, How::Push, By::User),
             Cmd::Reload(hard) => return self.reload(hard, false),
             Cmd::Open(o) => return self.open(*o),
+            Cmd::Come => {
+                self.fresh = false;
+                return self.held.take().into_iter().for_each(|m| self.message(m));
+            }
             Cmd::Seen(on) => {
                 self.seen = on;
                 self.rest_from_now();
@@ -1710,9 +1748,12 @@ impl Tab {
         }
         (self.out)(Out::Loading(true));
         (self.out)(Out::Url(u.to_string()));
-        if self.page.is_none() && u.is_http() {
-            super::frame_doc::is_from(self.win, u.origin(), true);
+        let first = self.page.as_ref().is_none_or(|p| p.first);
+        if first && u.is_http() {
+            super::frame_doc::is_from(self.win, u.origin());
         }
+        // Nobody goes back to the empty page.
+        let how = if first && how == How::Push && self.page.is_some() { How::Replace } else { how };
         self.load = Some(Load { id, how, kept, post: post.clone(), referrer, asked: u.to_string(), from: from.clone(), base: None, rules: rules.clone(), stop: stop.clone(), early: None });
         let (tx, halt, away) = (self.tx.clone(), self.stop.clone(), self.away.clone());
         let send = move |res| {
@@ -1800,14 +1841,15 @@ impl Tab {
 
     /// A script engine for a page of this tab.
     fn engine(&self, d: Doc) -> Result<Js, String> {
+        let asker = Arc::new(Mutex::new(Some(d.site())));
         let out: Sink = match &self.cfg.within {
             None => self.out.clone(),
             // What a frame asks of the page around it comes from the frame's document, see `SENDERS`.
             Some(_) => {
-                let (win, site, up) = (self.win, d.site(), self.out.clone());
+                let (win, asker, up) = (self.win, asker.clone(), self.out.clone());
                 Arc::new(move |ev: Out| {
                     if matches!(ev, Out::Leave { .. }) {
-                        senders(|s| s.entry(win).or_default().push_back(Some(site.clone())));
+                        senders(|s| s.entry(win).or_default().push_back(asker.lock().unwrap().clone()));
                     }
                     up(ev)
                 })
@@ -1815,6 +1857,7 @@ impl Tab {
         };
         let mut host = Host::new(d, None, out, self.sessions.clone(), self.cfg.privileged, self.cfg.headless, self.cfg.screen, self.stop.clone());
         host.outer.set(self.cfg.outer);
+        host.asker = asker;
         (host.win, host.within, host.asks.away, host.far) = (self.win, self.cfg.within.clone(), self.away.clone(), self.far.clone());
         host.bridge_rx = self.bridge_rx.clone();
         host.bridge_tx = self.bridge_tx.clone();
@@ -1980,13 +2023,25 @@ impl Tab {
     fn leave(&mut self) {
         self.save_scroll();
         let Some(p) = self.page.take() else { return };
+        self.farewell(&p, false);
+        self.clear_up();
+        self.old = Some(p);
+        if super::heap_use().0 > LARGE {
+            self.clear_up();
+        }
+        super::storage::save();
+    }
+    /// `stays`: only the document goes, and the window is there for the next one.
+    fn farewell(&self, p: &Page, stays: bool) {
         self.stop.store(false, Ordering::Relaxed);
         p.host.asks.mute.set(true);
         p.host.deadline.set(Some(Instant::now() + FAREWELL));
         p.js.cx.with(|cx| {
             fire(&cx, &p.host, -1, "PageTransitionEvent", "pagehide", false, false, None);
-            // Other windows keep what they know of its objects.
-            call::<_, ()>(&cx, &p.host, "bequeath", ());
+            if !stays {
+                // Other windows keep what they know of its objects.
+                call::<_, ()>(&cx, &p.host, "bequeath", ());
+            }
             let (root, seen) = { let mut d = p.host.doc.borrow_mut(); (d.d.root, std::mem::replace(&mut d.visible, false)) };
             if seen {
                 fire(&cx, &p.host, root as i64, "Event", "visibilitychange", true, false, None);
@@ -1996,12 +2051,62 @@ impl Tab {
         p.host.doc.borrow_mut().cancel_loads();
         p.host.doc.borrow().stage.close();
         p.host.close();
-        self.clear_up();
-        self.old = Some(p);
-        if super::heap_use().0 > LARGE {
-            self.clear_up();
+    }
+
+    /// Somebody asks for something in a frame that has no page yet, as its server takes its time. Until then there is an
+    /// empty one of whoever has made the frame, so that nobody stands still. What scripts leave in its window is still
+    /// there when the page has come, if that is of the same origin.
+    fn stand_in(&mut self) {
+        let Some(w) = self.cfg.within.clone().filter(|_| self.page.is_none() && self.load.as_ref().is_none_or(Load::is_http)) else { return };
+        let mut from = w.above[0].1.clone();
+        let base = from.without_fragment();
+        w.around(&mut from);
+        // Whoever has made a frame for a page of another origin is not let in before that has come either. The question
+        // may have been on its way here before this was known. In a sandbox the page is nobody's, and refuses them all.
+        let own = from.origin();
+        if own != "null" && super::frame_doc::foreign(self.win, &own) {
+            return;
         }
-        super::storage::save();
+        self.next += 1;
+        let doc = self.next;
+        let mut d = Doc::new(Url::parse("about:blank").unwrap(), self.env(), self.tx.clone(), doc);
+        Parser::new(String::new()).run(&mut d.d);
+        d.d.fresh.clear();
+        (d.imgs.base, d.base, d.from) = (base.clone(), base, Some(from));
+        let rules = w.csp.get();
+        d.csp = Live::new(rules.clone().within(&rules));
+        if d.site().origin() != "null" {
+            (d.blobs, d.lent.to) = (w.blobs.clone(), w.blobs.clone());
+        }
+        d.framed = Some(w.dark.load(Ordering::Relaxed));
+        (d.d.no_scroll, d.d.aside) = (w.no_scroll, !self.focused);
+        (d.visible, d.focused, d.transparent) = (self.cfg.visible, self.focused, true);
+        d.stage.open(self.out.clone());
+        self.ahead = None;
+        // No script of a page has seen the one that was made for what comes.
+        let js = match self.spare.take().filter(|j| j.host.origin() == d.site().origin()) {
+            Some(j) => {
+                *j.host.doc.borrow_mut() = d;
+                Ok(j)
+            }
+            None => self.engine(d),
+        };
+        let Ok(js) = js else { return };
+        js.host.allow.set(w.allow);
+        js.host.s.borrow_mut().ready = 3;
+        if self.hist.is_empty() {
+            self.at = 0;
+            self.push(Entry { url: "about:blank".into(), title: String::new(), state: "null".into(), doc, scroll: (0., 0.), post: None, rules });
+        }
+        self.page = Some(Page { first: true, ..Page::new(js, doc) });
+    }
+    /// A script that writes a page of its own into the empty one keeps it: what was on its way there does not come any more.
+    fn taken(&mut self) {
+        let Some(p) = self.page.as_mut().filter(|p| p.first && p.host.s.borrow().opened) else { return };
+        p.first = false;
+        if let Some(l) = self.load.take() {
+            l.stop.store(true, Ordering::Relaxed);
+        }
     }
     /// Taking a large page apart takes longer than showing the beginning of the next one.
     fn clear_up(&mut self) {
@@ -2085,6 +2190,7 @@ impl Tab {
         });
         // What such an address stands for is only known here.
         let blobs = self.page.as_ref().filter(|_| r.url.scheme == "blob" && within.is_none()).map(|p| p.host.doc.borrow().blobs.clone());
+        let first = self.page.take_if(|p| p.first);
         self.leave();
         // Every other page forgets the warning that was there.
         self.cert = cert;
@@ -2233,8 +2339,16 @@ impl Tab {
         if let Some(v) = r.header("refresh") {
             d.refresh_from(v);
         }
+        // The window stays if its page has only been a stand-in: scripts may have left something there for this one.
+        let own = d.site().origin();
+        let first = first.filter(|p| {
+            let stays = own != "null" && p.host.origin() == own && p.host.allow.get() == allow;
+            self.farewell(p, stays);
+            stays
+        });
         // What the engine has seen of the address must be right.
-        let js = match self.spare.take().filter(|j| j.host.doc.borrow().url == d.url && j.host.origin() == d.site().origin()) {
+        let js = match self.spare.take().filter(|j| j.host.doc.borrow().url == d.url && j.host.origin() == own) {
+            _ if first.is_some() => Ok(first.unwrap().turn(d)),
             Some(j) => {
                 *j.host.doc.borrow_mut() = d;
                 Ok(j)
@@ -2273,10 +2387,9 @@ impl Tab {
                 js.cx.with(|cx| call::<_, ()>(&cx, &host, what, (v,)));
             }
         }
-        let foreign = !host.part().is_empty();
         self.calm.packed = 0;
-        super::frame_doc::is_from(self.win, host.origin(), false);
-        self.page = Some(Page { js, host, doc, since: Instant::now(), painted: false, title: "\0".into(), icon: None, restore, media: false, resized: false, loaded: None, warned: false.into(), objects: false.into(), foreign, swept: Instant::now(), kept: 0, nodes: 0, sweeping: Duration::ZERO, tidy: false, packing: false, unpacked: (0, Instant::now()) });
+        super::frame_doc::is_from(self.win, host.origin());
+        self.page = Some(Page { restore, ..Page::new(js, doc) });
         if self.cfg.within.is_none() {
             crate::util::mark(|| "committed".into());
         }

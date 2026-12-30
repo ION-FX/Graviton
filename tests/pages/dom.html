@@ -1220,6 +1220,27 @@ test('elements that the parser goes on with in another one', async () => {
   const f = await loadedFrame({ srcdoc: `<body><p>${B}1<p>2</b>3</p><p><b id=x class=k onclick="hop()" style="color: red">1<script>x.onclick = null; x.className = 'z'; x.style.color = 'blue'<\/script><p>2</b></p><p><i id=y>1<script>y.setAttribute('onclick', 'hop()'); y.title = 't'<\/script><p>2</i></p><script>document.write('<p><u onclick="hop()">1<p>2')<\/script></u>` }), d = f.contentDocument, all = s => [...d.querySelectorAll(s)]; f.contentWindow.hop = window.hop;
   ok('in a page', [hops(all('b:not(.k, .z)')), hops(all('b.k, b.z')), hops(all('i')), hops(all('u'))], ['1f 1f', '0o 1f', '1f 0o', '1f 1f']); ok('as it was written', [all('b.k, b.z').map(b => [b.id, b.className, b.style.color].join()), all('i').map(i => [i.id, i.title].join())], [['x,z,blue', 'x,k,red'], ['y,t', 'y,']]); f.remove();
 });
+test('a second body tag', async () => {
+  if (!near) return;
+  // What a click on the body calls, and what it says on the window, where a script can come in between.
+  const own = '<script>document.body.onclick = () => hit(2)<\/script>', of = async html => { const f = await loadedFrame({ srcdoc: `<!DOCTYPE html><script>const hits = [], hit = n => hits.push(n); onload = () => { document.body.click(); dispatchEvent(new Event('languagechange')); document.title = hits; }<\/script>${html}` }), t = f.contentDocument.title; f.remove(); return t; };
+  const cases = {
+    '<body><body onclick="hit(1)">': '1', '<body><html onclick="hit(1)">': '1', '<body><p>x<body onclick="hit(1)"><body onclick="hit(3)">': '1', '<body><body onlanguagechange="hit(1)">': '1', '<body><script>document.write(\'<body onclick="hit(1)">\')<\/script>': '1',
+    // One that a script has put there stays, unless there is a new one.
+    [`<body onclick="hit(1)">${own}<body onclick="hit(3)">`]: '2', [`<body onclick="hit(1)">${own}<body style="color: red" onkeydown="hit(3)">`]: '2', [`<body>${own}<body onclick="hit(3)">`]: '3',
+    '<body onclick="hit(1)"><script>document.body.onclick = null<\/script><body style="color: red">': '', '<body onlanguagechange="hit(1)"><script>window.onlanguagechange = () => hit(2)<\/script><body style="color: red">': '2',
+    '<body onclick="hit(1)"><script>document.body.removeAttribute("onclick")<\/script><body onclick="hit(3)">': '3', '<body><template><body onclick="hit(1)"></template>': '',
+  };
+  const l = Object.keys(cases); ok('what it brings', await Promise.all(l.map(async h => h + ' ' + await of(h))), l.map(h => h + ' ' + cases[h]));
+});
+test('observers of misnested markup', async () => {
+  if (!near) return;
+  // They hear of every step, with what was where at that moment.
+  const of = async html => { const f = await loadedFrame({ srcdoc: `<!DOCTYPE html><body><script>const names = new Map(), nm = n => { const t = n.localName; if (!t) return n.data; if (!names.has(n)) names.set(n, t + ([...names.keys()].filter(x => x.localName === t).length || '')); return names.get(n); }, l = [];
+    new MutationObserver(r => { for (const m of r) if (!m.addedNodes[0]?.matches?.('script')) l.push(nm(m.target) + ' ' + [...m.removedNodes].map(n => '-' + nm(n)) + [...m.addedNodes].map(n => '+' + nm(n)) + (m.nextSibling ? '<' + nm(m.nextSibling) : '')); }).observe(document.body, { childList: true, subtree: true }); onload = () => { document.title = l.join(', '); }<\/script>${html}` }), t = f.contentDocument.title; f.remove(); return t; };
+  ok('told of', await Promise.all(['<p><b>1<p>2</b>3</p>', '<b>1<p>2<u>3</u></b>4</p>', '<table><tr><b>1<p>2</b>3</table>'].map(of)), ['body +p, p +b, b +1, body +p1, p1 +b1, b1 +2, p1 +3', 'body +b, b +1, b +p, p +2, p +u, u +3, b -p, body +p, p -2<u, p -u, p +b1, p +4',
+    'body +table, table +tbody, tbody +tr, body +b<table, b +1, b +p, p +2, b -p, body +p<table, p -2, p +b1, p +3']);
+});
 test('copies and parsers under a policy', async () => {
   if (!near) return;
   const B = '<b onclick="top.poke()"></b>', f = await loadedFrame({ srcdoc: '<meta http-equiv=Content-Security-Policy content="script-src \'none\'"><body>' + B }), w = f.contentWindow, d = f.contentDocument, b = d.querySelector('b'); let n = 0; window.poke = () => n++;

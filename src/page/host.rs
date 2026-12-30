@@ -14,12 +14,12 @@ use crate::net::csp::{self, Csp, Dir, Trust};
 use crate::net::url::Url;
 use crate::util::timed;
 use crate::net::{Kind, Request};
-use rquickjs::{Ctx, Module, Object, Persistent, Promise, Value};
+use rquickjs::{prelude::List, Ctx, Module, Object, Persistent, Promise, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub type Sessions = Arc<std::sync::Mutex<HashMap<String, super::storage::Map>>>;
@@ -127,6 +127,8 @@ pub struct State {
     module: bool,
     /// `document.open()` has been called and `close()` has not.
     written: bool,
+    /// It has been called at some time.
+    pub opened: bool,
     pub started: HashSet<NodeId>,
     /// Dynamic scripts whose `async` was switched off.
     force_sync: HashSet<NodeId>,
@@ -178,6 +180,8 @@ pub struct Host {
     pub s: RefCell<State>,
     pub ui: RefCell<super::input::Ui>,
     pub out: Sink,
+    /// Whose wishes to go elsewhere `out` passes on, if this is a frame.
+    pub asker: Arc<Mutex<Option<Url>>>,
     pub entry: RefCell<Option<Persistent<Object<'static>>>>,
     /// The last errors and warnings, for reports.
     pub said: RefCell<std::collections::VecDeque<String>>,
@@ -307,6 +311,7 @@ impl Host {
                 cur_script: 0,
                 module: false,
                 written: false,
+                opened: false,
                 started: HashSet::new(),
                 force_sync: HashSet::new(),
                 parser_scripts: HashSet::new(),
@@ -332,6 +337,7 @@ impl Host {
             }),
             ui: Default::default(),
             out,
+            asker: Default::default(),
             entry: RefCell::new(None),
             said: Default::default(),
             rejections: RefCell::new(vec![]),
@@ -983,6 +989,11 @@ impl Host {
         }
         None
     }
+    /// Whether the next thing in the text of the page is a script that can run at once.
+    pub fn goes_on(&self) -> bool {
+        let next = self.s.borrow().jobs.iter().find(|j| j.order == Order::Block).map(|j| j.what.clone());
+        self.s.borrow().ready == 0 && !self.doc.borrow().sheets_pending() && next.is_some_and(|w| self.job_ready(&w))
+    }
     fn has_job(&self, order: Order) -> bool {
         self.s.borrow().jobs.iter().any(|j| j.order == order && !matches!(j.what, What::Import(..)))
     }
@@ -1104,16 +1115,41 @@ impl Host {
         if self.s.borrow().parser.is_some() {
             return false;
         }
+        self.empty();
+        self.doc.borrow_mut().early = None;
+        let mut s = self.s.borrow_mut();
+        (s.parser, s.ready, s.written, s.opened) = (Some(Parser::new(String::new()).with_shades().open()), 0, true, true);
+        true
+    }
+    fn empty(&self) {
         let l: Vec<NodeId> = { let d = self.doc.borrow(); d.d.children(d.d.root).collect() };
         for c in l {
             js::before_remove(self, c);
             self.doc.borrow_mut().d.detach(c);
         }
-        self.doc.borrow_mut().early = None;
+        self.s.borrow_mut().jobs.retain(|j| matches!(j.what, What::Import(..)));
+    }
+    /// Another document comes in the place of this one, which has only been a stand-in. The nodes that scripts still have
+    /// of it stay what they are, so the new one goes on with its tree.
+    pub fn turn(&self, mut new: Doc) {
+        self.empty();
+        *self.asker.lock().unwrap() = Some(new.site());
+        let mut d = self.doc.borrow_mut();
+        std::mem::swap(&mut new.d, &mut d.d);
+        let (t, was) = (&mut new.d, &d.d);
+        (t.quirks, t.relayout, t.full_restyle, t.no_scroll, t.aside) = (was.quirks, true, true, was.no_scroll, was.aside);
+        (t.focus, t.target, t.sel) = (0, 0, Default::default());
+        t.hover.clear();
+        t.active.clear();
+        *d = new;
         let mut s = self.s.borrow_mut();
-        s.jobs.retain(|j| matches!(j.what, What::Import(..)));
-        (s.parser, s.ready, s.written) = (Some(Parser::new(String::new()).with_shades().open()), 0, true);
-        true
+        (s.ready, s.written, s.opened, s.auto) = (0, false, false, 0);
+        // Whom the policy of the page before has trusted does not matter to this one.
+        (s.imports, s.bases, s.trust, s.barred, s.src) = Default::default();
+        s.jobs.clear();
+        self.stages.set(Default::default());
+        self.shown.set(false);
+        *self.ui.borrow_mut() = Default::default();
     }
     /// `document.close()`: nothing more is going to be written.
     pub fn close_text(&self) {
@@ -1429,11 +1465,12 @@ impl Host {
     fn heard(&self) -> bool {
         !self.observed.borrow().is_empty() || !self.worlds.askers(0).is_empty()
     }
-    /// Tells those who observe the page what the parser has added to it. As in other browsers they hear
+    /// Tells those who observe the page what the parser has done to it. As in other browsers they hear
     /// of a script before it runs, and can still take it away.
-    fn tell(&self, cx: &Ctx, news: Option<Vec<NodeId>>) {
+    fn tell(&self, cx: &Ctx, news: Option<Vec<News>>) {
         let Some(l) = news.filter(|l| !l.is_empty()) else { return };
-        if call::<_, bool>(cx, self, "added", (l,)) == Some(true) && !self.nested.get() {
+        let l: Vec<u32> = l.iter().flat_map(|n| [n.parent, n.node, n.came as u32, n.prev, n.next]).collect();
+        if call::<_, bool>(cx, self, "news", (l,)) == Some(true) && !self.nested.get() {
             js::checkpoint(cx, self);
         }
     }
@@ -1454,9 +1491,15 @@ impl Host {
             call::<_, ()>(cx, self, "shadowed", ());
         }
         let (mut on, mut up, mut pre) = (vec![], vec![], vec![]);
-        {
+        let late = {
             let mut d = self.doc.borrow_mut();
             d.parsing = true;
+            let mut late = std::mem::take(&mut d.d.late);
+            if !late.is_empty() {
+                // All of an element that is new itself is looked at below.
+                let new: Vec<NodeId> = fresh.iter().copied().filter(|&n| matches!(d.d.tag(n), "html" | "body")).collect();
+                late.retain(|l| !new.contains(&l.0));
+            }
             for n in fresh {
                 let Some(e) = d.d.el(n) else { continue };
                 if e.attrs.iter().any(|a| a.0.as_str().starts_with("on")) {
@@ -1482,16 +1525,29 @@ impl Host {
                     d.hide_nonce(n);
                 }
             }
+            for (n, k) in &late {
+                match k.as_str() {
+                    "style" => d.judge_style(*n, true),
+                    "nonce" if d.csp.get().hides() => d.hide_nonce(*n),
+                    _ => {}
+                }
+            }
             d.parsing = false;
-        }
+            late.into_iter().filter(|l| l.1.as_str().starts_with("on")).collect::<Vec<_>>()
+        };
         for (u, t) in pre {
             self.want_src(&u, true, &t);
         }
-        if !on.is_empty() && self.allowed(|a| a.scripts) {
-            call::<_, ()>(cx, self, "handlers", (on,));
+        if self.allowed(|a| a.scripts) {
+            if !on.is_empty() {
+                call::<_, ()>(cx, self, "handlers", (on,));
+            }
+            if !late.is_empty() {
+                call::<_, ()>(cx, self, "handlersIn", (late.into_iter().map(|(n, k)| List((n, k.as_str()))).collect::<Vec<_>>(), false));
+            }
         } else {
             let mut d = self.doc.borrow_mut();
-            on.into_iter().for_each(|n| d.judge_handlers(n, true));
+            on.into_iter().chain(late.into_iter().map(|l| l.0)).for_each(|n| d.judge_handlers(n, true));
         }
         if !up.is_empty() {
             call::<_, ()>(cx, self, "upgrade", (up,));

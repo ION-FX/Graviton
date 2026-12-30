@@ -1310,7 +1310,8 @@ function attrHandler(e, n, code, by, came = false) {
 }
 const handlersOf = l => { for (const id of l) { const e = wrap(id), a = N.attrs(id); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('on')) attrHandler(e, a[i], a[i + 1]); } };
 // The same for copies and for nodes that have come from elsewhere, with the names of those that said something there. Whether they do here as well is up to the policy of this page.
-const handlersIn = l => { for (const [id, n] of l) attrHandler(wrap(id), n, N.attr(id, n), 0, true); };
+// Without `came` they are new ones.
+const handlersIn = (l, came = true) => { for (const [id, n] of l) attrHandler(wrap(id), n, N.attr(id, n), 0, came); };
 const handlers = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend wheel'.split(' ');
 const onProps = Object.create(null);
 // Three may be asked for on a prototype too, see `JS_GuardProperties()`: then they are nothing.
@@ -1803,7 +1804,7 @@ class Document extends Node {
   get activeElement() { let f = N.focus(); while (f) { const r = N.rootOf(f), h = N.host(r); if (!h) break; f = h; } return f ? wrap(f) : this.body; }
   hasFocus() { return N.hasFocus(); }
   get cookie() { return N.cookie(); } set cookie(v) { N.setCookie(String(v)); }
-  get URL() { return ids(this) === N.doc ? location.href : N.docKind(this[I], true) || 'about:blank'; } get documentURI() { return this.URL; } get domain() { return location.hostname; } set domain(v) { } get referrer() { return N.referrer(); }
+  get URL() { return ids(this) === N.doc ? location.href : N.docKind(this[I], true) || 'about:blank'; } get documentURI() { return this.URL; } get domain() { return location.hostname || N.origin() === 'null' ? location.hostname : new URL(N.origin()).hostname; } set domain(v) { } get referrer() { return N.referrer(); }
   get readyState() { return this === document ? N.ready() : 'complete'; } get compatMode() { return (ids(this) === N.doc ? N.quirks() : this.contentType === 'text/html' && !this.doctype) ? 'BackCompat' : 'CSS1Compat'; } get characterSet() { return ids(this) === N.doc ? N.charset() : 'UTF-8'; } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { return ids(this) === N.doc ? 'text/html' : N.docKind(this[I], false) || 'text/html'; } get lastModified() { return new Date().toLocaleString('en-US'); }
   get visibilityState() { return N.visible() ? 'visible' : 'hidden'; } get hidden() { return !N.visible(); } get prerendering() { return false; } get wasDiscarded() { return false; }
   get currentScript() { const id = N.curScript(); return id !== 0 && N.host(N.rootOf(id)) !== 0 ? null : wrap(id); } get defaultView() { return this === document ? G : null; } get location() { return this === document ? location : null; } set location(v) { if (this === document) location.href = v; } get scrollingElement() { return this.documentElement; }
@@ -3460,7 +3461,7 @@ function windowOf(id) {
   const cached = brLive(nearWins.get(id)); if (cached) return cached;
   const go = u => N.winGo(id, goal(u)), away = f => new Proxy({}, { get: (t, k) => typeof k === 'symbol' || k === 'then' ? undefined : f(k), getPrototypeOf: () => null, getOwnPropertyDescriptor: () => undefined, ownKeys() { throw denied(); }, defineProperty() { throw denied(); }, deleteProperty() { throw denied(); }, setPrototypeOf: () => false, has: (t, k) => { if (typeof k === 'symbol' || k === 'then') return false; throw denied(); }, set(t, k, v) { if (k !== 'href' && k !== 'location') throw denied(); go(v); return true; } });
   const loc = away(k => { if (k === 'replace' || k === 'assign') return go; throw denied(); }), i = N.above.indexOf(id);
-  const own = { postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { const n = N.frameNode(id), l = N.winComing(id) || n && !mayOpenDoc(wrap(n)) ? null : winGet('length'); return l ? l.v : 0; } };
+  const own = { postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { const n = N.frameNode(id), l = n && !mayOpenDoc(wrap(n)) ? null : winGet('length'); return l ? l.v : 0; } };
   // Asks the window itself. It only answers one of its own origin, which native code decides over there. The origins of the
   // pages around this one are known and stay the same, so what is meant for one of another origin does not even leave here.
   const askWin = (op, k, v) => i >= 0 && N.ancestors[i] !== N.origin() ? null : brAsk(id, { op, t: 'win', k, v: op === 'define' ? brDescribed(v, id) : brPack(v, id) });
@@ -3761,8 +3762,8 @@ return {
   named(l) { for (const k of l) if (byName(k) && !(k in document)) Object.defineProperty(document, k, { get: () => byName(k), set(v) { Object.defineProperty(document, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
     for (const k of l) if (!(k in G)) Object.defineProperty(G, k, { get() { const e = document.getElementById(k); if (e && N.tag(e[I]) !== 'iframe') return e; const f = frameNamed(k); return f ? f.contentWindow : e || byName(k); }, set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true }); },
   handlers: handlersOf, handlersIn,
-  // What the parser has put into the page. Returns whether anybody observes that.
-  added(l) { let any = false; for (const id of l) { const p = N.parent(id), a = p ? askers(KIDS, p) : null; if (a) { any = true; record(a, KIDS, p, [id], NIL, wrap(N.prev(id)), null, null, null); } } return any; },
+  // What the parser has done to the page, in five numbers each, see `News`. Returns whether anybody observes that.
+  news(l) { let any = false; for (let i = 0; i < l.length; i += 5) { const p = l[i], a = askers(KIDS, p); if (a) { any = true; const n = [l[i + 1]], came = l[i + 2] !== 0; record(a, KIDS, p, came ? n : NIL, came ? NIL : n, wrap(l[i + 3]), wrap(l[i + 4]), null, null); } } return any; },
   upgrade(l) { whole(() => { for (const id of l) { const D = defined.get(N.tag(id)), w = wrap(id); if (D && w[S] !== 'custom') react(w, D); } }); },
   submit(f, b, x, y) { const w = wrap(f), s = b ? wrap(b) : null; if (s && s.type === 'image') hide(s, '_xy', [x, y]); w.requestSubmit(s); }, reset(f) { wrap(f).reset(); }, closeDialog(d) { wrap(d).requestClose(); }, unfold(d) { outside(() => wrap(d).toggleAttribute('open')); },
   popBy(b) { const e = wrap(b), p = popTarget(e); if (!p || !popKind(p)) return; const on = pops.includes(p), a = e.popoverTargetAction; outside(() => { if (on && a !== 'show') popHide(p); else if (!on && a !== 'hide') popShow(p, e); }); },
@@ -3782,6 +3783,12 @@ return {
   // Detached trees nobody references any more are handed back to be freed.
   sweep(roots, gc) { attrsOf = attrList = null; holdRanges(); const cand = loosen(roots); gc(); return fasten(cand); },
   bridge: bridgeEntry, bequeath,
+  // Another document comes into this window, and what scripts have put on the one before is not on it.
+  turn() {
+    for (const l of Object.values(document[L] || {})) for (const x of l) x.gone = true;
+    const k = Object.keys(document), l = regs.get(N.doc) || []; for (let i = 0; i < l.length; i += 2) { count(l[i + 1], -1); l[i]._t.delete(document); }
+    regsAt(N.doc, []); delete document[L]; delete document[H]; for (let i = 0; i < k.length; i++) delete document[k[i]]; if (adopted(document).length) setAdopted(document, []);
+  },
   unlocked() { document._plSync(0); },
   winFnCall,
   wrap,

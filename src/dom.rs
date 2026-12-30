@@ -269,6 +269,16 @@ enum Named {
 }
 const FEW: usize = 32;
 
+/// The parser has put a node among the children of another one, or taken it away from there. `prev` and `next` were beside
+/// it at that moment, where something else can be by the time that anybody hears of it.
+pub struct News {
+    pub parent: NodeId,
+    pub node: NodeId,
+    pub came: bool,
+    pub prev: NodeId,
+    pub next: NodeId,
+}
+
 pub struct Dom {
     pub nodes: Vec<Node>,
     pub free: Vec<NodeId>,
@@ -339,8 +349,10 @@ pub struct Dom {
     pub no_shade: Vec<Atom>,
     /// Elements the parser made that need a look: resources, inline handlers, custom elements.
     pub fresh: Vec<NodeId>,
-    /// All that the parser has added, while somebody observes the page.
-    pub news: Option<Vec<NodeId>>,
+    /// Attributes for the same look that a second `<html>` or `<body>` has brought to the first one.
+    pub late: Vec<(NodeId, Atom)>,
+    /// All that the parser has done, while somebody observes the page.
+    pub news: Option<Vec<News>>,
     pub inval: Rc<crate::css::inval::Inval>,
     /// `:has()` selectors to look at again, as element and number, and what they last gave.
     pub has_checks: crate::util::HashSet<(NodeId, usize)>,
@@ -396,7 +408,7 @@ impl Default for Dom {
 impl Dom {
     pub fn new() -> Dom {
         let nil = Node { parent: 0, first: 0, last: 0, prev: 0, next: 0, data: Data::Free, dirty: 0, lay: 0 };
-        let mut d = Dom { nodes: vec![nil], free: vec![], root: 0, quirks: false, dirty: vec![], dirty_kids: vec![], moved: vec![], relayout: true, shown_attrs: vec![], full_restyle: true, autos: Default::default(), focus: 0, aside: false, sel: Default::default(), walks: vec![], spots: vec![], odd: HashMap::default(), shades: HashMap::default(), new_shades: vec![], spaces: HashMap::default(), docs: HashMap::default(), homes: HashMap::default(), nonces: HashMap::default(), barred: HashMap::default(), twice: HashMap::default(), mute: HashMap::default(), hover: vec![], active: vec![], ids: HashMap::default(), names: HashMap::default(), key_focus: false, by_mouse: false, target: 0, modal: vec![], pop: vec![], tried: vec![], full: vec![], no_scroll: false, defined: vec![], no_shade: vec![], fresh: vec![], news: None, inval: Default::default(), has_checks: Default::default(), has_rows: Default::default(), has_seen: HashMap::default(), deep: Default::default(), new_ids: vec![], owners: HashMap::default() };
+        let mut d = Dom { nodes: vec![nil], free: vec![], root: 0, quirks: false, dirty: vec![], dirty_kids: vec![], moved: vec![], relayout: true, shown_attrs: vec![], full_restyle: true, autos: Default::default(), focus: 0, aside: false, sel: Default::default(), walks: vec![], spots: vec![], odd: HashMap::default(), shades: HashMap::default(), new_shades: vec![], spaces: HashMap::default(), docs: HashMap::default(), homes: HashMap::default(), nonces: HashMap::default(), barred: HashMap::default(), twice: HashMap::default(), mute: HashMap::default(), hover: vec![], active: vec![], ids: HashMap::default(), names: HashMap::default(), key_focus: false, by_mouse: false, target: 0, modal: vec![], pop: vec![], tried: vec![], full: vec![], no_scroll: false, defined: vec![], no_shade: vec![], fresh: vec![], late: vec![], news: None, inval: Default::default(), has_checks: Default::default(), has_rows: Default::default(), has_seen: HashMap::default(), deep: Default::default(), new_ids: vec![], owners: HashMap::default() };
         d.root = d.alloc(Data::Document);
         d
     }
@@ -878,6 +890,14 @@ impl Dom {
     }
     pub fn append(&mut self, parent: NodeId, id: NodeId) {
         self.insert(parent, id, 0)
+    }
+
+    /// Takes note for those who observe the page that a node has just come to where it is, or is about to go from there.
+    pub fn note(&mut self, node: NodeId, came: bool) {
+        let Node { parent, prev, next, .. } = *self.n(node);
+        if let Some(l) = self.news.as_mut().filter(|_| parent != 0) {
+            l.push(News { parent, node, came, prev, next });
+        }
     }
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, val: &str) {
