@@ -181,6 +181,13 @@ pub fn call<'js, A: IntoArgs<'js>, R: FromJs<'js>>(cx: &Ctx<'js>, h: &Host, name
     }
 }
 
+/// Makes code of attributes such as `onclick`, see `Dom::handlers`, as far as the policy of the page allows it.
+fn handle(cx: &Ctx, h: &Host, on: Vec<(NodeId, &'static str)>) {
+    if !on.is_empty() {
+        call::<_, ()>(cx, h, "handlersIn", (on.into_iter().map(List).collect::<Vec<_>>(),));
+    }
+}
+
 /// Dispatches a trusted event (-1 is the window). Returns false if it was cancelled.
 pub fn fire<'js>(cx: &Ctx<'js>, h: &Host, id: i64, class: &str, ty: &str, bubbles: bool, cancelable: bool, props: Option<Object<'js>>) -> bool {
     h.name_ids(cx);
@@ -1348,12 +1355,12 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             // In a frame without scripts this is no code, even if the page around it wants that.
             let runs = h.allowed(|a| a.scripts);
             if !runs && !k.0.is_empty() {
-                d.mute(n, k.0, true);
+                d.mute(n, k.0, Some(Mute::Stopped));
             }
             runs && d.may_handle(n, k.0, t.0, tell)
         };
         // A script has put something else in the place of what an attribute such as `onclick` says.
-        mute |n: u32, k: T| h.doc.borrow_mut().mute(n, k.0, true);
+        mute |n: u32, k: T| h.doc.borrow_mut().mute(n, k.0, Some(Mute::Replaced));
         // Whether a text may become code. The browser's own scripts have asked in another way before `passEval`.
         mayEval |c: Ctx<'js>, v: Value<'js>| h.passes.replace(false) || h.doc.borrow().csp.get().is_empty() || h.doc.borrow_mut().may_eval(false, &String::from_js(&c, v).unwrap_or_default());
         passEval |on: bool| h.passes.set(on);
@@ -1379,11 +1386,25 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         createText |t: T| { let n = h.doc.borrow_mut().d.text(&t.0); h.s.borrow_mut().orphans.push(n); n };
         createComment |t: S| { let n = h.doc.borrow_mut().d.alloc(Data::Comment(t.0.into())); h.s.borrow_mut().orphans.push(n); n };
         createFragment | | { let n = h.doc.borrow_mut().d.alloc(Data::Fragment); h.s.borrow_mut().orphans.push(n); n };
-        clone |n: u32, deep: bool| {
-            let c = h.doc.borrow_mut().d.clone_node(n, deep);
+        // A copy for the document `to`, or with 0 for the one that `n` is in. With -1 it is only there to be looked at, and
+        // its attributes are no handlers.
+        clone |cx_: Ctx<'js>, n: u32, deep: bool, to: i32| {
+            let mut on = vec![];
+            let c = {
+                let d = &mut h.doc.borrow_mut().d;
+                let c = d.clone_with(n, deep, &mut on);
+                let doc = if to > 0 { to as u32 } else { d.doc_of(n) };
+                if doc != d.root && doc != n {
+                    d.homes.insert(c, doc);
+                }
+                c
+            };
             h.shaded();
             h.copy_started(n, c);
             h.s.borrow_mut().orphans.push(c);
+            if to >= 0 {
+                handle(&cx_, &h, on);
+            }
             c
         };
         // A tree for another window of this origin, or a copy of it, as bytes and the nodes in it; and the same back
@@ -1474,7 +1495,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         };
         // The text is read as XML if there are two arguments, and as nothing if the second is false. With three
         // it is HTML whose templates can be shadow trees.
-        parseDoc |s: S, xml: Rest<bool>| {
+        parseDoc |cx_: Ctx<'js>, s: S, xml: Rest<bool>| {
             // Built in the same arena, with the live document's root and id index put aside.
             let mut d = h.doc.borrow_mut();
             let r = d.d.alloc(Data::Document);
@@ -1501,14 +1522,20 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             }
             (d.d.root, d.d.ids, d.d.quirks) = (root, ids, quirks);
             // What is in there can come into the page as it is.
-            for n in std::mem::take(&mut d.d.fresh) {
-                d.judge_style(n, false);
-                d.judge_handlers(n, !h.allowed(|a| a.scripts));
+            let mut l = std::mem::take(&mut d.d.fresh);
+            l.iter().for_each(|&n| d.judge_style(n, false));
+            // The parser makes copies of some elements, which it does not tell of.
+            let mut on = d.d.handlers(r);
+            l.extend(on.iter().map(|x| x.0));
+            l.into_iter().for_each(|n| d.judge_handlers(n, !h.allowed(|a| a.scripts)));
+            if !d.d.mute.is_empty() {
+                on = d.d.handlers(r);
             }
             drop(d);
             h.shaded();
             h.mark_started(r);
             h.s.borrow_mut().orphans.push(r);
+            handle(&cx_, &h, on);
             r
         };
         query |n: u32, s: T, first: bool| Nul(selectors(&h, &s.0).map(|l| select::query(&h.doc.borrow().d, n, &l, first)));

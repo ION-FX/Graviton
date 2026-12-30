@@ -616,19 +616,21 @@ impl Doc {
             self.breaches.truncate(had);
         }
         if !k.is_empty() {
-            self.mute(n, k, !ok);
+            self.mute(n, k, if ok { None } else { Some(Mute::Stopped) });
         }
         ok
     }
-    /// Takes note of whether such an attribute says nothing, see `Dom::mute`.
-    pub fn mute(&mut self, n: NodeId, k: &str, on: bool) {
-        if on {
+    /// Takes note of why such an attribute says nothing, or that it says something, see `Dom::mute`.
+    pub fn mute(&mut self, n: NodeId, k: &str, why: Option<Mute>) {
+        if let Some(why) = why {
             let (l, k) = (self.d.mute.entry(n).or_default(), Atom::new(k));
-            if !l.contains(&k) {
-                l.push(k);
+            match l.iter_mut().find(|m| m.0 == k) {
+                // What has been stopped stays that, whatever a script does.
+                Some(m) => m.1 = if m.1 == Mute::Stopped { m.1 } else { why },
+                None => l.push((k, why)),
             }
         } else if !self.d.mute.is_empty() {
-            self.d.mute.entry(n).and_modify(|l| l.retain(|x| x.as_str() != k));
+            self.d.mute.entry(n).and_modify(|l| l.retain(|m| m.0.as_str() != k));
         }
     }
     /// The same for all such attributes of an element in a document without scripts, so that nobody else asks. It can
@@ -640,7 +642,7 @@ impl Doc {
         let l: Vec<_> = self.d.el(n).map_or(vec![], |e| e.attrs.iter().filter(|a| a.0.as_str().starts_with("on")).map(|(k, v)| (*k, v.to_string())).collect());
         for (k, v) in l {
             if never || !self.may_handle(n, k.as_str(), &v, false) {
-                self.mute(n, k.as_str(), true);
+                self.mute(n, k.as_str(), Some(Mute::Stopped));
             }
         }
     }

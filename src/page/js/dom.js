@@ -737,7 +737,7 @@ class Node extends EventTarget {
   }
   cloneNode(deep = false) {
     const id = ids(this); if (N.type(id) === 11 && N.host(id)) throw new DOMException('A shadow tree cannot be copied.', 'NotSupportedError');
-    const n = N.clone(id, !!deep), t = N.type(id); if (t === 9) N.docIs(n, this.contentType, this.URL); else { const d = N.docOf(id); if (d !== N.doc) N.home(n, d); }
+    const n = N.clone(id, !!deep, 0); if (N.type(id) === 9) N.docIs(n, this.contentType, this.URL);
     const c = wrap(n); if (living) customElements.upgrade(c); return c;
   }
   compareDocumentPosition(n) {
@@ -1229,7 +1229,7 @@ function withShadows(n, o) {
     return `<template shadowrootmode="${s.mode}"${s.delegatesFocus ? ' shadowrootdelegatesfocus=""' : ''}${s.serializable ? ' shadowrootserializable=""' : ''}${s.clonable ? ' shadowrootclonable=""' : ''}>${kids(s)}</template>`;
   }, one = n => {
     if (n.nodeType !== 1) { const d = document.createElement('div'); if (n.nodeType === 3 && n.parentNode && /^(style|script|xmp|iframe|noembed|noframes|plaintext)$/.test(n.parentNode.localName)) return n.data; d.append(n.cloneNode()); return d.innerHTML; }
-    const t = N.html(N.clone(n[I], false), true), end = t.endsWith(`</${n.localName}>`) ? n.localName.length + 3 : 0; return end ? t.slice(0, -end) + tree(n) + kids(n) + t.slice(-end) : t;
+    const t = N.html(N.clone(n[I], false, -1), true), end = t.endsWith(`</${n.localName}>`) ? n.localName.length + 3 : 0; return end ? t.slice(0, -end) + tree(n) + kids(n) + t.slice(-end) : t;
   };
   return tree(n) + kids(n);
 }
@@ -1290,9 +1290,12 @@ const compile = (a, b) => {
   // What is let through must not be left over for the page, if this fails before it is asked for.
   N.passEval(true); try { return b === undefined ? new Func(a) : new Func(a, b); } finally { N.passEval(false); }
 };
-// `came`: it was a handler in another window, and stays one in case that the element goes on to where it may be.
+// What an attribute says is no code while the element is in a document without scripts, such as that of a `DOMParser`.
+const asleep = t => t[I] !== undefined && N.docOf(t[I]) !== N.doc;
+// `came`: it is a handler where the element has come from, or of what it is a copy of, and stays one in case that the element
+// goes on to where it may be.
 function attrHandler(e, n, code, by, came = false) {
-  const t = ((e instanceof HTMLBodyElement || e instanceof G.HTMLFrameSetElement) && ofWindow.includes(n.slice(2))) ? e.ownerDocument === document ? G : null : e;
+  const t = ((e instanceof HTMLBodyElement || e instanceof G.HTMLFrameSetElement) && ofWindow.includes(n.slice(2))) ? asleep(e) ? null : G : e;
   if (!t) return;
   if (code === null) return setHandler(t, n.slice(2), null);
   const id = e[I], known = n in e;
@@ -1300,18 +1303,20 @@ function attrHandler(e, n, code, by, came = false) {
   if (!N.mayHandle(id, came ? '' : n, code, known)) return;
   let f;
   setHandler(t, n.slice(2), function (event) {
+    if (t === e && asleep(e)) return;
     if (!f) try { f = compile('event', 'with(document){with(this){' + code + '\n}}'); } catch (x) { return report(x); }
     return f.call(this, event);
   }, true);
 }
 const handlersOf = l => { for (const id of l) { const e = wrap(id), a = N.attrs(id); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('on')) attrHandler(e, a[i], a[i + 1]); } };
-// The same for nodes that have come from another window, with the names of those that said something there. Whether they do here as well is up to the policy of this page.
+// The same for copies and for nodes that have come from elsewhere, with the names of those that said something there. Whether they do here as well is up to the policy of this page.
 const handlersIn = l => { for (const [id, n] of l) attrHandler(wrap(id), n, N.attr(id, n), 0, true); };
 const handlers = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend wheel'.split(' ');
 const onProps = Object.create(null);
 // Three may be asked for on a prototype too, see `JS_GuardProperties()`: then they are nothing.
 const lenient = { __proto__: null, readystatechange: 1, mouseenter: 1, mouseleave: 1 }, isProto = o => o != null && hasOwn(o, 'constructor');
-const onProp = h => onProps[h] || (onProps[h] = h in lenient ? [function () { if (this != null && (isProto(this) || !(this instanceof EventTarget))) return; const m = (this == null ? G : this)[H]; return m && m[h] ? m[h].fn : null; }, function (v) { if (!isProto(this)) setHandler(this == null ? G : this, h, v); }] : [function () { const m = (this == null ? G : this)[H]; return m && m[h] ? m[h].fn : null; }, function (v) { setHandler(this == null ? G : this, h, v); }]);
+const handlerOf = (t, h) => { const m = t[H], o = m && m[h]; return o && !(o.code && asleep(t)) ? o.fn : null; };
+const onProp = h => onProps[h] || (onProps[h] = h in lenient ? [function () { if (this != null && (isProto(this) || !(this instanceof EventTarget))) return; return handlerOf(this == null ? G : this, h); }, function (v) { if (!isProto(this)) setHandler(this == null ? G : this, h, v); }] : [function () { return handlerOf(this == null ? G : this, h); }, function (v) { setHandler(this == null ? G : this, h, v); }]);
 const addHandlers = (proto, list) => { for (const h of list) { const [g, s] = onProp(h); prop(proto, 'on' + h, g, s); } };
 
 const putStyle = (id, p, v, i) => { if (away) return change('style', id, p, v, i); const l = askers(ATTRS, id, 'style'), o = l && N.attr(id, 'style'); if (N.styleSet(id, p, v, i) && l) attrNews(l, id, 'style', o); };
@@ -1786,7 +1791,7 @@ class Document extends Node {
       if (this !== document) N.home(l[0], this[I]); if (on.length) handlersIn(on); const c = wrap(l[0]); if (this === document && living) customElements.upgrade(c); return c;
     }
     const t = N.type(ids(n)); if (t === 9 || t === 11 && N.host(n[I])) throw new DOMException('This node cannot be copied into a document.', 'NotSupportedError');
-    if (typeof d === 'object' && d !== null) d = !d.selfOnly; const c = n.cloneNode(d); N.home(c[I], ids(this)); if (this === document && living) customElements.upgrade(c); return c;
+    if (typeof d === 'object' && d !== null) d = !d.selfOnly; const c = wrap(N.clone(n[I], !!d, ids(this))); if (this === document && living) customElements.upgrade(c); return c;
   }
   adoptNode(n) {
     need('Document', 'adoptNode', arguments, 1); if (n instanceof Attr) { const e = n.ownerElement; if (e) e.removeAttributeNode(n); return n; } if (foreign(n)) { ids(this); const o = begin(); try { come(n, 2, this); } finally { end(o); } return n; } const id = ids(n), t = N.type(id); if (t === 9) throw new DOMException('A document cannot be adopted.', 'NotSupportedError');
@@ -3712,7 +3717,7 @@ return {
   // Elements with an id are reachable as globals unless the name is taken.
   named(l) { for (const k of l) if (byName(k) && !(k in document)) Object.defineProperty(document, k, { get: () => byName(k), set(v) { Object.defineProperty(document, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
     for (const k of l) if (!(k in G)) Object.defineProperty(G, k, { get() { const e = document.getElementById(k); if (e && N.tag(e[I]) !== 'iframe') return e; const f = frameNamed(k); return f ? f.contentWindow : e || byName(k); }, set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true }); },
-  handlers: handlersOf,
+  handlers: handlersOf, handlersIn,
   // What the parser has put into the page. Returns whether anybody observes that.
   added(l) { let any = false; for (const id of l) { const p = N.parent(id), a = p ? askers(KIDS, p) : null; if (a) { any = true; record(a, KIDS, p, [id], NIL, wrap(N.prev(id)), null, null, null); } } return any; },
   upgrade(l) { whole(() => { for (const id of l) { const D = defined.get(N.tag(id)), w = wrap(id); if (D && w[S] !== 'custom') react(w, D); } }); },

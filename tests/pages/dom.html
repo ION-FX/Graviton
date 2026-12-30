@@ -1187,6 +1187,38 @@ test('handlers and styles of nodes that move', async () => {
   const p = c.querySelector('p'), st = el('p'); st.style.width = '7px'; document.body.append(p); c.append(st); ok('styles', [p.getAttribute('style'), p.style.width, getComputedStyle(p).width === '7px', getComputedStyle(st).width], ['width: 7px', '', false, '7px']);
   for (const e of [own, none, x, y, z, w, q, t, p, f, g, s]) e.remove();
 });
+test('handlers of copies', () => {
+  let n = 0; window.tap = () => n++; const B = '<b onclick="tap()">b</b>', made = () => el('div', B).firstChild, tap = e => { const was = n; e.dispatchEvent(new Event('click')); return [n - was, typeof e.onclick]; }, yes = [1, 'function'], no = [0, 'object'];
+  const a = made(), c = a.cloneNode(true), d = c.cloneNode(); ok('a copy, and one of it', [tap(a), tap(c), tap(d), c.onclick !== a.onclick], [yes, yes, yes, true]);
+  c.onclick = null; a.setAttribute('onclick', 'tap(); tap()'); d.removeAttribute('onclick'); ok('each has its own', [tap(a), tap(c), tap(d)], [[2, 'function'], no, no]);
+  const f = document.createDocumentFragment(), r = document.createRange(), h = el('div', '<p>' + B + '</p>'), t = el('template', B), s = el('div'); f.append(made()); r.setStart(h.querySelector('b').firstChild, 0); r.setEnd(h, 1); s.attachShadow({ mode: 'open', clonable: true }).innerHTML = B;
+  const home = el('div'); document.body.append(home); ok('wherever it is', [document.importNode(made()), h.cloneNode(true).querySelector('b'), f.cloneNode(true).firstChild, r.cloneContents().querySelector('b'), t.content.cloneNode(true).firstChild, document.importNode(t.content, true).firstChild, t.cloneNode(true).content.firstChild, s.cloneNode().shadowRoot.firstChild, el('div', '<svg><g onclick="tap()"/></svg>').firstChild.cloneNode(true).firstChild].map(e => { home.append(e); return tap(e); }), Array(9).fill(yes)); home.remove();
+  // What a script does to a node is not in its attributes, and only those are copied.
+  const x = made(), y = made(), z = el('b'); let own = 0; x.onclick = null; y.onclick = z.onclick = () => own++; ok('replaced by a script', [tap(x), tap(x.cloneNode()), tap(y), tap(y.cloneNode()), tap(z.cloneNode()), own], [no, yes, [0, 'function'], yes, no, 1]);
+  const l = []; window.told = l; const q = el('div', '<b onclick="told.push(1)"></b>').firstChild.cloneNode(); q.addEventListener('click', () => l.push(2)); document.body.append(q); q.click(); ok('in the page, before listeners', l, [1, 2]); q.remove(); delete window.told;
+  const b = el('body'), was = window.onlanguagechange; b.setAttribute('onlanguagechange', 'tap()'); const g = window.onlanguagechange = () => { }; b.cloneNode(); ok('those that the body has for the window', [window.onlanguagechange !== g, typeof window.onlanguagechange], [true, 'function']); window.onlanguagechange = was;
+});
+test('handlers of nodes from a parser', async () => {
+  let n = 0; window.pat = () => n++; const B = '<b onclick="pat()">b</b>', parse = (h = B, k = 'text/html') => new DOMParser().parseFromString(h, k), pat = e => { const was = n; e.dispatchEvent(new Event('click')); return [n - was, typeof e.onclick]; }, home = el('div'), put = e => { home.append(e); return pat(home.lastChild); }, yes = [1, 'function'], no = [0, 'object']; document.body.append(home);
+  const D = parse(), a = D.querySelector('b'), c = parse().querySelector('b'); ok('nothing in there', [pat(a), pat(a.cloneNode()), a.onclick], [no, no, null]); ok('but in the page', [put(c), c.ownerDocument === document], [yes, true]);
+  // Chrome forgets it once somebody has looked in there. By the standard it only is nothing for as long as it is there.
+  ok('after a look', [put(a), (D.body.append(a), pat(a)), put(a)], [yes, no, yes]);
+  const f = document.createDocumentFragment(); f.append(...parse().body.childNodes);
+  ok('however they come', [put(parse().querySelector('b').cloneNode()), pat(document.importNode(parse().querySelector('b'))), pat(document.adoptNode(parse().querySelector('b'))), put(f), put(document.cloneNode(true).importNode(a)), put(Document.parseHTMLUnsafe(B).querySelector('b'))], Array(6).fill(yes));
+  const E = document.implementation.createHTMLDocument(''), late = E.createElement('b'); E.body.innerHTML = B; const i = E.body.firstChild; late.setAttribute('onclick', 'pat()'); ok('made in there', [pat(i.cloneNode()), pat(late.cloneNode()), put(i), put(late)], [no, no, yes, yes]);
+  const m = parse().querySelector('b'), o = parse().querySelector('b'), p = parse().querySelector('b'); m.onclick = null; o.removeAttribute('onclick'); let own = 0; p.onclick = () => own++; ok('what a script says in there', [pat(p), put(m), put(o), put(p), own], [[0, 'function'], no, no, [0, 'function'], 2]);
+  const X = parse('<p xmlns="http://www.w3.org/1999/xhtml"><b onclick="pat()"/><x xmlns="urn:x" onclick="pat()"/></p>', 'application/xhtml+xml').documentElement; home.append(X); ok('XML', [pat(X.firstChild), pat(X.lastChild)], [yes, [0, 'undefined']]);
+  const w = window.onlanguagechange, H = parse('<body onlanguagechange="pat()">'), none = window.onlanguagechange === w; document.importNode(H.body); ok('a body', [none, H.body.onlanguagechange, window.onlanguagechange !== w], [true, null, true]); window.onlanguagechange = w;
+  const pic = parse('<img src="data:image/png,x" onerror="pat()">').querySelector('img'), before = n; await new Promise(r => setTimeout(r, 60)); const quiet = n - before; let there; const seen = new Promise(r => { there = r; setTimeout(r, 3000, 'late'); }); pic.addEventListener('error', () => there('told')); home.append(pic); ok('a picture', [quiet, await seen, n - before], [0, 'told', 1]); home.remove();
+});
+test('copies and parsers under a policy', async () => {
+  if (!near) return;
+  const B = '<b onclick="top.poke()"></b>', f = await loadedFrame({ srcdoc: '<meta http-equiv=Content-Security-Policy content="script-src \'none\'"><body>' + B }), w = f.contentWindow, d = f.contentDocument, b = d.querySelector('b'); let n = 0; window.poke = () => n++;
+  const put = (e, to) => { const was = n; to.append(e); to.lastChild.dispatchEvent(new Event('click')); to.lastChild.remove(); return n - was; }, there = () => new w.DOMParser().parseFromString(B, 'text/html').querySelector('b'), here = () => new DOMParser().parseFromString(B, 'text/html').querySelector('b');
+  // Chrome lets some of these run in the other window.
+  ok('stopped, and stays that', [put(b.cloneNode(), d.body), put(b.cloneNode(), document.body), put(document.importNode(b), document.body), put(there(), d.body), put(there(), document.body), put(there().cloneNode(), document.body), put(new w.DOMParser().parseFromString('<p>' + B.replace('</b>', '1<p>2</b>'), 'text/html').querySelectorAll('b')[1], document.body)], [0, 0, 0, 0, 0, 0, 0]);
+  ok('what comes from here', [put(el('div', B).firstChild.cloneNode(), d.body), put(here(), d.body), put(d.importNode(here()), d.body), put(here(), document.body)], [0, 0, 0, 1]); f.remove();
+});
 test('nodes between frames, and who may not have them', async () => {
   if (!near) return;
   const f = frameOf(), g = frameOf(), a = f.contentDocument, b = g.contentDocument, x = el('div', '<i>'), i = x.firstChild; a.body.append(x); b.body.append(x);
