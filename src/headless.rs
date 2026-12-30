@@ -566,6 +566,20 @@ mod tests {
         assert_eq!(l[..5], ["false7pxrgb(0, 0, 0)", "11px", "true", "13px", "0"]);
         assert!(l[5].matches("style-src-attr inline").count() == 3 && l[5].contains("style-src-elem inline") && l[5].contains("style-src-elem /style"), "{}", l[5]);
     }
+    /// Where markup ends elements in another order than it has begun them, the parser goes on with new ones. Those are like
+    /// any other, and made from what was written, not from what a script has done to the first one.
+    #[test]
+    fn what_the_parser_goes_on_with() {
+        let (l, _) = under("Content-Security-Policy: script-src 'nonce-ok'; style-src 'nonce-ok'\r\n", "<body><div id=a><p><b nonce=ok style='display: block; height: 14px' onclick='self.bad = 1'>1<p>2</b>3</p></div>
+            <div id=b><p><i id=i>1<script nonce=ok>i.style.cssText = 'display: block; height: 14px'</script><p>2</i>3</p></div><script nonce=ok type=module>
+                const now = d => [...d.querySelectorAll('b, i')].map(e => { e.click(); return [e.offsetHeight === 14, e.getAttribute('nonce'), e.nonce].join(); }).join(' ');
+                await wait(50); await say(now(a)); await say(now(b)); await say(broken.sort().join(', ')); broken.length = 0;
+                const d = document.createElement('div'); document.body.append(d); d.innerHTML = '<p><b nonce=ok style=\"display: block; height: 14px\" onclick=\"self.bad = 2\">1<p>2</b>3</p>'; await wait(50); await say(now(d)); await say(broken.sort().join(', '));
+                d.replaceChildren(...new DOMParser().parseFromString('<p><b nonce=ok style=\"display: block; height: 14px\" onclick=\"self.bad = 3\">1<p>2</b>3</p>', 'text/html').body.childNodes); await say(now(d)); await say(String(self.bad)); say('end');
+            </script>");
+        let told = "script-src-attr inline enforce B, script-src-attr inline enforce B, style-src-attr inline enforce B, style-src-attr inline enforce B";
+        assert_eq!(l, ["false,,ok false,,ok", "true,, false,,", told, "false,,ok false,,ok", told, "false,,ok false,,ok", "undefined"]);
+    }
     /// Workers have the policy that came with them, or that of the page if nothing came with them.
     #[test]
     fn a_policy_goes_for_workers() {

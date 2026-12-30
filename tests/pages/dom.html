@@ -1211,6 +1211,15 @@ test('handlers of nodes from a parser', async () => {
   const w = window.onlanguagechange, H = parse('<body onlanguagechange="pat()">'), none = window.onlanguagechange === w; document.importNode(H.body); ok('a body', [none, H.body.onlanguagechange, window.onlanguagechange !== w], [true, null, true]); window.onlanguagechange = w;
   const pic = parse('<img src="data:image/png,x" onerror="pat()">').querySelector('img'), before = n; await new Promise(r => setTimeout(r, 60)); const quiet = n - before; let there; const seen = new Promise(r => { there = r; setTimeout(r, 3000, 'late'); }); pic.addEventListener('error', () => there('told')); home.append(pic); ok('a picture', [quiet, await seen, n - before], [0, 'told', 1]); home.remove();
 });
+test('elements that the parser goes on with in another one', async () => {
+  let n = 0; window.hop = () => n++; const hops = l => [...l].map(e => { const was = n; e.dispatchEvent(new Event('click')); return n - was + (typeof e.onclick)[0]; }).join(' '), home = el('div'); document.body.append(home);
+  const ways = { innerHTML: h => { home.innerHTML = h; }, 'a fragment': h => home.append(document.createRange().createContextualFragment(h)), 'a parser': h => home.append(...new DOMParser().parseFromString(h, 'text/html').body.childNodes) }, B = '<b onclick="hop()">', I = '<i onclick="hop()">';
+  for (const [k, f] of Object.entries(ways)) ok('handlers with ' + k, [`<p>${B}1<p>2</b>3</p>`, `${B}${I}1<p>2</b>3</i>4</p>`, `<table>${B}1<tr><td>2</table>3</b>`, `<a href=#x onclick="hop()">1<div>2<a href=#y onclick="hop()">3</a></div>`].map(h => { home.textContent = ''; f(h); return hops(home.querySelectorAll('b, i, a')); }), ['1f 1f', '1f 1f 1f 1f 1f', '1f 1f', '1f 1f 1f']);
+  home.remove(); if (!near) return;
+  // Those are made from what was written, and not from what a script has made of the first one.
+  const f = await loadedFrame({ srcdoc: `<body><p>${B}1<p>2</b>3</p><p><b id=x class=k onclick="hop()" style="color: red">1<script>x.onclick = null; x.className = 'z'; x.style.color = 'blue'<\/script><p>2</b></p><p><i id=y>1<script>y.setAttribute('onclick', 'hop()'); y.title = 't'<\/script><p>2</i></p><script>document.write('<p><u onclick="hop()">1<p>2')<\/script></u>` }), d = f.contentDocument, all = s => [...d.querySelectorAll(s)]; f.contentWindow.hop = window.hop;
+  ok('in a page', [hops(all('b:not(.k, .z)')), hops(all('b.k, b.z')), hops(all('i')), hops(all('u'))], ['1f 1f', '0o 1f', '1f 0o', '1f 1f']); ok('as it was written', [all('b.k, b.z').map(b => [b.id, b.className, b.style.color].join()), all('i').map(i => [i.id, i.title].join())], [['x,z,blue', 'x,k,red'], ['y,t', 'y,']]); f.remove();
+});
 test('copies and parsers under a policy', async () => {
   if (!near) return;
   const B = '<b onclick="top.poke()"></b>', f = await loadedFrame({ srcdoc: '<meta http-equiv=Content-Security-Policy content="script-src \'none\'"><body>' + B }), w = f.contentWindow, d = f.contentDocument, b = d.querySelector('b'); let n = 0; window.poke = () => n++;
