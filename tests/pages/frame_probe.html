@@ -6,4 +6,11 @@ window.addEventListener('message', e => {
   try { ls = localStorage.length; } catch (x) { ls = x.name; }
   parent.postMessage({ kind: 'probe-answer', origin: location.origin, cookie: document.cookie, ls, path: location.pathname, upDoc: (() => { try { return parent.document ? 'open' : 'empty'; } catch (x) { return x.name; } })() }, '*');
 });
+// Runs what a check wants to know from in here.
+window.addEventListener('message', e => {
+  if (!e.data || !e.data.run) return;
+  let ran; try { ran = new Function('e', e.data.run)(e); } catch (x) { ran = x.name; }
+  parent.postMessage({ ran }, '*');
+});
+if (location.hash === '#deep') { parent.setBad = 1; top.setDeep = 4; }
 </script>

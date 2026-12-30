@@ -135,7 +135,7 @@ test('frames', async () => {
   const size = new Promise(r => addEventListener('message', function g(e) { if (e.data[0] === 'size') { removeEventListener('message', g); r([e.data[1], e.source === f.contentWindow]); } })); f.style.width = '120px'; ok('resize', await size, [120, true]);
   const w = f.contentWindow; f.remove(); const at = w.closed; await new Promise(r => setTimeout(r, 60)); ok('gone', [at, w.closed, f.contentWindow], [true, true, null]);
   const b = await open({ sandbox: 'allow-scripts' }); const r = await ask(b); ok('sandbox', [r[0], r[6], r[9], b.contentDocument], ['null', '', 42, null]); b.remove();
-  const n = await open({ sandbox: '' }); let heard = false; const l = () => heard = true; addEventListener('message', l); n.contentWindow.postMessage(1, '*'); await new Promise(r => setTimeout(r, 60)); removeEventListener('message', l); ok('no scripts', heard, false); n.remove();
+  const n = await open({ sandbox: '' }); let heard = false; const l = e => { if (e.source === n.contentWindow) heard = true; }; addEventListener('message', l); n.contentWindow.postMessage(1, '*'); await new Promise(r => setTimeout(r, 60)); removeEventListener('message', l); ok('no scripts', heard, false); n.remove();
   if (location.hostname === '127.0.0.1') { const g = await open({}, here.replace('127.0.0.1', 'localhost') + '/frame.html'); let e = ''; try { g.contentWindow.document; } catch (x) { e = x.name; } ok('foreign', [e, g.contentDocument], ['SecurityError', null]); g.remove(); }
   document.cookie = 'around=; max-age=0';
 });
@@ -1199,6 +1199,49 @@ test('nodes between frames, and who may not have them', async () => {
   if (location.hostname !== '127.0.0.1') return;
   const o = await loadedFrame({ src: location.origin.replace('127.0.0.1', 'localhost') + '/frame.html' }), q = el('p');
   ok('not one from elsewhere', [o.contentDocument, failsWith(() => o.contentWindow.document.body.append(q)), failsWith(() => o.contentWindow.document.adoptNode(q)), q.ownerDocument === document], [null, 'SecurityError', 'SecurityError', true]); o.remove();
+});
+// What a script in a frame sets in the windows around it and next to it. The frames run what they are sent, see `frame_probe.html`.
+const runs = '<body><script>onmessage = e => { if (!e.data || !e.data.run) return; let ran; try { ran = new Function("e", e.data.run)(e); } catch (x) { ran = x.name; } parent.postMessage({ ran }, "*"); }<\/script>';
+const runIn = async (f, run) => { const e = await frameMsg(f, d => d && 'ran' in d, () => f.contentWindow.postMessage({ run }, '*')); return e ? e.data.ran : 'no answer'; };
+test('scripts in frames set variables of other windows', async () => {
+  if (!near) return;
+  const f = await loadedFrame({ srcdoc: runs }), g = await loadedFrame({ srcdoc: runs }), w = f.contentWindow, take = k => { const v = window[k]; delete window[k]; return v; };
+  g.contentWindow.mark = 'next'; let last; const own = (k, d) => Object.defineProperty(window, k, { configurable: true, ...d });
+  own('setFixed', { value: 1 }); own('setThrows', { set() { throw new RangeError('no'); } }); own('setHeard', { set(v) { last = v; } });
+  // The one next to it, by its number in the page around both. Other checks add and remove frames meanwhile.
+  const next = 'let s; for (let i = 0; !s && parent.frames[i]; i++) try { if (parent.frames[i].mark === "next") s = parent.frames[i]; } catch { } ';
+  for (const mode of ['', '"use strict"; ']) {
+    const run = (code, o = f) => runIn(o, mode + code), name = mode ? ' in strict mode' : '';
+    ok('set around' + name, [await run('parent.setA = 5; return parent.setA'), take('setA'), await run('top.setB = 6; return [top.setB, "setB" in top, "setC" in top].join()'), take('setB'), await run('return Reflect.set(top, "setD", 1)'), take('setD'), await run('parent.setE = 1; parent.setE += 2; return ++parent.setE'), take('setE'), await run('parent.setF = undefined; return "setF" in parent'), 'setF' in window], [5, 5, '6,true,false', 6, true, 1, 4, 4, true, true]); take('setF');
+    ok('set functions' + name, [await run('window.add = (a, b) => a + b; parent.setA = add; return parent.setA === add'), typeof window.setA, take('setA')(2, 3)], [true, 'function', 5]);
+    ok('set objects' + name, [await run('parent.setA = { a: 1, l: [1, { b: 2 }], f: x => x * 2 }; parent.setB = new Map([[1, new Date(5)]]); return [parent.setA.l[1].b, parent.setA.f(4)].join()'), window.setA.a, window.setA.l, take('setA').f(5), take('setB').get(1).getTime()], ['2,8', 1, [1, { b: 2 }], 10, 5]);
+    ok('set nodes and windows' + name, [await run('parent.setA = document.body; parent.setB = window; return parent.setA === document.body && parent.setB === window'), take('setA') === f.contentDocument.body, take('setB') === w], [true, true, true]);
+    ok('what cannot be set' + name, [await run('return Reflect.set(parent, "setFixed", 2)'), await run('parent.setFixed = 2; return "quiet"'), window.setFixed, await run('parent.setThrows = 2'), await run('parent.setHeard = 3; return 1'), last], [false, mode ? 'TypeError' : 'quiet', 1, 'RangeError', 1, 3]);
+    ok('set next to it' + name, [await run(next + 's.setA = 8; s.setB = a => a + 1; return [s.setA, s.setB(1), "setA" in s, "setC" in s, Reflect.set(s, "setD", 1)].join()'), await run('const l = [window.setA, setB(4), window.setD]; delete window.setA; delete window.setB; delete window.setD; return l.join()', g), 'setA' in window], ['8,2,true,false,true', '8,5,1', false]);
+    ok('set in a frame' + name, [(w.setA = 1, w.setA), await run('const v = window.setA; delete window.setA; Object.defineProperty(window, "setFixed", { value: 1, configurable: true }); return v'), new Function('w', mode + 'try { w.setFixed = 2; return "quiet"; } catch (e) { return e.name; }')(w), w.setFixed], [1, 1, mode ? 'TypeError' : 'quiet', 1]);
+  }
+  // Both at the same time, and each while the other one waits for it.
+  window.setPing = n => { w.setPong = n; return n < 20 ? w.next(n + 1) : 'done'; }; const at = [runIn(f, next + 'let n = 0; for (let i = 0; i < 50; i++) { s.setA = i; if (s.setA === i) n++; } return n'), runIn(g, 'let n = 0; for (let i = 0; i < 50; i++) { parent.setA = i; if (parent.setA === i) n++; } return n')];
+  ok('set by all of them', [await Promise.all(at), take('setA'), await runIn(f, 'window.next = n => { parent.setB = n; return parent.setPing(n); }; return next(1)'), take('setB'), w.setPong], [[50, 50], 49, 'done', 20, 20]);
+  for (const k of ['setPing', 'setFixed', 'setThrows', 'setHeard']) delete window[k]; f.remove(); g.remove();
+});
+test('nobody else sets variables of other windows', async () => {
+  if (!near) return;
+  const f = await loadedFrame({ srcdoc: runs }), here = location.origin, away = here.replace('127.0.0.1', 'localhost'), no = 'const no = f => { try { f(); return "quiet"; } catch (e) { return e.name; } }; '; window.setOpen = 1; f.contentWindow.setOpen = 1;
+  const kinds = [['sandbox', { sandbox: 'allow-scripts', srcdoc: runs }], ['data', { src: 'data:text/html,' + encodeURIComponent(runs) }]]; if (away !== here) kinds.push(['foreign', { src: away + '/frame_probe.html' }]);
+  for (const [name, o] of kinds) {
+    const x = await loadedFrame(o);
+    ok(name + ' to around', [await runIn(x, no + 'return [no(() => { parent.setBad = 1; }), no(() => { top.setBad = () => 1; }), no(() => { "use strict"; parent.setBad = { a: 1 }; }), Reflect.set(top, "setBad", 1), no(() => parent.setOpen), "setOpen" in parent, "postMessage" in parent].join()'), 'setBad' in window], ['quiet,quiet,quiet,true,SecurityError,false,true', false]);
+    // Those next to each other, who know one another from a page around them or from a message.
+    f.contentWindow.other = x.contentWindow; const heard = frameMsg(x, d => d && 'ran' in d, () => { });
+    ok(name + ' from next to it', await runIn(f, no + 'other.postMessage({ run: "e.source.setBad = 1; let r; try { r = e.source.setOpen; } catch (x) { r = x.name; } return [r, Reflect.set(e.source, \'setBad\', 2)].join()" }, "*"); return [no(() => { other.setBad = 1; }), Reflect.set(other, "setBad", 1), no(() => other.setBad), "setBad" in other].join()'), 'quiet,true,SecurityError,false');
+    ok(name + ' to next to it', [(await heard)?.data.ran, await runIn(f, 'return "setBad" in window')], ['SecurityError,true', false]);
+    x.contentWindow.setBad = 1; ok(name + ' from around', [Reflect.set(x.contentWindow, 'setBad', 1), failsWith(() => x.contentWindow.setBad), await runIn(x, 'return "setBad" in window')], [true, 'SecurityError', false]);
+    // One of this origin within a foreign one reaches the page around both, and not what is between them.
+    if (name === 'foreign') { await runIn(x, `const f = document.createElement("iframe"); f.src = "${here}/frame_probe.html#deep"; document.body.append(f)`); ok('through a foreign one', [await frameUntil(() => window.setDeep === 4), await runIn(x, 'return "setBad" in window')], [true, false]); delete window.setDeep; }
+    x.remove();
+  }
+  delete window.setOpen; f.remove();
 });
 // Not while others measure times.
 const threeWindows = async () => {
