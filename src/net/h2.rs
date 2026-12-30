@@ -761,7 +761,12 @@ mod tests {
             }
         }
         assert!(got == bytes);
-        assert_eq!(heard.lock().unwrap().last(), Some(&500_000));
+        // The last word on it comes only after the last bytes, so the server may be sooner.
+        let t = std::time::Instant::now();
+        while heard.lock().unwrap().last() != Some(&500_000) {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let h = p.head(&[(":status", "204")]);
         p.put(HEADERS, END_HEADERS | END_STREAM, id, &h);
         assert_eq!(wait(a).unwrap().status, 204);
