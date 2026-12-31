@@ -219,6 +219,8 @@ const mNews = {
     mFire(el, 'timeupdate'); mFire(el, 'seeked'); if (m.seeking || m.gen !== g) return; m.ready = 1; mNews.ready(el, m, n);
   },
   ended(el, m) {
+    // Whoever has jumped since then hears of the jump first. If it is at its end again, that is told as well.
+    if (m.seeking) return;
     if (el.hasAttribute('loop') && !m.live) { mSeek(el, 0); return; }
     mPlayed(el); m.ended = true; m.mark = null; mFire(el, 'timeupdate');
     if (!m.paused) { m.paused = true; mFire(el, 'pause'); mReject(takePlays(m), 'AbortError', 'Playback has ended.'); }
