@@ -93,7 +93,11 @@ fn main() {
         println!("Graviton {}", env!("CARGO_PKG_VERSION"));
     } else if has("--headless") || has("--ui") {
         s.urls = all("--open");
-        std::process::exit(if has("--ui") { shell::test::run(&a, s) } else { headless::run(&a, s) });
+        // On Windows, Rust's `exit` leaves out what tools/build-windows.sh needs: the counts are written when `main` ends.
+        let code = if has("--ui") { shell::test::run(&a, s) } else { headless::run(&a, s) };
+        if code != 0 {
+            std::process::exit(code)
+        }
     } else {
         s.urls = link.unwrap_or_default().into_iter().map(address).collect();
         let mut it = a.into_iter();
