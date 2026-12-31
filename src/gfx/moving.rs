@@ -165,7 +165,7 @@ impl Plan {
                         _ => {}
                     }
                 }
-                let mut f = image::png_pixels(&k, w, h, z)?;
+                let mut f = image::png_pixels::<false>(&k, w, h, z)?;
                 f.solid = k.opaque();
                 f
             }

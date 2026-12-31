@@ -1,7 +1,7 @@
 //! The bridge between scripts and native primitives: plain C functions of the engine
 //! that read their arguments in place, instead of boxed closures behind objects.
 use super::host::Host;
-use super::js::{Buf, Nul, S};
+use super::js::{Buf, Bytes, Nul, S};
 use rquickjs::function::Rest;
 use rquickjs::{qjs, ArrayBuffer, Ctx, Error, FromJs, Function, Result, Value};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -337,7 +337,7 @@ macro_rules! by_value {
         }
     )*};
 }
-by_value!(Buf, Value<'js>, Function<'js>, super::js::View<'js>, Vec<f64>, Vec<String>, Vec<Value<'js>>);
+by_value!(Buf, Bytes, Value<'js>, Function<'js>, super::js::View<'js>, Vec<f64>, Vec<String>, Vec<Value<'js>>);
 
 // ---------------------------------------------------------------- results
 

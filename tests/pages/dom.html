@@ -1752,6 +1752,97 @@ test('webgl2 context, GLSL 300 es, VAO, 3D texture and getBufferSubData', () => 
   gl.bindTexture(gl.TEXTURE_3D, null); gl.bindVertexArray(null);
   ok('3D texture clean', gl.getError(), 0);
 });
+test('webgl keeps and reads pictures', async () => {
+  const [c, gl] = wgCanvas(8, 8), px = (g, x = 0, y = 0) => { const d = new Uint8Array(4); g.readPixels(x, y, 1, 1, g.RGBA, g.UNSIGNED_BYTE, d); return [...d]; }, err = f => { f(); return gl.getError(); }, T = gl && gl.TEXTURE_2D;
+  if (!gl) return;
+  // The canvas is not in the page, so nobody sees it, and the picture stays.
+  gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); const one = c.toDataURL(); ok('asked twice', [one === c.toDataURL(), one.length > 60, px(gl)], [true, true, [255, 0, 0, 255]]);
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); ok('still there two frames later', px(gl), [255, 0, 0, 255]);
+  const [, solid] = wgCanvas(4, 4, { alpha: false, antialias: false }); solid.clearColor(0, 0, 0, 0); solid.clear(solid.COLOR_BUFFER_BIT);
+  ok('without alpha all is opaque', [px(solid), solid.getParameter(solid.ALPHA_BITS), solid.getParameter(solid.SAMPLES), solid.getContextAttributes().alpha], [[0, 0, 0, 255], 0, 0, false]);
+  // What a texture has in it, read back through a framebuffer.
+  const t = gl.createTexture(), fb = gl.createFramebuffer(); gl.bindTexture(T, t); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, T, t, 0);
+  const put = (f, w, h, d) => gl.texImage2D(T, 0, f, w, h, 0, f, gl.UNSIGNED_BYTE, new Uint8Array(d)), all = (w, h) => { const d = new Uint8Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, d); return d.join(); };
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); put(gl.RGBA, 1, 2, [1, 2, 3, 255, 4, 5, 6, 255]); ok('upside down', all(1, 2), '4,5,6,255,1,2,3,255'); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); put(gl.RGBA, 1, 1, [255, 0, 0, 128]); ok('multiplied', all(1, 1), '128,0,0,128'); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  const im = new ImageData(3, 2); im.data.set([10, 20, 30, 0, 40, 50, 60, 255, 70, 80, 90, 1, 1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]);
+  gl.texImage2D(T, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, im); ok('a picture three wide without alpha', [all(3, 2), gl.getError()], ['10,20,30,255,40,50,60,255,70,80,90,255,1,2,3,255,4,5,6,255,7,8,9,255', 0]);
+  const bm = await createImageBitmap(im, { premultiplyAlpha: 'none' }); gl.texImage2D(T, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bm); ok('colours without alpha are kept', all(3, 1), '10,20,30,0,40,50,60,255,70,80,90,1');
+  // What lies outside of the picture is not touched when reading, and is nothing when copying.
+  put(gl.RGBA, 1, 1, [9, 9, 9, 9]); const d = new Uint8Array(12).fill(7); gl.readPixels(-1, 0, 3, 1, gl.RGBA, gl.UNSIGNED_BYTE, d); ok('reading outside', d.join(), '7,7,7,7,9,9,9,9,7,7,7,7');
+  const t2 = gl.createTexture(); gl.bindTexture(T, t2); gl.copyTexImage2D(T, 0, gl.RGBA, -1, 0, 3, 1, 0); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, T, t2, 0); ok('copying outside', all(3, 1), '0,0,0,0,9,9,9,9,0,0,0,0');
+  // A canvas that gets another size keeps what the page has set.
+  c.width = 16; ok('another size', [gl.getParameter(gl.FRAMEBUFFER_BINDING) === fb, gl.getParameter(T === 3553 ? gl.TEXTURE_BINDING_2D : 0) === t2, gl.drawingBufferWidth, gl.getError()], [true, true, 16, 0]);
+  // A buffer is for indices or for numbers, never for both.
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); ok('one use for a buffer', err(() => gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b)), 1282);
+  // A new depth buffer is as far away as it goes, whatever the page clears it with.
+  const [p] = wgProg(gl, 'attribute vec2 a; void main() { gl_Position = vec4(a, 0.5, 1); }', 'precision mediump float; uniform vec4 u[2]; void main() { gl_FragColor = u[1]; }'), rb = gl.createRenderbuffer();
+  put(gl.RGBA, 4, 4, Array(64).fill(0)); gl.useProgram(p); gl.clearDepth(0); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, 4, 4); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+  const u = gl.getUniformLocation(p, 'u[0]'), at = gl.getAttribLocation(p, 'a'); gl.uniform4fv(u, [0, 0, 0, 0, 0, 1, 0, 1]); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0); gl.viewport(0, 0, 4, 4); gl.enable(gl.DEPTH_TEST); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  ok('a new depth buffer', [px(gl, 1, 1), gl.getParameter(gl.DEPTH_CLEAR_VALUE), gl.getError()], [[0, 255, 0, 255], 0, 0]);
+  ok('more letters than there are', err(() => gl.drawArrays(gl.TRIANGLES, 0, 4)), 1282);
+  const g2 = document.createElement('canvas').getContext('webgl2');
+  if (g2) {
+    const [q] = wgProg(g2, 'void main() { gl_Position = vec4(0, 0, 0, 1); gl_PointSize = 8.0; }', 'precision mediump float; uniform vec4 u; void main() { gl_FragColor = u; }'), l = g2.getUniformLocation(q, 'u');
+    g2.useProgram(q); g2.uniform4fv(l, new Float32Array([9, 1, 2, 3, 4, 9]), 1, 4); ok('a part of a list', [...g2.getUniform(q, l)], [1, 2, 3, 4]);
+    const v = new Uint8Array(4), k = g2.createBuffer(); g2.bindBuffer(g2.COPY_READ_BUFFER, k); g2.bufferData(g2.COPY_READ_BUFFER, new Uint8Array([5, 6, 7, 8]), g2.STATIC_READ); g2.getBufferSubData(g2.COPY_READ_BUFFER, 1, v, 2, 2); ok('a buffer read back', [v.join(), g2.getError()], ['0,0,6,7', 0]);
+  }
+});
+test('webgl extensions', () => {
+  const [, gl] = wgCanvas(8, 8), [, other] = wgCanvas(8, 8), err = f => { f(); return gl.getError(); }, T = gl.TEXTURE_2D;
+  if (!gl || !other) return;
+  // Each canvas has its own, also when both have asked for the same one.
+  gl.getExtension('WEBGL_lose_context'); other.getExtension('WEBGL_lose_context').loseContext();
+  ok('an extension works for its own canvas', [gl.isContextLost(), other.isContextLost()], [false, true]);
+  // What an extension brings is refused until the page has asked for it.
+  ok('not before it is asked for', [gl.getParameter(0x8B8B), gl.getError(), err(() => gl.blendEquation(0x8007)), err(() => gl.hint(0x8B8B, gl.NICEST)), err(() => gl.enable(0x864F))], [null, 1280, 1280, 1280, 1280]);
+  const build = body => { const s = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(s, body); gl.compileShader(s); return gl.getShaderParameter(s, gl.COMPILE_STATUS); };
+  const slope = '#extension GL_OES_standard_derivatives : require\nprecision mediump float; varying vec2 v; void main() { gl_FragColor = vec4(dFdx(v), 0, 1); }';
+  const before = build(slope);
+  if (gl.getExtension('OES_standard_derivatives')) ok('shaders have it from then on', [before, build(slope), err(() => gl.hint(0x8B8B, gl.NICEST))], [false, true, 0]);
+  if (gl.getExtension('EXT_blend_minmax')) ok('smallest and largest', [err(() => gl.blendEquation(0x8007)), gl.getParameter(gl.BLEND_EQUATION), err(() => gl.blendEquation(gl.FUNC_ADD))], [0, 0x8007, 0]);
+  // The depth buffer that also holds a stencil.
+  const fb = gl.createFramebuffer(), rb = gl.createRenderbuffer(), tex = gl.createTexture();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.bindTexture(T, tex);
+  gl.texImage2D(T, 0, gl.RGBA, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, T, tex, 0);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, 4, 4); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, rb);
+  ok('depth and stencil in one', [gl.getError(), gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE, gl.getRenderbufferParameter(gl.RENDERBUFFER, gl.RENDERBUFFER_INTERNAL_FORMAT) === gl.DEPTH_STENCIL], [0, true, true]);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  // Textures of half numbers: what a shader reads from each kind.
+  const see = (() => {
+    const p = gl.createProgram();
+    for (const [k, b] of [[gl.VERTEX_SHADER, 'void main() { gl_Position = vec4(0, 0, 0, 1); gl_PointSize = 8.0; }'], [gl.FRAGMENT_SHADER, 'precision mediump float; uniform sampler2D t; void main() { gl_FragColor = texture2D(t, vec2(0.5)); }']]) { const s = gl.createShader(k); gl.shaderSource(s, b); gl.compileShader(s); gl.attachShader(p, s); }
+    gl.linkProgram(p); gl.useProgram(p); gl.texParameteri(T, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(T, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    return () => { gl.drawArrays(gl.POINTS, 0, 1); const d = new Uint8Array(4); gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, d); return [...d].map(x => Math.round(x / 51) * 51).join(); };
+  })();
+  const half = gl.getExtension('OES_texture_half_float');
+  if (half) {
+    // 1, 0.6 (nearly), 0.2 (nearly) and 1.
+    const n = [0x3C00, 0x38CD, 0x3266, 0x3C00], got = [];
+    for (const [f, c] of [['RGBA', 4], ['RGB', 3], ['LUMINANCE', 1], ['ALPHA', 1], ['LUMINANCE_ALPHA', 2], ['RGBA', 4]]) { gl.texImage2D(T, 0, gl[f], 1, 1, 0, gl[f], half.HALF_FLOAT_OES, new Uint16Array(n.slice(0, c))); got.push(see()); }
+    ok('textures of half numbers', [half.HALF_FLOAT_OES, got, gl.getError()], [0x8D61, ['255,153,51,255', '255,153,51,255', '255,255,255,255', '0,0,0,255', '255,255,255,153', '255,153,51,255'], 0]);
+  }
+  const pic = document.createElement('canvas'); pic.width = pic.height = 1; const x2 = pic.getContext('2d'); x2.fillStyle = '#f03'; x2.fillRect(0, 0, 1, 1);
+  gl.texImage2D(T, 0, gl.LUMINANCE, gl.LUMINANCE, gl.UNSIGNED_BYTE, pic); ok('the brightness of a picture is its red', see(), '255,255,255,255');
+  // Vertex arrays keep their attributes and their list of indices.
+  const va = gl.getExtension('OES_vertex_array_object');
+  if (va) {
+    const v = va.createVertexArrayOES(), was = va.isVertexArrayOES(v), [b1, b2, i1] = [0, 0, 0].map(() => gl.createBuffer()), at = () => [gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING), gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING)];
+    gl.bindBuffer(gl.ARRAY_BUFFER, b1); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    va.bindVertexArrayOES(v); const fresh = at(); gl.bindBuffer(gl.ARRAY_BUFFER, b2); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, i1); const own = at();
+    va.bindVertexArrayOES(null); const back = at(); va.bindVertexArrayOES(v); const again = at(); va.deleteVertexArrayOES(v);
+    ok('vertex arrays', [was, fresh, own[0] === b2 && own[1] === i1, back[0] === b1 && back[1] === null, again[0] === b2 && again[1] === i1, gl.getParameter(va.VERTEX_ARRAY_BINDING_OES), at()[0] === b1, gl.getError()], [false, [null, null], true, true, true, null, true, 0]);
+  }
+  const s3 = gl.getExtension('WEBGL_compressed_texture_s3tc');
+  if (s3) {
+    const f = s3.COMPRESSED_RGBA_S3TC_DXT1_EXT, put = (w, h, n, l = 0) => err(() => gl.compressedTexImage2D(T, l, f, w, h, 0, new Uint8Array(n))), part = (x, w, n) => err(() => gl.compressedTexSubImage2D(T, 0, x, 0, w, 4, f, new Uint8Array(n)));
+    ok('compressed textures', [put(8, 4, 16), put(8, 4, 8), put(7, 4, 16), put(4, 2, 8, 1), part(4, 4, 8), part(2, 4, 8), part(8, 4, 8), [...gl.getParameter(gl.COMPRESSED_TEXTURE_FORMATS)].includes(f)], [0, 1281, 1282, 0, 0, 1282, 1281, true]);
+  }
+  const it = gl.getExtension('ANGLE_instanced_arrays');
+  if (it) { it.vertexAttribDivisorANGLE(1, 3); ok('how often an attribute goes on', [gl.getVertexAttrib(1, 0x88FE), err(() => it.drawArraysInstancedANGLE(gl.POINTS, 0, 1, -1)), err(() => it.drawArraysInstancedANGLE(gl.POINTS, 0, 1, 2))], [3, 1281, 0]); }
+});
+
 test('webgl raf loop keeps display cadence', async () => {
   const [c, gl] = wgCanvas(16, 16);
   if (!gl) { ok('webgl raf available', false, true); return; }

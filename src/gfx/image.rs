@@ -25,6 +25,11 @@ pub(super) fn px(r: u8, g: u8, b: u8, a: u8) -> u32 {
     let m = |c: u8| (c as u32 * a as u32 + 127) / 255;
     (a as u32) << 24 | m(r) << 16 | m(g) << 8 | m(b)
 }
+/// The same, or with the colours as they are in the file: those of a pixel that nobody sees are gone otherwise.
+#[inline]
+fn px_as<const PLAIN: bool>(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    if PLAIN { u32::from_be_bytes([a, r, g, b]) } else { px(r, g, b, a) }
+}
 
 pub fn is_svg(b: &[u8]) -> bool {
     let b = b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(b).trim_ascii_start();
@@ -151,6 +156,19 @@ pub fn decode(b: &[u8]) -> Option<Bitmap> {
     }
 }
 
+/// A picture whose colours have not been multiplied with how much one sees of them, as 3D graphics want them.
+pub fn decode_plain(b: &[u8]) -> Option<Bitmap> {
+    dimensions(b)?;
+    if b.starts_with(b"\x89PNG") {
+        png::<true>(b).map(|p| turn(p, turned(b)))
+    } else if b.starts_with(b"RIFF") {
+        webp::<true>(b)
+    } else {
+        // Of these all pixels are either there or not, but for icons.
+        decode(b)
+    }
+}
+
 /// Directory entry offset of the largest icon.
 fn best_ico(b: &[u8]) -> Option<usize> {
     let n = le16(b, 4)? as usize;
@@ -172,11 +190,14 @@ fn decode_jpeg(b: &[u8]) -> Option<Bitmap> {
 }
 
 pub(super) fn decode_webp(b: &[u8]) -> Option<Bitmap> {
+    webp::<false>(b)
+}
+fn webp<const PLAIN: bool>(b: &[u8]) -> Option<Bitmap> {
     let mut d = image_webp::WebPDecoder::new(std::io::Cursor::new(b)).ok()?;
     let (w, h) = d.dimensions();
     let mut v = vec![0; d.output_buffer_size()?];
     d.read_image(&mut v).ok()?;
-    let p = if d.has_alpha() { v.chunks_exact(4).map(|c| px(c[0], c[1], c[2], c[3])).collect() } else { v.chunks_exact(3).map(|c| px(c[0], c[1], c[2], 255)).collect() };
+    let p = if d.has_alpha() { v.chunks_exact(4).map(|c| px_as::<PLAIN>(c[0], c[1], c[2], c[3])).collect() } else { v.chunks_exact(3).map(|c| px(c[0], c[1], c[2], 255)).collect() };
     Some(Bitmap { w: w as i32, h: h as i32, px: p, solid: !d.has_alpha() })
 }
 
@@ -217,6 +238,9 @@ impl<'a> Kind<'a> {
 }
 
 pub fn decode_png(b: &[u8]) -> Option<Bitmap> {
+    png::<false>(b)
+}
+fn png<const PLAIN: bool>(b: &[u8]) -> Option<Bitmap> {
     let (w, h) = (be32(b, 16)?, be32(b, 20)?);
     let (mut k, mut z) = (Kind::new(b)?, vec![]);
     for (name, d, _) in chunks(b, 33).take_while(|c| c.0 != b"IEND") {
@@ -225,10 +249,10 @@ pub fn decode_png(b: &[u8]) -> Option<Bitmap> {
             z.extend_from_slice(d);
         }
     }
-    png_pixels(&k, w, h, z)
+    png_pixels::<PLAIN>(&k, w, h, z)
 }
 
-pub(super) fn png_pixels(k: &Kind, w: u32, h: u32, z: Vec<u8>) -> Option<Bitmap> {
+pub(super) fn png_pixels<const PLAIN: bool>(k: &Kind, w: u32, h: u32, z: Vec<u8>) -> Option<Bitmap> {
     sane(w, h)?;
     let Kind { depth, color: ct, laced, ref pal, trns } = *k;
     let ch = match ct {
@@ -311,18 +335,18 @@ pub(super) fn png_pixels(k: &Kind, w: u32, h: u32, z: Vec<u8>) -> Option<Bitmap>
                     3 => {
                         let i = s(0) as usize;
                         let c = pal.get(i).copied().unwrap_or([0; 3]);
-                        px(c[0], c[1], c[2], trns.get(i).copied().unwrap_or(255))
+                        px_as::<PLAIN>(c[0], c[1], c[2], trns.get(i).copied().unwrap_or(255))
                     }
                     0 => {
                         let v = to8(s(0));
-                        px(v, v, v, if key.as_ref().is_some_and(|k| k[0] == s(0)) { 0 } else { 255 })
+                        px_as::<PLAIN>(v, v, v, if key.as_ref().is_some_and(|k| k[0] == s(0)) { 0 } else { 255 })
                     }
                     4 => {
                         let v = to8(s(0));
-                        px(v, v, v, to8(s(1)))
+                        px_as::<PLAIN>(v, v, v, to8(s(1)))
                     }
-                    2 => px(to8(s(0)), to8(s(1)), to8(s(2)), if key.as_ref().is_some_and(|k| (0..3).all(|c| k[c] == s(c))) { 0 } else { 255 }),
-                    _ => px(to8(s(0)), to8(s(1)), to8(s(2)), to8(s(3))),
+                    2 => px_as::<PLAIN>(to8(s(0)), to8(s(1)), to8(s(2)), if key.as_ref().is_some_and(|k| (0..3).all(|c| k[c] == s(c))) { 0 } else { 255 }),
+                    _ => px_as::<PLAIN>(to8(s(0)), to8(s(1)), to8(s(2)), to8(s(3))),
                 };
             }
             p += 1 + stride;

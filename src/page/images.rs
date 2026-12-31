@@ -79,6 +79,8 @@ pub struct Images {
     pub(super) moved: Option<Instant>,
     pub(super) tick: u64,
     fonts: Fonts,
+    /// What `plain` gave, and when it was last asked for it: some pages send the same picture over and over.
+    plain: Vec<(Rc<str>, Arc<Vec<u8>>, u64)>,
 }
 
 fn decode_sized(b: &[u8], w: i32, h: i32) -> Option<Bitmap> {
@@ -86,9 +88,16 @@ fn decode_sized(b: &[u8], w: i32, h: i32) -> Option<Bitmap> {
     Some(if (bm.w, bm.h) == (w, h) { bm } else { image::resize(&bm, w, h) })
 }
 
+/// A picture as RGBA with its own colours.
+pub fn plain_bytes(b: &[u8]) -> Option<Vec<u8>> {
+    // One that is broken in a new way must not end the page.
+    let bm = std::panic::catch_unwind(|| image::decode_plain(b)).ok()??;
+    Some(bm.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8]).collect())
+}
+
 impl Images {
     pub fn new(base: Url, tx: Sender<Msg>, gen: u32) -> Images {
-        Images { map: HashMap::new(), of: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), drawn: RefCell::default(), shut: vec![], film: HashMap::new(), base, asked: RefCell::default(), tx, gen, sync: false, decoding: 0, moving: vec![], moved: None, tick: 0, fonts: Fonts::default() }
+        Images { map: HashMap::new(), of: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), drawn: RefCell::default(), shut: vec![], film: HashMap::new(), base, asked: RefCell::default(), tx, gen, sync: false, decoding: 0, moving: vec![], moved: None, tick: 0, fonts: Fonts::default(), plain: vec![] }
     }
 
     pub fn resolve(&self, u: &str) -> Rc<str> {
@@ -127,6 +136,7 @@ impl Images {
     pub fn loaded(&mut self, u: &str, body: Option<Arc<Vec<u8>>>) -> bool {
         let Some(i) = self.map.get_mut(u) else { return false };
         (i.motion, i.still) = (None, false);
+        self.plain.retain(|p| &*p.0 != u);
         i.state = match body {
             Some(b) if image::is_svg(&b) => SvgImage::parse(&b).map_or(State::Failed, |s| State::Svg(Box::new(s))),
             Some(b) => match image::dimensions(&b) {
@@ -188,6 +198,7 @@ impl Images {
         // Some have gone from the page.
         self.moving.retain(|m| Rc::strong_count(m) > 1);
         self.trim();
+        self.plain.retain(|p| p.2 + 60 > self.tick);
         !self.moving.is_empty() && self.look_ahead()
     }
     fn trim(&mut self) {
@@ -293,6 +304,28 @@ impl Images {
         let r = self.get(&u, w as i32, h as i32);
         self.sync = old;
         r
+    }
+
+    /// The picture of an element as RGBA, as it is in the file: what `full` gives has lost some of the colours that one sees
+    /// through. Nothing for what script may not read, and for drawings.
+    pub fn plain(&mut self, n: NodeId, w: i32, h: i32) -> Option<Arc<Vec<u8>>> {
+        let (u, _) = self.of.get(&n)?.clone();
+        let Img { open: true, state: State::Ready(b, size), .. } = self.map.get(&u)? else { return None };
+        if (size.0 as i32, size.1 as i32) != (w, h) {
+            return None;
+        }
+        if let Some(p) = self.plain.iter_mut().find(|p| p.0 == u) {
+            p.2 = self.tick;
+            return Some(p.1.clone());
+        }
+        let r = Arc::new(plain_bytes(b).filter(|r| r.len() == w as usize * h as usize * 4)?);
+        while !self.plain.is_empty() && self.plain.iter().map(|p| p.1.len()).sum::<usize>() + r.len() > BUDGET {
+            self.plain.remove(0);
+        }
+        if r.len() <= BUDGET {
+            self.plain.push((u, r.clone(), self.tick));
+        }
+        Some(r)
     }
 
     /// `by`: see `Entry::by` in `times.rs`.

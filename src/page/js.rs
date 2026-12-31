@@ -2179,6 +2179,9 @@ fn canvas<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         cvGet |n: u32, x: i32, y: i32, w: i32, k: i32| Nul(h.s.borrow().canvases.get(&n).filter(|c| !c.tainted && (w as i64 * k as i64) < 64 << 20).map(|c| Buf(c.get(x, y, w, k))));
         cvPut |n: u32, b: Buf, w: i32, r: Vec<f64>| if let (Some(c), Ok(r)) = (h.s.borrow_mut().canvases.get_mut(&n), <[f64; 6]>::try_from(r)) { c.put(&b.0, w, r.map(|v| v as i32)) };
         cvLook |b: Buf| Nul(image::dimensions(&b.0).map(|(w, k)| vec![w, k]));
+        // Pictures as RGBA with the colours that they have in the file: of an element, and of a file.
+        cvPlain |n: u32, w: i32, k: i32| Nul(h.doc.borrow_mut().imgs.plain(n, w, k).map(|b| Buf(b.to_vec())));
+        cvPlainOf |b: Buf| Nul(super::images::plain_bytes(&b.0).map(Buf));
         cvLoad |n: u32, b: Buf| {
             // A picture that is broken in a new way must not end the worker.
             let bm = std::panic::catch_unwind(|| image::decode(&b.0)).ok().flatten();
