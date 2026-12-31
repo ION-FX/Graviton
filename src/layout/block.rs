@@ -605,7 +605,7 @@ impl Lx<'_> {
         let cell = matches!(self.b[b as usize].kind, Kind::Cell { .. });
         // The table moves the contents of its cells, unless they were to fill a given height.
         if !matches!(self.b[b as usize].kind, Kind::Flex | Kind::Grid) && (!cell || h.is_some()) {
-            let part = match s.align_content {
+            let part = match s.align_content.plain() {
                 _ if cell => match s.vertical_align {
                     VAlign::Middle => 0.5,
                     VAlign::Bottom => 1.,

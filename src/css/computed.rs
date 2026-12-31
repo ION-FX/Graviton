@@ -1,7 +1,9 @@
 //! Serialises computed styles for `getComputedStyle`.
 use super::style::*;
 use super::values::*;
+use crate::dom::Atom;
 use crate::gfx::forms;
+use std::rc::Rc;
 
 /// Properties listed when a script enumerates a style declaration.
 pub const NAMES: &[&str] = &[
@@ -43,8 +45,7 @@ pub struct Used {
     pub bw: [f32; 4],
     pub m: [f32; 4],
     pub inset: [f32; 4],
-    /// Columns and rows of a grid.
-    pub tracks: (Vec<f32>, Vec<f32>),
+    pub grid: Option<Rc<crate::layout::Grid>>,
 }
 
 fn px(v: f32) -> String {
@@ -137,8 +138,30 @@ fn track(t: &Track) -> String {
         Track::Fr(f) => format!("{}fr", num(*f)),
         Track::MinMax(a, b) => format!("minmax({}, {})", track(a), track(b)),
         Track::Fit(l) => format!("fit-content({})", l.to_css()),
-        Track::Auto(fit, l) => format!("repeat(auto-{}, {})", if *fit { "fit" } else { "fill" }, l.iter().map(track).collect::<Vec<_>>().join(" ")),
+        Track::Auto(fit, l) => format!("repeat(auto-{}, {})", if *fit { "fit" } else { "fill" }, track_list(l.list.iter().map(track), &l.names)),
     }
+}
+/// Sizes of tracks with the names of the lines between them.
+fn track_list(l: impl Iterator<Item = String>, names: &[(Atom, usize)]) -> String {
+    let mut out: Vec<String> = vec![];
+    let mut at = 0;
+    let mut line = |out: &mut Vec<String>, i: usize| {
+        let from = at;
+        while names.get(at).is_some_and(|n| n.1 <= i) {
+            at += 1;
+        }
+        if at > from {
+            out.push(format!("[{}]", names[from..at].iter().map(|n| n.0.as_str()).collect::<Vec<_>>().join(" ")));
+        }
+    };
+    let mut i = 0;
+    for t in l {
+        line(&mut out, i);
+        out.push(t);
+        i += 1;
+    }
+    line(&mut out, i);
+    out.join(" ")
 }
 
 /// Value of one property. `used` is present when the element has a box.
@@ -205,6 +228,9 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
         Line::Num(n) => n.to_string(),
         Line::Span(n) => format!("span {n}"),
         Line::Name(a) => a.as_str().to_string(),
+        Line::Nth(a, n) => format!("{n} {}", a.as_str()),
+        Line::SpanTo(a, 1) => format!("span {}", a.as_str()),
+        Line::SpanTo(a, n) => format!("span {n} {}", a.as_str()),
     };
     match p {
         "paint-order" => if s.ink.line_first { "stroke" } else { "normal" }.into(),
@@ -290,6 +316,8 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
             }
         }
         "color" => s.color.to_css(),
+        "grid-row-gap" => value(s, "row-gap", used),
+        "grid-column-gap" => value(s, "column-gap", used),
         "column-gap" | "row-gap" | "gap" => {
             let g = |l: &Len| if l.is_auto() { "normal".to_string() } else { l.to_css() };
             match p {
@@ -389,13 +417,16 @@ pub fn value(s: &Style, p: &str, used: Option<&Used>) -> String {
         }
         "grid-template-columns" | "grid-template-rows" => {
             // Scripts count the columns by this.
-            let real = used.map(|u| if p.ends_with("columns") { &u.tracks.0 } else { &u.tracks.1 }).filter(|t| !t.is_empty());
+            let real = used.and_then(|u| u.grid.as_ref()).map(|g| if p.ends_with("columns") { &g.cols } else { &g.rows }).filter(|t| !t.sizes.is_empty());
             if let Some(t) = real {
-                return t.iter().map(|v| px(*v)).collect::<Vec<_>>().join(" ");
+                let names: Vec<(Atom, usize)> = t.names.iter().map(|n| (n.0, n.1 + t.before)).collect();
+                return track_list(t.sizes.iter().map(|v| px(*v)), &names);
             }
             let t = if p.ends_with("columns") { &s.grid_cols } else { &s.grid_rows };
-            if t.list.is_empty() { "none".into() } else { t.list.iter().map(track).collect::<Vec<_>>().join(" ") }
+            if t.list.is_empty() && t.names.is_empty() { "none".into() } else { track_list(t.list.iter().map(track), &t.names) }
         }
+        "grid-template-areas" if s.grid_areas.is_empty() => "none".into(),
+        "grid-template-areas" => s.grid_areas.iter().map(|r| format!("\"{}\"", r.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(" "),
         "grid-column-start" => grid(&s.grid_col[0]),
         "grid-column-end" => grid(&s.grid_col[1]),
         "grid-row-start" => grid(&s.grid_row[0]),
@@ -523,5 +554,35 @@ mod tests {
     #[test]
     fn names_are_sorted() {
         assert!(super::NAMES.windows(2).all(|w| w[0] < w[1]), "{:?}", super::NAMES.windows(2).find(|w| w[0] >= w[1]));
+    }
+    /// Tracks are told with the names of their lines, and those of areas in quotes. What is no list of tracks counts for
+    /// nothing.
+    #[test]
+    fn tracks_and_areas() {
+        use super::*;
+        let told = |p: &str, v: &str| {
+            let base = Style::default();
+            let mut s = base.clone();
+            let cx = cx_for(&s, 16., 800., 600., false);
+            let known = s.set(Atom::new(p), &crate::css::parse::tokenize(v), &base, &cx);
+            if known { value(&s, p, None) } else { "no".into() }
+        };
+        let cols = |v| told("grid-template-columns", v);
+        assert_eq!(cols("[a  b] 10px [c] repeat(2, [d] 1fr [e]) minmax(5px,auto)[f]"), "[a b] 10px [c d] 1fr [e d] 1fr [e] minmax(5px, auto) [f]");
+        assert_eq!(cols("10px repeat(auto-fill, [x] 20px) [y]"), "10px repeat(auto-fill, [x] 20px) [y]");
+        for v in ["[a]", "[a] [b] 10px", "[span] 10px", "-1px", "minmax(1fr, 10px)", "repeat(0, 10px)", "repeat(auto-fill, auto)", "repeat(auto-fill, 10px) auto", "repeat(auto-fill, 10px) repeat(auto-fit, 10px)", "10px none", "repeat(2, repeat(2, 10px))"] {
+            assert_eq!(cols(v), "no", "{v}");
+        }
+        let areas = |v| told("grid-template-areas", v);
+        assert_eq!([areas("none"), areas("'a  a b' '. ... b'")], ["none", "\"a a b\" \". . b\""]);
+        for v in ["'a' 'a b'", "'a b a'", "'a b' 'b b'", "','", "''"] {
+            assert_eq!(areas(v), "no", "{v}");
+        }
+        let line = |v| told("grid-column-start", v);
+        assert_eq!([line("2 a"), line("a -1"), line("span a"), line("a 3 span"), line("span 2")], ["2 a", "-1 a", "span a", "span 3 a", "span 2"]);
+        assert_eq!([line("0"), line("span -1"), line("span"), line("a b"), line("1.5")], ["no"; 5]);
+        // Left and right are for one direction only.
+        assert_eq!([told("justify-items", "legacy"), told("justify-items", "left legacy"), told("justify-items", "legacy end"), told("justify-self", "legacy"), told("align-self", "legacy center")], ["normal", "left", "no", "no", "no"]);
+        assert_eq!([told("justify-self", "right"), told("align-self", "right"), told("align-items", "last baseline"), told("align-items", "safe end"), told("grid-row-gap", "5px")], ["right", "no", "last baseline", "safe end", "5px"]);
     }
 }
