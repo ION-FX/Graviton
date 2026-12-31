@@ -12418,7 +12418,8 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
 }
 
 /* graviton: whether the script that has made the context runs, be it by way of
-   a native function */
+   a native function. What it calls for a page, with JS_ApplyForPage() or
+   JS_ConstructForPage(), is a call of that page. */
 static bool js_is_own_script(JSContext *ctx, JSAtom filename)
 {
     JSStackFrame *sf = ctx->rt->current_stack_frame;
@@ -12428,6 +12429,10 @@ static bool js_is_own_script(JSContext *ctx, JSAtom filename)
         p = JS_VALUE_GET_OBJ(sf->cur_func);
         if (js_class_has_bytecode(p->class_id))
             return p->u.func.function_bytecode->filename == filename;
+        if (p->class_id == JS_CLASS_C_FUNCTION &&
+            (p->u.cfunc.c_function.generic == JS_ApplyForPage ||
+             p->u.cfunc.c_function.generic == JS_ConstructForPage))
+            return false;
     }
     return false;
 }
@@ -56566,6 +56571,22 @@ static JSValue js_reflect_construct(JSContext *ctx, JSValueConst this_val,
     ret = JS_CallConstructor2(ctx, func, new_target, len, vc(tab));
     free_arg_list(ctx, tab, len);
     return ret;
+}
+
+/* graviton: Reflect.apply() and Reflect.construct() for what a page asks of
+   another window, see js_is_own_script() */
+JSValue JS_ApplyForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 3)
+        return JS_ThrowTypeError(ctx, "apply");
+    return js_reflect_apply(ctx, this_val, argc, argv);
+}
+
+JSValue JS_ConstructForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 2)
+        return JS_ThrowTypeError(ctx, "construct");
+    return js_reflect_construct(ctx, this_val, argc, argv);
 }
 
 static JSValue js_reflect_deleteProperty(JSContext *ctx, JSValueConst this_val,

@@ -547,6 +547,32 @@ test('where nodes can be', () => {
   const x = h('<p><b></b></p><i></i>'), tw = document.createTreeWalker(x, 1, n => n.localName === 'p' ? 3 : 1); ok('walker skips', [tw.firstChild().localName, tw.nextSibling().localName, tw.previousSibling().localName], ['b', 'i', 'b']);
   window.ranHere = 0; const g = document.createRange(); g.selectNode(document.body.firstChild); document.body.append(g.createContextualFragment('<script>ranHere++<\/script>')); ok('scripts of a fragment', ranHere, 1); document.body.lastChild.remove();
 });
+test('a click that goes wrong', async () => {
+  // Nothing may be left of it: the next event of the page was this click once, instead of the load of a picture. A frame
+  // that calls the function of another window got further with it than the window itself.
+  const f = document.createElement('iframe'); document.body.append(f); const w = f.contentWindow, name = f => { try { f(); return 'ok'; } catch (e) { return `${e.name} ${e.message}`; } };
+  const pic = d => new Promise(done => { const i = d.createElement('img'), got = []; for (const k of ['load', 'click', 'error']) i.addEventListener(k, e => { got.push(e.type); done(got.join()); }); d.body.append(i); i.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'; setTimeout(() => { i.remove(); done('nothing'); }, 4000); });
+  const no = 'TypeError Illegal invocation';
+  for (const { click } of [HTMLElement.prototype, w.HTMLElement.prototype]) for (const t of [null, {}, HTMLElement.prototype]) {
+    ok('a click on nothing', name(() => click.call(t)), no); ok('the next event is itself', await Promise.all([pic(w.document), pic(document)]), ['load', 'load']);
+  }
+  ok('with Reflect', [name(() => w.Reflect.apply(w.HTMLElement.prototype.click, null, [])), name(() => w.Reflect.apply(HTMLElement.prototype.click, null, []))], [no, no]);
+  const b = document.createElement('button'); let n = 0; b.onclick = () => n++; w.HTMLElement.prototype.click.call(b); b.click(); ok('clicks that count', n, 2); f.remove();
+});
+test('what another window has', () => {
+  const f = document.createElement('iframe'); document.body.append(f); const w = f.contentWindow, D = Object.getOwnPropertyDescriptor, P = Object.getPrototypeOf, name = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+  ok('names', [Node, HTMLElement, Navigator, Date].map(C => Object.getOwnPropertyNames(w[C.name].prototype).length === Object.getOwnPropertyNames(C.prototype).length), [true, true, true, true]);
+  const ua = D(w.Navigator.prototype, 'userAgent').get; ok('a getter', [ua.name, ua.call(w.navigator), ua.call(navigator), ua === D(w.Navigator.prototype, 'userAgent').get], ['get userAgent', navigator.userAgent, navigator.userAgent, true]);
+  ok('on the wrong thing', [() => ua.call({}), () => ua.call(null), () => ua.call(w.Navigator.prototype), () => w.Navigator.prototype.userAgent].map(name), ['TypeError', 'TypeError', 'TypeError', 'TypeError']);
+  ok('prototypes', [P(w.navigator) === w.Navigator.prototype, P(w.Element.prototype) === w.Node.prototype, P(w.EventTarget.prototype) === w.Object.prototype, P(w.Object.prototype)], [true, true, true, null]);
+  ok('instanceof', [w.navigator instanceof w.Navigator, w.navigator instanceof w.Object, w.navigator instanceof Navigator, w.navigator instanceof Object], [true, true, false, false]);
+  const i = document.createElement('input'), v = D(w.HTMLInputElement.prototype, 'value'); v.set.call(i, 'abc'); ok('a value', [i.value, v.get.call(i)], ['abc', 'abc']);
+  Object.defineProperty(w.Element.prototype, 'xName', { get() { return this.localName + '!'; }, configurable: true }); ok('defined', [w.document.body.xName, w.eval('document.body.xName'), document.body.xName, 'xName' in w.Element.prototype], ['body!', 'body!', undefined, true]);
+  ok('deleted', [delete w.Element.prototype.xName, w.document.body.xName, D(w.Element.prototype, 'xName')], [true, undefined, undefined]);
+  Object.defineProperty(w.Node.prototype, 'xFixed', { value: 7, configurable: false }); ok('fixed', [w.document.body.xFixed, D(w.Node.prototype, 'xFixed').configurable, Object.getOwnPropertyNames(w.Node.prototype).includes('xFixed')], [7, false, true]);
+  const k = w.eval('class K { m() {} }; const k = new K(); k.z = 3; k'); ok('an object', [Object.keys(k), Object.getOwnPropertyNames(P(k)), JSON.stringify(k)], [['z'], ['constructor', 'm'], '{"z":3}']);
+  Object.freeze(k); ok('frozen', [Object.isFrozen(k), k.z], [true, 3]); f.remove();
+});
 test('events of scripts', () => {
   const d = document.createElement('div'), got = [], f = e => got.push(e.type), err = f => { try { f(); } catch (e) { return e.name; } return 'none'; }; d.innerHTML = '<input type=checkbox><p></p>'; document.body.append(d);
   const [c, p] = d.children; c.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); ok('sent click ticks', c.checked, true);

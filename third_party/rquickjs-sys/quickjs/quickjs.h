@@ -1039,6 +1039,9 @@ JS_EXTERN bool JS_IsOwnProxy(JSContext *ctx, JSValueConst val);
 /* graviton: a function that compares two ASCII strings by the places that the
    128 characters have in `places`, which has to stay */
 JS_EXTERN JSValue JS_NewPlainOrder(JSContext *ctx, const uint8_t *places);
+/* graviton: Reflect.apply() and Reflect.construct() that count as calls of a page */
+JS_EXTERN JSValue JS_ApplyForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+JS_EXTERN JSValue JS_ConstructForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 JS_EXTERN int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard);
 JS_EXTERN void JS_SetBrands(JSContext *ctx, JSValueConst a, JSValueConst b, JSValueConst c,
                             JSValueConst func);

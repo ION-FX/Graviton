@@ -276,15 +276,15 @@ class EventTarget {
     if (!(ev instanceof Event)) throw new TypeError("Failed to execute 'dispatchEvent' on 'EventTarget': parameter 1 is not of type 'Event'.");
     const t = this == null ? G : this; if (ev[S].raw) throw new DOMException("Failed to execute 'dispatchEvent' on 'EventTarget': The event provided is uninitialized.", 'InvalidStateError'); if (ev[S].phase === 0) ev[S].trusted = false;
     if (ev instanceof MouseEvent && ev.type === 'click' && t instanceof Element && (ev.bubbles || /^(a|area|button|input|label|summary)$/.test(t.localName))) {
-      given = ev; N.click(t[I]);
-      if (given === null) return !ev[S].prevented;
-      given = null;
+      if (clicked(t, ev)) return !ev[S].prevented;
     }
     return dispatch(t, ev);
   }
 }
-// The click that a script sends: it does what a click does, with this event.
+// The click that a script sends: it does what a click does, with this event. Whatever goes wrong on the way, nothing may be
+// left of it, or the next event of the page, of any kind, would be this click. Returns whether the event was sent.
 let given = null;
+function clicked(t, ev) { const id = t[I]; given = ev; try { N.click(id); return given === null; } finally { given = null; } }
 // Whether an event comes from outside, not from a script that is still running. Then promises get
 // their turn after each listener, while the event is still `window.event`.
 let outer = false;
@@ -1379,7 +1379,7 @@ class HTMLElement extends Element {
   get offsetLeft() { return N.metrics(this[I], 0); } get offsetTop() { return N.metrics(this[I], 1); }
   get offsetWidth() { return N.metrics(this[I], 2); } get offsetHeight() { return N.metrics(this[I], 3); }
   get offsetParent() { return wrap(N.metrics(this[I], 10)); }
-  click() { given = new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, pointerId: -1, pointerType: '', isPrimary: false }); N.click(this[I]); given = null; }
+  click() { clicked(this, new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, pointerId: -1, pointerType: '', isPrimary: false })); }
   get hidden() { return this.hasAttribute('hidden'); } set hidden(v) { this.toggleAttribute('hidden', !!v); }
   get contentEditable() { const v = this.getAttribute('contenteditable'); return v === null ? 'inherit' : v === '' ? 'true' : v.toLowerCase(); } set contentEditable(v) { if (v === 'inherit') this.removeAttribute('contenteditable'); else this.setAttribute('contenteditable', v); }
   get isContentEditable() { return N.hostOf(this[I]) !== 0; }
@@ -3176,9 +3176,11 @@ let brFrom = 0, brMost = 20000;
 // Across go only their names, like `Array.prototype.push`; nothing is looked up before somebody asks for one.
 const brRoots = 'Array ArrayBuffer BigInt BigInt64Array BigUint64Array Boolean DataView Date Error EvalError FinalizationRegistry Float32Array Float64Array Function Int16Array Int32Array Int8Array JSON Map Math Number Object Promise Proxy RangeError ReferenceError Reflect RegExp Set String Symbol SyntaxError TypeError URIError Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet'.split(' ');
 const { apply: brApply, construct: brConstruct, getOwnPropertyDescriptor: brDesc } = Reflect, brText = Function.prototype.toString, brTyped = Object.getPrototypeOf(Int8Array);
+// The same for what a script of another window asks for: then only what a page may do is done, on what it may be done.
+const { apply: brPageApply, construct: brPageNew } = F, brPageGet = (o, k) => brPageApply(brGet, undefined, [o, k]), brPageSet = (o, k, v) => brPageApply(brSet, undefined, [o, k, v]);
 // Pages put functions of their own in the place of others, and those ask a frame for the original. They must not run
 // while that is on its way, or it never ends: the bridge itself uses only what was there from the start.
-const { keys: brKeys, hasOwn: brOwns, defineProperty: brDefine, getPrototypeOf: brProto, getOwnPropertyNames: brNamesOf } = Object, { get: brGet, set: brSet, ownKeys: brAllKeys, defineProperty: brPut, deleteProperty: brDrop, setPrototypeOf: brSetProto } = Reflect, brIsArray = Array.isArray;
+const { keys: brKeys, hasOwn: brOwns, defineProperty: brDefine, getPrototypeOf: brProto, getOwnPropertyNames: brNamesOf } = Object, { get: brGet, set: brSet, ownKeys: brAllKeys, defineProperty: brPut, deleteProperty: brDrop, isExtensible: brOpen, setPrototypeOf: brSetProto } = Reflect, brIsArray = Array.isArray;
 const brOf = f => (o, ...a) => brApply(f, o, a), brCut = brOf(String.prototype.split), brIncludes = brOf(Array.prototype.includes), brExec = brOf(RegExp.prototype.exec), brIs = (re, x) => brExec(re, x) !== null, brLive = r => r && brApply(brDeref, r, []);
 const brEach = (l, f) => { const out = []; for (let i = 0; i < l.length; i++) if (i in l) out[i] = f(l[i]); out.length = l.length; return out; };
 const brSyms = brMap(Map); for (const k of Object.getOwnPropertyNames(Symbol)) if (typeof Symbol[k] === 'symbol') brSyms.set(Symbol[k], k);
@@ -3389,6 +3391,9 @@ function brSetProp(st, spec, k, v) {
 }
 // What stands for something in another window. Once that has come here (`moves.js`), it is an ordinary object: `on` has what
 // its kind does by itself.
+// Else what it has, and what is behind it, is what the other window says. Not once a page has closed it, as the engine then
+// only takes what is here.
+const brAsks = (t, me) => me.on === null && me.id > 0 && !me.fn && !brIsArray(t) && brOpen(t), brQuery = (me, op, k, v) => brAsk(me.win, { op, i: me.inst, t: me.t, k, v });
 const brPlain = {}, brTraps = {
   get(t, k, r) {
     const me = t[ME]; if (me.on !== null) return me.on.get ? me.on.get(t, k, r) : brGet(t, k, r);
@@ -3403,9 +3408,24 @@ const brPlain = {}, brTraps = {
   },
   set(t, k, v, r) { const me = t[ME]; return me.on !== null ? brSet(t, k, v, r) : me.id < 0 && r !== me.st.objs[me.id] ? brSet(brNone, k, v, r) : brSetProp(me.st, me.t, k, v); },
   has(t, k) { const me = t[ME]; return me.id < 0 ? typeof k === 'symbol' ? k === brIter && me.id === LISTS : brKnown(me, k) !== 0 : me.on !== null ? me.on.has ? me.on.has(t, k) : k in t : typeof k === 'string' && !!brVal(brAsk(me.win, { op: 'has', i: me.inst, t: me.t, k })); },
-  ownKeys(t) { const { on } = t[ME]; return on !== null && on.ownKeys ? on.ownKeys(t) : brAllKeys(t); },
-  getOwnPropertyDescriptor(t, k) { const me = t[ME], { on } = me; if (me.id < 0 && !brOwns(t, k) && brNames[me.id][k] === 1) return { value: brInherited(me, k), writable: true, enumerable: false, configurable: true }; return on !== null && on.getOwnPropertyDescriptor ? on.getOwnPropertyDescriptor(t, k) : brDesc(t, k); },
-  defineProperty(t, k, d) { const { on } = t[ME]; return on !== null && on.defineProperty ? on.defineProperty(t, k, d) : Reflect.defineProperty(t, k, d); },
+  ownKeys(t) {
+    const me = t[ME], { on } = me, r = brAsks(t, me) ? brQuery(me, 'keys') : null, l = r !== null && r.ok ? r.v : null;
+    if (l !== null) { const own = brAllKeys(t); for (let i = 0; i < own.length; i++) if (!brIncludes(l, own[i])) l[l.length] = own[i]; return l; }
+    return on !== null && on.ownKeys ? on.ownKeys(t) : brAllKeys(t);
+  },
+  getOwnPropertyDescriptor(t, k) {
+    const me = t[ME], { on } = me;
+    // The engine only lets a proxy say that something cannot be deleted if what is behind it has the same.
+    if (typeof k === 'string' && !brOwns(t, k) && brAsks(t, me)) { const d = brVal(brQuery(me, 'desc', k)); if (d !== undefined) d.configurable = true; return d; }
+    if (me.id < 0 && !brOwns(t, k) && brNames[me.id][k] === 1) return { value: brInherited(me, k), writable: true, enumerable: false, configurable: true }; return on !== null && on.getOwnPropertyDescriptor ? on.getOwnPropertyDescriptor(t, k) : brDesc(t, k);
+  },
+  getPrototypeOf(t) { const me = t[ME], r = brAsks(t, me) ? brQuery(me, 'proto') : null; return r !== null && r.ok ? brUnpack(r.v) ?? null : brProto(t); },
+  deleteProperty(t, k) { const me = t[ME]; return brDrop(t, k) && (typeof k !== 'string' || !brAsks(t, me) || brVal(brQuery(me, 'delete', k)) !== false); },
+  defineProperty(t, k, d) {
+    const me = t[ME], { on } = me;
+    if (typeof k === 'string' && brAsks(t, me)) return brVal(brQuery(me, 'define', k, brPack(d, me.win))) !== false && (d.configurable !== false || brPut(t, k, d));
+    return on !== null && on.defineProperty ? on.defineProperty(t, k, d) : Reflect.defineProperty(t, k, d);
+  },
   apply(t, self, args) {
     const me = t[ME]; if (!me.fn) throw new TypeError('not a function');
     return brVal(brAsk(me.win, { op: 'callFn', i: me.inst, fn: { __o: me.id, __w: me.win, __i: me.inst }, self: brPack(self, me.win), args: brEach(args, a => brPack(a, me.win)) }));
@@ -3444,11 +3464,11 @@ function winFnCall(win, id, isNew, thisVal, argsArr, inst) {
       if (st.changes && of && of.here && !of.changed) { of.changed = true; const w = brRefs.get(of.owner); if (w) w.own = { f: first, next: w.own }; }
       // `this` is what `new` was used on: that function itself, or a class that extends it.
       const own = st.method ? null : brRefs.get(thisVal)?.here;
-      return isNew ? brConstruct(here, argsArr, own || thisVal) : brApply(here, own || thisVal, argsArr);
+      return isNew ? brPageNew(here, argsArr, own || thisVal) : brPageApply(here, own || thisVal, argsArr);
     }
     // Else in the window that the object is from, which has this function as well.
     if (!isNew) to = of;
-  } else if (st && st.near && !isNew && (typeof thisVal === 'object' && thisVal !== null || typeof thisVal === 'function') && !brRefs.has(thisVal)) return brApply(st.near, thisVal, argsArr);
+  } else if (st && st.near && !isNew && (typeof thisVal === 'object' && thisVal !== null || typeof thisVal === 'function') && !brRefs.has(thisVal)) return brPageApply(st.near, thisVal, argsArr);
   if (st && st.name === 'dispatchEvent' && !isNew && argsArr[0] instanceof Event && foreign(thisVal)) return farSend(thisVal, foreign(thisVal), argsArr[0]);
   // Most functions are called on their window, like `parent.f()`.
   const on = thisVal === undefined ? undefined : brRefs.get(thisVal), there = on !== undefined && on.id === undefined && on.pid === undefined && on.win === to.win;
@@ -3484,14 +3504,14 @@ function bridgeEntry(req, from) {
       const a = brEach(req.args || [], x => brUnpack(x)), self = req.there === true ? G : brUnpack(req.self), { home } = req;
       // A list that simply gets longer or shorter runs nothing.
       const q = home !== undefined && brGrowers.get(home) === f && req.home !== 'Array.prototype.sort' && brIsArray(self) && !(F.shape(self) & (TRAPS | UNUSUAL));
-      const out = req.isNew ? brConstruct(f, a) : brApply(f, self, a);
+      const out = req.isNew ? brPageNew(f, a) : brPageApply(f, self, a);
       const v = brNamed(home !== undefined && brNew.has(f) ? brGift(out, true) : brPack(out, true), f, self, a); return q ? { ok: true, v, q } : { ok: true, v };
     }
     if (req.t !== 'win' && req.t !== 'doc' && req.i !== undefined && req.i !== brInst) return { ok: false };
     if (req.op === 'cb') {
       // Only the window that this document has given the function to may run it.
       const c = req.i === brInst ? brCbs.get(req.cb) : undefined, f = c && c.to[from] === true ? c.f : undefined;
-      return { ok: true, v: f ? brPack(brApply(f, req.self !== undefined ? brUnpack(req.self) : undefined, brEach(req.args || [], x => brUnpack(x))), true) : undefined };
+      return { ok: true, v: f ? brPack(brPageApply(f, req.self !== undefined ? brUnpack(req.self) : undefined, brEach(req.args || [], x => brUnpack(x))), true) : undefined };
     }
     const obj = brTarget(req.t);
     if (obj === undefined || obj === null) return noObj(req.t);
@@ -3502,6 +3522,7 @@ function bridgeEntry(req, from) {
       const v = {}, l = brKeys(d); for (let i = 0; i < l.length; i++) v[l[i]] = brPack(d[l[i]], true, null, 11);
       return { ok: true, v: brNamed(v, brDesc, null, [obj, req.k]), s: F.shape(obj, true) };
     }
+    if (req.op === 'proto') return { ok: true, v: brPack(brProto(obj), true), s: F.shape(obj, true) };
     if (req.op === 'define') { const q = !F.shape(obj, true); return { ok: true, v: !brNth(obj, req.k) && brPut(obj, req.k, brUnpack(req.v)), q }; }
     if (req.op === 'delete') { const q = !F.shape(obj, true); return { ok: true, v: !brNth(obj, req.k) && brDrop(obj, req.k), q }; }
     const far = typeof req.k === 'string' && req.op !== 'has' && foreign(obj) && obj[TO] !== undefined;
@@ -3510,7 +3531,7 @@ function bridgeEntry(req, from) {
     if (req.op === 'get') {
       // Whether a script has run for that, so that the other side knows whether something else can have changed.
       const s = far || !brCalm(obj, req.k); if (s) brEnd();
-      const v = far ? farPass(obj, req) : brGet(obj, req.k);
+      const v = far ? farPass(obj, req) : brPageGet(obj, req.k);
       // Even an empty prototype has identity and a link back to its constructor.
       if (req.k === 'prototype' && typeof obj === 'function' && v && typeof v === 'object') return { ok: true, v: { __o: brStore(v), __w: N.win, __i: brInst, a: brIsArray(v) }, s };
       const p = brPack(v, true);
@@ -3518,11 +3539,11 @@ function bridgeEntry(req, from) {
       if (!s && typeof v === 'function' && (obj === brLists || obj === brRecords)) return { ok: true, v: p, h: brHand(from, obj, req.k, v) };
       return s ? { ok: true, v: p, s } : { ok: true, v: p };
     }
-    if (req.op === 'set') { const q = brCalm(obj, req.k, true); return { ok: true, v: brSet(obj, req.k, brUnpack(req.v)), q }; }
+    if (req.op === 'set') { const q = brCalm(obj, req.k, true); return { ok: true, v: brPageSet(obj, req.k, brUnpack(req.v)), q }; }
     if (req.op === 'has') return { ok: true, v: req.k in obj };
     if (req.op === 'tag') { const t = obj[Symbol.toStringTag], own = brApply(Object.prototype.toString, obj, []).slice(8, -1); return { ok: true, v: typeof t === 'string' ? t : own === 'Object' || own === 'Array' ? undefined : own }; }
-    if (req.op === 'call') return { ok: true, v: brPack(brApply(brGet(obj, req.k), obj, brEach(req.args || [], x => brUnpack(x))), true) };
-    if (req.op === 'callFn') return { ok: true, v: brPack(brApply(brUnpack(req.fn), req.self !== undefined ? brUnpack(req.self) : undefined, brEach(req.args || [], x => brUnpack(x))), true) };
+    if (req.op === 'call') return { ok: true, v: brPack(brPageApply(brPageGet(obj, req.k), obj, brEach(req.args || [], x => brUnpack(x))), true) };
+    if (req.op === 'callFn') return { ok: true, v: brPack(brPageApply(brUnpack(req.fn), req.self !== undefined ? brUnpack(req.self) : undefined, brEach(req.args || [], x => brUnpack(x))), true) };
     return { ok: false };
   } catch (e) {
     if (e === brBusy) return { ok: false, again: true };
@@ -3802,7 +3823,7 @@ if (away) {
 }
 return {
   event(id, cls, type, bubbles, cancelable, props) {
-    if (given !== null) { const ev = given; given = null; return dispatch(wrap(id), ev); }
+    if (given !== null && type === 'click') { const ev = given; given = null; return dispatch(wrap(id), ev); }
     const o = props || {}; o.bubbles = bubbles; o.cancelable = cancelable; o.composed = cls === 'Event' ? type === 'input' : !/^((mouse|pointer)(enter|leave)|submit)$/.test(type); o.view = G;
     // A click is not a pointer that moves: of what only pointers have, it says which and of what kind.
     if (/^(click|auxclick|contextmenu)$/.test(type)) { o.isPrimary = false; o.pressure = 0; }
