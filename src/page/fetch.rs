@@ -1,5 +1,6 @@
 //! `fetch` and `XMLHttpRequest`: request filtering, CORS checks and preflights.
-use super::doc::Want;
+use super::doc::{font_request, key, Ahead, Want};
+use crate::dom::NodeId;
 use super::host::Host;
 use super::js::{call, Buf};
 use super::Msg;
@@ -10,10 +11,11 @@ use crate::net::url::Url;
 use crate::net::ws::{Ev, Ws};
 use crate::net::pieces::{Piece, Pieces};
 use crate::net::times::{self, Note, Noted};
+use crate::serve::{talk::By, NOBODY};
 use crate::net::{net, Callback, Kept, Kind, Request, Response};
 use rquickjs::function::Rest;
 use rquickjs::{Ctx, IntoJs, Value};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -37,9 +39,13 @@ pub struct Call {
     pub tells: bool,
     /// What it is, see `BY`.
     pub by: u32,
+    /// What the answer has to be, as `integrity` has it.
+    pub sums: String,
 }
 /// What scripts ask with, in the words of `initiatorType`.
-const BY: [&str; 4] = ["fetch", "xmlhttprequest", "beacon", "other"];
+const BY: [&str; 6] = ["fetch", "xmlhttprequest", "beacon", "other", "css", "link"];
+const FONT: u32 = 4;
+const LINK: u32 = 5;
 /// What there is of an answer so far.
 pub enum Part {
     Head(Box<Done>),
@@ -58,6 +64,9 @@ pub struct Info {
     /// For an extension: the websites that the user lets it read as if they were its own.
     free: Arc<Vec<Pattern>>,
     noted: Arc<Mutex<Option<Noted>>>,
+    /// It has been sent on.
+    led: Arc<AtomicBool>,
+    sums: Arc<str>,
 }
 impl Info {
     /// Whether script may read an answer.
@@ -85,10 +94,12 @@ pub struct Done {
     redirected: bool,
     /// What there really is if script must not see it. It can pass it on, see `secret.rs`.
     secret: Option<Arc<Response>>,
+    /// What kind of answer it is if a service worker has given it, see `Times::sw`.
+    sort: u32,
 }
 impl Done {
     fn fail(e: impl Into<String>) -> Done {
-        Done { err: Some(e.into()), status: 0, text: String::new(), url: String::new(), heads: vec![], body: Default::default(), redirected: false, secret: None }
+        Done { err: Some(e.into()), status: 0, text: String::new(), url: String::new(), heads: vec![], body: Default::default(), redirected: false, secret: None, sort: 0 }
     }
     pub fn into_values<'js>(self, h: &Host, c: &Ctx<'js>) -> rquickjs::Result<Vec<Value<'js>>> {
         let err = match self.err {
@@ -96,7 +107,7 @@ impl Done {
             None => Value::new_null(c.clone()),
         };
         let body = Arc::try_unwrap(self.body).unwrap_or_else(|b| (*b).clone());
-        Ok(vec![err, self.status.into_js(c)?, self.text.into_js(c)?, self.url.into_js(c)?, self.heads.into_js(c)?, Buf(body).into_js(c)?, self.redirected.into_js(c)?, self.secret.map_or(0, |r| h.secrets.keep(r)).into_js(c)?])
+        Ok(vec![err, self.status.into_js(c)?, self.text.into_js(c)?, self.url.into_js(c)?, self.heads.into_js(c)?, Buf(body).into_js(c)?, self.redirected.into_js(c)?, self.secret.map_or(0, |r| h.secrets.keep(r)).into_js(c)?, self.sort.into_js(c)?])
     }
 }
 
@@ -121,6 +132,9 @@ fn simple(k: &str, v: &str) -> bool {
 }
 /// Checks `Access-Control-Allow-*` of a cross-origin response for a page of the origin `page`.
 pub fn allowed(r: &Response, page: &str, include: bool) -> bool {
+    if let Some(open) = super::serve::open(r) {
+        return open;
+    }
     let o = r.header("access-control-allow-origin").unwrap_or("").trim();
     if include { o == page && r.header("access-control-allow-credentials").is_some_and(|v| v.trim() == "true") } else { o == "*" || o == page }
 }
@@ -164,7 +178,8 @@ fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
     let u = if h.doc.borrow().csp.get().upgrades() { csp::safer(&u) } else { u };
     // An extension asks for itself, and not for the page that it is in.
     let t = Trust { free: super::bind::world() != 0, ..Default::default() };
-    if !h.doc.borrow_mut().may_load(Dir::Connect, &u, &t) {
+    let (kind, dir) = if c.by == FONT { (Kind::Font, Dir::Font) } else { (Kind::Fetch, Dir::Connect) };
+    if !h.doc.borrow_mut().may_load(dir, &u, &t) {
         return Err(csp::error(&[]));
     }
     if mixed(&page, &u) {
@@ -183,8 +198,9 @@ fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
         return Err("cross-origin request in same-origin mode".into());
     }
     let include = c.credentials == "include";
-    let mut r = Request::get(u.clone(), Kind::Fetch, Some(page.clone()));
-    r.guard = h.doc.borrow().guard(Dir::Connect, t);
+    let mut r = Request::get(u.clone(), kind, Some(page.clone()));
+    r.guard = h.doc.borrow().guard(dir, t);
+    r.sums = c.sums.clone();
     r.method = c.method.clone();
     r.headers = c.headers.chunks_exact(2).map(|h| (h[0].clone(), h[1].clone())).filter(|(k, _)| word(k) && !forbidden(&k.to_ascii_lowercase())).collect();
     r.body = c.body.clone();
@@ -203,7 +219,9 @@ fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
     if matches!(c.cache.as_str(), "no-store" | "reload" | "no-cache") {
         r.kept = Kept::Never;
     }
-    Ok((r, Info { page, include, mode: c.mode.clone(), redirect: c.redirect.clone(), far: Arc::new(AtomicU8::new(!own as u8)), free, noted: Arc::default() }))
+    let by = h.doc.borrow().by(&r);
+    r.by = by.map(|b| Box::new(By { only: true, mode: c.mode.clone(), credentials: c.credentials.clone(), cache: c.cache.clone(), redirect: c.redirect.clone(), keep: c.by == 2, ..*b }));
+    Ok((r, Info { page, include, mode: c.mode.clone(), redirect: c.redirect.clone(), far: Arc::new(AtomicU8::new(!own as u8)), free, noted: Arc::default(), led: Arc::default(), sums: c.sums.as_str().into() }))
 }
 
 /// What another origin has to be asked before it may get the request.
@@ -247,17 +265,30 @@ fn preflight_ok(res: &Result<Response, String>, req: &Request, info: &Info) -> R
 
 /// Sends a request that the page hears of in `performance`: of all of it as one, wherever servers send it on to.
 fn noted(mut req: Request, info: Info, done: Callback) {
-    let Some(n) = req.note.take().map(|n| n.begin(&req.url)) else { return send(req, info, 0, done) };
+    let Some(n) = req.note.take().map(|n| n.begin(&req.url)) else { return first(req, info, 0, done) };
     let n = Arc::new(Mutex::new(Some(n)));
     let of = info.clone();
     let info = Info { noted: n.clone(), ..info };
-    send(req, info, 0, Box::new(move |r| {
+    first(req, info, 0, Box::new(move |r| {
         if let Some(n) = n.lock().unwrap().take() {
             let (seen, open) = r.as_ref().map_or((false, false), |r| (of.sees(r), times::open(Some(&of.page), r, of.far() > 0)));
             n.end(&r, seen, open);
         }
         done(r)
     }));
+}
+/// Asks the service worker of the page before anybody else, also before another origin is asked whether it agrees.
+fn first(mut req: Request, info: Info, hops: u8, done: Callback) {
+    if req.by.is_none() {
+        return send(req, info, hops, done);
+    }
+    net().fetch(Request { gone: None, ..req.clone() }, move |r| match r {
+        Err(e) if e == NOBODY => {
+            req.by = None;
+            send(req, info, hops, done);
+        }
+        r => turned(r, (info.redirect == "follow").then_some(req), info, hops, done),
+    });
 }
 /// Sends a request, after a preflight if there has to be one, and goes where it is sent from there.
 fn send(req: Request, info: Info, hops: u8, done: Callback) {
@@ -271,16 +302,22 @@ fn send(req: Request, info: Info, hops: u8, done: Callback) {
 }
 fn ask(req: Request, info: Info, hops: u8, done: Callback) {
     let again = (!req.follow && info.redirect == "follow").then(|| req.clone());
-    net().fetch(req, move |r| match (r, again) {
+    net().fetch(req, move |r| turned(r, again, info, hops, done));
+}
+/// The answer to a request, or the way to it. `again`: what to go there with.
+fn turned(r: Result<Response, String>, again: Option<Request>, info: Info, hops: u8, done: Callback) {
+    match (r, again) {
         (Ok(r), Some(q)) if matches!(r.status, 301 | 302 | 303 | 307 | 308) && r.header("location").is_some() => {
+            info.led.store(true, Ordering::Relaxed);
             info.noted.lock().unwrap().iter_mut().for_each(|n| n.moved(times::open(Some(&info.page), &r, info.far() > 0)));
             match turn(q, &r, &info, hops) {
                 Err(e) => done(Err(e)),
-                Ok(q) => send(q, info, hops + 1, done),
+                // Where the worker sends somebody goes through it as well, but not where a server does.
+                Ok(q) => first(q, info, hops + 1, done),
             }
         }
         (r, _) => done(r.map(|r| Response { redirected: r.redirected || hops > 0, ..r })),
-    })
+    }
 }
 /// The request that follows a redirect. Where it leads can be a secret, so another origin has to
 /// allow the page to see even that.
@@ -290,7 +327,10 @@ fn turn(mut q: Request, r: &Response, info: &Info, hops: u8) -> Result<Request, 
     if cors && far > 0 && !info.allowed(r) {
         return Err(format!("{} blocked by CORS policy (redirect)", q.url));
     }
-    let mut next = r.header("location").and_then(|l| q.url.join(l)).filter(|u| u.is_http() || u.is_ext()).ok_or("redirect to a wrong address")?;
+    if r.times.sw == 0 {
+        q.by = None;
+    }
+    let mut next = r.header("location").and_then(|l| if r.times.sw == crate::serve::talk::OWN { Url::parse(l) } else { q.url.join(l) }).filter(|u| u.is_http() || u.is_ext()).ok_or("redirect to a wrong address")?;
     if let Some(g) = &q.guard {
         next = g.turn(&next)?;
     }
@@ -328,6 +368,35 @@ fn turn(mut q: Request, r: &Response, info: &Info, hops: u8) -> Result<Request, 
     Ok(q)
 }
 
+/// Under which name something waits in `Doc::ahead` that `fetch` or `XMLHttpRequest` may want.
+fn kept_as(mode: &str, credentials: &str, u: &Url) -> String {
+    format!("fetch {mode} {credentials} {}", Url { fragment: None, ..u.clone() })
+}
+/// `<link rel=preload as=fetch>`. `cross`: whether `crossorigin` is there, and wants cookies.
+pub fn ahead(h: &Host, n: NodeId, url: String, cross: Option<bool>) {
+    let (mode, credentials) = match cross {
+        None => ("no-cors", "include"),
+        Some(c) => ("cors", if c { "include" } else { "same-origin" }),
+    };
+    let c = Call { id: 0, method: "GET".into(), url, headers: vec![], body: Default::default(), credentials: credentials.into(), redirect: "follow".into(), cache: "default".into(), mode: mode.into(), flows: false, tells: false, by: LINK, sums: String::new() };
+    let r = prepare(h, &c);
+    let mut d = h.doc.borrow_mut();
+    let Ok((mut req, info)) = r else { return d.sheet_events.push((n, false)) };
+    if !req.url.is_http() {
+        return d.sheet_events.push((n, true));
+    }
+    let k = kept_as(mode, credentials, &req.url);
+    if d.ahead.contains_key(&k) {
+        return d.sheet_events.push((n, true));
+    }
+    d.ahead.insert(k.clone(), Ahead::Coming);
+    h.infos.borrow_mut().insert(k.clone(), info.clone());
+    let (want, stop) = d.begin(Want::Ahead(n, k, String::new()));
+    d.remember(want, &req);
+    let (tx, gen) = (d.tx.clone(), d.gen);
+    req.cancel = Some(stop);
+    noted(req, info, Box::new(move |res| drop(tx.send(Msg::Net { gen, id: want, res }))));
+}
 pub fn start(h: &Host, c: Call) {
     let id = c.id;
     match prepare(h, &c) {
@@ -337,6 +406,32 @@ pub fn start(h: &Host, c: Call) {
             let _ = d.tx.send(Msg::Net { gen: d.gen, id: want, res: Err(e) });
         }
         Ok((mut req, info)) => {
+            let plain = c.method == "GET" && c.headers.is_empty() && c.redirect == "follow" && c.by < 2 && req.kept == Kept::Fresh && req.sums.is_empty() && super::bind::world() == 0;
+            let k = kept_as(&c.mode, &c.credentials, &req.url);
+            let there = plain && h.doc.borrow().ahead.contains_key(&k);
+            if let Some(info) = Some(()).filter(|_| there).and_then(|_| h.infos.borrow_mut().remove(&k)) {
+                // A link has asked for it.
+                h.fetches.borrow_mut().insert(id, info);
+                let mut d = h.doc.borrow_mut();
+                let (want, _) = d.begin(Want::Js(id));
+                d.remember(want, &req);
+                let (tx, gen) = (d.tx.clone(), d.gen);
+                return d.claim(&k, Box::new(move |res| drop(tx.send(Msg::Net { gen, id: want, res }))));
+            }
+            let k = if c.by == FONT { key(&font_request(req.url.clone(), h.site())) } else { String::new() };
+            if h.doc.borrow().ahead.contains_key(&k) {
+                h.fetches.borrow_mut().insert(id, info.clone());
+                let mut d = h.doc.borrow_mut();
+                let (want, stop) = d.begin(Want::Js(id));
+                d.remember(want, &req);
+                req.cancel = Some(stop);
+                let (tx, gen) = (d.tx.clone(), d.gen);
+                let done = move |res| drop(tx.send(Msg::Net { gen, id: want, res }));
+                return d.claim(&k, Box::new(move |res| match res {
+                    Err(_) => noted(req, info, Box::new(done)),
+                    res => done(res),
+                }));
+            }
             h.fetches.borrow_mut().insert(id, info.clone());
             let mut d = h.doc.borrow_mut();
             if c.flows {
@@ -370,7 +465,7 @@ fn flow(tx: Sender<Msg>, gen: u32, id: u32, from: Url, info: Info) -> Arc<Pieces
             if r.header("content-length").and_then(|v| v.parse().ok()).is_some_and(|n: usize| n <= SHORT) {
                 return false;
             }
-            r.redirected = r.url != from;
+            r.redirected |= info.led.load(Ordering::Relaxed) || r.times.sw == 0 && r.url != from;
             let d = check(r, &info);
             // What script must not see is reported when it is complete.
             d.err.is_none() && d.status != 0 && tx.send(Msg::Part { gen, id, part: Part::Head(Box::new(d)) }).is_ok()
@@ -409,18 +504,26 @@ pub fn finish(h: &Host, id: u32, r: Result<Response, String>) -> Done {
     match (r, info) {
         (Err(e), _) => Done::fail(e),
         (Ok(_), None) => Done::fail("aborted"),
-        (Ok(r), Some(i)) => check(r, &i),
+        (Ok(r), Some(i)) => {
+            let d = check(r, &i);
+            // What script cannot read has nothing that could be compared.
+            if d.err.is_none() && !i.sums.is_empty() && (d.status == 0 || !csp::holds(&i.sums, &d.body)) {
+                return Done::fail("the file is not the one that `integrity` stands for");
+            }
+            d
+        }
     }
 }
 fn check(r: Response, i: &Info) -> Done {
-    let opaque = |url: String, r: Response| Done { err: None, status: 0, text: String::new(), url, heads: vec![], body: Default::default(), redirected: false, secret: Some(Arc::new(r)) };
+    let opaque = |url: String, r: Response| Done { err: None, status: 0, text: String::new(), url, heads: vec![], body: Default::default(), redirected: false, sort: r.times.sw as u32, secret: Some(Arc::new(r)) };
+    let sort = r.times.sw as u32;
     if matches!(r.status, 301 | 302 | 303 | 307 | 308) && i.redirect != "follow" {
         if i.mode != "no-cors" && i.far() > 0 && !i.allowed(&r) {
             return Done::fail(format!("{} blocked by CORS policy", r.url));
         }
-        return if i.redirect == "manual" { opaque(r.url.to_string(), r) } else { Done::fail("unexpected redirect") };
+        return if i.redirect == "manual" { Done { sort: if sort > 0 { 5 } else { 0 }, ..opaque(r.url.to_string(), r) } } else { Done::fail("unexpected redirect") };
     }
-    let own = i.far() == 0 && i.own(&r.url);
+    let own = super::serve::open(&r).unwrap_or_else(|| i.far() == 0 && i.own(&r.url));
     if !own && i.mode == "no-cors" {
         return opaque(String::new(), r);
     }
@@ -433,7 +536,7 @@ fn check(r: Response, i: &Info) -> Done {
         let k = k.to_ascii_lowercase();
         !k.starts_with("set-cookie") && (own || safe(&k))
     });
-    Done { err: None, status: r.status, text: r.status_text.clone(), url: r.url.to_string(), heads: heads.flat_map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect(), body: r.body.clone(), redirected: r.redirected, secret: None }
+    Done { err: None, status: r.status, text: r.status_text.clone(), url: r.url.to_string(), heads: heads.flat_map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect(), body: r.body.clone(), redirected: r.redirected, secret: None, sort }
 }
 
 /// Synchronous `XMLHttpRequest`.
@@ -518,7 +621,7 @@ mod tests {
         Response { url: Url::parse(url).unwrap(), status, status_text: String::new(), headers: h.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), body: Arc::new(b"x".to_vec()), redirected: false, times: Default::default() }
     }
     fn info(include: bool, mode: &str) -> Info {
-        Info { page: Url::parse("https://a.test/p").unwrap(), include, mode: mode.into(), redirect: "follow".into(), far: Arc::new(AtomicU8::new(1)), free: Default::default(), noted: Default::default() }
+        Info { page: Url::parse("https://a.test/p").unwrap(), include, mode: mode.into(), redirect: "follow".into(), far: Arc::new(AtomicU8::new(1)), free: Default::default(), noted: Default::default(), led: Default::default(), sums: Default::default() }
     }
     fn near(mode: &str) -> Info {
         Info { far: Default::default(), ..info(false, mode) }
@@ -562,6 +665,13 @@ mod tests {
         assert!(!i.allowed(&res("https://c.test/", 200, &[("access-control-allow-origin", "https://a.test")])) && i.allowed(&res("https://c.test/", 200, &[("access-control-allow-origin", "null")])));
         for (mode, l, hops) in [("same-origin", "https://b.test/", 0), ("cors", "http://b.test/", 0), ("cors", "javascript:1", 0), ("cors", "/", 20)] {
             assert!(turn(q("https://a.test/", "GET"), &to(302, l, &[]), &near(mode), hops).is_err(), "{mode} {l}");
+        }
+        // Where a service worker sends it, it is asked again. A server's word does not come back to it.
+        for (sw, l, want) in [(0, "/b", None), (2, "/b", Some("https://a.test/b")), (crate::serve::talk::OWN, "https://a.test/c", Some("https://a.test/c"))] {
+            let mut r = to(302, l, &[]);
+            r.times.sw = sw;
+            let n = turn(Request { by: Some(Default::default()), ..q("https://a.test/", "GET") }, &r, &near("cors"), 0).unwrap();
+            assert_eq!(n.by.as_ref().map(|_| n.url.to_string()).as_deref(), want, "{sw}");
         }
     }
     #[test]

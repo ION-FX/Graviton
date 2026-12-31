@@ -206,7 +206,8 @@ fn key(req: &Request) -> String {
     let mut key = format!("{from}{}{}{}", if req.cors { "+" } else { " " }, if req.credentials { "" } else { "-" }, req.url.without_fragment().to_string());
     // Servers may answer the same address with a page, a part of it or its data, depending on
     // what a script says about itself (`Vary`).
-    let mut own: Vec<String> = req.headers.iter().map(|(k, v)| format!(" {}:{}", k.to_ascii_lowercase(), v.replace(['\r', '\n'], " "))).collect();
+    // What is asked for in advance is the same as what is asked for then.
+    let mut own: Vec<String> = req.headers.iter().filter(|h| h.0 != "Sec-Purpose").map(|(k, v)| format!(" {}:{}", k.to_ascii_lowercase(), v.replace(['\r', '\n'], " "))).collect();
     own.sort();
     own.iter().for_each(|h| key += h);
     key
@@ -648,6 +649,7 @@ mod tests {
         assert_ne!(page, of(&[("Accept", "application/json")]));
         assert_eq!(of(&[("Accept", "a/b"), ("X-Part", "1")]), of(&[("x-part", "1"), ("accept", "a/b")]));
         assert_ne!(of(&[("X-Part", "1")]), of(&[("X-Part", "2")]));
+        assert_eq!(page, of(&[("Sec-Purpose", "prefetch")]), "what a link has asked for in advance");
         assert!(!of(&[("A", "1\r\nb: 2")]).contains('\n'));
     }
 

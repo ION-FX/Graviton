@@ -232,6 +232,11 @@ impl Me {
         Socket { id, seen: AtomicUsize::new(0), me: self }
     }
 
+    /// Something about service workers.
+    pub fn serve(&self, m: crate::serve::talk::Say, data: Option<Arc<Vec<u8>>>) {
+        send(&self.line, &Up::Serve(m), data, None);
+    }
+
     // ---------------------------------------------------------------- stores
 
     pub fn databases(&'static self, origin: String, hear: Box<dyn Fn(Vec<u8>) + Send>) -> Databases {
@@ -535,7 +540,11 @@ fn listen(me: &'static Me, mut r: Reader) {
             }
             Down::Cmd(mut c) => {
                 files_of(&mut c, |b| *b = lent.fill(b).unwrap_or_default());
-                tab.iter().for_each(|t| t.send(c.clone()))
+                match &tab {
+                    Some(t) => t.send(c),
+                    // A service worker has no tab, only what it has wished for.
+                    None => drop(crate::page::wish::hear(&c)),
+                }
             }
             #[cfg(windows)]
             Down::Kit(zone) => {
@@ -546,7 +555,9 @@ fn listen(me: &'static Me, mut r: Reader) {
             Down::Lend(no) => lent.put(no, fd, None),
             Down::Sent { id, n } => me.sent(id, n),
             Down::Sessions(l) => sessions.lock().unwrap().extend(l),
+            Down::End if tab.is_none() => return,
             Down::End => tab = None,
+            Down::Serve(m) => crate::page::serve::told(m, (!tail.is_empty()).then(|| Arc::new(tail))),
             Down::Answer { id, res } => me.answer(id, res, tail),
             Down::Head { id, res } => me.head(id, res),
             Down::Body(id) => me.body(id, tail),

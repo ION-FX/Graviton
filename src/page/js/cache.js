@@ -86,7 +86,7 @@ class Cache {
   async match(q, o) { const w = chWanted(q, o); if (!w) return; const l = await chPlace().read(this._c, ...w, true); if (l.length) return chResponse(l[0]); }
   async matchAll(q, o) { const w = q === undefined ? [null, false, chAny] : chWanted(q, o); return Object.freeze(w ? (await chPlace().read(this._c, ...w, false)).map(chResponse) : []); }
   async keys(q, o) { const w = q === undefined ? [null, false, chAny] : chWanted(q, o); return Object.freeze(w ? (await chPlace().list(this._c, w[0], w[1])).filter(w[2]).map(chRequest) : []); }
-  async put(q, r) { q = chAsk(q); if (!(r instanceof Response)) throw chNo('put', "parameter 2 is not of type 'Response'."); await chPlace().write(this._c, [await chEntry('put', q, r)]); }
+  async put(q, r) { q = chAsk(q); const f = ofFar(r, 'Response'); if (f) return (await windowOf(f.win).caches.open(this._cn)).put(q, r); if (!(r instanceof Response)) throw chNo('put', "parameter 2 is not of type 'Response'."); await chPlace().write(this._c, [await chEntry('put', q, r)]); }
   async add(q) { await chAdd(this, 'add', [q]); }
   async addAll(l) { await chAdd(this, 'addAll', l); }
   async delete(q, o) { const w = chWanted(q, o); return !!w && await chPlace().take(this._c, ...w) > 0; }
@@ -106,7 +106,7 @@ class CacheStorage {
     for (const e of await place.names()) if (name === null || e.name === name) { const l = await place.read(e.n, ...w, true); if (l.length) return chResponse(l[0]); }
   }
   async has(n) { n = String(n); return (await chPlace().names()).some(e => e.name === n); }
-  async open(n) { const id = await chPlace().open(String(n)), c = Object.create(Cache.prototype); hide(c, '_c', id); return c; }
+  async open(n) { const id = await chPlace().open(String(n)), c = Object.create(Cache.prototype); hide(c, '_c', id); hide(c, '_cn', String(n)); return c; }
   async delete(n) { return chPlace().drop(String(n)); }
   async keys() { return (await chPlace().names()).map(e => e.name); }
 }

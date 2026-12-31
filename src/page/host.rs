@@ -1,7 +1,7 @@
 //! State shared between the event loop and the script bindings of one document,
 //! and the HTML script scheduling rules.
 //! Borrows of `doc` and `s` are always short: nothing is borrowed while script runs.
-use super::doc::{Doc, Want};
+use super::doc::{Doc, Pre, Want};
 use super::js::{self, call, fire};
 use super::compile::Loaded;
 use super::early::Found;
@@ -14,6 +14,7 @@ use crate::net::csp::{self, Csp, Dir, Trust};
 use crate::net::url::Url;
 use crate::util::timed;
 use crate::net::{Kind, Request};
+use crate::serve::talk::By;
 use rquickjs::{prelude::List, Ctx, Module, Object, Persistent, Promise, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -21,6 +22,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// How long messages of a document wait for its end, at most.
+const HELD: Duration = Duration::from_millis(100);
 
 pub type Sessions = Arc<std::sync::Mutex<HashMap<String, super::storage::Map>>>;
 
@@ -91,7 +95,8 @@ enum Order {
 #[derive(Clone)]
 enum What {
     Inline(Rc<str>),
-    File(String),
+    /// With what `integrity` says about it.
+    File(String, Rc<str>),
     Module { url: String, inline: Option<Arc<String>> },
     /// Dynamic `import()` with its promise id.
     Import(u32, String),
@@ -138,6 +143,10 @@ pub struct State {
     jobs: Vec<Job>,
     src: HashMap<String, Src>,
     imports: super::importmap::ImportMap,
+    /// What `integrity` has said about the files in `src` when they were asked for.
+    sums: HashMap<String, String>,
+    /// Links that wait for a script that they have asked for in advance.
+    links: Vec<(NodeId, String)>,
     /// What imports of a script are relative to, if that is not its name.
     bases: HashMap<String, String>,
     /// Why scripts are trusted, by their names: what they import is for the same reason.
@@ -196,6 +205,10 @@ pub struct Host {
     /// texts, and three more if that is meant for everything below as well.
     observed: RefCell<crate::util::HashMap<NodeId, u8>>,
     pub fetches: RefCell<HashMap<u32, super::fetch::Info>>,
+    /// The same for what links have asked for in advance, by its name in `Doc::ahead`.
+    pub infos: RefCell<HashMap<String, super::fetch::Info>>,
+    /// The script that is being asked for is one that a link wants to have in advance.
+    by_link: Cell<bool>,
     pub sockets: RefCell<HashMap<u32, crate::net::ws::Ws>>,
     pub idb: super::idb::Idb,
     pub own: super::opfs::Own,
@@ -217,6 +230,13 @@ pub struct Host {
     /// The same the other way round: a function has one number, however often a page asks for it.
     pub fn_numbers: RefCell<std::collections::HashMap<super::frame_doc::FnTarget, i32>>,
     pub fn_next: Cell<i32>,
+    /// So many questions to other windows wait for an answer, so many of theirs are being answered, and whether what is waited
+    /// for are promises of another window. Then which ones still have any to run, and who waits for those of this one.
+    pub asking: Cell<u32>,
+    pub serving: Cell<u32>,
+    pub resting: Cell<bool>,
+    pub left: RefCell<Vec<u32>>,
+    pub owed: RefCell<Vec<super::frame_doc::BridgeMsg>>,
     /// Those in other tabs that it has to do with.
     pub far: Rc<super::windows::Far>,
     pub frames: RefCell<super::frames::Frames>,
@@ -234,6 +254,8 @@ pub struct Host {
     /// When the page could be used, `DOMContentLoaded` began and ended, it was complete, and `load` began and ended:
     /// milliseconds after the start, 0 for what has not been yet.
     pub stages: Cell<[f64; 6]>,
+    /// Messages for other windows since then, while the document is being read.
+    pub post: RefCell<Option<(Instant, Vec<(u32, Msg)>)>>,
     pub clock: super::timing::Clock,
     /// What timers count from.
     start: Instant,
@@ -259,9 +281,11 @@ pub struct Host {
 }
 
 /// How a script file is asked for by a page at `site`.
-pub fn script_request(u: Url, module: bool, site: &Url) -> Request {
-    let cors = module && u.origin() != site.origin();
-    Request { cors, credentials: !cors, late: module, ..Request::get(u, Kind::Script, Some(site.clone())) }
+/// `how`: see `Trust::cross`. Other origins have to allow a module in any case.
+pub fn script_request(u: Url, module: bool, how: Option<bool>, site: &Url) -> Request {
+    let cors = module || how.is_some();
+    let credentials = !cors || how == Some(true) || super::fetch::same(site, &u);
+    Request { cors, credentials, always: how == Some(true), late: module, ..Request::get(u, Kind::Script, Some(site.clone())) }
 }
 
 impl Host {
@@ -326,6 +350,8 @@ impl Host {
                 jobs: vec![],
                 src: HashMap::new(),
                 imports: Default::default(),
+                sums: Default::default(),
+                links: vec![],
                 bases: HashMap::new(),
                 trust: HashMap::new(),
                 barred: HashSet::new(),
@@ -352,6 +378,8 @@ impl Host {
             ext: Default::default(),
             observed: Default::default(),
             fetches: Default::default(),
+            infos: Default::default(),
+            by_link: Default::default(),
             sockets: Default::default(),
             idb: Default::default(),
             own: Default::default(),
@@ -366,6 +394,7 @@ impl Host {
             screen,
             outer: Cell::new(screen),
             stages: Default::default(),
+            post: Default::default(),
             start: Instant::now(),
             clock,
             shown: Cell::new(false),
@@ -378,6 +407,11 @@ impl Host {
             fn_handles: Default::default(),
             fn_numbers: Default::default(),
             fn_next: Cell::new(1),
+            asking: Cell::new(0),
+            serving: Cell::new(0),
+            resting: Cell::new(false),
+            left: Default::default(),
+            owed: Default::default(),
             far: Default::default(),
             frames: Default::default(),
             ports: Default::default(),
@@ -610,6 +644,7 @@ impl Host {
     }
     /// Asks for a script that another one needs, unless the policy of the page does not want it.
     fn want_src(&self, url: &str, module: bool, t: &Trust) {
+        self.doc.borrow_mut().idle.remove(url);
         if self.s.borrow().src.get(url).is_none_or(|s| matches!(s, Src::Ready { module: false, open: false, .. })) && !self.may_run(url, t) {
             self.log("error", format!("The Content Security Policy of the page does not allow the script {url:.300}"));
             let s = &mut *self.s.borrow_mut();
@@ -642,15 +677,22 @@ impl Host {
                 s.trust.insert(url.into(), t.clone());
             }
         }
+        let sums = if t.sums.is_empty() && module { self.s.borrow().imports.sum(url).to_string() } else { t.sums.clone() };
         let (imported, shut) = match self.s.borrow().src.get(url) {
             None => (None, None),
             // It came without the leave of its origin, and maybe with cookies: a module needs an answer of its own.
             Some(Src::Ready { text, module: false, open: false, .. }) if module => (None, Some(text.clone())),
             // What a classic script would import is of no interest until it is used as a module.
             Some(Src::Ready { text, module: false, json: false, .. }) if module => (Some(text.clone()), None),
+            // It was not what somebody else wanted it to be.
+            Some(Src::Failed) if self.s.borrow().sums.get(url).is_some_and(|s| *s != sums) => (None, None),
             Some(_) => return,
         };
         if let Some(t) = imported {
+            if !self.sound(url, &sums, &t) {
+                self.s.borrow_mut().src.insert(url.into(), Src::Failed);
+                return;
+            }
             let new = self.needs(&modules::imports(&t), &self.base_of(url));
             if let Some(Src::Ready { deps, module, .. }) = self.s.borrow_mut().src.get_mut(url) {
                 (*deps, *module) = (new.clone(), true);
@@ -658,20 +700,35 @@ impl Host {
             let t = self.trust_in(url);
             return new.iter().for_each(|d| self.want_src(d, true, &t));
         }
+        self.s.borrow_mut().sums.insert(url.into(), sums.clone());
         self.s.borrow_mut().src.insert(url.into(), shut.map_or(Src::Loading, |text| Src::Again { text, lost: false }));
         let (site, name, from) = (self.site(), url.to_string(), self.origin());
         let Some(u) = Url::parse(url).filter(|_| self.trusts(url)) else {
             self.s.borrow_mut().src.insert(url.into(), Src::Failed);
             return;
         };
+        let how = t.cross;
+        let r = Request { sums: sums.clone(), ..script_request(u.clone(), module, how, &site) };
+        let by = self.script_by(&r);
         let mut d = self.doc.borrow_mut();
         // With a policy, the sum of a file can be the reason why it may run, so the file has to have it.
-        let sums = if d.csp.get().by_sum(Dir::ScriptElem, &u, t) { t.sums.clone() } else { String::new() };
-        let guard = d.guard(Dir::ScriptElem, Trust { sums: sums.clone(), ..t.clone() });
-        d.request_as(Request { guard, ..script_request(u, module, &site) }, Want::Module(url.into()), move |gen, id, r| {
-            let r = r.and_then(|r| if csp::holds(&sums, &r.body) { Ok(r) } else { Err("the file is not the one that `integrity` stands for".into()) });
-            Msg::Script { gen, id, res: Loaded::new(r, &name, module, &from).map(Box::new) }
+        let why = if d.csp.get().by_sum(Dir::ScriptElem, &u, t) { t.sums.clone() } else { String::new() };
+        let guard = d.guard(Dir::ScriptElem, Trust { sums: why, ..t.clone() });
+        let note = Some(crate::net::times::Note { to: d.tally.clone(), by: "link", held: false }).filter(|_| self.by_link.get());
+        d.request_as(Request { guard, by, note, ..r }, Want::Module(url.into()), move |gen, id, r| {
+            Msg::Script { gen, id, res: Loaded::new(r, &name, module, how, &sums, &from).map(Box::new) }
         });
+    }
+    /// Whether the text of a script is what `integrity` wants. It was looked at when it came, if that was the same then.
+    fn sound(&self, url: &str, sums: &str, text: &str) -> bool {
+        sums.is_empty() || self.s.borrow().sums.get(url).is_some_and(|s| s == sums) || csp::holds(sums, text.as_bytes())
+    }
+    /// What a service worker has to know about a request for a script. Those of a service worker are its own.
+    pub fn script_by(&self, r: &Request) -> Option<Box<By>> {
+        match self.worker.as_ref().and_then(|w| w.run()) {
+            Some(client) => Some(Box::new(By { client, part: true, ..By::default() })),
+            None => self.doc.borrow().by(r),
+        }
     }
     /// What imports of a script are relative to.
     fn base_of(&self, url: &str) -> String {
@@ -763,12 +820,15 @@ impl Host {
         if !self.s.borrow().src.contains_key(url) {
             let u = Url::parse(url).filter(|_| self.trusts(url))?;
             let (site, from, t) = (self.site(), self.origin(), self.trust_in(url));
+            let (how, sums) = (t.cross, self.s.borrow().imports.sum(url).to_string());
             if !self.may_run(url, &t) {
                 return None;
             }
             let guard = self.doc.borrow().guard(Dir::ScriptElem, t);
-            let r = self.doc.borrow_mut().request_now(Request { late: false, guard, ..script_request(u, true, &site) });
-            self.src_done(url.into(), Loaded::new(r, url, true, &from).map(Box::new));
+            let r = Request { sums: sums.clone(), ..script_request(u, true, how, &site) };
+            let by = self.script_by(&r);
+            let r = self.doc.borrow_mut().request_now(Request { late: false, guard, by, ..r });
+            self.src_done(url.into(), Loaded::new(r, url, true, how, &sums, &from).map(Box::new));
         }
         self.take_module(url)
     }
@@ -932,7 +992,7 @@ impl Host {
                 return None;
             }
             (Some(Some(u)), true) => (What::Module { url: u, inline: None }, true),
-            (Some(Some(u)), false) => (What::File(u), true),
+            (Some(Some(u)), false) => (What::File(u, trust.sums.as_str().into()), true),
             (None, true) => {
                 let mut s = self.s.borrow_mut();
                 s.inline_no += 1;
@@ -950,7 +1010,7 @@ impl Host {
             Order::Block
         };
         match &what {
-            What::File(u) => self.get_src(u, false, &trust),
+            What::File(u, _) => self.get_src(u, false, &trust),
             What::Module { url, inline: None } => {
                 self.get_src(url, true, &trust);
                 self.graph_ready(url);
@@ -998,7 +1058,7 @@ impl Host {
     fn job_ready(&self, j: &What) -> bool {
         match j {
             What::Inline(_) => true,
-            What::File(u) => !matches!(self.s.borrow().src.get(u), Some(Src::Loading)),
+            What::File(u, _) => !matches!(self.s.borrow().src.get(u), Some(Src::Loading)),
             What::Module { url, .. } | What::Import(_, url) => self.graph_ready(url),
         }
     }
@@ -1039,7 +1099,7 @@ impl Host {
     fn run_job(&self, cx: &Ctx, j: Job) {
         let name = match &j.what {
             What::Inline(_) => "inline script".into(),
-            What::File(u) | What::Module { url: u, .. } | What::Import(_, u) => u.clone(),
+            What::File(u, _) | What::Module { url: u, .. } | What::Import(_, u) => u.clone(),
         };
         timed(name, || self.run_job_now(cx, j))
     }
@@ -1053,11 +1113,11 @@ impl Host {
                 let name = self.doc.borrow().url.to_string();
                 self.eval(cx, &t, &name, j.node);
             }
-            What::File(u) => {
+            What::File(u, sums) => {
                 let e = {
                     let s = &mut *self.s.borrow_mut();
                     // The page may have the same file twice.
-                    let again = s.jobs.iter().any(|j| matches!(&j.what, What::File(f) if *f == u));
+                    let again = s.jobs.iter().any(|j| matches!(&j.what, What::File(f, _) if *f == u));
                     match s.src.get(&u) {
                         // It stays for the module that has asked for it once more.
                         Some(Src::Again { text, .. }) => Some(text.clone()),
@@ -1066,7 +1126,11 @@ impl Host {
                         _ => s.src.remove(&u).and_then(|e| if let Src::Ready { text, .. } = e { Some(text) } else { None }),
                     }
                 };
-                match e {
+                let sound = e.as_ref().is_none_or(|t| self.sound(&u, &sums, t));
+                if !sound {
+                    self.log("error", format!("Failed to load script {u}: the file is not the one that `integrity` stands for"));
+                }
+                match e.filter(|_| sound) {
                     Some(text) => {
                         self.eval(cx, &text, &u, j.node);
                         fire(cx, self, j.node as i64, "Event", "load", false, false, None);
@@ -1172,7 +1236,7 @@ impl Host {
         (s.ready, s.written, s.opened, s.auto) = (0, false, false, 0);
         self.clock.turn(&d.tally);
         // Whom the policy of the page before has trusted does not matter to this one.
-        (s.imports, s.bases, s.trust, s.barred, s.src) = Default::default();
+        (s.imports, s.bases, s.trust, s.barred, s.src, s.sums) = Default::default();
         s.jobs.clear();
         self.stages.set(Default::default());
         self.shown.set(false);
@@ -1190,6 +1254,48 @@ impl Host {
     /// The parser could go on although nothing has arrived.
     pub fn waits(&self) -> bool {
         self.s.borrow().parser.as_ref().is_some_and(|p| !p.is_open()) && !self.has_job(Order::Block)
+    }
+
+    /// Asks for the scripts and data that links want to have in advance.
+    pub fn get_ahead(&self) {
+        let l = std::mem::take(&mut self.doc.borrow_mut().pre);
+        for p in l {
+            match p {
+                Pre::Script(n, u, module, t) if self.allowed(|a| a.scripts) => {
+                    self.by_link.set(!module);
+                    self.idly(&u, |h| h.want_src(&u, module, &t));
+                    self.by_link.set(false);
+                    self.s.borrow_mut().links.push((n, u));
+                }
+                Pre::Script(..) => {}
+                Pre::Fetch(n, u, cross) => super::fetch::ahead(self, n, u, cross),
+            }
+        }
+    }
+    /// Asks for a script that the page does not have to wait for, unless something else wants it.
+    fn idly(&self, url: &str, ask: impl FnOnce(&Host)) {
+        let new = !self.s.borrow().src.contains_key(url) || self.doc.borrow().idle.contains(url);
+        ask(self);
+        if new {
+            self.doc.borrow_mut().idle.insert(url.into());
+        }
+    }
+    /// Tells links that the scripts are there.
+    fn told_ahead(&self) {
+        let State { links, src, .. } = &mut *self.s.borrow_mut();
+        if links.is_empty() {
+            return;
+        }
+        let mut told = vec![];
+        links.retain(|(n, u)| {
+            let ok = match src.get(u) {
+                Some(Src::Loading | Src::Again { lost: false, .. }) => return true,
+                s => matches!(s, Some(Src::Ready { .. } | Src::Declared { .. })),
+            };
+            told.push((*n, ok));
+            false
+        });
+        self.doc.borrow_mut().sheet_events.extend(told);
     }
 
     /// `document.write()`: whatever is complete of it becomes part of the page at once. False if the page
@@ -1295,7 +1401,7 @@ impl Host {
                     }
                 }
                 Found::Rules(t, own) => c.meta(t, own),
-                Found::Script(..) => {}
+                Found::Script(..) | Found::Ahead(..) => {}
             }
         }
         c = first;
@@ -1304,9 +1410,14 @@ impl Host {
                 Found::Map(..) => {}
                 Found::Rules(t, own) => c.meta(&t, &own),
                 // Whether it may run is asked when it is its turn, and nobody hears of it before.
-                Found::Script(u, module, t) => {
+                Found::Script(..) | Found::Ahead(..) => {
+                    let (u, module, t, idle) = match f {
+                        Found::Script(u, module, t) => (u, module, t, false),
+                        Found::Ahead(u, t) => (u, true, t, true),
+                        _ => continue,
+                    };
                     if Url::parse(&u).is_some_and(|u| !c.stops(&c.request(Dir::ScriptElem, &u, false, &t))) {
-                        self.get_src(&u, module, &t);
+                        if idle { self.idly(&u, |h| h.get_src(&u, module, &t)) } else { self.get_src(&u, module, &t) }
                     }
                 }
             }
@@ -1361,6 +1472,26 @@ impl Host {
 
     /// Runs the parser and ready scripts for a while. Returns true if there is more to do right away.
     pub fn progress(&self, cx: &Ctx) -> bool {
+        // What the scripts of a document say while it is being read arrives after its `load` event, if nothing comes in
+        // between that it has to wait for: whoever has made the frame may only begin to listen then, as in other browsers.
+        let reading = |h: &Host| h.s.borrow().ready < 3;
+        if reading(self) && self.post.borrow().is_none() {
+            *self.post.borrow_mut() = Some((Instant::now(), vec![]));
+        }
+        let more = self.steps(cx);
+        // The end of the text may still be on its way.
+        let text = || self.s.borrow().parser.as_ref().is_some_and(|p| p.is_open()) && !self.has_job(Order::Block);
+        let wait = (more || text()) && reading(self) && self.post.borrow().as_ref().is_some_and(|p| p.0.elapsed() < HELD);
+        if let Some((_, l)) = self.post.borrow_mut().take_if(|_| !wait) {
+            l.into_iter().for_each(|(id, m)| super::frames::post(id, m));
+        }
+        more
+    }
+    /// When messages have to go that wait for the end of the document.
+    pub fn post_due(&self) -> Option<Duration> {
+        self.post.borrow().as_ref().filter(|p| !p.1.is_empty()).map(|p| HELD.saturating_sub(p.0.elapsed()))
+    }
+    fn steps(&self, cx: &Ctx) -> bool {
         let t0 = Instant::now();
         loop {
             if self.stop.load(Ordering::Relaxed) || self.s.borrow().nav.is_some() && self.s.borrow().ready >= 2 {
@@ -1534,7 +1665,7 @@ impl Host {
         if self.shaded() {
             call::<_, ()>(cx, self, "shadowed", ());
         }
-        let (mut on, mut up, mut pre) = (vec![], vec![], vec![]);
+        let (mut on, mut up) = (vec![], vec![]);
         let late = {
             let mut d = self.doc.borrow_mut();
             d.parsing = true;
@@ -1549,15 +1680,11 @@ impl Host {
                 if e.attrs.iter().any(|a| a.0.as_str().starts_with("on")) {
                     on.push(n);
                 }
-                let tag = e.tag;
                 if d.d.is_custom(e) {
                     up.push(n);
                 }
                 let has = |k: &str| e.attrs.iter().any(|a| a.0.as_str() == k);
                 let (style, nonce) = (has("style"), has("nonce"));
-                if tag.as_str() == "link" && d.d.attr(n, "rel").is_some_and(|r| r.eq_ignore_ascii_case("modulepreload")) {
-                    pre.extend(d.d.attr(n, "href").and_then(|h| d.resolve(h)).map(|u| (u.to_string(), d.trust(n, true))));
-                }
                 if e.attrs.iter().any(|a| a.0.as_str() == "autofocus") && self.s.borrow().auto == 0 {
                     self.s.borrow_mut().auto = n;
                 }
@@ -1579,9 +1706,7 @@ impl Host {
             d.parsing = false;
             late.into_iter().filter(|l| l.1.as_str().starts_with("on")).collect::<Vec<_>>()
         };
-        for (u, t) in pre {
-            self.want_src(&u, true, &t);
-        }
+        self.get_ahead();
         if self.allowed(|a| a.scripts) {
             if !on.is_empty() {
                 call::<_, ()>(cx, self, "handlers", (on,));
@@ -1612,6 +1737,8 @@ impl Host {
     /// Image and stylesheet load events, animation and scroll events collected by the document.
     pub fn deliver(&self, cx: &Ctx) {
         self.tell_breaches(cx);
+        self.get_ahead();
+        self.told_ahead();
         let (i, s, m) = {
             let mut d = self.doc.borrow_mut();
             (std::mem::take(&mut d.img_events), std::mem::take(&mut d.sheet_events), std::mem::take(&mut d.media))
@@ -1679,15 +1806,21 @@ impl Host {
         let mut l = std::mem::take(&mut self.s.borrow_mut().orphans);
         l.sort_unstable();
         l.dedup();
+        let mut later = vec![];
         {
             let d = self.doc.borrow();
             let s = self.s.borrow();
+            // Pictures that are on their way still tell of it, and what plays is heard, whoever has them.
+            let mut busy: Vec<NodeId> = d.imgs.coming().chain(d.img_events.iter().map(|e| e.0)).chain(s.players.iter().filter(|p| p.1.player.lock().playing()).map(|p| *p.0)).collect();
+            busy.iter_mut().for_each(|n| *n = d.d.root_of(*n, true));
+            let left: Vec<NodeId> = l.extract_if(.., |n| busy.contains(n)).collect();
+            later.extend(left);
             l.retain(|&n| d.d.n(n).parent == 0 && n != d.d.root && matches!(d.d.n(n).data, Data::Element(_) | Data::Text(_) | Data::Comment(_) | Data::Doctype(_) | Data::Fragment | Data::Document) && !s.jobs.iter().any(|j| j.node != 0 && d.d.root_of(j.node, true) == n));
         }
         // A document of a script stays as long as there are nodes that belong to it.
         let homes: HashSet<u32> = self.doc.borrow().d.homes.values().copied().collect();
         let held = l.extract_if(.., |n| homes.contains(n)).collect::<Vec<_>>();
-        self.s.borrow_mut().orphans.extend(held);
+        self.s.borrow_mut().orphans.extend(held.into_iter().chain(later));
         if l.is_empty() {
             return false;
         }

@@ -2760,8 +2760,80 @@ test('notices', async () => {
   ok('not in a frame of nobody', await new Promise(r => addEventListener('message', function l(e) { if (e.data[0] === 'may') { removeEventListener('message', l); r(e.data.slice(1)); } })), ['denied', 'denied', 'denied']); f.remove();
   ok('in a worker', await new Promise(r => { const w = new Worker(URL.createObjectURL(new Blob(['postMessage([Notification.permission, typeof Notification.requestPermission])']))); w.onmessage = e => { r(e.data); w.terminate(); }; }), [now, 'undefined']);
 });
+// These need the page for themselves, as they make frames or ask the server a lot.
+const serviceWorkers = async () => {
+  const S = navigator.serviceWorker, n = p => p.then(() => 'fine', x => x.name), e = f => { try { f(); return 'fine'; } catch (x) { return x.name; } }, until = (t, k) => new Promise(r => t.addEventListener(k, r, { once: true }));
+  for (const r of await S.getRegistrations()) await r.unregister();
+  ok('service worker: classes', [S instanceof ServiceWorkerContainer, S.controller, e(() => new ServiceWorkerContainer()), e(() => new ServiceWorkerRegistration()), e(() => new ServiceWorker()), ServiceWorkerContainer.prototype.register.length, S.ready === S.ready, 'clients' in window], [true, null, 'TypeError', 'TypeError', 'TypeError', 1, true, false]);
+  ok('service worker: refused', [await n(S.register()), await n(S.register('sw.js', { scope: './' })), await n(S.register('sw.js', { scope: '//example.com/' })), await n(S.register('https://example.com/sw.js')), await n(S.register('none.js')), await n(S.register('frame.html')), await n(S.register('data:text/javascript,')), await n(S.register('sw.js', { scope: 'a%2fb' })), await n(S.register('sw.js', { type: 'x' })), (await S.getRegistrations()).length],
+    ['TypeError', 'fine', 'SecurityError', 'SecurityError', 'TypeError', 'SecurityError', 'TypeError', 'TypeError', 'TypeError', 1]);
+  for (const r of await S.getRegistrations()) await r.unregister();
+  const r = await S.register('sw.js', { scope: 'sw/', updateViaCache: 'none' }), w = r.installing, states = [w.state], own = r.scope; w.onstatechange = () => states.push(w.state);
+  ok('service worker: begins', [r instanceof ServiceWorkerRegistration, r.scope === new URL('sw/', location).href, w instanceof ServiceWorker, w.scriptURL === new URL('sw.js', location).href, r.waiting, r.active, r.updateViaCache, r.installing === w], [true, true, true, true, null, null, 'none', true]);
+  while (w.state !== 'activated') await until(w, 'statechange');
+  ok('service worker: goes on', [states, r.installing, r.active === w, S.controller], [['installing', 'installed', 'activating', 'activated'], null, true, null]);
+  ok('service worker: found', [await S.getRegistration('sw/x') === r, await S.getRegistration(), (await S.getRegistrations()).length, await S.register('sw.js', { scope: 'sw/', updateViaCache: 'none' }) === r], [true, undefined, 1, true]);
+  const tell = (to, ...m) => new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = e => { c.port1.close(); r(e.data.slice(1)); }; to.postMessage(m, [c.port2]); });
+  ok('service worker: a message', await tell(w, 'where'), [[true, true, 'activated', true, 'undefined', 'undefined', 'NetworkError']]);
+  const f = await loadedFrame({ src: 'sw/page' }), W = f.contentWindow, get = async (u, o) => { try { const a = await W.fetch(u, o); return [a.type, a.status, a.redirected, a.url.split('/').pop(), await a.text()]; } catch (x) { return x.name; } };
+  ok('service worker: a page', [W.document.title, W.ran, W.document.images[0].naturalWidth, W.navigator.serviceWorker.controller.scriptURL === w.scriptURL, (await W.navigator.serviceWorker.ready).scope === own], ['made', 'code', 20, true, true]);
+  ok('service worker: answers', [await get('kept'), await get('parts'), await get('sent'), await get('sent', { redirect: 'manual' }), await get('sent', { redirect: 'error' }), await get('none'), await get('wrong'), await get('refused'), (await get('nobody'))[1], (await get('kept?past'))[1]],
+    [['basic', 200, false, 'kept', 'from the cache'], ['basic', 200, false, 'parts', 'ab'], ['basic', 200, true, 'there', 'arrived'], ['opaqueredirect', 0, false, 'sent', ''], 'TypeError', 'TypeError', 'TypeError', 'TypeError', 404, 404]);
+  const a = await W.fetch('echo', { method: 'POST', body: 'text', headers: { 'x-a': 'one' } }); ok('service worker: what it gets', [a.status, a.statusText, a.headers.get('x-b'), await a.text()], [201, 'Made', '2', 'POST one text']);
+  const x = new W.XMLHttpRequest(); x.open('PUT', 'echo'); x.setRequestHeader('x-a', 'two'); await new Promise(r => { x.onload = r; x.send('more'); }); ok('service worker: XMLHttpRequest', [x.status, x.statusText, x.responseText], [201, 'Made', 'PUT two more']);
+  ok('service worker: what it has seen', (await tell(w, 'seen'))[0].sort(), ['activate', 'code no-cors script', 'install', 'page 404 navigate iframe manual true', 'picture no-cors image']);
+  const back = new Promise(r => { W.navigator.serviceWorker.onmessage = e => r([e.data, e.source.scriptURL === w.scriptURL, e.origin === location.origin, e.constructor.name]); }); W.navigator.serviceWorker.controller.postMessage(['who']);
+  ok('service worker: who asks', await back, [['who', [true, true, 'nested', 'window', 'page', false, true, 1, true, null]], true, true, 'MessageEvent']);
+  const c = new MessageChannel(), over = new Promise(r => { c.port1.onmessage = e => r(e.data); }); w.postMessage(['port', c.port2], { transfer: [c.port2] }); ok('service worker: a port', await over, 'over the port');
+  ok('service worker: the same again', [await r.update() === r, r.installing, await r.navigationPreload.getState()], [true, null, { enabled: true, headerValue: 'true' }]);
+  const gone = r.unregister(); ok('service worker: unregistered', [await gone, await S.getRegistration('sw/x'), W.navigator.serviceWorker.controller !== null, await r.unregister()], [true, undefined, true, false]);
+  f.remove(); await until(w, 'statechange'); ok('service worker: the end', [w.state, r.active], ['redundant', null]); await caches.delete('sw');
+};
+// What links have loaded in advance is what is used then.
+const askedAhead = async () => {
+  const put = o => new Promise(r => { const l = document.createElement('link'); Object.entries(o).forEach(([k, v]) => l.setAttribute(k, v)); l.onload = l.onerror = e => { r(e.type); l.remove(); }; document.head.append(l); });
+  const times = u => performance.getEntriesByName(new URL(u, location).href).length, js = u => new Promise(r => { const s = document.createElement('script'); s.src = u; s.onload = s.onerror = e => { r(e.type); s.remove(); }; document.head.append(s); });
+  ok('ahead: a style sheet', [await put({ rel: 'preload', as: 'style', href: 'linked.css?1' }), await put({ rel: 'stylesheet', href: 'linked.css?1' }), times('linked.css?1')], ['load', 'load', 1]);
+  ok('ahead: a script', [await put({ rel: 'preload', as: 'script', href: 'worker_lib.js?1' }), await js('worker_lib.js?1'), times('worker_lib.js?1')], ['load', 'load', 1]);
+  ok('ahead: data', [await put({ rel: 'preload', as: 'fetch', crossorigin: '', href: 'shield.json?1' }), (await (await fetch('shield.json?1')).text()).length > 9, times('shield.json?1')], ['load', true, 1]);
+  ok('ahead: a module', [await put({ rel: 'modulepreload', href: 'mod_a.js?1' }), typeof await import('./mod_a.js?1'), times('mod_a.js?1')], ['load', 'object', 1]);
+  ok('ahead: nothing there', [await put({ rel: 'preload', as: 'style', href: 'none.css' }), await put({ rel: 'preload', as: 'script', href: 'none.js' }), await put({ rel: 'modulepreload', href: 'none.js?m' }), await put({ rel: 'preload', as: 'fetch', crossorigin: '', href: 'none.json' }), await put({ rel: 'prefetch', href: 'none.txt' }), await put({ rel: 'modulepreload', as: 'image', href: 'mod_a.js?2' })], ['error', 'error', 'error', 'load', 'load', 'error']);
+};
+// What `integrity` stands for has to be in the file.
+const soundFiles = async () => {
+  const sum = async (u, a = 'SHA-256') => { const h = new Uint8Array(await crypto.subtle.digest(a, await (await fetch(u)).arrayBuffer())); return a.replace('-', '').toLowerCase() + '-' + btoa(String.fromCharCode(...h)); }, bad = 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+  const put = (t, o) => new Promise(r => { const l = document.createElement(t); Object.entries(o).forEach(([k, v]) => l.setAttribute(k, v)); l.onload = l.onerror = e => { r(e.type); l.remove(); }; document.head.append(l); });
+  const lib = await sum('worker_lib.js'), css = await sum('linked.css', 'SHA-384'), n = p => p.then(r => r.status, x => x.name);
+  ok('integrity: scripts', [await put('script', { src: 'worker_lib.js?i1', integrity: lib }), await put('script', { src: 'worker_lib.js?i2', integrity: bad }), await put('script', { src: 'worker_lib.js?i3', integrity: bad + ' ' + lib }), await put('script', { src: 'worker_lib.js?i4', integrity: lib + ' sha512-AAAA' }), await put('script', { src: 'worker_lib.js?i5', integrity: 'md5-x' }), await put('script', { type: 'module', src: 'mod_a.js?i6', integrity: bad })], ['load', 'error', 'load', 'error', 'load', 'error']);
+  ok('integrity: style sheets', [await put('link', { rel: 'stylesheet', href: 'linked.css?i1', integrity: css }), await put('link', { rel: 'stylesheet', href: 'linked.css?i2', integrity: bad })], ['load', 'error']);
+  ok('integrity: fetch', [await n(fetch('worker_lib.js?i7', { integrity: lib })), await n(fetch('worker_lib.js?i8', { integrity: bad })), new Request('x', { integrity: bad }).integrity === bad], [200, 'TypeError', true]);
+};
+// What one window gets from another.
+const betweenWindows = async () => {
+  const f = await loadedFrame({ srcdoc: '<body><script>const B = new Blob(["blob"]), S = () => new Response("stream").body, D = () => { const d = new FormData(); d.append("a", "b"); return d; }, U = new URLSearchParams("a=1"), A = new TextEncoder().encode("bytes"), Q = new Request("/", { method: "POST", body: "asked" });<\/script>' }), w = f.contentWindow, g = c => w.eval(c), text = b => new Response(b).text();
+  ok('between windows: bodies', [await text(g('B')), await text(g('S()')), (await text(g('D()'))).includes('name="a"'), await text(g('U')), await text(g('A')), await text(g('A.buffer')), await new Request(g('Q')).text(), await new Blob([g('B'), g('A')]).text()], ['blob', 'stream', true, 'a=1', 'bytes', 'bytes', 'asked', 'blobbytes']);
+  const r = new FileReader(), F = new FormData(); F.append('f', g('B')); const u = URL.createObjectURL(g('B')); ok('between windows: blobs', [await new Promise(d => { r.onload = () => d(r.result); r.readAsText(g('B')); }), F.get('f').size, await (await fetch(u)).text(), await structuredClone(g('B')).text(), await structuredClone({ a: [g('B')] }).a[0].text()], ['blob', 4, 'blob', 'blob', 'blob']); URL.revokeObjectURL(u);
+  // What the other window has promised is told before anything else happens there.
+  const c = new w.MessageChannel(), got = []; c.port1.onmessage = e => { got.push(e.data); Promise.resolve().then(() => { c.port1.onmessage = e => got.push('then ' + e.data); }); }; [1, 2, 3].forEach(i => c.port2.postMessage(i)); await new Promise(r => setTimeout(r, 60)); ok('between windows: handlers', got, [1, 'then 2', 'then 3']);
+  const e = f => { try { f(); return 'fine'; } catch (x) { return [x.constructor === w[x.constructor.name], x.constructor === window[x.constructor.name], x.name]; } }; ok('between windows: errors', [e(() => w.document.createElement('')), e(() => w.document.body.append.call(1)), e(() => document.body.removeChild(w.document.body))], [[true, false, 'InvalidCharacterError'], [true, false, 'TypeError'], [false, true, 'NotFoundError']]);
+  f.remove();
+};
+const attributeCode = async () => {
+  const d = document.createElement('form'); d.name = 'theForm'; d.innerHTML = '<input name=inner><button type=button name=b onclick="window.got = [this.name, inner === this.form.inner, typeof title, event.type, arguments.length, body === document.body]">x</button>'; document.body.append(d);
+  const b = d.b; b.click(); ok('attribute code: what it sees', window.got, ['b', true, 'string', 'click', 1, true]);
+  ok('attribute code: as text', [String(b.onclick).startsWith('function onclick(event) {\n'), b.onclick.name, b.onclick.length, b.onclick === b.onclick], [true, 'onclick', 1, true]); d.remove();
+  const o = document.createElement('div'); o.setAttribute('onclick', '}, x() {'); let told; const l = e => { told = e.message; e.preventDefault(); }; addEventListener('error', l); ok('attribute code: broken', [o.onclick, typeof told], [null, 'string']); removeEventListener('error', l);
+};
+const otherSmall = async () => {
+  const x = new XMLHttpRequest(); x.open('GET', 'frame.html?xml'); x.responseType = 'document'; await new Promise(r => { x.onload = r; x.send(); }); ok('small: the address of a document', x.response.URL, new URL('frame.html?xml', location).href);
+  const g = (C, k) => Object.getOwnPropertyDescriptor(C.prototype, k).get, n = async f => { let p; try { p = f(); } catch (e) { return 'thrown'; } return p instanceof Promise ? p.then(() => 'fine', x => x.name) : 'no promise'; };
+  ok('small: promises for a wrong this', [await n(() => g(FontFaceSet, 'ready').call({})), await n(() => g(Animation, 'finished').call({})), await n(() => g(ServiceWorkerContainer, 'ready').call({})), await n(() => g(ReadableStreamDefaultReader, 'closed').call({}))], Array(4).fill('TypeError'));
+  const i = new Image(); let ran = 0; i.onload = () => ran++; i.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="3" height="3"/>'; i.src = i.src; await new Promise(r => setTimeout(r, 60)); ok('small: a picture tells once', [ran, i.naturalWidth], [1, 3]);
+};
 window.addEventListener('load', async e => {
-  test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); test('windows share lists and objects', sharedThings); await Promise.all(P); test('windows share whatever is done', sharedByChance); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
+  test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); test('windows share lists and objects', sharedThings); await Promise.all(P); test('windows share whatever is done', sharedByChance); await Promise.all(P);
+  for (const [name, f] of [['service workers', serviceWorkers], ['files that are asked for in advance', askedAhead], ['files that have to be right', soundFiles], ['what goes from window to window', betweenWindows], ['code in attributes', attributeCode], ['small things', otherSmall]]) { test(name, f); await Promise.all(P); }
+  ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');
 });
 </script></body></html>

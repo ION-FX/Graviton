@@ -165,6 +165,8 @@ pub enum Ev {
     Said(speech::Said),
     /// What the system says about the passkey with this number.
     Key(u32, String),
+    /// What a service worker wants.
+    Serve(crate::serve::Want),
 }
 
 /// What runs the page of a tab: a process of its own, or a thread if Graviton is not locked in.
@@ -558,6 +560,10 @@ impl Browser {
         let _ = crate::page::compile::OWN.set(o.dir.join("code"));
         crate::page::storage::set_dir(o.dir.join("storage"));
         crate::idb::set_dir(o.dir.join("databases"));
+        crate::serve::set_dir(o.dir.join("workers"));
+        crate::serve::APART.store(o.apart, std::sync::atomic::Ordering::Relaxed);
+        let t = tx.clone();
+        crate::serve::set_shell(Box::new(move |w| drop(t.send(Ev::Serve(w)))));
         net().cache.open(o.dir.join("cache"));
         let (w, h) = (o.size.0 as f32 / o.scale, o.size.1 as f32 / o.scale);
         let t = tx.clone();
@@ -2091,6 +2097,7 @@ impl Browser {
             Ev::Update(r) => self.updated(r),
             Ev::Login(l) => self.some_server_asks(l),
             Ev::Load => self.loads.news(),
+            Ev::Serve(w) => self.serve_wants(w),
             Ev::Give(no, n) => self.give_note(no, n),
             Ev::Exts(n) => self.exts_note(n),
             Ev::ExtOpened(false, scheme) if scheme.starts_with("roblox") => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links. For Roblox on Linux, install Sober or Vinegar and associate x-scheme-handler/{scheme}")),
@@ -2870,7 +2877,10 @@ impl Browser {
         if b {
             // The same for what pages have stored, as closely as it can be done from here.
             crate::page::storage::clear();
+            crate::serve::clear();
         }
+        crate::serve::end();
+        self.end_notices();
         crate::page::storage::save();
         crate::idb::quit();
         crate::opfs::quit();

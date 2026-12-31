@@ -162,9 +162,31 @@ impl Pieces {
         }
         yes
     }
+    /// The answer of a service worker. Unlike a server's, it can also become a file.
+    pub fn start(&self, r: &Response) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let State::Waiting(mut f, _) = std::mem::replace(&mut *s, State::Off) else { return false };
+        *s = match f(Piece::Head(r.clone())) {
+            Took::No => return false,
+            Took::Pieces => State::Taking(f, Unpacker::Plain, 0),
+            Took::File(mut to) => {
+                self.1.store(true, Ordering::Relaxed);
+                if to.head(r) { State::Saving(Saving { to, un: Unpacker::Plain, raw: 0, of: None }) } else { State::Bad("not wanted".into()) }
+            }
+        };
+        true
+    }
     pub fn feed(&self, b: Vec<u8>) {
-        if let State::Taking(f, ..) = &mut *self.0.lock().unwrap() {
-            f(Piece::Body(b));
+        let mut s = self.0.lock().unwrap();
+        match &mut *s {
+            State::Taking(f, ..) => drop(f(Piece::Body(b))),
+            State::Saving(f) => {
+                f.raw += b.len() as u64;
+                if !f.to.body(&b, b.len()) {
+                    *s = State::Bad("not wanted".into());
+                }
+            }
+            _ => {}
         }
     }
     pub fn endless(&self) -> bool {

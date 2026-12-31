@@ -53,6 +53,7 @@ const CACHE_JS: &str = include_str!("js/cache.js");
 const NOTICE_JS: &str = include_str!("js/notice.js");
 const SPEECH_JS: &str = include_str!("js/speech.js");
 const PASSKEY_JS: &str = include_str!("js/passkey.js");
+const SERVE_JS: &str = include_str!("js/sw.js");
 const SHARED_JS: &str = include_str!("js/shared.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 const HIDE_JS: &str = include_str!("js/hide.js");
@@ -62,7 +63,8 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 /// The parts of the browser's own script, where `dom.js` has lines with their names.
-const PARTS: [(&str, &str); 20] = [
+const PARTS: [(&str, &str); 21] = [
+    ("__SERVE__", SERVE_JS),
     ("__CACHE__", CACHE_JS),
     ("__PASSKEY__", PASSKEY_JS),
     ("__SPEECH__", SPEECH_JS),
@@ -217,6 +219,13 @@ pub fn fire<'js>(cx: &Ctx<'js>, h: &Host, id: i64, class: &str, ty: &str, bubble
 
 /// Runs microtasks, then reports rejections nobody handled.
 pub fn checkpoint(cx: &Ctx, h: &Host) {
+    run_promises(cx, h);
+    if !super::frame_doc::busy(h) {
+        h.owed.borrow_mut().clear();
+    }
+}
+fn run_promises(cx: &Ctx, h: &Host) {
+    let mut rounds = 0;
     loop {
         for _ in 0..100_000 {
             if h.worlds.any() {
@@ -240,6 +249,14 @@ pub fn checkpoint(cx: &Ctx, h: &Host) {
         }
         let l = std::mem::take(&mut *h.rejections.borrow_mut());
         if l.is_empty() {
+            if let Some(mut d) = h.doc.try_borrow_mut().ok().filter(|d| !d.soon.is_empty()) {
+                d.ask_images();
+            }
+            h.get_ahead();
+            rounds += 1;
+            if rounds < 1000 && super::frame_doc::rest(cx, h) {
+                continue;
+            }
             return super::idb::rest(cx, h);
         }
         for (w, p, r) in l {
@@ -1213,6 +1230,7 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     webaudio(cx, h, &o)?;
     web_assembly(cx, h, &o)?;
     super::idb::install(cx, h, &o)?;
+    super::serve::install(cx, h, &o)?;
     super::opfs::install(cx, h, &o)?;
     super::secret::install(cx, h, &o)?;
     super::wish::install(cx, h, &o)?;
@@ -2011,7 +2029,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         frameBridge |c: Ctx<'js>, id: u32, v: Value<'js>| if worlds::number(&c) == 0 { super::frame_doc::ask(&c, &h, id, v).map(Nul) } else { Ok(Nul(None)) };
         frameTell |c: Ctx<'js>, id: u32, v: Value<'js>| if worlds::number(&c) == 0 { super::frame_doc::tell(&c, &h, id, v) } else { Ok(false) };
         // Deals with what other windows have sent.
-        frameHear |c: Ctx<'js>| if worlds::number(&c) == 0 { super::frame_doc::pump(&c, &h); };
+        frameHear |c: Ctx<'js>| if worlds::number(&c) == 0 { super::frame_doc::pump_within(&c, &h); };
         frameFn |c: Ctx<'js>, win: u32, id: u32, name: S, len: u32, ctor: bool, inst: S| super::frame_doc::make_win_fn(&c, &h, win, id, &name.0, len, ctor, &inst.0);
         // Channels between documents of the same origin.
         tune |c: Ctx<'js>, name: S, on: bool| if h.origin() != "null" {
@@ -2060,11 +2078,11 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             let c = a.0[0].ctx().clone();
             let g = |i: usize| a.0.get(i).cloned().unwrap_or_else(|| Value::new_null(c.clone()));
             let s = |i: usize| S::from_js(&c, g(i)).map(|s| s.0);
-            fetch::start(&h, fetch::Call { id: u32::from_js(&c, g(0))?, method: s(1)?, url: s(2)?, headers: Vec::<String>::from_js(&c, g(3))?, body: files::body(&h, &c, g(4))?, credentials: s(5)?, redirect: s(6)?, cache: s(7)?, mode: s(8)?, flows: bool::from_js(&c, g(9))?, tells: bool::from_js(&c, g(10))?, by: u32::from_js(&c, g(11))? });
+            fetch::start(&h, fetch::Call { id: u32::from_js(&c, g(0))?, method: s(1)?, url: s(2)?, headers: Vec::<String>::from_js(&c, g(3))?, body: files::body(&h, &c, g(4))?, credentials: s(5)?, redirect: s(6)?, cache: s(7)?, mode: s(8)?, flows: bool::from_js(&c, g(9))?, tells: bool::from_js(&c, g(10))?, by: u32::from_js(&c, g(11))?, sums: s(12)? });
             Ok(())
         })();
         fetchSync |c: Ctx<'js>, m: S, u: S, hd: Vec<String>, b: Value<'js>, cr: S| (|| -> rquickjs::Result<Vec<Value<'js>>> {
-            fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: files::body(&h, &c, b)?, credentials: cr.0, flows: false, tells: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into(), by: 1 }).into_values(&h, &c)
+            fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: files::body(&h, &c, b)?, credentials: cr.0, flows: false, tells: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into(), by: 1, sums: String::new() }).into_values(&h, &c)
         })();
         abort |id: u32| h.doc.borrow_mut().abort(id);
         wsOpen |id: u32, u: S, protocols: Vec<String>, unsafe_line: bool| fetch::open_socket(&h, id, &u.0, protocols, unsafe_line);

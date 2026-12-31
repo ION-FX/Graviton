@@ -1265,19 +1265,22 @@ function setHandler(t, type, fn, code = false) {
   const ok = typeof fn === 'function' || fn && typeof fn === 'object';
   if (!code && m[type] && m[type].code && t[I] !== undefined) N.mute(t[I], 'on' + type);
   // A new one takes the turn of the old one.
-  if (ok && m[type]) { m[type].fn = fn; m[type].code = code; return; }
+  if (ok && m[type]) { m[type].fn = fn; m[type].code = code; m[type].raw = code; return; }
   const event = mixed[type] || type;
   if (m[type]) t.removeEventListener(event, m[type].wrap);
   delete m[type];
   if (!ok) return;
   const w = function (ev) {
-    const fn = own.fn;
+    if (own.code && asleep(t)) return;
+    const fn = handlerIn(own); if (!fn) return;
     const r = type === 'error' && t === G && ev instanceof ErrorEvent ? fn.call(t, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : typeof fn === 'function' ? fn.call(this, ev) : fn.handleEvent(ev);
     if (type === 'beforeunload' && ev instanceof BeforeUnloadEvent) { if (r != null) { ev.preventDefault(); ev.returnValue ||= r; } } else if (r === false || (type === 'error' && t === G && r === true)) ev.preventDefault();
   };
-  const own = m[type] = { fn, wrap: w, code };
+  const own = m[type] = { fn, wrap: w, code, raw: code };
   EventTarget.prototype.addEventListener.call(t, event, w);
 }
+// What is in an attribute becomes a function when somebody wants it, and `fn` is what makes it until then.
+const handlerIn = o => { if (o.raw) { o.raw = false; try { o.fn = o.fn(); } catch (x) { o.fn = null; report(x); } } return o.fn; };
 // Handlers that the body has for the window.
 const ofWindow = 'load scroll resize error blur focus hashchange popstate beforeunload unload message messageerror pagehide pageshow storage online offline languagechange beforeprint afterprint unhandledrejection rejectionhandled'.split(' ');
 // Makes a text into code that the policy of the page has been asked about in another way. Not what belongs to an
@@ -1300,11 +1303,12 @@ function attrHandler(e, n, code, by, came = false) {
   const id = e[I], known = n in e;
   if (by) N.actFor(by);
   if (!N.mayHandle(id, came ? '' : n, code, known)) return;
-  let f;
-  setHandler(t, n.slice(2), function (event) {
-    if (t === e && asleep(e)) return;
-    if (!f) try { f = compile('event', 'with(document){with(this){' + code + '\n}}'); } catch (x) { return report(x); }
-    return f.call(this, event);
+  setHandler(t, n.slice(2), () => {
+    const a = t === G && n === 'onerror' ? 'event, source, lineno, colno, error' : 'event';
+    // By itself it has to be what a function can have in it.
+    compile(a, code); const f = `return function ${n}(${a}) {\n${code}\n}`; if (t === G) return compile(f)();
+    const form = N.formOf(id);
+    return form ? compile('d,f,e', `with(d){with(f){with(e){${f}}}}`)(document, wrap(form), e) : compile('d,e', `with(d){with(e){${f}}}`)(document, e);
   }, true);
 }
 const handlersOf = l => { for (const id of l) { const e = wrap(id), a = N.attrs(id); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('on')) attrHandler(e, a[i], a[i + 1]); } };
@@ -1315,7 +1319,7 @@ const handlers = 'abort animationcancel animationend animationiteration animatio
 const onProps = [Object.create(null), Object.create(null)];
 // Three may be asked for on a prototype too, see `JS_GuardProperties()`: then they are nothing.
 const lenient = { __proto__: null, readystatechange: 1, mouseenter: 1, mouseleave: 1 }, isProto = o => o != null && hasOwn(o, 'constructor');
-const handlerOf = (t, h) => { const m = t[H], o = m && m[h]; return o && !(o.code && asleep(t)) ? o.fn : null; };
+const handlerOf = (t, h) => { const m = t[H], o = m && m[h]; return o && !(o.code && asleep(t)) ? handlerIn(o) : null; };
 // Classes share them. Each kind is written on its own, as what a function wants for `this` belongs to where it is written:
 // those that may be asked for on anything, those of nodes, those of the rest, and those of the window, which can do without.
 const onAny = h => [function () { return this == null || isProto(this) || !(this instanceof EventTarget) ? undefined : handlerOf(this, h); }, function (v) { if (this != null && !isProto(this)) setHandler(this, h, v); }];
@@ -1892,7 +1896,7 @@ class DOMImplementation {
   hasFeature() { return true; }
 }
 const impl = document.implementation;
-const docOf = (s, t) => newDoc(t === 'text/html' ? parseDoc(s) : parseDoc(s, true), t, document.URL);
+const docOf = (s, t, url = document.URL) => newDoc(t === 'text/html' ? parseDoc(s) : parseDoc(s, true), t, url);
 class DOMParser {
   parseFromString(s, t) {
     need('DOMParser', 'parseFromString', arguments, 2); t = String(t); if (!['text/html', 'text/xml', 'application/xml', 'application/xhtml+xml', 'image/svg+xml'].includes(t)) throw new TypeError(`Failed to execute 'parseFromString' on 'DOMParser': The provided value '${t}' is not a valid enum value of type SupportedType.`);
@@ -2146,7 +2150,7 @@ class FontFace {
   }
   async _get() {
     if (/\blocal\(/.test(this._s) && !/\burl\(/.test(this._s)) return this._end('loaded', this);
-    for (const m of this._s.matchAll(/url\(\s*(["']?)(.*?)\1\s*\)/g)) try { const r = await fetch(m[2]); if (r.ok && this._have(await r.arrayBuffer())) return; } catch { }
+    for (const m of this._s.matchAll(/url\(\s*(["']?)(.*?)\1\s*\)/g)) try { const r = await fetch(m[2], undefined, FACE); if (r.ok && this._have(await r.arrayBuffer())) return; } catch { }
     this._end('error', new DOMException('A network error occurred.', 'NetworkError'));
   }
 }
@@ -2210,7 +2214,7 @@ class KeyframeEffect extends AnimationEffect {
   }
 }
 const nowhere = () => document.createElement('i'), moving = ok => [...new Set(anims.values())].filter(a => (a._st === 'running' || a._st === 'paused') && ok(a._el));
-class Animation_ extends EventTarget {
+const Animation_ = class Animation extends EventTarget {
   constructor(effect = null, line = timeline) {
     super(); if (effect !== null && !(effect instanceof KeyframeEffect)) throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
     if (effect) hide(effect, '_a', this); const el = effect && effect._el || nowhere();
@@ -2257,10 +2261,11 @@ class Animation_ extends EventTarget {
   commitStyles() { const c = getComputedStyle(this._el); for (const f of this._effect ? this._effect._kf : []) for (const k in f) if (!['offset', 'easing', 'composite'].includes(k)) { const p = kebab(k === 'cssOffset' ? 'offset' : k); this._el.style.setProperty(p, c.getPropertyValue(p)); } }
   _drop(e) { anims.delete(this._n); clearTimeout(this._tm); const l = this._el._an, i = l.indexOf(this); if (i >= 0 && !/forwards|both/.test(this._d.o.fill || '')) { l.splice(i, 1); } if (!/forwards|both/.test(this._d.o.fill || '') || e === 'cancel') if (this._el[I] !== undefined) N.cancelAnim(this._el[I], this._n); }
   // `done` if the engine has got to the end by itself.
+  get ready() { return this._ready; } get finished() { return this._finished; }
   finish(done) { if (this._st === 'finished' || this._st === 'idle') return; this._hold = null; if (!done && /forwards|both/.test(this._d.o.fill || '')) this._run(this._rate < 0 ? 0 : this._end); this._st = 'finished'; this._hold = this._rate < 0 ? 0 : this._end; this._drop('finish'); this._ok(this); this._tell('finish', this._hold); }
   _tell(t, at) { queueMicrotask(() => queueMicrotask(() => deliver(this, new AnimationPlaybackEvent(t, { currentTime: at, timelineTime: performance.now() })))); }
   cancel() { if (this._st === 'idle') return; const was = this._st; this._st = 'idle'; this._hold = this._t0 = null; this._drop('cancel'); if (was !== 'finished') this._no(new DOMException('The user aborted a request.', 'AbortError')); this._tell('cancel', null); }
-}
+};
 addHandlers(Animation_.prototype, ['finish', 'cancel', 'remove']);
 const anims = new Map();
 
@@ -2346,8 +2351,8 @@ const serverTimes = s => {
   return l;
 };
 // What a file or the page itself has to say, in the order that `told` in `timing.rs` gives it.
-const fileOf = ([name, initiatorType, nextHopProtocol, contentType, contentEncoding, server, startTime, redirectStart, redirectEnd, fetchStart, domainLookupStart, domainLookupEnd, connectStart, connectEnd, secureConnectionStart, requestStart, responseStart, responseEnd, transferSize, encodedBodySize, decodedBodySize, responseStatus, cached, held], entryType) =>
-  ({ name, entryType, startTime, duration: responseEnd - startTime, initiatorType, deliveryType: cached ? 'cache' : '', nextHopProtocol, renderBlockingStatus: held ? 'blocking' : 'non-blocking', contentType, contentEncoding, workerStart: 0, redirectStart, redirectEnd, fetchStart, domainLookupStart, domainLookupEnd, connectStart, secureConnectionStart, connectEnd, requestStart, responseStart, firstInterimResponseStart: 0, finalResponseHeadersStart: responseStart, responseEnd, transferSize, encodedBodySize, decodedBodySize, responseStatus, serverTiming: serverTimes(server) });
+const fileOf = ([name, initiatorType, nextHopProtocol, contentType, contentEncoding, server, startTime, redirectStart, redirectEnd, fetchStart, domainLookupStart, domainLookupEnd, connectStart, connectEnd, secureConnectionStart, requestStart, responseStart, responseEnd, transferSize, encodedBodySize, decodedBodySize, responseStatus, cached, held, , workerStart = 0], entryType) =>
+  ({ name, entryType, startTime, duration: responseEnd - startTime, initiatorType, deliveryType: cached ? 'cache' : '', nextHopProtocol, renderBlockingStatus: held ? 'blocking' : 'non-blocking', contentType, contentEncoding, workerStart, redirectStart, redirectEnd, fetchStart, domainLookupStart, domainLookupEnd, connectStart, secureConnectionStart, connectEnd, requestStart, responseStart, firstInterimResponseStart: 0, finalResponseHeadersStart: responseStart, responseEnd, transferSize, encodedBodySize, decodedBodySize, responseStatus, serverTiming: serverTimes(server) });
 // How far the page has come, in milliseconds after its start; 0 is not yet.
 const STAGES = ['domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'], KINDS = ['navigate', 'reload', 'back_forward'];
 const pageNow = () => { const t = N.visited(), e = fileOf(t ?? ['', '', '', '', '', '', ...Array(18).fill(0)], 'navigation'); e.name = location.href; e.initiatorType = 'navigation'; e.duration = stage(5); e.unloadEventStart = 0; e.unloadEventEnd = 0; STAGES.forEach((k, i) => { e[k] = stage(i); }); e.type = KINDS[N.opened()]; e.redirectCount = t ? t[24] : 0; e.activationStart = 0; e.criticalCHRestart = 0; e.notRestoredReasons = null; return e; };
@@ -2484,7 +2489,8 @@ addHandlers(AbortSignal.prototype, ['abort']);
 function abortSig(s, r) { if (s._a) return; hide(s, '_a', true); hide(s, '_r', r === undefined ? new DOMException('signal is aborted without reason', 'AbortError') : r); deliver(s, new Event('abort')); }
 class AbortController { constructor() { this._signal = new AbortSignal(); } abort(r) { abortSig(this._signal, r); } }
 const enc = s => new Uint8Array(N.utf8(String(s).toWellFormed()));
-const bytes = b => b instanceof ArrayBuffer ? new Uint8Array(b) : ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : new Uint8Array(b);
+// What has been given away is empty, and nothing can be made of it any more.
+const bytes = b => (b instanceof ArrayBuffer || ArrayBuffer.isView(b)) && !b.byteLength ? new Uint8Array(0) : b instanceof ArrayBuffer ? new Uint8Array(b) : ArrayBuffer.isView(b) ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength) : new Uint8Array(b);
 const copyBuf = b => { const u = bytes(b); return u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength); };
 class TextEncoder { get encoding() { return 'utf-8'; } encode(s = '') { return enc(s); } encodeInto(s, d) { const e = enc(s); let n = Math.min(e.length, d.length); while (n && (e[n] & 0xc0) === 0x80) n--; d.set(e.subarray(0, n)); return { read: n < e.length ? N.decode(copyBuf(e.subarray(0, n)), 'utf-8+', false).length : String(s).length, written: n }; } }
 const charset = l => { const e = N.encoding(String(l)); if (e === null || e === 'replacement') throw new RangeError(`Failed to construct 'TextDecoder': The encoding label provided ('${l}') is invalid.`); return e.toLowerCase(); };
@@ -2549,7 +2555,7 @@ class URL {
   get searchParams() { if (!this._sp) { hide(this, '_sp', new URLSearchParams(this._p[7])); hide(this._sp, '_u', this); } return this._sp; }
   toString() { return this._p[0]; } toJSON() { return this._p[0]; }
   static canParse(u, b) { return !!N.url(usv(u), b === undefined ? '' : usv(b)); } static parse(u, b) { try { return new URL(u, b); } catch { return null; } }
-  static createObjectURL(b) { const u = 'blob:' + N.origin() + '/' + uuid(); if (b instanceof MediaSource) { msUrls.set(u, b); return u; } N.blobPut(u, blobWire(b), b.type); return u; } static revokeObjectURL(u) { u = String(u); msUrls.delete(u); if ([...document.getElementsByTagName('iframe')].some(f => f.src === u)) setTimeout(() => N.blobDel(u), 2000); else N.blobDel(u); }
+  static createObjectURL(b) { b = nearBlob(b); const u = 'blob:' + N.origin() + '/' + uuid(); if (b instanceof MediaSource) { msUrls.set(u, b); return u; } N.blobPut(u, blobWire(b), b.type); return u; } static revokeObjectURL(u) { u = String(u); msUrls.delete(u); if ([...document.getElementsByTagName('iframe')].some(f => f.src === u)) setTimeout(() => N.blobDel(u), 2000); else N.blobDel(u); }
 }
 ['protocol', 'username', 'password', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach((k, i) => prop(URL.prototype, k, function () { return this._p[i + 1]; }, function (v) { this._set(i + 1, v); }));
 
@@ -2568,7 +2574,7 @@ class FormData {
     for (const c of customIn(f[I])) { const e = wrap(c); if (e._ei && e._ei.willValidate && e._ei.form === f) e._ei._put(this); }
     deliver(f, new FormDataEvent('formdata', { bubbles: true, formData: this }));
   }
-  append(k, v, n) { if (arguments.length < 2 || n !== undefined && !(v instanceof Blob)) throw new TypeError("Failed to execute 'append' on 'FormData': parameter 2 is not of type 'Blob'."); this._l.push([String(k), v instanceof Blob ? (v instanceof File && n === undefined ? v : new File([v], n || 'blob', { type: v.type })) : String(v)]); }
+  append(k, v, n) { v = nearBlob(v); if (arguments.length < 2 || n !== undefined && !(v instanceof Blob)) throw new TypeError("Failed to execute 'append' on 'FormData': parameter 2 is not of type 'Blob'."); this._l.push([String(k), v instanceof Blob ? (v instanceof File && n === undefined ? v : new File([v], n || 'blob', { type: v.type })) : String(v)]); }
   set(k, v, n) { const i = this._l.findIndex(e => e[0] === String(k)); this.delete(k); this.append(k, v, n); if (i >= 0) this._l.splice(i, 0, this._l.pop()); } delete(k) { const f = this._l.filter(e => e[0] !== String(k)); this._l.length = 0; this._l.push(...f); }
   get(k) { const e = this._l.find(e => e[0] === String(k)); return e ? e[1] : null; } getAll(k) { return this._l.filter(e => e[0] === String(k)).map(e => e[1]); } has(k) { return this._l.some(e => e[0] === String(k)); } forEach(f, t) { for (const [k, v] of this._l) f.call(t, v, k, this); }
 }
@@ -2723,6 +2729,11 @@ const zipped = (n, f, pack) => {
   return new TransformStream({ transform(v) { if (!(v instanceof ArrayBuffer) && !ArrayBuffer.isView(v)) throw new TypeError('The chunk is not a buffer.'); l.push(copyBuf(v)); }, flush(c) { const r = N.zip(f, pack, copyBuf(new Blob(l)._b)); if (!r) { const e = new TypeError('The compressed data was not valid.'); c.error(e); throw e; } if (r.byteLength) c.enqueue(new Uint8Array(r)); } });
 };
 class CompressionStream { constructor(f) { return zipped('CompressionStream', f, true); } } class DecompressionStream { constructor(f) { return zipped('DecompressionStream', f, false); } }
+// The bytes of a buffer that another window has, and a body for what is only there later. `b`: a promise for such a buffer.
+const nearBytes = v => { const f = foreign(v); if (!f) return new Uint8Array(v); const n = v.byteLength, u = new Uint8Array(n), C = windowOf(f.win).Uint8Array, STEP = 131072; for (let i = 0; i < n; i += STEP) u.set(new C(v, i, Math.min(STEP, n - i)), i); return u; };
+// A Blob or File of another window as one of this.
+const tagTo = Object.prototype.toString, nearBlob = v => { const f = foreign(v); if (!f || !/^\[object (Blob|File)]$/.test(brApply(tagTo, v, []))) return v; const r = brAsk(f.win, { op: 'blob', i: f.inst, t: f.t }); return r && r.ok ? build[r.v[0]](...r.v.slice(1)) : v; };
+const lateBody = b => new ReadableStream({ async pull(c) { const u = nearBytes(await b); b = null; if (u.length) c.enqueue(u); c.close(); } }, { highWaterMark: 0 });
 function bodyOf(b, h) {
   if (b == null) return null;
   const ct = t => { if (h && !h.has('content-type')) h.set('content-type', t); };
@@ -2732,6 +2743,8 @@ function bodyOf(b, h) {
   if (b instanceof Blob) { if (b.type) ct(b.type); return b._b || b; }
   if (b instanceof ArrayBuffer || ArrayBuffer.isView(b)) return bytes(b);
   if (b instanceof ReadableStream) return b;
+  // Whatever it is, its own window knows how to send it.
+  const f = foreign(b); if (f && b[Symbol.toStringTag]) { const r = new (windowOf(f.win).Response)(b), t = r.headers.get('content-type'); if (t) ct(t); return lateBody(r.arrayBuffer()); }
   ct('text/plain;charset=UTF-8'); return enc(String(b));
 }
 const headsOf = l => { const h = new Headers(); for (let i = 0; i < l.length; i += 2) h._m.set(l[i], h._m.has(l[i]) ? h._m.get(l[i]) + ', ' + l[i + 1] : l[i + 1]); return h; };
@@ -2762,15 +2775,28 @@ const bodyMixin = {
   },
 };
 const reqDefaults = { mode: 'cors', credentials: 'same-origin', cache: 'default', redirect: 'follow', referrer: 'about:client', integrity: '', keepalive: false, referrerPolicy: '', destination: '', priority: 'auto' };
+const reqKinds = { mode: ['Mode', ['same-origin', 'no-cors', 'cors']], credentials: ['Credentials', ['omit', 'same-origin', 'include']], cache: ['Cache', ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached']], redirect: ['Redirect', ['follow', 'error', 'manual']], priority: ['Priority', ['high', 'low', 'auto']], referrerPolicy: ['', ['', 'no-referrer', 'no-referrer-when-downgrade', 'origin', 'origin-when-cross-origin', 'unsafe-url', 'same-origin', 'strict-origin', 'strict-origin-when-cross-origin']] };
+const reqKind = (k, v) => { const [n, l] = reqKinds[k]; if (!l.includes(v)) throw new TypeError(`Failed to construct 'Request': Failed to read the '${k}' property from 'RequestInit': The provided value '${v}' is not a valid enum value of type ${n ? 'Request' + n : 'ReferrerPolicy'}.`); return v; };
 // What is sent is kept in `_r`: properties that a page puts on the object do not change the request.
+// Whether something is of this class in another window, and a request of one as this window has them.
+const ofFar = (v, c) => { const f = foreign(v); return f !== undefined && v[Symbol.toStringTag] === c ? f : undefined; };
+const nearRequest = i => {
+  const o = { method: i.method, headers: new Headers() }; i.headers.forEach((v, k) => { o.headers.append(k, v); }); for (const k of ['credentials', 'cache', 'redirect', 'integrity', 'keepalive', 'referrerPolicy']) o[k] = i[k];
+  const m = i.mode; o.mode = m === 'navigate' ? 'same-origin' : m; const s = i.signal, a = new AbortController(), stop = () => { a.abort(s.reason); }; if (s.aborted) stop(); else s.addEventListener('abort', stop); o.signal = a.signal;
+  if (i.bodyUsed) throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used.");
+  if (i.body !== null) { o.body = lateBody(i.arrayBuffer()); o.duplex = 'half'; }
+  return new Request(i.url, o);
+};
 class Request {
   constructor(i, o) {
-    o = o || {}; const r = i instanceof Request ? i._r : null, s = {};
+    if (ofFar(i, 'Request')) i = nearRequest(i); o = o || {}; const r = i instanceof Request ? i._r : null, s = {};
     s.url = r ? r.url : new URL(String(i), document.baseURI).href;
     if (r && i.bodyUsed && o.body == null) throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a Request object that has already been used."); if (!r && /^https?:/.test(s.url) && /^[a-z]+:\/\/[^/?#]*@/.test(s.url)) throw new TypeError(`Request cannot be constructed from a URL that includes credentials: ${s.url}`);
     s.method = methodOf(o.method === undefined ? r ? r.method : 'GET' : o.method, m => new TypeError(m));
     s.headers = new Headers(o.headers || (r ? r.headers : undefined));
     for (const k in reqDefaults) s[k] = o[k] !== undefined ? o[k] : r ? r[k] : reqDefaults[k];
+    if (o.mode === 'navigate') throw new TypeError("Failed to construct 'Request': Cannot construct a Request with a RequestInit whose mode member is set as 'navigate'."); if (r && r.mode === 'navigate' && Object.keys(o).length) { if (o.mode === undefined) s.mode = 'same-origin'; s.referrer = o.referrer === undefined ? 'about:client' : s.referrer; }
+    for (const k in reqKinds) s[k] = o[k] === undefined ? s[k] : reqKind(k, String(s[k]));
     if (s.mode === 'no-cors' && !/^(GET|HEAD|POST)$/.test(s.method)) throw new TypeError(`'${s.method}' is unsupported in no-cors mode.`);
     s.signal = o.signal || (r && r.signal) || new AbortSignal();
     if ((s.method === 'GET' || s.method === 'HEAD') && o.body != null) throw new TypeError("Request with GET/HEAD method cannot have body.");
@@ -2794,28 +2820,29 @@ const made = (st, text, headers) => { const r = new Response(null, { headers });
 def(Response.prototype, bodyMixin);
 __CACHE__
 const inflight = new Map(); let fid = BASE;
-const send = (o, cb) => { const id = fid = after(fid); inflight.set(id, cb); N.fetch(id, o.method, o.url, o.headers.flat(), o.body, o.credentials, o.redirect, o.cache, o.mode, !!cb.flow, !!cb.sent, o.by || 0); return id; };
-const BEACON = {};
+const send = (o, cb) => { const id = fid = after(fid); inflight.set(id, cb); N.fetch(id, o.method, o.url, o.headers.flat(), o.body, o.credentials, o.redirect, o.cache, o.mode, !!cb.flow, !!cb.sent, o.by || 0, o.sums || ''); return id; };
+const BEACON = {}, FACE = {};
 async function fetch(i, o) {
   const q = new Request(i, o), r = q._r;
   r.signal.throwIfAborted();
   let body = q._bd;
   if (body instanceof ReadableStream) body = await q._take();
   return new Promise((ok, no) => {
-    const answer = (st, text, url, heads, body, redirected, sec) => {
-      const q = made(st, text, headsOf(heads)); q._bd = sec || [204, 304].includes(st) || r.method === 'HEAD' ? null : body; if (sec) hide(q, '_sec', chSecret(sec)); q.url = url.replace(/#.*/s, ''); q.redirected = redirected; q.type = !url ? 'opaque' : !st ? 'opaqueredirect' : /^(blob|data):/.test(url) || url.startsWith(location.origin + '/') ? 'basic' : 'cors'; ok(q);
+    const answer = (st, text, url, heads, body, redirected, sec, sort) => {
+      const q = made(st, text, headsOf(heads)); q._bd = sec || [204, 304].includes(st) || r.method === 'HEAD' ? null : body; if (sec) hide(q, '_sec', chSecret(sec)); q.url = url.replace(/#.*/s, ''); q.redirected = redirected; q.type = sort ? sort === 1 ? 'basic' : srvSorts[sort] : !url ? 'opaque' : !st ? 'opaqueredirect' : /^(blob|data):/.test(url) || url.startsWith(location.origin + '/') ? 'basic' : 'cors'; ok(q);
     };
     // Large answers can be read while they arrive: then this is what their stream is fed with.
     let c = null;
-    const done = (err, st, text, url, heads, buf, redirected, sec) => {
+    const done = (err, st, text, url, heads, buf, redirected, sec, sort) => {
       r.signal.removeEventListener('abort', stop); if (err !== null) { const e = new TypeError('Failed to fetch: ' + err); return c ? c.error(e) : no(e); }
-      if (c) c.close(); else answer(st, text, url, heads, new Uint8Array(buf), redirected, sec);
+      if (c) c.close(); else answer(st, text, url, heads, new Uint8Array(buf), redirected, sec, sort);
     };
-    done.flow = (head, ...a) => {
+    // What is compared with its sum first comes as a whole.
+    if (!r.integrity) done.flow = (head, ...a) => {
       if (!head) return c.enqueue(new Uint8Array(a[0]));
-      const s = new ReadableStream({ type: 'bytes', start(x) { c = x; }, cancel() { if (inflight.delete(id)) N.abort(id); } }); answer(a[1], a[2], a[3], a[4], s, a[6]);
+      const s = new ReadableStream({ type: 'bytes', start(x) { c = x; }, cancel() { if (inflight.delete(id)) N.abort(id); } }); answer(a[1], a[2], a[3], a[4], s, a[6], 0, a[8]);
     };
-    const id = send({ method: r.method, url: r.url, headers: [...r.headers], body: body ? blobWire(body) : null, credentials: r.credentials, redirect: r.redirect, cache: r.cache, mode: r.mode, by: arguments[2] === BEACON ? 2 : 0 }, done);
+    const id = send({ method: r.method, url: r.url, headers: [...r.headers], body: body ? blobWire(body) : null, credentials: r.credentials, redirect: r.redirect, cache: r.cache, mode: r.mode, by: arguments[2] === BEACON ? 2 : arguments[2] === FACE ? 4 : 0, sums: r.integrity }, done);
     const stop = () => { if (inflight.delete(id)) { N.abort(id); if (c) c.error(r.signal.reason); else no(r.signal.reason); } }; r.signal.addEventListener('abort', stop);
   });
 }
@@ -2872,7 +2899,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const p = this._p; hide(this, '_p', []); for (const b of p) this._tx += this._td.decode(b, { stream: true }); if (this._readyState === 4) this._tx += this._td.decode(); return this._tx;
   }
   get responseText() { if (this.responseType !== '' && this.responseType !== 'text') throw new DOMException("The value is only accessible if the object's 'responseType' is '' or 'text'.", 'InvalidStateError'); return this._text(); }
-  _doc() { const t = this._mime().split(';')[0].trim().toLowerCase(); if (this._readyState !== 4 || !this._got || !(isXml(t) || !t || t === 'text/html' && this.responseType)) return null; const d = docOf(this._text(), t === 'text/html' ? t : 'text/xml'); return t !== 'text/html' && d.getElementsByTagName('parsererror').length ? null : d; }
+  _doc() { const t = this._mime().split(';')[0].trim().toLowerCase(); if (this._readyState !== 4 || !this._got || !(isXml(t) || !t || t === 'text/html' && this.responseType)) return null; const d = docOf(this._text(), t === 'text/html' ? t : 'text/xml', this._responseURL || document.URL); return t !== 'text/html' && d.getElementsByTagName('parsererror').length ? null : d; }
   get responseXML() { if (this.responseType !== '' && this.responseType !== 'document') throw new DOMException("The value is only accessible if the object's 'responseType' is '' or 'document'.", 'InvalidStateError'); if (this._v === undefined && this._readyState === 4) hide(this, '_v', this._doc()); return this._v || null; }
   get response() {
     const t = this.responseType; if (t === '' || t === 'text') return this._text(); if (this._readyState !== 4 || !this._status) return null; if (this._v !== undefined) return this._v;
@@ -2893,6 +2920,7 @@ function copyOf(v, x, seen = new Map(), l = []) {
     if (typeof v !== 'object' || v === null) return v;
     if (seen.has(v)) return seen.get(v);
     if (winDocState(farWin(v))) throw new DOMException('Window object could not be cloned.', 'DataCloneError');
+    if (foreign(v)) { const near = nearBlob(v); if (near !== v) return x ? go(near) : (seen.set(v, near), near); }
     // The lists and records of another window as well.
     const plain = P => P === null || P === Object.prototype || P === Array.prototype || brRefs.get(P)?.id < 0; let o; const keep = x => (seen.set(v, x), x);
     if (plain(Object.getPrototypeOf(v))) { o = keep(Array.isArray(v) ? new Array(v.length) : {}); for (const k of Object.keys(v)) o[k] = go(v[k]); return o; }
@@ -2902,7 +2930,7 @@ function copyOf(v, x, seen = new Map(), l = []) {
     if (v instanceof ImageBitmap) { const no = m => { throw new DOMException('An ImageBitmap ' + m + ' could not be cloned.', 'DataCloneError'); }, d = v.width ? cvPixels(v._c) : no('that is detached'); if (!d) no('with cross-origin data'); return x ? swap(v, 'bitmap', d, v.width, v.height) : keep(bitmapOf(d, v.width, v.height)); }
     const key = cryptoKeyOf(v); if (key) { const { shown, list, ...k } = key; return x ? swap(v, 'key', k) : keep(newCryptoKey(k)); }
     if (v instanceof WasmModule) return x ? swap(v, 'module', N.wasmCode(numOf(v, WasmModule))) : v;
-    if (v instanceof MessagePort) { if (!x) return v; if (!l.includes(v)) throw new DOMException('A MessagePort could not be cloned because it was not transferred.', 'DataCloneError'); return swap(v, 'port', l.indexOf(v)); }
+    if (farPorts.has(v)) v = farPorts.get(v); if (v instanceof MessagePort) { if (!x) return v; if (!l.includes(v)) throw new DOMException('A MessagePort could not be cloned because it was not transferred.', 'DataCloneError'); return swap(v, 'port', l.indexOf(v)); }
     if (x) {
       if (v instanceof FileSystemHandle) return swap(v, 'handle', v._dir, [...v._way], N.origin());
       if (v instanceof File) return swap(v, 'file', blobTo(v), v.type, v.name, v.lastModified); if (v instanceof Blob) return swap(v, 'blob', blobTo(v), v.type);
@@ -2921,7 +2949,12 @@ function copyOf(v, x, seen = new Map(), l = []) {
 }
 // What cannot be copied. Objects of other classes become plain ones.
 const fixed = [Promise, WeakMap, WeakSet, WeakRef, Event, URL, URLSearchParams, Headers, Request, Response, FormData, ReadableStream];
-const transfers = o => { const l = [...(o && (typeof o[Symbol.iterator] === 'function' ? o : o.transfer) || [])]; if (new Set(l).size < l.length || l.some(b => b instanceof ArrayBuffer && b.detached || b instanceof ImageBitmap && !b.width)) throw new DOMException('Something to transfer is there twice, or has been transferred before.', 'DataCloneError'); return l; }, detach = l => { for (const b of l) if (b instanceof ArrayBuffer) b.transfer(); else if (b instanceof ImageBitmap) emptied(b); };
+// A port of another window of this origin has to come here before it can go on from here: what stands for it, and what it is here.
+const farPorts = new WeakMap(), nearPort = p => {
+  const f = ofFar(p, 'MessagePort'); if (!f) return p; const had = farPorts.get(p); if (had && !had._gone) return had;
+  const r = brAsk(f.win, { op: 'port', i: f.inst, t: f.t }); if (r && r.name) throw brFail(r); if (!r || !r.ok) throw new DOMException('This port cannot be sent.', 'DataCloneError'); const q = portHere(r.v); farPorts.set(p, q); return q;
+};
+const transfers = o => { const l = [...(o && (typeof o[Symbol.iterator] === 'function' ? o : o.transfer) || [])].map(nearPort); if (new Set(l).size < l.length || l.some(b => b instanceof ArrayBuffer && b.detached || b instanceof ImageBitmap && !b.width)) throw new DOMException('Something to transfer is there twice, or has been transferred before.', 'DataCloneError'); return l; }, detach = l => { for (const b of l) if (b instanceof ArrayBuffer) b.transfer(); else if (b instanceof ImageBitmap) emptied(b); };
 function structuredClone(v, o) { const l = transfers(o), c = copyOf(v); detach(l); return c; }
 
 // ---- workers. Number 0 is whoever started this one.
@@ -2938,7 +2971,7 @@ const packed = (v, o) => { const x = [], l = transfers(o), p = l.filter(p => p i
 const sendTo = (id, v, o) => { const [p, done] = packed(v, o); N.post(id, p); done(); };
 const received = ([v, x, ids]) => { const ports = ids.map(portHere); return { data: x.length ? copyOf(v, null, new Map(x.map(([p, how, ...a]) => [p, how === 'port' ? ports[a[0]] : build[how](...a)]))) : v, ports }; };
 // The event for something that has come from somewhere else.
-const arrival = (v, o) => { let r; try { r = received(v); } catch { return new MessageEvent('messageerror', o); } return new MessageEvent('message', { ...r, ...o }); };
+const arrival = (v, o) => { let r; try { r = received(v); } catch { return new MessageEvent('messageerror', o); } const e = new MessageEvent('message', { ...r, ...o }); if (r.data === undefined) e[S].$data = undefined; return e; };
 const workers = new Map(); let workId = BASE;
 class Worker extends EventTarget {
   constructor(u, o) {
@@ -2969,15 +3002,24 @@ function workerScope() {
     WebAssembly Cache CacheStorage caches ByteLengthQueuingStrategy structuredClone queueMicrotask MessagePort MessageChannel BroadcastChannel WebSocket EventSource Worker setTimeout setInterval clearTimeout clearInterval requestAnimationFrame cancelAnimationFrame Crypto SubtleCrypto
     crypto CryptoKey console performance Performance PerformanceObserver PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserverEntryList PerformanceResourceTiming PerformanceServerTiming navigator location self origin isSecureContext crossOriginIsolated scheduler reportError
     Notification StorageManager LockManager Permissions PermissionStatus MediaCapabilities FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle
-    trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory createImageBitmap ImageBitmap ImageData OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern TextMetrics Path2D FontFace`.split(/\s+/));
+    trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory createImageBitmap ImageBitmap ImageData OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern TextMetrics Path2D FontFace CompressionStream DecompressionStream DOMMatrix DOMMatrixReadOnly DOMPoint DOMPointReadOnly DOMQuad DOMRect DOMRectReadOnly FileList Lock SecurityPolicyViolationEvent ReportingObserver ${Object.keys(srvTypes).join(' ')}`.split(/\s+/));
   for (const k of Object.getOwnPropertyNames(G)) if (!bare.has(k) && !keep.has(k)) delete G[k];
   Object.setPrototypeOf(G, DedicatedWorkerGlobalScope.prototype); delete G[Symbol.toStringTag];
   def(G, {
-    WorkerGlobalScope, DedicatedWorkerGlobalScope, FileReaderSync, WorkerNavigator: Navigator, WorkerLocation: Location, name: N.inWorker, postMessage(d, o = undefined) { sendTo(0, d, o); }, close() { N.closeWindow(); },
-    importScripts(...l) { if (N.inModule()) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts()."); for (const u of l.map(u => ttText(2, u, 'WorkerGlobalScope importScripts')).map(u => { u = URL.parse(u, N.baseUrl()); if (!u) throw new DOMException('Invalid script URL', 'SyntaxError'); return u.href; })) { const bad = N.runScript(u); if (bad !== null) throw new DOMException(`Failed to execute 'importScripts': ${bad}`, 'NetworkError'); } },
+    WorkerGlobalScope, DedicatedWorkerGlobalScope, FileReaderSync, WorkerNavigator: Navigator, WorkerLocation: Location,
   });
-  addHandlers(WorkerGlobalScope.prototype, ['error', 'languagechange', 'offline', 'online', 'rejectionhandled', 'unhandledrejection']); addHandlers(DedicatedWorkerGlobalScope.prototype, ['message', 'messageerror']);
+  let name = N.inWorker; const ours = (P, o) => { for (const [k, v] of Object.entries(Object.getOwnPropertyDescriptors(o))) Object.defineProperty(P, k, { ...v, enumerable: true }); };
+  ours(G, {
+    importScripts(...l) { if (N.inModule()) throw new TypeError("Failed to execute 'importScripts' on 'WorkerGlobalScope': Module scripts don't support importScripts()."); for (const u of l.map(u => ttText(2, u, 'WorkerGlobalScope importScripts')).map(u => { u = URL.parse(u, N.baseUrl()); if (!u) throw new DOMException('Invalid script URL', 'SyntaxError'); return u.href; })) { const bad = N.runScript(u); if (bad !== null) throw new DOMException(`Failed to execute 'importScripts': ${bad}`, 'NetworkError'); } }
+  });
+  if (N.srvRun()) srvScope(WorkerGlobalScope, ours);
+  else { ours(G, { postMessage(d, o = undefined) { need('DedicatedWorkerGlobalScope', 'postMessage', arguments, 1); sendTo(0, d, o); }, close() { N.closeWindow(); }, get name() { return name; }, set name(v) { Object.defineProperty(G, 'name', { value: v, writable: true, enumerable: true, configurable: true }); } }); addHandlers(G, ['message', 'messageerror']); }
+  addHandlers(WorkerGlobalScope.prototype, ['error', 'languagechange', 'offline', 'online', 'rejectionhandled', 'unhandledrejection']);
   for (const C of [WorkerGlobalScope, DedicatedWorkerGlobalScope]) { hide(C.prototype, Symbol.toStringTag, C.name); F.shaped(C); }
+  // What all workers have is inherited, and only the rest is their own.
+  for (const k of 'atob btoa caches clearInterval clearTimeout createImageBitmap crossOriginIsolated crypto fetch importScripts indexedDB isSecureContext location navigator origin performance queueMicrotask reportError scheduler self setInterval setTimeout structuredClone trustedTypes'.split(' ')) {
+    const d = Object.getOwnPropertyDescriptor(G, k); if (!d) continue; delete G[k]; if (k === 'self' || k === 'location' || k === 'indexedDB') d.set = undefined; Object.defineProperty(WorkerGlobalScope.prototype, k, { ...d, enumerable: true });
+  }
 }
 // The ends of a channel are objects of the same page at first. One that goes elsewhere gets a
 // number, and so does the other; from then on what is sent goes through `ports.rs`.
@@ -3325,7 +3367,7 @@ function brPack(v, res, c, depth = 0) {
     for (const x of v) l[l.length] = map ? [brPack(x[0], res, c, depth + 1), brPack(x[1], res, c, depth + 1)] : brPack(x, res, c, depth + 1);
     c.up = c.up.up; if (own && c.l.length === 0) brShots.delete(c.n); return map ? { __map: l } : { __set: l };
   }
-  if (v instanceof Error) return { __err: [String(v.name || 'Error'), String(v.message || '')] };
+  if (v instanceof Error) return { __err: [String(v.name || 'Error'), String(v.message || ''), N.win, v instanceof DOMException] };
   return ref();
 }
 // The other half of brPack, in whichever window received the value.
@@ -3342,7 +3384,7 @@ function brUnpack(v, shot, held) {
   if (v.__ta !== undefined) return new (typeof v.__ta === 'string' && brArrays[v.__ta] || brArrays.Uint8Array)(v.d || []);
   if (v.__map !== undefined) { held ??= { __proto__: null }; const o = new Map(); for (const e of v.__map || NIL) o.set(brUnpack(e[0], shot, held), brUnpack(e[1], shot, held)); return o; }
   if (v.__set !== undefined) { held ??= { __proto__: null }; const o = new Set(); for (const e of v.__set || NIL) o.add(brUnpack(e, shot, held)); return o; }
-  if (v.__err !== undefined) { const C = G[v.__err[0]]; const e = new (typeof C === 'function' && C.prototype instanceof Error ? C : Error)(v.__err[1]); if (e.name !== v.__err[0]) try { e.name = v.__err[0]; } catch { } return e; }
+  if (v.__err !== undefined) { const [n, t, w, dom] = v.__err, e = dom ? new DOMException(t, n) : new (brOwns(brErrors, n) ? brErrors[n] : Error)(t); if (e.name !== n) hide(e, 'name', n); return brClassed(e, w); }
   if (v.__fn !== undefined) {
     const key = brFnKey(v.__w, v.__i, v.__fn);
     let f = brLive(brWinFns.get(key));
@@ -3542,6 +3584,8 @@ function bridgeEntry(req, from) {
     }
     const obj = brTarget(req.t);
     if (obj === undefined || obj === null) return noObj(req.t);
+    if (req.op === 'port') return obj instanceof MessagePort ? { ok: true, v: obj._leave() } : { ok: false };
+    if (req.op === 'blob') return obj instanceof File ? { ok: true, v: ['file', blobTo(obj), obj.type, obj.name, obj.lastModified] } : obj instanceof Blob ? { ok: true, v: ['blob', blobTo(obj), obj.type] } : { ok: false };
     if (req.op === 'keys') { const l = []; for (let i = 0; obj === G && i in G && frameAt(i); i++) l[i] = String(i); const all = brAllKeys(obj); for (let i = 0; i < all.length; i++) if (typeof all[i] === 'string' && !brIncludes(l, all[i])) l[l.length] = all[i]; return { ok: true, v: l, s: F.shape(obj, true) }; }
     if (req.op === 'desc') {
       const d = brOwnDescOf(obj, req.k); if (!d) return { ok: true };
@@ -3700,7 +3744,7 @@ def(console, { groupEnd() { }, clear() { }, assert(...[c, ...a]) { if (!c) conso
 
 for (const [C, l, to] of [[Response, 'type url redirected status statusText headers'], [XMLHttpRequest, 'readyState upload responseURL status statusText'], [XMLHttpRequest, 'timeout', v => v >>> 0], [FileReader, 'readyState result error'],
   [MutationRecord, 'type target addedNodes removedNodes previousSibling nextSibling attributeName attributeNamespace oldValue'], [ResizeObserverEntry, 'target contentRect contentBoxSize borderBoxSize devicePixelContentBoxSize'], [IntersectionObserver, 'root rootMargin thresholds'], [IntersectionObserverEntry, 'time rootBounds boundingClientRect intersectionRect isIntersecting target intersectionRatio'],
-  ...[TransformStream, TextEncoderStream, TextDecoderStream].map(C => [C, 'readable writable']), [TextDecoder, 'fatal ignoreBOM'], [Animation_, 'ready finished'], [Animation_, 'id', String], [Animation_, 'effect timeline', v => v], [AbortController, 'signal'], [MessageChannel, 'port1 port2'], [BroadcastChannel, 'name'],
+  ...[TransformStream, TextEncoderStream, TextDecoderStream].map(C => [C, 'readable writable']), [TextDecoder, 'fatal ignoreBOM'], [Animation_, 'id', String], [Animation_, 'effect timeline', v => v], [AbortController, 'signal'], [MessageChannel, 'port1 port2'], [BroadcastChannel, 'name'],
   [CountQueuingStrategy, 'highWaterMark'], [ByteLengthQueuingStrategy, 'highWaterMark'], [DOMException, 'message'], [ValidityState, 'valueMissing typeMismatch patternMismatch tooLong tooShort rangeUnderflow rangeOverflow stepMismatch badInput customError valid'],
   [DOMRectReadOnly, 'x y width height'], [DOMRect, 'x y width height', Number], [FontFace, 'status loaded'], [FontFace, 'family style weight stretch unicodeRange variant featureSettings display', String], [MediaSource, 'sourceBuffers activeSourceBuffers'], [ElementInternals, 'states'],
   [TextTrack, 'kind label language id'], [TextTrackCue, 'startTime endTime', Number], [TextTrackCue, 'id', String], [TextTrackCue, 'pauseOnExit', Boolean], [VTTCue, 'text vertical snapToLines line lineAlign position positionAlign size align region', v => v]]) kept(C, l, to);
@@ -3708,6 +3752,7 @@ for (const [C, l, to] of [[Response, 'type url redirected status statusText head
 for (const C of [NodeList, HTMLCollection, HTMLAllCollection, NamedNodeMap]) prop(C.prototype, 'length', Object.getOwnPropertyDescriptor({ get length() { return this.length; } }, 'length').get);
 for (const k in stm) hide(Storage.prototype, k, stm[k]);
 
+__SERVE__
 __TRUSTED__
 const singles = [['Performance', performance, EventTarget], ['PerformanceTiming', performance.timing], ['PerformanceNavigation', performance.navigation], ['ScreenOrientation', screen.orientation, EventTarget], ['Clipboard', navigator.clipboard, EventTarget], ['Permissions', navigator.permissions], ['StorageManager', navigator.storage], ['LockManager', navigator.locks], ['MediaDevices', navigator.mediaDevices, EventTarget], ['Geolocation', navigator.geolocation], ['UserActivation', navigator.userActivation], ['MediaCapabilities', mediaCapabilities]];
 for (const [n, o, base] of singles) brand(n, o, base);
@@ -3719,9 +3764,11 @@ Object.setPrototypeOf(G, Window.prototype);
 def(G, evs);
 // Memory cannot be shared with workers here, which scripts find out by looking for this.
 delete G.SharedArrayBuffer;
+// An error that only this engine knows.
+delete G.InternalError;
 const plainText = m => String(m).replace(/\r\n?/g, '\n');
 hide(G, 'WebAssembly', WebAssembly);
-const own = { Notification, PermissionStatus, ...(bare ? {} : { SpeechSynthesis, SpeechSynthesisUtterance, SpeechSynthesisVoice, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, speechSynthesis, Credential, CredentialsContainer, PublicKeyCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse }), FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream, ...bare ? { FileSystemSyncAccessHandle } : null, trustedTypes, TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, XPathEvaluator, XPathExpression, XPathResult, EventTarget, SVGTextContentElement, Node, Element, HTMLElement, HTMLUnknownElement, CharacterData, Text, CDATASection, ProcessingInstruction, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument, XMLDocument, Attr, NamedNodeMap, NodeList, HTMLCollection, HTMLAllCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, StyleSheet, MediaList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSScopeRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSImportRule, CSSPropertyRule, CSSPageRule, CSSNamespaceRule, CSSCounterStyleRule, CSS, HTMLOptionsCollection, HTMLFormControlsCollection, RadioNodeList, MathMLElement, FormDataEvent, SVGRect: DOMRect, SVGPoint: DOMPoint, SVGMatrix: DOMMatrix, DOMRect, DOMRectReadOnly, DOMPoint, DOMPointReadOnly, DOMQuad, DOMMatrix, DOMMatrixReadOnly, SVGTextPositioningElement, WebKitCSSMatrix: DOMMatrix, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, SVGPathElement, SVGUseElement,
+const own = { Notification, PermissionStatus, ...(bare ? {} : { SpeechSynthesis, SpeechSynthesisUtterance, SpeechSynthesisVoice, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, speechSynthesis, Credential, CredentialsContainer, PublicKeyCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse }), FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream, ...bare ? { FileSystemSyncAccessHandle } : null, ...N.srvRun() ? srvTypes : bare ? { ServiceWorkerRegistration, NavigationPreloadManager } : { ServiceWorker, ServiceWorkerContainer, ServiceWorkerRegistration, NavigationPreloadManager }, trustedTypes, TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, XPathEvaluator, XPathExpression, XPathResult, EventTarget, SVGTextContentElement, Node, Element, HTMLElement, HTMLUnknownElement, CharacterData, Text, CDATASection, ProcessingInstruction, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument, XMLDocument, Attr, NamedNodeMap, NodeList, HTMLCollection, HTMLAllCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, StyleSheet, MediaList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSScopeRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSImportRule, CSSPropertyRule, CSSPageRule, CSSNamespaceRule, CSSCounterStyleRule, CSS, HTMLOptionsCollection, HTMLFormControlsCollection, RadioNodeList, MathMLElement, FormDataEvent, SVGRect: DOMRect, SVGPoint: DOMPoint, SVGMatrix: DOMMatrix, DOMRect, DOMRectReadOnly, DOMPoint, DOMPointReadOnly, DOMQuad, DOMMatrix, DOMMatrixReadOnly, SVGTextPositioningElement, WebKitCSSMatrix: DOMMatrix, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, SVGPathElement, SVGUseElement,
   Cache, CacheStorage, caches, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry, PerformanceObserver, PerformanceObserverEntryList, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceEventTiming, PerformancePaintTiming, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceLongTaskTiming, PerformanceServerTiming, VisibilityStateEntry, ReportingObserver, AbstractRange, Highlight, HighlightRegistry, StaticRange, Range, Selection, TreeWalker, NodeIterator, NodeFilter, DOMImplementation, DOMParser, XMLSerializer, DOMException, AbortController, AbortSignal, TextEncoder, TextDecoder, TextDecoderStream, btoa, atob, URL, webkitURL: URL, URLSearchParams, Blob, File, FileReader, FormData, Headers, Request, Response, fetch, XMLHttpRequest, XMLHttpRequestUpload, XMLHttpRequestEventTarget, ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, TextEncoderStream, CompressionStream, DecompressionStream, CountQueuingStrategy, ByteLengthQueuingStrategy, structuredClone, MessagePort, MessageChannel, BroadcastChannel, WebSocket, EventSource, Worker,
   setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback: clearTimeout, Window, Location, History, Navigator, Screen, Storage, Crypto, SubtleCrypto, CustomElementRegistry, MediaQueryList, FontFace, FontFaceSet, Animation: Animation_, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, console, navigator, clientInformation: navigator, history, screen, performance, crypto, customElements: new CustomElementRegistry(), localStorage: store(true), sessionStorage: store(false), getComputedStyle,
   window: G, self: G, frames: G, parent: N.above.length ? windowOf(N.above[0]) : G, top: N.above.length ? windowOf(N.above[N.above.length - 1]) : G, frameElement: null, closed: false, name: N.frameName, status: '', isSecureContext: N.secure(), origin: N.origin(), crossOriginIsolated: false, external: brand('External', { AddSearchProvider() { }, IsSearchProviderInstalled() { } }), scheduler: brand('Scheduler', { postTask: (f, o) => new Promise((ok, no) => { const g = () => { try { ok(f()); } catch (e) { no(e); } }, t = o && o.delay; t > 0 ? setTimeout(g, t) : soon(g); }), yield: () => new Promise(soon) }),
@@ -3847,7 +3894,7 @@ if (away) {
     else hide(C.prototype, n, { [n](...a) { return ask(this, k, n, 2, a); } }[n]);
   });
   // Custom elements are a matter of the page.
-  for (const k of ['caches', 'Cache', 'CacheStorage', 'CustomElementRegistry']) delete G[k];
+  for (const k of ['caches', 'Cache', 'CacheStorage', 'CustomElementRegistry', 'ServiceWorker', 'ServiceWorkerContainer', 'ServiceWorkerRegistration', 'NavigationPreloadManager']) delete G[k]; delete Navigator.prototype.serviceWorker;
   hide(G, 'customElements', null);
 }
 return {
@@ -3911,8 +3958,8 @@ return {
     }
   },
   use, settled,
-  worker: workerNews,
-  workerModule(u) { bring('', u).catch(report).then(() => N.workerReady()); },
+  worker: workerNews, served: srvNews, servedEnd: srvEnd, workerRan: srvUp,
+  workerModule(u) { bring('', u).then(srvUp, report).then(() => N.workerReady()); },
   imported(id, p, err) { const i = imps.get(id); imps.delete(id); if (i) err === null ? i[0](p) : i[1](new TypeError(err)); },
   moduleDone(p, id) { p.then(() => { if (id) deliver(wrap(id), new Event('load')); }, e => { report(e); if (id) deliver(wrap(id), new Event('load')); }); },
   farMail,

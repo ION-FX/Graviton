@@ -7,7 +7,9 @@ use crate::page::tab::{spawn, Config, Handle};
 use crate::given::{Given, Picked};
 use crate::page::wish::Wish;
 use crate::page::{ask, Cmd, Look, Out};
+use crate::serve::Want;
 use crate::shell::links::{Act, Links};
+use crate::shell::notice::Deed;
 use crate::shell::{passkey, speech};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -131,7 +133,19 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
     if let Some(s) = val("--notices") {
         crate::shell::notice::ALL.store(if s == "yes" { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     }
-    let t0 = Instant::now();
+    let (new, t0) = (tx.clone(), Instant::now());
+    crate::serve::set_shell(Box::new(move |w| match w {
+        Want::Notice(no, _, n) => {
+            println!("lasting notice: {} | {} | {}", n.title, n.body.replace('\n', " "), if n.icon.is_empty() { "no icon" } else { "icon" });
+            // Whoever has said this still holds on to all of that.
+            std::thread::spawn(move || [Deed::Shown, Deed::Clicked].into_iter().for_each(|d| crate::serve::noticed(no, d)));
+        }
+        Want::Hide(_) => println!("lasting notice: away"),
+        Want::Tab(url, from) => {
+            let nav = Box::new(crate::page::host::Nav { url: url.to_string(), ..Default::default() });
+            let _ = new.send((0, Out::OpenWin { no: 0, win: 0, name: String::new(), nav, from: Some(from), policy: Default::default() }));
+        }
+    }));
     let choice = std::cell::Cell::new((0u32, 0u32));
     // Nothing can be heard here, but the voices of the tests print what they say.
     let aloud = a.iter().any(|x| x == "--voices").then(|| Arc::new(Mutex::new(speech::Talk::default())));
@@ -152,6 +166,7 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
             };
             match what {
                 Wish::Right => say("ask"),
+                Wish::Front => println!("front"),
                 // Whoever wants to see what a page does then has clicked on it by now, and put it away.
                 Wish::Notice(n) => {
                     println!("notice: {} | {} | {}", n.title, n.body.replace('\n', " "), if n.icon.is_empty() { "no icon" } else { "icon" });

@@ -31,6 +31,8 @@ pub enum Wish {
     Keys,
     /// To have one made or used.
     Key(Box<Passkey>),
+    /// To be in front, as a service worker has said.
+    Front,
 }
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Speech {
@@ -180,6 +182,7 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> Result<()> 
         };
         askKeys |id: u32| { send(&h, id, Wish::Keys); };
         passkey |id: u32, what: S| Passkey::read(&what.0).map_or(0, |k| send(&h, id, Wish::Key(Box::new(k))));
+        srvFront | | { send(&h, 0, Wish::Front); };
         endNotice |ticket: u32| h.send(Out::Wish { ticket, origin: h.origin(), what: Wish::End });
     }
     Ok(())

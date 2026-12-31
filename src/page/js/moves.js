@@ -75,7 +75,7 @@ function farAsk(w, k, how, ...args) {
       if (sig && k === 'addEventListener') sig.addEventListener('abort', () => w.removeEventListener(args[0], f, !!o.capture));
     }
   }
-  return brVal(brAsk(to.win, { op: 'call', i: to.inst, t: to.t, k, args: l }));
+  return brVal(brAsk(to.win, { op: 'call', i: to.inst, t: to.t, k, args: l }), null);
 }
 const brRefTo = v => ({ __o: brStore(v), __w: N.win, __i: brInst });
 // An event that a script makes here for something over there: listeners of this window get the event itself.

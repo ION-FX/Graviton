@@ -3,10 +3,13 @@
 //! service of the desktop, which only the helper can talk to.
 use super::*;
 use crate::page::wish::{Notice, Wish};
+use crate::serve::Want;
 use std::sync::RwLock;
 
 /// So many of a tab can be there. The oldest one goes for the next one.
 const MOST: usize = 10;
+/// Those of service workers belong to no tab. The hub looks after them, and their tickets are its numbers.
+const WORKER: u32 = 0;
 /// A page can only ask so soon after the user has done something in it.
 const SOON: Duration = Duration::from_secs(30);
 
@@ -75,6 +78,20 @@ impl Browser {
         let l = |k| self.set.list(k).iter().filter_map(|o| o.as_str().map(str::to_string)).collect();
         *SAID.write().unwrap_or_else(|e| e.into_inner()) = (l("noticesOn"), l("noticesOff"));
     }
+    /// A service worker wants something.
+    pub(super) fn serve_wants(&mut self, w: Want) {
+        match w {
+            Want::Notice(no, origin, n) => self.wish(WORKER, no, origin, Wish::Notice(n)),
+            Want::Hide(no) => self.wish(WORKER, no, String::new(), Wish::End),
+            Want::Tab(url, from) => if self.may_open(&url.to_string(), Some(&from)) {
+                let cat = self.get(self.active).map_or(String::new(), |t| t.category.clone());
+                let new = self.add(&url.to_string(), &cat, None);
+                self.get_mut(new).unwrap().from = Some(from);
+                self.show_new(new, true);
+                self.win.raise();
+            },
+        }
+    }
     pub(super) fn wished(&self, tab: u32, ticket: u32, got: &str) {
         if let Some(p) = self.get(tab).and_then(|t| t.live.as_ref()) {
             p.send(Cmd::Wished { ticket, got: got.into() });
@@ -90,6 +107,10 @@ impl Browser {
                     m => self.wished(id, ticket, word(m)),
                 }
             }
+            Wish::Front => if crate::serve::front(&origin) {
+                self.activate(id);
+                self.win.raise();
+            },
             Wish::Notice(n) => {
                 if may(&origin) != May::Yes {
                     return self.wished(id, ticket, "failed");
@@ -97,7 +118,7 @@ impl Browser {
                 // One with the same tag takes the place of the other, whichever tab that is of.
                 let same = |o: &Open| !n.tag.is_empty() && o.tag == n.tag && o.origin == origin;
                 let old = self.notices.list.iter().find(|o| same(o)).map(|o| o.no);
-                let many = || Some(self.notices.list.iter().filter(|o| o.tab == id)).filter(|l| l.clone().count() >= MOST).and_then(|mut l| l.next()).map(|o| o.no);
+                let many = || Some(self.notices.list.iter().filter(|o| o.tab == id && (id != WORKER || o.origin == origin))).filter(|l| l.clone().count() >= MOST).and_then(|mut l| l.next()).map(|o| o.no);
                 if let Some(no) = old.or_else(many) {
                     self.end_notice(no);
                 }
@@ -135,6 +156,12 @@ impl Browser {
     pub(super) fn noticed(&mut self, no: u16, what: Deed) {
         let Some(i) = self.notices.list.iter().position(|o| o.no == no) else { return };
         let (tab, ticket) = (self.notices.list[i].tab, self.notices.list[i].ticket);
+        if tab == WORKER {
+            if matches!(what, Deed::Closed | Deed::Failed) {
+                self.notices.list.remove(i);
+            }
+            return crate::serve::noticed(ticket, what);
+        }
         match what {
             Deed::Shown => self.wished(tab, ticket, "shown"),
             Deed::Clicked => {
@@ -158,6 +185,12 @@ impl Browser {
         self.end_key(tab, None);
         let l: Vec<u16> = self.notices.list.iter().filter(|o| o.tab == tab).map(|o| o.no).collect();
         l.into_iter().for_each(|no| self.end_notice(no));
+    }
+
+    /// The browser ends.
+    pub(super) fn end_notices(&mut self) {
+        let l: Vec<u16> = self.notices.list.drain(..).map(|o| o.no).collect();
+        l.into_iter().for_each(|no| self.hide_notice(no));
     }
 
     #[cfg(not(target_os = "linux"))]

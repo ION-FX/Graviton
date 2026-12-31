@@ -21,20 +21,22 @@ const noteOf = (title, o, lasts) => {
 };
 // The picture of a notice in the size that all of them have, as the number of a canvas; 0 if there is none soon.
 const noteIcon = async u => {
-  if (!u || bare) return 0; const i = document.createElement('img'); i.src = u;
+  if (!u) return 0; const draw = (g, i, w, h) => { const k = 96 / Math.max(w, h); if (!w || !h) return 0; g.drawImage(i, (96 - w * k) / 2, (96 - h * k) / 2, w * k, h * k); return g; };
+  if (bare) try { const i = await Promise.race([fetch(u).then(r => r.blob()).then(b => createImageBitmap(b)), new Promise((r, no) => setTimeout(no, 5000))]); return draw(new OffscreenCanvas(96, 96).getContext('2d'), i, i.width, i.height); } catch { return 0; }
+  const i = document.createElement('img'); i.src = u;
   try { await Promise.race([i.decode(), new Promise((r, no) => setTimeout(no, 5000))]); } catch { return 0; }
-  const w = i.naturalWidth, h = i.naturalHeight, k = 96 / Math.max(w, h); if (!w || !h) return 0;
-  const c = document.createElement('canvas'); c.width = c.height = 96; const g = c.getContext('2d'); g.drawImage(i, (96 - w * k) / 2, (96 - h * k) / 2, w * k, h * k); return g;
+  const c = document.createElement('canvas'); c.width = c.height = 96; return draw(c.getContext('2d'), i, i.naturalWidth, i.naturalHeight);
 };
 const noteFire = (n, t) => deliver(n, new Event(t, { cancelable: t === 'click' }));
 class Notification extends EventTarget {
   constructor(title, o = undefined) {
     if (arguments.length === 0) throw new TypeError("Failed to construct 'Notification': 1 argument required, but only 0 present.");
+    if (N.srvRun()) throw new TypeError("Failed to construct 'Notification': A service worker shows them with ServiceWorkerRegistration.showNotification().");
     super(); hide(this, '_nt', { ...noteOf(title, o, false), no: 0, over: false }); noteShow(this);
   }
   get title() { return this._nt.title; } get dir() { return this._nt.dir; } get lang() { return this._nt.lang; } get body() { return this._nt.body; } get tag() { return this._nt.tag; } get icon() { return this._nt.icon; } get badge() { return this._nt.badge; } get vibrate() { return this._nt.vibrate; } get timestamp() { return this._nt.timestamp; } get renotify() { return this._nt.renotify; }
   get silent() { return this._nt.silent; } get requireInteraction() { return this._nt.requireInteraction; } get data() { return this._nt.data; } get actions() { return this._nt.actions; } get image() { return this._nt.image; }
-  close() { const s = this._nt; if (s.over) return; s.over = true; if (s.no) N.endNotice(s.no); }
+  close() { const s = this._nt; if (s.over) return; s.over = true; if (s.no) N.endNotice(s.no); if (s.at) srvAsk('unnote', { reg: s.at[0], no: s.at[1] }); }
   static get permission() { return noteMay(); } static get maxActions() { return 2; }
 }
 const noteShow = async n => {

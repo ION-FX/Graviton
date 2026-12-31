@@ -489,7 +489,7 @@ const ARGS: &str = include_str!("js/args.txt");
 /// something of, and `~` for a function that gives a promise even if it is called in the wrong way.
 unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw, late: Option<Raw>) -> bool {
     use qjs::*;
-    let own = |o: Raw, name: &str| {
+    let own = |o: Raw, name: &str, asked: bool| {
         let k = JS_NewAtomLen(cx, name.as_ptr().cast(), name.len() as _);
         let mut d: JSPropertyDescriptor = std::mem::zeroed();
         let r = JS_GetOwnProperty(cx, &mut d, o, k);
@@ -497,8 +497,13 @@ unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw, late: Option<Raw>) -> bool {
         if r <= 0 {
             return JS_UNDEFINED;
         }
-        JS_FreeValue(cx, d.getter);
         JS_FreeValue(cx, d.setter);
+        // For a property that is asked for, what does that.
+        if asked && JS_IsFunction(cx, d.getter) {
+            JS_FreeValue(cx, d.value);
+            return d.getter;
+        }
+        JS_FreeValue(cx, d.getter);
         d.value
     };
     let mut ok = true;
@@ -511,7 +516,7 @@ unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw, late: Option<Raw>) -> bool {
         if of.as_deref().is_some_and(|o| o != name) {
             continue;
         }
-        let c = late.map_or_else(|| own(g, name), |c| JS_DupValue(cx, c));
+        let c = late.map_or_else(|| own(g, name, false), |c| JS_DupValue(cx, c));
         if JS_IsObject(c) {
             if let Some(n) = number(n) {
                 ok &= JS_SetFunctionLength(cx, c, n) >= 0;
@@ -523,10 +528,10 @@ unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw, late: Option<Raw>) -> bool {
             for (k, n) in w {
                 let of_class = k.strip_prefix('.');
                 let k = of_class.unwrap_or(k);
-                let mut f = if JS_IsObject(proto) && of_class.is_none() { own(proto, k) } else { JS_UNDEFINED };
+                let mut f = if JS_IsObject(proto) && of_class.is_none() { own(proto, k, true) } else { JS_UNDEFINED };
                 if !JS_IsFunction(cx, f) {
                     JS_FreeValue(cx, f);
-                    f = own(c, k);
+                    f = own(c, k, true);
                 }
                 if JS_IsFunction(cx, f) {
                     if let Some(n) = number(n) {

@@ -31,6 +31,7 @@ pub mod popup;
 pub mod ports;
 pub mod rest;
 pub mod secret;
+pub mod serve;
 pub mod stage;
 pub mod report;
 mod wasm;
@@ -92,6 +93,8 @@ pub enum Msg {
     Own { gen: u32, id: u32, data: Vec<u8>, file: Option<std::fs::File> },
     /// Something has come of a wish (`wish.rs`).
     Wished { gen: u32, id: u32, got: String },
+    /// Something about service workers, or for one (`serve.rs`).
+    Served { gen: u32, what: String, data: Option<std::sync::Arc<Vec<u8>>> },
     /// `postMessage()` from the window `from`, for a page of the origin `to`.
     Mail { from: u32, origin: String, to: String, data: Vec<u8> },
     /// A same-origin window left a request in this engine's bridge inbox, or wants a callback run.

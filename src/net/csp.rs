@@ -68,7 +68,12 @@ impl Dir {
     }
 }
 
-/// Why a file may be trusted, apart from where it is.
+/// What the text of `crossorigin` says about cookies.
+pub fn cookies(how: &str) -> bool {
+    how.eq_ignore_ascii_case("use-credentials")
+}
+
+/// Why a file may be trusted, apart from where it is, and how it is asked for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trust {
     pub nonce: String,
@@ -78,6 +83,8 @@ pub struct Trust {
     pub sums: String,
     /// An extension wants it, for which the rules of the page do not go.
     pub free: bool,
+    /// What `crossorigin` says, if it is there: whether other origins get cookies.
+    pub cross: Option<bool>,
 }
 
 /// One policy, as a server or a `<meta>` has given it.
@@ -445,6 +452,14 @@ fn summed(l: &[String], sums: &str) -> bool {
     let mut own = sums.split_ascii_whitespace().filter_map(|s| sum(s.split('?').next()?)).peekable();
     own.peek().is_some() && own.all(|(a, v)| l.iter().filter_map(|s| sum_of(s)).any(|(b, w)| a == b && same_sum(v, w)))
 }
+/// The same for an answer. `open`: the page may read it. If not, it would learn from this what is in there.
+pub fn sound(sums: &str, open: bool, body: &[u8]) -> Result<(), String> {
+    let any = || sums.split_ascii_whitespace().filter_map(|s| sum(s.split('?').next()?)).next().is_some();
+    if sums.is_empty() || (open || !any()) && holds(sums, body) {
+        return Ok(());
+    }
+    Err(if open { "the file is not the one that `integrity` stands for" } else { "`integrity` needs `crossorigin` for a file of another origin" }.into())
+}
 /// Whether a file is what `integrity` says. Only the strongest kind that is given counts.
 pub fn holds(sums: &str, body: &[u8]) -> bool {
     let l = sums.split_ascii_whitespace().filter_map(|s| sum(s.split('?').next()?)).collect::<Vec<_>>();
@@ -598,6 +613,10 @@ mod tests {
         let lets = |sums: &str| c.request(Dir::ScriptElem, &b, false, &Trust { sums: sums.into(), parsed: true, ..Default::default() }).is_empty();
         assert!(lets(&sum) && !lets("") && !lets(&format!("{sum} sha256-other")) && !lets("nonsense"));
         assert!(holds(&sum, text) && !holds(&sum, b"alert(2)") && holds("", b"x") && !holds(&format!("{sum} sha512-xx"), text));
+        // A page that may not read a file does not hear whether it has guessed what is in there.
+        assert!(sound(&sum, true, text).is_ok() && sound(&sum, true, b"alert(2)").is_err());
+        assert_eq!(sound(&sum, false, text), sound(&sum, false, b"alert(2)"));
+        assert!(sound(&sum, false, text).is_err() && sound("", false, text).is_ok() && sound("nonsense", false, text).is_ok());
     }
 
     #[test]

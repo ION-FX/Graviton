@@ -1,9 +1,10 @@
 //! Asks for what a page will need while the page is still arriving, before the parser gets there.
 //! This runs on threads of the network; the document picks up the answers when it wants them.
 use super::compile::Loaded;
-use super::doc::style_request;
+use super::doc::{font_request, style_request};
 use super::frames::{may_show, Within};
 use super::host::script_request;
+use super::serve::Seat;
 use super::Msg;
 use crate::html::{lines, Scan, TWICE};
 use crate::net::csp::{self, Csp, Dir, Guard, Trust};
@@ -17,7 +18,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 /// Address, kind and whether it is asked for across origins.
-type Key = (String, Kind, bool, bool);
+type Key = (String, Kind, bool, bool, String);
 /// Makes the message once it is known who wants it.
 type Make = Box<dyn FnOnce(u32, u32) -> Msg + Send>;
 
@@ -32,6 +33,8 @@ enum Slot {
 pub enum Found {
     /// The address, whether it is a module, and why it may be trusted.
     Script(String, bool, Trust),
+    /// A module that a link asks for in advance.
+    Ahead(String, Trust),
     /// Its text, what addresses in it are relative to, and its nonce.
     Map(String, Url, String),
     /// A policy, and where `'self'` is.
@@ -93,6 +96,8 @@ pub struct Early {
     rules: Mutex<Csp>,
     /// Hears of what is asked for.
     tally: Arc<Tally>,
+    /// The place of the page among those that can have a service worker.
+    seat: Option<Arc<Seat>>,
 }
 
 impl Early {
@@ -103,8 +108,10 @@ impl Early {
     }
     /// Reads along while the answer to `r` arrives.
     /// `save` may take it for a file.
-    pub fn follow(r: &mut Request, tally: Arc<Tally>, within: Option<Arc<Within>>, mut save: impl FnMut(&Response) -> Option<Took> + Send + 'static, begin: impl FnOnce(Response) + Send + 'static) -> Arc<Early> {
-        let e = Arc::new(Early::new(tally));
+    pub fn follow(r: &mut Request, tally: Arc<Tally>, seat: Option<Arc<Seat>>, within: Option<Arc<Within>>, mut save: impl FnMut(&Response) -> Option<Took> + Send + 'static, begin: impl FnOnce(Response) + Send + 'static) -> Arc<Early> {
+        let mut e = Early::new(tally);
+        e.seat = seat;
+        let e = Arc::new(e);
         e.text.lock().unwrap().begin = Some(Box::new(begin));
         let me = Arc::downgrade(&e);
         r.pieces = Some(Pieces::new(move |p| {
@@ -260,7 +267,7 @@ impl Early {
         if has("modulepreload") {
             let t = trust(a);
             self.script(u.clone(), true, true, t.clone(), "other");
-            return Some(Found::Script(u.to_string(), true, t));
+            return Some(Found::Ahead(u.to_string(), t));
         }
         if has("preconnect") {
             if let Some((site, _)) = self.site.lock().unwrap().as_ref().filter(|_| self.warm.fetch_add(1, Ordering::Relaxed) < 8) {
@@ -273,7 +280,7 @@ impl Early {
             match a("as").unwrap_or("").to_ascii_lowercase().as_str() {
                 "script" => self.script(u, false, false, trust(a), "link"),
                 "style" => self.style(u, a("crossorigin"), false, false, trust(a)),
-                "font" if a("type").is_none_or(|t| t.is_empty() || t.contains("woff") || t.contains("ttf") || t.contains("otf")) => self.file(false, false, Trust::default(), |site| Request::get(u, Kind::Font, Some(site))),
+                "font" if a("type").is_none_or(|t| t.is_empty() || t.contains("woff") || t.contains("ttf") || t.contains("otf")) => self.file(false, false, Trust::default(), |site| font_request(u, site)),
                 _ => {}
             }
         }
@@ -282,16 +289,17 @@ impl Early {
 
     fn script(self: &Arc<Self>, u: Url, module: bool, late: bool, t: Trust, by: &'static str) {
         let Some((site, true)) = self.site.lock().unwrap().clone() else { return };
-        let (name, from) = (u.to_string(), site.origin());
-        let r = script_request(u, module, &site);
+        let (name, from, how, sums) = (u.to_string(), site.origin(), t.cross, t.sums.clone());
+        let r = Request { sums: t.sums.clone(), ..script_request(u, module, how, &site) };
         let note = self.note(by, by == "script" && !module && !late);
         self.ask(Request { late: late || r.late, note, ..r }, t, move |res| {
-            let res = Loaded::new(res, &name, module, &from).map(Box::new);
+            let res = Loaded::new(res, &name, module, how, &sums, &from).map(Box::new);
             Box::new(move |gen, id| Msg::Script { gen, id, res })
         });
     }
     fn style(self: &Arc<Self>, u: Url, how: Option<&str>, late: bool, held: bool, t: Trust) {
-        self.file(late, held, t, |site| style_request(u, how, site));
+        let sums = t.sums.clone();
+        self.file(late, held, t, |site| Request { sums, ..style_request(u, how, site) });
     }
     fn note(&self, by: &'static str, held: bool) -> Option<Note> {
         Some(Note { to: self.tally.clone(), by, held })
@@ -331,6 +339,7 @@ impl Early {
             l.insert(k.clone(), (Slot::Coming, stop.clone()));
         }
         req.cancel = Some(stop.clone());
+        req.by = self.seat.as_ref().and_then(|s| s.by(&req));
         let me = Arc::downgrade(self);
         net().fetch(req, move |res| {
             // Whoever wants it has the document, which has this.
@@ -462,17 +471,17 @@ impl Drop for Early {
 }
 
 /// Why an element may be trusted that has these attributes, see `Doc::trust`.
-fn trust<'a>(a: impl Fn(&str) -> Option<&'a str>) -> Trust {
+pub fn trust<'a>(a: impl Fn(&str) -> Option<&'a str>) -> Trust {
     let nonce = if a(TWICE).is_some() { "" } else { a("nonce").unwrap_or("") };
-    Trust { nonce: nonce.into(), parsed: true, sums: a("integrity").unwrap_or("").into(), free: false }
+    Trust { nonce: nonce.into(), parsed: true, sums: a("integrity").unwrap_or("").into(), free: false, cross: a("crossorigin").map(csp::cookies) }
 }
 fn key(r: &Request) -> Key {
     // What was asked for with cookies is not for a script that says it wants none.
-    (Url { fragment: None, ..r.url.clone() }.to_string(), r.kind, r.cors, r.kind == Kind::Style && r.credentials)
+    (Url { fragment: None, ..r.url.clone() }.to_string(), r.kind, r.cors, matches!(r.kind, Kind::Style | Kind::Script) && r.credentials, r.sums.clone())
 }
 
 /// Addresses and attributes in a `Link:` header.
-fn links(v: &str) -> Vec<(String, Vec<(String, String)>)> {
+pub fn links(v: &str) -> Vec<(String, Vec<(String, String)>)> {
     let mut l = vec![];
     let mut rest = v;
     while let Some((_, r)) = rest.split_once('<') {
@@ -537,7 +546,7 @@ mod tests {
         assert_eq!(l.len(), 3, "{l:?}");
         assert_eq!(l[0], Found::Script(d("b.js"), true, parsed.clone()));
         assert!(matches!(&l[1], Found::Map(t, u, _) if t == "{}" && u.to_string() == d("")));
-        assert_eq!(l[2], Found::Script(d("e.js"), true, parsed));
+        assert_eq!(l[2], Found::Ahead(d("e.js"), parsed));
         assert!(e.scripts(0).is_empty());
     }
 

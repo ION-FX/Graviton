@@ -18,6 +18,7 @@ use crate::ext::rules::Fate;
 use crate::ext::traffic::{self, Track};
 use crate::apart::inside;
 use crate::given::{Body, Gone, PIECE};
+use crate::serve::{self, talk::By, Got};
 use cookies::Jar;
 use sock::{sock, Sock};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -54,7 +55,7 @@ const BUSY: usize = 4;
 /// How many of them may wait for servers at the same time for the pages of one site: a server can keep
 /// one for as long as it likes, and the others need some too. As many as `BUSY` never wait for a server.
 const SHARE: usize = 16;
-const MAX_BODY: usize = 128 << 20;
+pub const MAX_BODY: usize = 128 << 20;
 /// All the lines before the body of an answer may be this long together, as in other browsers.
 const MAX_HEAD: usize = 256 << 10;
 /// Ports of other services, which a page could talk to in the words of HTTP: the list of the Fetch standard.
@@ -74,6 +75,18 @@ pub enum Kind {
     Fetch,
     /// The document of a frame.
     Frame,
+}
+
+/// What a script or a film is, for servers that want to know.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Use {
+    #[default]
+    None,
+    /// The script of a worker itself, and of a service worker.
+    Worker,
+    Service,
+    /// Only to be heard.
+    Audio,
 }
 
 /// Whether an answer that has been kept will do.
@@ -98,10 +111,15 @@ pub struct Request {
     /// Hears how much of that has gone out.
     pub gone: Option<Gone>,
     pub kind: Kind,
+    pub role: Use,
     /// Document that initiated the request; drives Referer, Origin and blocking.
     pub initiator: Option<Url>,
     pub cors: bool,
     pub credentials: bool,
+    /// Those go to every origin, as the page has said (`use-credentials`), and what it says about the file
+    /// (`integrity`). Only for its service worker to know.
+    pub always: bool,
+    pub sums: String,
     pub follow: bool,
     pub kept: Kept,
     /// Nothing waits for it, neither the first picture nor the parser.
@@ -126,6 +144,8 @@ pub struct Request {
     pub guard: Option<Arc<csp::Guard>>,
     /// The document that hears of it, see `performance`.
     pub note: Option<times::Note>,
+    /// What the service worker of who wants it has to know. Without this none is asked.
+    pub by: Option<Box<By>>,
 }
 #[derive(Clone)]
 pub struct Away(pub Arc<dyn Fn(Request) + Send + Sync>);
@@ -147,7 +167,7 @@ pub fn kept_apart(part: String, site: &str, bound: Option<&str>, from: Option<&s
 
 impl Request {
     pub fn get(url: Url, kind: Kind, initiator: Option<Url>) -> Self {
-        Request { url, method: "GET".into(), headers: vec![], body: Body::default(), gone: None, kind, initiator, cors: false, credentials: true, follow: true, kept: Kept::Fresh, late: false, cancel: None, pieces: None, replace: false, bound: None, away: None, asks: None, who: traffic::me(), track: None, guard: None, note: None }
+        Request { url, method: "GET".into(), headers: vec![], body: Body::default(), gone: None, kind, role: Use::None, initiator, cors: false, credentials: true, always: false, sums: String::new(), follow: true, kept: Kept::Fresh, late: false, cancel: None, pieces: None, replace: false, bound: None, away: None, asks: None, who: traffic::me(), track: None, guard: None, note: None, by: None }
     }
     /// How soon it is needed, in the words of RFC 9218.
     fn urgency(&self) -> &'static str {
@@ -949,7 +969,7 @@ impl Net {
         if job.req.url.scheme == "graviton-cert" {
             return self.open_cert_token(job);
         }
-        self.push(job, false);
+        self.enter(job, false);
     }
 
     /// Spends a one-time token from a certificate warning and opens the exact `https:` address that failed.
@@ -1457,6 +1477,44 @@ impl Net {
         self.work(job, None)
     }
 
+    /// Before anybody else, the service worker of who wants it is asked.
+    fn enter(&'static self, mut job: Job, again: bool) {
+        // For a document of another site this is not the one to ask. Its own process does.
+        let req = &job.req;
+        let strange = req.bound.as_deref().is_some_and(|b| b != "?" && b != crate::apart::outside::site(&req.url)) || req.kind == Kind::Frame && !req.within().is_empty();
+        if req.by.as_ref().is_some_and(|b| b.new) && strange {
+            job.req.by.take().iter().for_each(|b| serve::let_go(b));
+        }
+        // What the content blocker has something to say about does not get there.
+        let asks = job.req.by.is_some() && job.req.url.is_http() && !job.req.cancelled() && matches!(self.verdict(&job.req.url, job.req.kind, job.req.initiator.as_ref()), Verdict::Pass);
+        if !asks {
+            let only = job.req.by.as_ref().is_some_and(|b| b.only || b.part);
+            return if only { (job.done)(Err(serve::NOBODY.into())) } else { self.push(job, again) };
+        }
+        let part = job.req.by.as_ref().is_some_and(|b| b.part);
+        job.clock.worked();
+        let req = job.req.clone();
+        serve::ask(&req, move |got| match got {
+            Got::Pass | Got::None if job.req.by.as_ref().is_some_and(|b| b.only) => (job.done)(Err(serve::NOBODY.into())),
+            Got::Pass | Got::None => {
+                if matches!(got, Got::None) {
+                    job.clock.t.work = 0;
+                }
+                self.push(job, again);
+            }
+            Got::No(e) => (job.done)(Err(e)),
+            Got::With(r) if part => (job.done)(Ok(r)),
+            // The answer leads elsewhere. Scripts follow that themselves.
+            Got::With(r) if matches!(r.status, 301 | 302 | 303 | 307 | 308) && job.req.follow && !job.req.by.as_ref().is_some_and(|b| b.only) => self.answer(job, r, None),
+            Got::With(r) => {
+                job.clock.t.sw = r.times.sw;
+                let redirected = r.redirected || job.hops > 0;
+                let times = job.timed(&r);
+                (job.done)(Ok(Response { redirected, times, ..r }))
+            }
+        });
+    }
+
     /// Hands over a response, or follows it to another address.
     fn answer(&'static self, mut job: Job, resp: Response, packed: Option<Packed>) {
         if let Some(e) = job.old.take().filter(|_| resp.status == 304) {
@@ -1475,7 +1533,7 @@ impl Net {
             self.cache.changed(&job.req);
         }
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && job.req.follow {
-            if let Some(next) = resp.header("location").filter(|l| !l.is_empty()).and_then(|l| job.req.url.join(l)) {
+            if let Some(next) = resp.header("location").filter(|l| !l.is_empty()).and_then(|l| if resp.times.sw == serve::talk::OWN { Url::parse(l) } else { resp.url.join(l) }) {
                 // Not openly to a server that wants to be reached safely.
                 let next = self.safely(&next).unwrap_or(next);
                 let next = match job.req.guard.as_ref().map_or(Ok(next.clone()), |g| g.turn(&next)) {
@@ -1517,6 +1575,10 @@ impl Net {
                 job.tries = 0;
                 job.key = job.req.url.server();
                 job.local = self.cache.has_fresh(&job.req);
+                // What a server says does not go through the service worker again, except for pages wherever they are sent.
+                if resp.times.sw != 0 || job.req.by.as_ref().is_some_and(|b| b.new) && job.req.kind != Kind::Script {
+                    return self.enter(job, true);
+                }
                 return self.push(job, true);
             }
         }
@@ -1727,6 +1789,9 @@ impl Net {
         put(
             "Sec-Fetch-Dest",
             match req.kind {
+                _ if req.role == Use::Worker => "worker",
+                _ if req.role == Use::Service => "serviceworker",
+                _ if req.role == Use::Audio => "audio",
                 Kind::Document => "document",
                 Kind::Frame => "iframe",
                 Kind::Script => "script",
@@ -1737,7 +1802,13 @@ impl Net {
                 Kind::Fetch => "empty",
             },
         );
-        put("Sec-Fetch-Mode", if matches!(req.kind, Kind::Document | Kind::Frame) { "navigate" } else if req.cors { "cors" } else { "no-cors" });
+        let mode = match req.kind {
+            Kind::Document | Kind::Frame => "navigate",
+            _ if matches!(req.role, Use::Worker | Use::Service) => "same-origin",
+            _ if req.cors => "cors",
+            _ => "no-cors",
+        };
+        put("Sec-Fetch-Mode", mode);
         put(
             "Sec-Fetch-Site",
             match &req.initiator {

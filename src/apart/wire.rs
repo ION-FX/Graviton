@@ -13,7 +13,7 @@ use crate::net::csp::{Dir, Guard, Trust};
 use crate::net::times::Times;
 use crate::net::url::{Around, Url};
 use crate::net::ws::Ev;
-use crate::net::{Kept, Kind, Response};
+use crate::net::{Kept, Kind, Response, Use};
 use crate::page::ask::Kind as Asked;
 use crate::page::frames::Open;
 use crate::page::host::Nav;
@@ -228,6 +228,7 @@ macro_rules! names {
         }
     })* };
 }
+pub(crate) use names;
 /// Choices, each with a number. With `rest` at the end there are others, which are never sent.
 macro_rules! choices {
     ($t:ident { $($n:literal $v:ident $(($($a:ident),*))? $({ $($f:ident),* })?),* $(,)? } $($rest:ident)?) => {
@@ -261,6 +262,7 @@ names! {
     Reach: Same Link Any;
     Kind: Document Script Style Image Font Media Fetch Frame;
     Kept: Fresh Recent Checked Never;
+    Use: None Worker Service Audio;
     Asked: Alert Confirm Prompt Leave;
     Role: Opened Opener Former;
     Coop: None Popups Same Alone NoOpener;
@@ -272,7 +274,7 @@ names! {
 records! {
     Around { top, page, origin }
     Url { scheme, username, password, host, port, path, query, fragment, opaque, around }
-    Times { moved, begin, found, joined, safe, asked, heard, packed, whole, code, http, kept, hops, open, own }
+    Times { moved, begin, found, joined, safe, asked, heard, packed, whole, code, http, kept, hops, open, own, sw, work }
     Rect { x, y, w, h }
     IRect { x0, y0, x1, y1 }
     Look { dark, force, except }
@@ -280,7 +282,7 @@ records! {
     Mouse { kind, x, y, on, button, mods }
     Key { down, key, code, mods, repeat }
     Nav { url, replace, post, target, rules, form }
-    Trust { nonce, parsed, sums, free }
+    Trust { nonce, parsed, sums, free, cross }
     Guard { rules, dir, trust, upgrade, also }
     Picked { name, path, date, body }
     Drag { x, y, mods, step }
@@ -323,7 +325,7 @@ choices!(Out {
     50 OpenExternal(a),
     85 Ext(a), 86 Ran { no, frame, kids, what }, 87 Size(a, b),
 } rest);
-choices!(Wish { 1 Right, 2 Notice(a), 3 End, 4 Voices, 5 Say(a), 6 Hold(a), 7 Keys, 8 Key(a) });
+choices!(Wish { 1 Right, 2 Notice(a), 3 End, 4 Voices, 5 Say(a), 6 Hold(a), 7 Keys, 8 Key(a), 9 Front });
 choices!(Step { 1 Over(a), 2 Leave, 3 Drop(a) });
 choices!(Ev { 1 Open(a), 2 Text(a), 3 Binary(a), 4 Closed { code, reason, clean } });
 
@@ -396,7 +398,7 @@ mod tests {
         ] {
             same(&c);
         }
-        same(&Response { url: u, status: 200, status_text: "OK".into(), headers: vec![("a".into(), "b".into())], body: Default::default(), redirected: true, times: Times { moved: 1, begin: 2, found: 3, joined: 4, safe: 5, asked: 6, heard: 7, packed: 8, whole: 9, code: 2, http: 2, kept: 1, hops: 3, open: true, own: false } });
+        same(&Response { url: u, status: 200, status_text: "OK".into(), headers: vec![("a".into(), "b".into())], body: Default::default(), redirected: true, times: Times { moved: 1, begin: 2, found: 3, joined: 4, safe: 5, asked: 6, heard: 7, packed: 8, whole: 9, code: 2, http: 2, kept: 1, hops: 3, open: true, own: false, sw: 2, work: 5 } });
         same(&Ok::<(u8, i64), String>((1, -5)));
         same(&(Instant::now(), Some(Duration::from_millis(5)), Kind::Frame, (Cursor::Other, Asked::Leave)));
         let mut b = vec![];

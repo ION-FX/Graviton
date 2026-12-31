@@ -15,7 +15,7 @@ use crate::media::*;
 use crate::net::csp::{self, Dir, Trust};
 use crate::net::times::Note;
 use crate::net::url::Url;
-use crate::net::{self, Kind, Request};
+use crate::net::{self, Kind, Request, Use};
 use rquickjs::Ctx;
 /// Reads exactly `b` from a file at offset `at`, without moving its cursor.
 fn read_exact_at(f: &std::fs::File, b: &mut [u8], at: u64) -> std::io::Result<()> {
@@ -180,22 +180,25 @@ fn fetcher(d: &Doc, url: &Url, cors: bool, include: bool, stop: &Arc<AtomicBool>
             let note = std::sync::Mutex::new(Some(Note { to: d.tally.clone(), by, held: false }));
             // Each part can be sent on elsewhere, but the page hears only once that it may not be from there.
             let (guard, live, told) = (d.guard(Dir::Media, trust), d.csp.clone(), Arc::new(AtomicBool::new(false)));
+            let seat = d.seat.clone();
             Ok(Box::new(move |a, b, answer: Answer| {
                 let mut r = Request::get(url.clone(), Kind::Media, Some(from.clone()));
                 r.headers = vec![("Range".into(), format!("bytes={a}-{}", b - 1)), ("Accept-Encoding".into(), "identity".into())];
-                (r.cors, r.credentials, r.cancel) = (cors, cookies, Some(stop.clone()));
+                (r.cors, r.credentials, r.always, r.cancel) = (cors, cookies, include, Some(stop.clone()));
+                r.role = if by == "audio" { Use::Audio } else { Use::None };
                 (r.guard, r.note) = (guard.clone(), note.lock().unwrap().take());
+                r.by = seat.as_ref().and_then(|s| s.by(&r));
                 let (from, foreign, first) = (from.clone(), foreign.clone(), first.clone());
                 let (guard, live, told, asked) = (guard.clone(), live.clone(), told.clone(), csp::told_as(&url));
                 net::net().fetch(r, move |r| {
                     if let Some(g) = guard {
-                        let l = g.end(&r, |r| r.redirected.then(|| r.url.clone()));
+                        let l = g.end(&r, super::serve::led);
                         if !l.is_empty() && !told.swap(true, Ordering::Relaxed) {
                             live.tell(g.rules.clone(), l, asked);
                         }
                     }
                     // The address can lead to another site.
-                    if r.as_ref().is_ok_and(|r| !super::fetch::same(&from, &r.url)) {
+                    if r.as_ref().is_ok_and(|r| !super::serve::open(r).unwrap_or_else(|| super::fetch::same(&from, &r.url))) {
                         if !cors {
                             foreign.store(true, Ordering::Relaxed);
                         } else if r.as_ref().is_ok_and(|r| !super::fetch::allowed(r, &from.origin(), include)) {

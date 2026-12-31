@@ -132,9 +132,9 @@ pub struct Loaded {
     ahead: Option<Arc<Ahead>>,
 }
 impl Loaded {
-    /// `name` is the address that was asked for, `from` the origin of the page. Runs on a thread of
+    /// `name` is the address that was asked for, `how` see `Trust::cross`, `sums` what `integrity` says, `from` the origin of the page. Runs on a thread of
     /// the network, and has the script compiled on another one.
-    pub fn new(r: Result<Response, String>, name: &str, module: bool, from: &str) -> Result<Loaded, String> {
+    pub fn new(r: Result<Response, String>, name: &str, module: bool, how: Option<bool>, sums: &str, from: &str) -> Result<Loaded, String> {
         let r = r?;
         if r.status >= 400 {
             return Err(format!("HTTP {}", r.status));
@@ -142,21 +142,24 @@ impl Loaded {
         // What the page has made itself or has on its own disk comes without a name worth checking.
         is_script(&r, module && r.url.is_http(), module)?;
         // Whoever imports a module can read it, so another origin has to allow that (CORS). A classic
-        // script from there runs without being asked, but stays closed to modules.
-        let far = r.url.is_http() && r.url.origin() != from;
-        if module && far && !super::fetch::allowed(&r, from, false) {
+        // script from there runs without being asked, but stays closed to modules, unless the page wants to
+        // have it allowed (`crossorigin`).
+        let asks = module || how.is_some();
+        let far = !super::serve::open(&r).unwrap_or_else(|| !r.url.is_http() || r.url.origin() == from);
+        if asks && far && !super::fetch::allowed(&r, from, how == Some(true)) {
             return Err("the other origin does not allow reading it (CORS)".into());
         }
+        crate::net::csp::sound(sums, asks || !far, &r.body)?;
         let json = r.mime().ends_with("json");
         let secret = r.header("cache-control").is_some_and(|c| c.to_ascii_lowercase().contains("no-store"));
         // The bytecode is kept on disk for the next visit. Not for the process of a tab: it would get
         // back whatever an earlier one of the site has handed in, and the engine runs bytecode unchecked.
-        let site = (r.url.is_http() && !secret && crate::apart::inside::me().is_none()).then(|| from.to_string());
+        let site = (r.url.is_http() && !secret && r.times.sw == 0 && crate::apart::inside::me().is_none()).then(|| from.to_string());
         let (url, turned) = (r.url.to_string(), r.redirected);
         let text = Arc::new(r.into_text());
         let imports = if module && !json { catch_unwind(|| modules::imports(&text)).unwrap_or_default() } else { vec![] };
         let ahead = (text.len() >= MIN && !(json && module)).then(|| Ahead::start(text.clone(), name.into(), module, site));
-        Ok(Loaded { text, module, json, open: module || !far, url, turned, imports, ahead })
+        Ok(Loaded { text, module, json, open: asks || !far, url, turned, imports, ahead })
     }
 }
 
@@ -524,7 +527,7 @@ wait(Promise.resolve(41)).then(v => later = v);
     fn loaded(text: &str, name: &str) -> Loaded {
         let mime = if name.ends_with("json") { "application/json" } else { "text/javascript" };
         let r = Response { url: crate::net::url::Url::parse("data:x").unwrap(), status: 200, status_text: String::new(), headers: vec![("content-type".into(), mime.into())], body: Arc::new(text.into()), redirected: false, times: Default::default() };
-        Loaded::new(Ok(r), name, true, "").unwrap()
+        Loaded::new(Ok(r), name, true, None, "", "").unwrap()
     }
     /// Imports a module; those marked are compiled ahead. Returns what they left in `log`.
     fn import(files: Vec<(&'static str, bool, &str)>) -> String {
@@ -596,7 +599,7 @@ wait(Promise.resolve(41)).then(v => later = v);
     fn what_may_run() {
         fn load(url: &str, h: &[(&str, &str)], module: bool) -> Result<Loaded, String> {
             let r = Response { url: crate::net::url::Url::parse(url).unwrap(), status: 200, status_text: String::new(), headers: h.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), body: Arc::new(b"1".to_vec()), redirected: false, times: Default::default() };
-            Loaded::new(Ok(r), url, module, "https://a.test")
+            Loaded::new(Ok(r), url, module, None, "", "https://a.test")
         }
         let (js, text) = (("content-type", "text/javascript"), ("content-type", "text/plain"));
         // A module of another origin needs its leave. A classic script runs without, but no module reads it.
@@ -609,6 +612,18 @@ wait(Promise.resolve(41)).then(v => later = v);
         assert!(load("https://a.test/m", &[("content-type", "text/csv")], false).is_err() && load("https://a.test/m", &[("content-type", "image/png")], false).is_err());
         assert!(load("https://a.test/m", &[text, ("x-content-type-options", "nosniff")], false).is_err());
         assert!(load("https://a.test/d.json", &[("content-type", "application/json")], true).is_ok_and(|l| l.json));
+        // With `crossorigin` the other origin is asked for a classic script as well. Only then the page hears whether it is
+        // the right file.
+        let far = |h: &[(&str, &str)], how, sums: &str| {
+            let r = Response { url: crate::net::url::Url::parse("https://b.test/m.js").unwrap(), status: 200, status_text: String::new(), headers: h.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), body: Arc::new(b"1".to_vec()), redirected: false, times: Default::default() };
+            Loaded::new(Ok(r), "https://b.test/m.js", false, how, sums, "https://a.test").map(|l| l.open)
+        };
+        let (all, us, money) = (("access-control-allow-origin", "*"), ("access-control-allow-origin", "https://a.test"), ("access-control-allow-credentials", "true"));
+        // `echo -n 1 | openssl dgst -sha256 -binary | openssl base64`
+        const ONE: &str = "sha256-a4ayc/80/OGda4BO/1o/V0etpOqiLx1JwB5S3beHW0s=";
+        assert!(far(&[js], Some(false), "").is_err() && far(&[js, all], Some(true), "").is_err());
+        assert_eq!([far(&[js, all], Some(false), ""), far(&[js, us, money], Some(true), ""), far(&[js, all], Some(false), ONE)], [const { Ok(true) }; 3]);
+        assert!(far(&[js, all], Some(false), "sha256-b4ayc/80/OGda4BO/1o/V0etpOqiLx1JwB5S3beHW0s=").is_err() && far(&[js, all], None, ONE).is_err());
     }
 
     #[test]

@@ -119,6 +119,10 @@ impl Images {
             _ => u,
         }
     }
+    /// The elements whose picture is still on its way.
+    pub fn coming(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.of.iter().filter(|(_, o)| self.map.get(&o.0).is_some_and(|i| matches!(i.state, State::Loading))).map(|o| *o.0)
+    }
     /// Whether script may read what the element shows.
     pub fn open(&self, n: NodeId) -> bool {
         self.of.get(&n).and_then(|(u, _)| self.map.get(u)).is_some_and(|i| i.open)
@@ -465,11 +469,18 @@ fn slot_width(sizes: Option<&str>, env: &Env) -> f32 {
 
 /// `src` takes part if it is given and there is nothing else for a normal screen.
 fn from_set<'a>(d: &'a Dom, n: NodeId, sizes: Option<&'a str>, src: Option<&'a str>, env: &Env) -> Option<(&'a str, f32)> {
-    let mut c = srcset(d.attr(n, "srcset")?);
+    choose(d.attr(n, "srcset")?, d.attr(n, "sizes").or(sizes), src, env)
+}
+/// The picture that a link asks for in advance if there are several.
+pub fn ahead(set: &str, sizes: Option<&str>, src: Option<&str>, env: &Env) -> Option<String> {
+    choose(set, sizes, src, env).map(|p| p.0.trim().to_string())
+}
+fn choose<'a>(set: &'a str, sizes: Option<&'a str>, src: Option<&'a str>, env: &Env) -> Option<(&'a str, f32)> {
+    let mut c = srcset(set);
     if let Some(u) = src.map(|u| u.trim()).filter(|u| !u.is_empty() && !c.is_empty() && c.iter().all(|x| !x.2 && x.1 != 1.)) {
         c.push((u, 1., false));
     }
-    let sw = slot_width(d.attr(n, "sizes").or(sizes), env);
+    let sw = slot_width(sizes, env);
     for x in c.iter_mut() {
         if x.2 {
             x.1 /= sw;

@@ -66,7 +66,7 @@ fn told<'js>(cx: &Ctx<'js>, e: &Entry, zero: Instant, page: bool) -> rquickjs::R
     let mut n = e.marks(zero, page).to_vec();
     n.extend(if open { [moved, t.packed, t.whole] } else { [0; 3] }.map(|n| n as f64));
     let hops = if page && !t.own { 0 } else { t.hops };
-    n.extend([e.status as f64, (open && t.kept == 1) as u32 as f64, e.held as u32 as f64, hops as f64]);
+    n.extend([e.status as f64, (open && t.kept == 1) as u32 as f64, e.held as u32 as f64, hops as f64, e.worked(zero)]);
     let out = Array::new(cx.clone())?;
     [e.url.as_str(), e.by, http, &e.mime, code, &e.server].iter().enumerate().try_for_each(|(i, s)| out.set(i, *s))?;
     n.iter().enumerate().try_for_each(|(i, v)| out.set(i + 6, *v))?;

@@ -22,6 +22,7 @@ mod opfs;
 mod page;
 mod paint;
 mod pool;
+mod serve;
 mod shell;
 mod svg;
 mod system;

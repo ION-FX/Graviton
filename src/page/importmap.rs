@@ -65,6 +65,8 @@ pub struct ImportMap {
     top: Rules,
     /// Rules for scripts at an address or below it, longer addresses first.
     scopes: Vec<(Box<str>, Rules)>,
+    /// What the files at addresses have to be, as `integrity` has it.
+    sums: HashMap<Box<str>, Box<str>>,
 }
 
 impl ImportMap {
@@ -84,7 +86,17 @@ impl ImportMap {
                 self.scopes[i].1.add(m, base);
             }
         }
+        if let Some(Json::Obj(l)) = j.get("integrity") {
+            for (k, v) in l {
+                if let (Some(u), Some(v)) = (address(k, base), v.as_str()) {
+                    self.sums.entry(u.to_string().into()).or_insert(v.into());
+                }
+            }
+        }
         true
+    }
+    pub fn sum(&self, url: &str) -> &str {
+        self.sums.get(url).map_or("", |s| s)
     }
     /// The address of what a script at `base` means by `spec`.
     pub fn resolve(&self, base: &str, spec: &str) -> Option<String> {
@@ -110,6 +122,11 @@ mod tests {
         let mut m = ImportMap::default();
         l.iter().for_each(|t| assert!(m.add(t, &Url::parse("https://a.example/app/page").unwrap())));
         m
+    }
+    #[test]
+    fn sums() {
+        let m = map(&[r#"{"integrity": {"./x.js": "sha256-a", "https://b.example/y.js": "sha256-b", "bare": "sha256-c", "/z.js": 1}}"#, r#"{"integrity": {"/app/x.js": "sha256-d"}}"#]);
+        assert_eq!(["https://a.example/app/x.js", "https://b.example/y.js", "bare", "https://a.example/z.js"].map(|u| m.sum(u)), ["sha256-a", "sha256-b", "", ""]);
     }
     const FROM: &str = "https://cdn.example/assets/main.js";
 

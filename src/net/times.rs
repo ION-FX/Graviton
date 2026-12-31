@@ -42,6 +42,10 @@ pub struct Times {
     pub open: bool,
     /// It was never sent on to another origin.
     pub own: bool,
+    /// A service worker has answered, and with whose answer: a place in `serve::talk::SORT`.
+    pub sw: u8,
+    /// When it was asked.
+    pub work: u32,
 }
 
 pub const SPOKEN: [&str; 4] = ["", "http/1.1", "h2", "http/1.0"];
@@ -77,6 +81,10 @@ impl Clock {
         let (t, own) = (self.t, req.url.server() == next.server());
         self.t = Times { moved: self.at(Instant::now()), hops: t.hops.saturating_add(1), open: t.open && open(req.initiator.as_ref(), r, self.away), own: t.own && own, ..Times::default() };
     }
+    /// A service worker is asked now.
+    pub fn worked(&mut self) {
+        self.t.work = self.at(Instant::now());
+    }
     pub fn line(&mut self, l: &Line) {
         (self.t.begin, self.t.found, self.t.joined) = (self.at(l.begin), self.at(l.found), self.at(l.joined));
         self.t.safe = l.safe.map_or(0, |s| self.at(s));
@@ -97,9 +105,10 @@ impl Clock {
     /// unless it is for a page itself, which looks after that.
     pub fn done(&self, req: &Request, r: &Response) -> Times {
         let whole = r.times.whole.max(r.body.len() as u64);
-        let t = Times { whole, open: self.t.open && open(req.initiator.as_ref(), r, self.away), ..self.t };
+        let packed = if self.t.sw > 0 { whole } else { self.t.packed };
+        let t = Times { whole, packed, open: self.t.open && open(req.initiator.as_ref(), r, self.away), ..self.t };
         let page = matches!(req.kind, Kind::Document | Kind::Frame);
-        if t.open || page { t } else { Times { own: t.own, ..Times::default() } }
+        if t.open || page { t } else { Times { own: t.own, sw: t.sw, ..Times::default() } }
     }
 }
 
@@ -138,6 +147,15 @@ pub struct Entry {
     pub held: bool,
 }
 impl Entry {
+    /// When a service worker was asked, or 0.
+    pub fn worked(&self, zero: Instant) -> f64 {
+        // That is the page's own worker, so it may know, whoever has answered.
+        if self.t.work == 0 {
+            return 0.;
+        }
+        let at = self.base + Duration::from_micros(self.t.work as u64);
+        self.end.map_or(at, |e| e.min(at)).saturating_duration_since(zero).as_micros() as f64 / 1000.
+    }
     /// `startTime redirectStart redirectEnd fetchStart domainLookupStart domainLookupEnd connectStart connectEnd
     /// secureConnectionStart requestStart responseStart responseEnd` in milliseconds after `zero`. `page`: it is for the
     /// document itself, which sees all but where it was sent on by others.
@@ -146,7 +164,7 @@ impl Entry {
         let t = &self.t;
         let (begin, end) = (ms(self.begin), self.end.map_or(0., ms));
         if !t.open && !page {
-            return [begin, 0., 0., begin, 0., 0., 0., 0., 0., 0., 0., end];
+            return [begin, 0., 0., self.worked(zero).max(begin), 0., 0., 0., 0., 0., 0., 0., end];
         }
         // Another process has counted, and nothing can be later than the end.
         let at = |n: u32| self.end.map_or(self.base + Duration::from_micros(n as u64), |e| e.min(self.base + Duration::from_micros(n as u64)));
@@ -154,13 +172,16 @@ impl Entry {
         let from = if went && t.moved > 0 { ms(at(t.moved)) } else { ms(self.base) };
         let seen = went && if page { t.own } else { t.open };
         let start = if seen { begin } else if went && !page { from } else { begin };
+        // A service worker comes before all of the rest.
+        let went = from;
+        let from = if t.work > 0 { ms(at(t.work)).max(from) } else { from };
         // There was a connection already, or none was needed.
         let or = |n: u32| if n > 0 { ms(at(n)).max(from) } else { from };
         let safe = if t.joined > 0 { if t.safe > 0 { or(t.joined) } else { 0. } } else if self.url.starts_with("https:") && t.http > 0 { from } else { 0. };
         let ready = if t.safe > 0 { t.safe } else { t.joined };
         let asked = or(t.asked).max(or(ready));
         let heard = if t.heard > 0 { or(t.heard).max(asked) } else if self.end.is_some() { end } else { 0. };
-        [start, if !seen { 0. } else if page { ms(self.base) } else { begin }, if seen { from } else { 0. }, from, or(t.begin), or(t.found), or(t.found), or(ready), safe, asked, heard, end]
+        [start, if !seen { 0. } else if page { ms(self.base) } else { begin }, if seen { went } else { 0. }, from, or(t.begin), or(t.found), or(t.found), or(ready), safe, asked, heard, end]
     }
 }
 
@@ -400,6 +421,14 @@ mod tests {
         // A document that others have sent on does not hear of it.
         e.t.own = false;
         assert_eq!(e.marks(zero, true)[..4], [10., 0., 0., 14.]);
+        assert_eq!(e.worked(zero), 0.);
+        // The service worker was asked first, and has then asked the server.
+        e.t = Times { work: 500, ..t };
+        assert_eq!(e.marks(zero, false), [10., 0., 0., 10.5, 11., 12., 12., 15., 13., 15.1, 19., 20.]);
+        assert_eq!(e.worked(zero), 10.5);
+        // Whatever another process says, that was not after the end. Of what comes from elsewhere it is all that a page sees.
+        e.t = Times { work: 50_000, open: false, ..t };
+        assert_eq!((e.worked(zero), e.marks(zero, false)), (20., [10., 0., 0., 20., 0., 0., 0., 0., 0., 0., 0., 20.]));
         // A clock that says more than there was.
         e.t = Times { asked: 50_000, heard: 60_000, ..t };
         assert_eq!(e.marks(zero, false)[9..], [20., 20., 20.]);

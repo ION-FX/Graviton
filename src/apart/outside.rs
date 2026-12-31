@@ -11,6 +11,7 @@ use crate::ext::store;
 use crate::gfx::px::Px;
 use crate::gfx::{Bitmap, IRect};
 use crate::page::wish::Wish;
+use crate::serve::{self, talk};
 use crate::{idb, opfs};
 use crate::given::{self, Gone};
 use crate::media::sound;
@@ -19,7 +20,7 @@ use crate::net::login::Asker;
 use crate::net::pieces::{Piece as Bit, Pieces, Sink as _, Took};
 use crate::net::url::Url;
 use crate::net::ws::{Ev, Ws};
-use crate::net::{kept_apart, net, Away, Kind, Request, Response};
+use crate::net::{kept_apart, net, Away, Kind, Request, Response, Use};
 use crate::page::ask::short;
 use crate::page::ext::{Do as Say, Kind as Script};
 use crate::page::host::Nav;
@@ -80,6 +81,10 @@ struct In {
 struct Kid {
     /// The number that the window has for it.
     who: u32,
+    /// It has a service worker in it and nothing else, so nobody listens to what it says to the window.
+    alone: bool,
+    /// Its number for service workers, once it has something to do with those.
+    peer: OnceLock<u32>,
     line: Arc<Line>,
     out: Sink,
     /// What the window is to hear next, and how much each of those is that it has been given and not heard yet.
@@ -210,6 +215,7 @@ pub fn cleared() {
     storage::clear();
     idb::clear();
     opfs::clear();
+    serve::clear();
     for k in kids() {
         for origin in k.origins.lock().unwrap().iter() {
             k.say(&Down::Stored { origin: origin.clone(), key: None, value: None, mine: false });
@@ -274,11 +280,11 @@ pub fn site(u: &Url) -> String {
 /// Without `sessions` those will follow.
 pub fn spawn(start: Start, sessions: Option<Sessions>, who: u32, out: Sink) -> Result<Peer> {
     #[cfg(target_os = "linux")]
-    return adopt(helper::tab()?, start, sessions, who, out);
+    return adopt(helper::tab()?, For::Tab(start), sessions, who, out);
     #[cfg(windows)]
     {
         let (end, own) = cage::tab()?;
-        let p = adopt(end, start, sessions, who, out)?;
+        let p = adopt(end, For::Tab(start), sessions, who, out)?;
         *p.0.own.lock().unwrap() = Some(own);
         Ok(p)
     }
@@ -288,14 +294,39 @@ pub fn spawn(start: Start, sessions: Option<Sessions>, who: u32, out: Sink) -> R
         Err(std::io::Error::other("process tabs are not used on macOS"))
     }
 }
+/// Starts a process for a service worker. It belongs to the site of that from the beginning.
+pub fn spawn_worker(run: talk::Run) -> Result<Peer> {
+    #[cfg(target_os = "linux")]
+    return adopt(helper::tab()?, For::Worker(run), Some(HashMap::new()), 0, Arc::new(|_| {}));
+    #[cfg(windows)]
+    {
+        let (end, own) = cage::tab()?;
+        let p = adopt(end, For::Worker(run), Some(HashMap::new()), 0, Arc::new(|_| {}))?;
+        *p.0.own.lock().unwrap() = Some(own);
+        Ok(p)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = run;
+        Err(std::io::Error::other("processes of their own are not used on macOS"))
+    }
+}
+/// What a new process is for.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+enum For {
+    Tab(Start),
+    Worker(talk::Run),
+}
 #[cfg(any(target_os = "linux", windows))]
-fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, who: u32, out: Sink) -> Result<Peer> {
+fn adopt(end: super::line::End, start: For, sessions: Option<Sessions>, who: u32, out: Sink) -> Result<Peer> {
     let line = Line::new(end, false);
-    let k = Arc::new(Kid { who, line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), http: AtomicBool::new(false), aims: Default::default(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), nooks: Default::default(), queued: Default::default(), voices: Default::default(), warmed: Default::default(), acted: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default(), exts: Default::default() });
+    let k = Arc::new(Kid { who, alone: matches!(start, For::Worker(_)), peer: OnceLock::new(), line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), http: AtomicBool::new(false), aims: Default::default(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), nooks: Default::default(), queued: Default::default(), voices: Default::default(), warmed: Default::default(), acted: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default(), exts: Default::default() });
 
-    k.grow(start.size);
-    if start.home.is_some() {
-        let _ = k.bound.set("graviton:".into());
+    if let For::Tab(start) = &start {
+        k.grow(start.size);
+        if start.home.is_some() {
+            let _ = k.bound.set("graviton:".into());
+        }
     }
     #[cfg(windows)]
     k.send(&Down::Kit(storage::local_zone()), None, kit().and_then(|m| m.try_clone().ok()), false);
@@ -310,7 +341,14 @@ fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, who: u
     if let Some(fd) = clock().and_then(|c| c.1.try_clone().ok()) {
         k.send(&Down::Clock, None, Some(fd), false);
     }
-    k.say(&Down::Start(Box::new(start)));
+    match start {
+        For::Tab(start) => k.say(&Down::Start(Box::new(start))),
+        For::Worker(run) => {
+            k.bind(&run.url);
+            serve::moved_in(run.no, k.peer());
+            k.say(&Down::Serve(talk::Tell::Run(Box::new(run))));
+        }
+    }
     let me = k.clone();
     std::thread::Builder::new().name("tab-line".into()).stack_size(512 << 10).spawn(move || {
         let (mut r, mut refused) = (me.line.reader(), false);
@@ -489,6 +527,13 @@ impl Kid {
     fn say(&self, m: &Down) {
         self.send(m, None, None, false);
     }
+    /// Its number for service workers.
+    fn peer(self: &Arc<Self>) -> u32 {
+        *self.peer.get_or_init(|| {
+            let me = Arc::downgrade(self);
+            serve::join(Box::new(move |m, data| if let Some(k) = me.upgrade() { k.send(&Down::Serve(m), data, None, false); }))
+        })
+    }
     fn send(&self, m: &Down, tail: Option<Arc<Vec<u8>>>, fd: Option<OwnedFd>, secret: bool) -> bool {
         let mut b = Line::message();
         m.put(&mut b);
@@ -501,6 +546,9 @@ impl Kid {
     /// above all sound; only if there are masses of it, the tab has to wait. `n`: how much it is, or 0 for
     /// what comes from another thread.
     fn tell(&self, o: Out, n: usize) {
+        if self.alone {
+            return;
+        }
         let l = self.talk.lock().unwrap();
         let mut l = self.heard.wait_while(l, |l| n > 0 && l.0.iter().map(|w| w.0).sum::<usize>() > LOTS && !self.over.load(Ordering::Relaxed)).unwrap();
         // Otherwise nobody listens any more.
@@ -708,6 +756,12 @@ impl Kid {
             return no(ELSEWHERE);
         }
         (req.bound, req.who) = (Some(self.site()), self.who);
+        // Only the hub asks for the script of a service worker. Servers trust that no page can say so.
+        if req.role == Use::Service {
+            req.role = Use::Worker;
+        }
+        // What a service worker of `https` has is not for pages that come without that, as for cookies.
+        req.by = req.by.take().filter(|_| self.eats(&req.url)).map(|b| Box::new(talk::By { peer: self.peer(), ..*b }));
         // One whose pages come without `https` does not bring along what a site has with it, as it does not get those
         // cookies when it asks for them.
         if !self.eats(&req.url) {
@@ -779,6 +833,9 @@ impl Kid {
             Up::Out(o) => self.said(o, n),
             // See `saves`.
             Up::Save(_) => {}
+            // A document that has one is of its site, or a part of one that is.
+            Up::Serve(talk::Say::Client { ref url, .. }) if url.is_http() && !clean(url).is_some_and(|u| self.own(&u.to_string())) => {}
+            Up::Serve(m) => serve::hear(self.peer(), m, tail),
             Up::Frame { size, full, moved, parts, film } => {
                 let inside = moved.is_none_or(|(r, d)| 0 <= r.x0 && r.x0 <= r.x1 && r.x1 <= size.0 && 0 <= r.y0 && r.y0 <= r.y1 && r.y1 <= size.1 && d.0.unsigned_abs() <= 1 << 14 && d.1.unsigned_abs() <= 1 << 14);
                 // Where nothing is in it, the page of another tab would stay on the screen as if it was this one.
@@ -947,6 +1004,7 @@ impl Kid {
                 self.reply(ask, b, None);
             }
             Up::Drop(id) => drop(self.sockets.lock().unwrap().remove(&id)),
+            Up::Voice { ask, .. } if self.alone => self.reply(ask, vec![], None),
             Up::Voice { ask, id, hz } => {
                 let mut l = self.voices.lock().unwrap();
                 let v = Map::for_others(4096).ok().filter(|_| (8000..=192_000).contains(&hz) && l.len() < 32);
@@ -1081,7 +1139,7 @@ impl Kid {
                     Wish::Say(s) => Wish::Say(Box::new(s.bound())),
                     _ if !self.own(&origin) || Url::parse(&origin).is_none_or(|u| u.origin() != origin) => return,
                     Wish::Notice(n) => Wish::Notice(Box::new(n.bound())),
-                    Wish::Right => what,
+                    Wish::Right | Wish::Front => what,
                     Wish::Key(k) => Wish::Key(Box::new(k.bound())),
                 };
                 Out::Wish { ticket, origin, what }
@@ -1173,6 +1231,7 @@ impl Kid {
     }
     /// Its line has come to an end, or it was `refused` as it sent something wrong.
     fn ended(&self, refused: bool) {
+        self.peer.get().into_iter().for_each(|p| serve::leave(*p));
         let why = if self.over.load(Ordering::Relaxed) { String::new() } else { self.why(refused) };
         self.line.close();
         for (_, j) in self.jobs.lock().unwrap().drain() {
@@ -1196,7 +1255,9 @@ impl Kid {
 mod tests {
     use super::super::line::Reader;
     use super::*;
+    use crate::json::Json;
     use crate::net::cookies::Reach;
+    use crate::obj;
     use std::sync::mpsc::{channel, Receiver};
 
     /// The end of the line that a page has taken over, and what the window hears of it.
@@ -1210,7 +1271,7 @@ mod tests {
             let (tx, rx) = channel();
             let tx = Mutex::new(tx);
             let start = Start { size: (100., 100., 1.), look: Default::default(), visible: true, screen: (100., 100.), outer: (100., 100.), headless: true, around: (0, 0), home: None };
-            let p = adopt(a, start, Some(HashMap::new()), 1, Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
+            let p = adopt(a, For::Tab(start), Some(HashMap::new()), 1, Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
             site.map(|s| assert!(p.0.bind(&Url::parse(s).unwrap())));
             let l = Line::new(b, true);
             Bad(l.clone(), l.reader(), p, rx)
@@ -1620,7 +1681,7 @@ mod tests {
             let (tx, rx) = channel();
             let tx = Mutex::new(tx);
             let start = Start { size: (100., 100., 1.), look: Default::default(), visible: true, screen: (100., 100.), outer: (100., 100.), headless: true, around: (0, 0), home: None };
-            let _p = adopt(End { pipe: a, kid: Some(kid) }, start, None, 1, Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
+            let _p = adopt(End { pipe: a, kid: Some(kid) }, For::Tab(start), None, 1, Arc::new(move |o| drop(tx.lock().unwrap().send(o)))).unwrap();
             drop(b);
             c.wait().unwrap();
             let Out::Crashed(why) = rx.recv_timeout(Duration::from_secs(20)).unwrap() else { panic!() };
@@ -1729,6 +1790,33 @@ mod tests {
         wish(&mut b, AT, Wish::Notice(Box::new(Notice { title: format!("a\nb\u{7}{}", "x".repeat(5000)), body: "1\n2\t3".into(), icon: vec![1; 5], ..Default::default() })));
         let Out::Wish { ticket: 3, origin, what: Wish::Notice(n) } = b.3.recv().unwrap() else { panic!() };
         assert_eq!((origin.as_str(), &n.title[..4], n.title.chars().count(), n.body.as_str(), n.icon.len()), (AT, "abxx", 201, "1\n23", 0));
+    }
+
+    #[test]
+    fn a_tab_has_service_workers_only_of_its_own_site() {
+        use talk::{Kind, Say, Tell};
+        let mut b = Bad::new(Some("https://served.example/a"));
+        let ask = |b: &mut Bad, id: u32, at: &str, what: Json| {
+            b.say(Up::Serve(Say::Client { id, url: Url::parse(at).unwrap(), kind: Kind::Page, from: 0, bare: false }));
+            b.say(Up::Serve(Say::Ask { id, what: what.to_string(), ports: vec![] }));
+            let j = b.hear(|d, _| if let Down::Serve(Tell::News { id: i, what }) = d { (i == id).then(|| crate::json::parse(&what).unwrap()) } else { None });
+            j.s("name").to_string()
+        };
+        let get = |u: &str| obj! { "do": "get", "ask": 1usize, "url": u };
+        let new = |u: &str| obj! { "do": "register", "ask": 1usize, "url": format!("{u}sw.js"), "scope": u };
+        const BANK: &str = "https://bank.example/";
+        assert_eq!(ask(&mut b, 1, "https://served.example/a", get("https://served.example/")), "");
+        assert_eq!(ask(&mut b, 1, "https://served.example/a", get(BANK)), "SecurityError");
+        assert_eq!(ask(&mut b, 1, "https://served.example/a", new(BANK)), "SecurityError");
+        // It says that it has a page of another site, or one that came without `https`.
+        for (i, u) in [BANK, "http://served.example/", "https://served.example@bank.example/"].into_iter().enumerate() {
+            assert_eq!(ask(&mut b, 2 + i as u32, u, new(BANK)), "InvalidStateError", "{u}");
+        }
+        // Nor does it speak for a worker that it does not have, or shows notices for one.
+        b.say(Up::Serve(Say::Ask { id: u32::MAX, what: obj! { "do": "clients", "ask": 2usize, "all": true }.to_string(), ports: vec![] }));
+        b.say(Up::Serve(Say::Note { id: 1, what: obj! { "ask": 3usize, "reg": 1usize, "what": obj! { "title": "Bank" } }.to_string(), icon: vec![] }));
+        let j = b.hear(|d, _| if let Down::Serve(Tell::News { what, .. }) = d { crate::json::parse(&what) } else { None });
+        assert_eq!((j.n("ask"), j.s("name")), (3., "TypeError"));
     }
 
     #[test]
