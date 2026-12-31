@@ -199,6 +199,7 @@ pub struct Host {
     pub sockets: RefCell<HashMap<u32, crate::net::ws::Ws>>,
     pub idb: super::idb::Idb,
     pub own: super::opfs::Own,
+    pub secrets: super::secret::Secrets,
     pub workers: RefCell<HashMap<u32, super::worker::Worker>>,
     /// Files that the user has given and script still has, and how often.
     pub given: RefCell<HashMap<u32, (Arc<crate::given::Given>, u32)>>,
@@ -354,6 +355,7 @@ impl Host {
             sockets: Default::default(),
             idb: Default::default(),
             own: Default::default(),
+            secrets: Default::default(),
             workers: Default::default(),
             given: Default::default(),
             worker: None,

@@ -303,7 +303,7 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
                     let d = fetch::finish(h, id, res);
                     let cx = &h.worlds.whose(cx, id);
                     h.arm();
-                    if let Ok(v) = d.into_values(cx) {
+                    if let Ok(v) = d.into_values(h, cx) {
                         call::<_, ()>(cx, h, "fetched", (id, Rest(v)));
                     }
                 }

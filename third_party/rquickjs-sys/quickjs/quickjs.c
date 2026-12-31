@@ -19626,6 +19626,20 @@ static __exception int js_op_using_check(JSContext *ctx, JSValueConst val,
     return 0;
 }
 
+/* graviton: calls next() of the iterator of a for-await loop. An iterator that
+   fails is not closed: without its catch offset nothing knows of it, until
+   js_iterator_get_value_done puts it back. */
+static __exception int js_for_await_of_next(JSContext *ctx, JSValue *sp)
+{
+    JSValue obj;
+    sp[-1] = JS_UNDEFINED;
+    obj = JS_Call(ctx, sp[-2], sp[-3], 0, NULL);
+    if (JS_IsException(obj))
+        return -1;
+    sp[0] = obj;
+    return 0;
+}
+
 static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp)
 {
     JSValue obj, value;
@@ -19639,6 +19653,7 @@ static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp)
     if (JS_IsException(value))
         return -1;
     JS_FreeValue(ctx, obj);
+    sp[-2] = JS_NewCatchOffset(ctx, 0); /* graviton: see js_for_await_of_next */
     sp[-1] = value;
     sp[0] = js_bool(done);
     if (done) {
@@ -21955,6 +21970,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 goto exception;
             sp += 1;
             *sp++ = JS_NewCatchOffset(ctx, 0);
+            BREAK;
+        CASE(OP_for_await_of_next):
+            sf->cur_pc = pc;
+            if (js_for_await_of_next(ctx, sp))
+                goto exception;
+            sp += 1;
             BREAK;
         CASE(OP_iterator_get_value_done):
             sf->cur_pc = pc;
@@ -32521,10 +32542,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         if (is_async) {
             /* call the next method */
             /* stack: iter_obj next catch_offset */
-            emit_op(s, OP_dup3);
-            emit_op(s, OP_drop);
-            emit_op(s, OP_call_method);
-            emit_u16(s, 0);
+            emit_op(s, OP_for_await_of_next);
             /* get the result of the promise */
             emit_op(s, OP_await);
             /* unwrap the value and done values */
@@ -42059,7 +42077,7 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 130 /* graviton: not the format of upstream */
+#define BC_VERSION 131 /* graviton: not the format of upstream */
 
 typedef struct BCWriterState {
     JSContext *ctx;

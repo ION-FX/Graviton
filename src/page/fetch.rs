@@ -83,18 +83,20 @@ pub struct Done {
     heads: Vec<String>,
     body: Arc<Vec<u8>>,
     redirected: bool,
+    /// What there really is if script must not see it. It can pass it on, see `secret.rs`.
+    secret: Option<Arc<Response>>,
 }
 impl Done {
     fn fail(e: impl Into<String>) -> Done {
-        Done { err: Some(e.into()), status: 0, text: String::new(), url: String::new(), heads: vec![], body: Default::default(), redirected: false }
+        Done { err: Some(e.into()), status: 0, text: String::new(), url: String::new(), heads: vec![], body: Default::default(), redirected: false, secret: None }
     }
-    pub fn into_values<'js>(self, c: &Ctx<'js>) -> rquickjs::Result<Vec<Value<'js>>> {
+    pub fn into_values<'js>(self, h: &Host, c: &Ctx<'js>) -> rquickjs::Result<Vec<Value<'js>>> {
         let err = match self.err {
             Some(e) => e.into_js(c)?,
             None => Value::new_null(c.clone()),
         };
         let body = Arc::try_unwrap(self.body).unwrap_or_else(|b| (*b).clone());
-        Ok(vec![err, self.status.into_js(c)?, self.text.into_js(c)?, self.url.into_js(c)?, self.heads.into_js(c)?, Buf(body).into_js(c)?, self.redirected.into_js(c)?])
+        Ok(vec![err, self.status.into_js(c)?, self.text.into_js(c)?, self.url.into_js(c)?, self.heads.into_js(c)?, Buf(body).into_js(c)?, self.redirected.into_js(c)?, self.secret.map_or(0, |r| h.secrets.keep(r)).into_js(c)?])
     }
 }
 
@@ -390,7 +392,7 @@ pub fn part(cx: &Ctx, h: &Host, id: u32, p: Part) {
     let cx = &h.worlds.whose(cx, id);
     match p {
         Part::Head(d) => {
-            if let Ok(v) = d.into_values(cx) {
+            if let Ok(v) = d.into_values(h, cx) {
                 call::<_, ()>(cx, h, "flow", (id, true, Rest(v)));
             }
         }
@@ -411,16 +413,16 @@ pub fn finish(h: &Host, id: u32, r: Result<Response, String>) -> Done {
     }
 }
 fn check(r: Response, i: &Info) -> Done {
-    let opaque = |url: String| Done { err: None, status: 0, text: String::new(), url, heads: vec![], body: Default::default(), redirected: false };
+    let opaque = |url: String, r: Response| Done { err: None, status: 0, text: String::new(), url, heads: vec![], body: Default::default(), redirected: false, secret: Some(Arc::new(r)) };
     if matches!(r.status, 301 | 302 | 303 | 307 | 308) && i.redirect != "follow" {
         if i.mode != "no-cors" && i.far() > 0 && !i.allowed(&r) {
             return Done::fail(format!("{} blocked by CORS policy", r.url));
         }
-        return if i.redirect == "manual" { opaque(r.url.to_string()) } else { Done::fail("unexpected redirect") };
+        return if i.redirect == "manual" { opaque(r.url.to_string(), r) } else { Done::fail("unexpected redirect") };
     }
     let own = i.far() == 0 && i.own(&r.url);
     if !own && i.mode == "no-cors" {
-        return opaque(String::new());
+        return opaque(String::new(), r);
     }
     if !own && !i.allowed(&r) {
         return Done::fail(format!("{} blocked by CORS policy", r.url));
@@ -431,7 +433,7 @@ fn check(r: Response, i: &Info) -> Done {
         let k = k.to_ascii_lowercase();
         !k.starts_with("set-cookie") && (own || safe(&k))
     });
-    Done { err: None, status: r.status, text: r.status_text.clone(), url: r.url.to_string(), heads: heads.flat_map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect(), body: r.body.clone(), redirected: r.redirected }
+    Done { err: None, status: r.status, text: r.status_text.clone(), url: r.url.to_string(), heads: heads.flat_map(|(k, v)| [k.to_ascii_lowercase(), v.clone()]).collect(), body: r.body.clone(), redirected: r.redirected, secret: None }
 }
 
 /// Synchronous `XMLHttpRequest`.

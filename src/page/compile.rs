@@ -321,6 +321,31 @@ pub fn text_bytes(cx: &Ctx) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes the bytecode of the engine's own scripts anew, see `third_party/README.md`.
+    #[test]
+    #[ignore]
+    fn make_engine_scripts() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("third_party/rquickjs-sys/quickjs");
+        for name in ["array-fromasync", "iterator-zip", "iterator-zip-keyed"] {
+            let text = std::fs::read_to_string(dir.join(format!("builtin-{name}.js"))).unwrap();
+            let rt = Runtime::new().unwrap();
+            let b = Context::full(&rt).unwrap().with(|cx| unsafe {
+                let (c, src) = (cx.as_raw().as_ptr(), CString::new(&*text).unwrap());
+                let f = qjs::JS_Eval(c, src.as_ptr(), text.len() as _, c"x.js".as_ptr(), (qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_COMPILE_ONLY) as i32);
+                let mut n = 0;
+                let p = qjs::JS_WriteObject(c, &mut n, f, (qjs::JS_WRITE_OBJ_BYTECODE | qjs::JS_WRITE_OBJ_STRIP_SOURCE | qjs::JS_WRITE_OBJ_STRIP_DEBUG) as i32);
+                qjs::JS_FreeValue(c, f);
+                let v = std::slice::from_raw_parts(p, n as usize).to_vec();
+                qjs::js_free(c, p as _);
+                v
+            });
+            let at = format!("qjsc_builtin_{}", name.replace('-', "_"));
+            let rows: String = b.chunks(8).map(|r| r.iter().fold(String::new(), |s, b| format!("{s} 0x{b:02x},")) + "\n").collect();
+            let t = format!("/* File generated automatically by the QuickJS-ng compiler. */\n\n#include <inttypes.h>\n\nconst uint32_t {at}_size = {};\n\nconst uint8_t {at}[{}] = {{\n{rows}}};\n\n", b.len(), b.len());
+            std::fs::write(dir.join(format!("builtin-{name}.h")), t).unwrap();
+        }
+    }
     use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 
     /// The texts of functions in the forms that minified scripts have, where columns do not help.

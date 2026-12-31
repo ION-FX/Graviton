@@ -106,4 +106,4 @@ if (bare) hide(FileSystemFileHandle.prototype, 'createSyncAccessHandle', { async
 } }.createSyncAccessHandle);
 const ownRoot = async () => { if (!N.ownOpen()) throw new DOMException('Storage directory access is denied because the context is not allowed to store anything.', 'SecurityError'); return ownHandle(true, []); };
 // How much there is of everything that is stored.
-const storageUse = async () => { const r = await idbUsage(); if (!N.ownOpen()) return r; const [, n] = await ownAsk(ownUsage, []); if (n) { r.usage += n; r.usageDetails.fileSystem = n; } return r; };
+const storageUse = async () => { const r = await idbUsage(), c = await chDisk.size(); if (c) { r.usage += c; r.usageDetails.caches = c; } if (!N.ownOpen()) return r; const [, n] = await ownAsk(ownUsage, []); if (n) { r.usage += n; r.usageDetails.fileSystem = n; } return r; };

@@ -101,6 +101,7 @@ Changes to the C code are marked with `graviton:`:
 - Strings of one ASCII character exist once per runtime.
 - `sort` with a function gives the order that Chrome gives, also if the function never returns 1 or 0.
 - Dates as text end in the name of the time zone (`js_zone_name`).
+- `for await` does not close an iterator that has failed (`js_for_await_of_next`).
 - An asynchronous generator that has ended answers all requests that wait, not only the next one.
 - Outside of `[ ]` the flag `v` of a regular expression forbids nothing more than `u`.
 - `f(...x)` and `apply` take 131072 arguments instead of 65535.
@@ -121,6 +122,5 @@ Changes to the C code are marked with `graviton:`:
 
 `tests/props.js` checks that none of these shortcuts can be noticed.
 
-`builtin-*.h` hold bytecode, made with `qjsc -C -ss -o builtin-x.h builtin-x.js` from a build of
-this copy. They have to be made anew when the bytecode format, the opcodes or the list of
+`builtin-*.h` hold bytecode, made with `cargo test make_engine_scripts -- --ignored`. They have to be made anew when the bytecode format, the opcodes or the list of
 predefined atoms changes.

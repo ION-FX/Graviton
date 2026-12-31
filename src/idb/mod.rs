@@ -538,14 +538,15 @@ impl Engine {
             Op::Open { n, name, version } => return !p.conns.contains_key(&n) && self.ask(id, n, name, Some(version)),
             Op::Delete { n, name } => return self.ask(id, n, name, None),
             Op::List(n) => {
-                let all = self.bases.values().filter(|e| e.version > 0).map(|e| (e.name.clone(), e.version)).collect();
+                let all = self.bases.values().filter(|e| e.version > 0 && key::name(&e.name)).map(|e| (e.name.clone(), e.version)).collect();
                 self.say(id, Event::Listed { n, all });
             }
             Op::Usage(n) => {
                 self.group.measure();
                 // Only what is its own. How much there may be depends on what others have, so it is not exact.
                 let files = self.group.files.lock().unwrap();
-                let used = self.bases.values().map(|e| e.base.as_ref().map_or_else(|| e.path.as_ref().and_then(|p| files.get(p).copied()).unwrap_or(0), |b| b.told())).sum();
+                // How large the hidden ones are would tell how much other sites have answered.
+                let used = self.bases.values().filter(|e| key::name(&e.name)).map(|e| e.base.as_ref().map_or_else(|| e.path.as_ref().and_then(|p| files.get(p).copied()).unwrap_or(0), |b| b.told())).sum();
                 drop(files);
                 let most = self.group.most.load(Relaxed);
                 self.say(id, Event::Usage { n, used, most: if most == 0 { 0 } else { 1 << most.ilog2() } });
@@ -616,7 +617,7 @@ impl Engine {
         true
     }
     fn ask(&mut self, page: u32, n: u32, name: Vec<u8>, version: Option<Option<u64>>) -> bool {
-        if !key::name(&name) || version == Some(Some(0)) {
+        if !key::name(&name) && !key::is_hidden(&name) || version == Some(Some(0)) {
             return false;
         }
         // It waits here until it is answered, and a connection that comes of it stays.
@@ -1225,6 +1226,29 @@ mod tests {
         a.say(&[count(2), Op::Commit { tx: 2, sure: true }]);
         assert!(matches!(a.hear(), Event::Count { n: 0, .. }));
         assert!(matches!(a.hear(), Event::Done(2)));
+    }
+
+    #[test]
+    fn hidden_ones_are_told_to_nobody() {
+        let a = Tab::new("hidden", "o");
+        let (before, _) = a.usage();
+        a.say(&[Op::Open { n: 1, name: key::hidden("db"), version: Some(1) }]);
+        assert!(matches!(a.hear(), Event::Upgrade { n: 1, old: 0, .. }));
+        a.say(&[Op::AddStore(1, Store { id: 1, name: text("s"), path: value::Path::None, auto: false, indexes: vec![] }), Op::Commit { tx: 1, sure: true }]);
+        assert!(matches!(a.hear(), Event::Done(1)));
+        a.say(&[begin(2, true), put(2, "k", 100_000), Op::Commit { tx: 2, sure: true }]);
+        assert!(matches!(a.hear(), Event::Key { .. }));
+        assert!(matches!(a.hear(), Event::Done(2)));
+        // One with the name that a page can give is another one.
+        a.open(3, None);
+        a.say(&[Op::List(4)]);
+        assert!(matches!(a.hear(), Event::Listed { all, .. } if all.len() == 1 && all[0].0 == text("db")));
+        assert!(a.usage().0 < before + 100_000);
+        // Other things than these are no names.
+        let mut n = vec![];
+        key::number(&mut n, key::NUMBER, 1.);
+        a.say(&[Op::Open { n: 5, name: n, version: None }]);
+        assert!(matches!(a.hear(), Event::Closed(_)));
     }
 
     #[test]

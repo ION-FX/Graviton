@@ -118,6 +118,15 @@ pub fn split(b: &[u8]) -> Option<(&[u8], &[u8])> {
 pub fn good(b: &[u8]) -> bool {
     split(b).is_some_and(|(_, rest)| rest.is_empty())
 }
+/// What the browser itself calls a database that a page must not know of. No page can say that.
+pub fn hidden(name: &str) -> Vec<u8> {
+    let mut o = vec![];
+    bytes(&mut o, name.as_bytes());
+    o
+}
+pub fn is_hidden(b: &[u8]) -> bool {
+    b.first() == Some(&BYTES) && good(b)
+}
 /// The name of a database, store or index is a text and nothing else.
 pub fn name(b: &[u8]) -> bool {
     b.first() == Some(&TEXT) && good(b)

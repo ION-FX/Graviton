@@ -53,6 +53,8 @@ pub struct Idb {
     busy: Cell<bool>,
     /// Transactions that are under way.
     live: RefCell<HashSet<u32>>,
+    /// Requests for what scripts must not see, see `secret.rs`.
+    secret: RefCell<HashSet<u32>>,
 }
 impl Idb {
     pub fn close(&self) {
@@ -60,6 +62,7 @@ impl Idb {
         self.packed.borrow_mut().take();
         self.fresh.set(0);
         self.live.borrow_mut().clear();
+        self.secret.borrow_mut().clear();
     }
     /// Whether something would be lost if the page went now.
     pub fn is_busy(&self) -> bool {
@@ -192,15 +195,21 @@ fn read<'js>(main: &Ctx<'js>, h: &Host, mut b: &[u8]) -> Result<Vec<(Ctx<'js>, V
             Event::Done(n) => ("done", n, none(), none()),
             Event::Aborted { tx, name, text } => ("aborted", tx, name.into_js(cx)?, text.into_js(cx)?),
             Event::Key { req, key } => ("key", req, Buf(key).into_js(cx)?, none()),
+            Event::Got { req, items, .. } if h.idb.secret.borrow_mut().remove(&req) => ("count", req, secret(h, &items).unwrap_or(0).into_js(cx)?, none()),
             Event::Got { req, more, items } => {
-                let (mut i, mut far) = (&items[..], vec![]);
+                let (mut i, mut far, mut bad) = (&items[..], vec![], false);
                 let mut o = h.idb.open.borrow_mut();
                 while let Some(x) = (!i.is_empty()).then(|| talk::item(&mut i)).flatten() {
+                    // They have not been asked for in the right way.
+                    bad |= x.value.first() == Some(&SECRET);
                     for no in x.far {
                         far.push(Buf(o.as_mut().and_then(|o| o.rooms.remove(&no)).unwrap_or_default()).into_js(cx)?);
                     }
                 }
                 drop(o);
+                if bad {
+                    return Err(Error::Unknown);
+                }
                 (if more { "some" } else { "got" }, req, Buf(items).into_js(cx)?, if far.is_empty() { none() } else { far.into_js(cx)? })
             }
             Event::Count { req, n } => ("count", req, (n as f64).into_js(cx)?, none()),
@@ -222,6 +231,40 @@ fn read<'js>(main: &Ctx<'js>, h: &Host, mut b: &[u8]) -> Result<Vec<(Ctx<'js>, V
         }
     }
     Ok(all)
+}
+/// What a value begins with that no script gets, instead of `value::VERSION`.
+const SECRET: u8 = 0xfe;
+/// An answer of another site that was put away, and the number that script gets for it.
+fn secret(h: &Host, mut items: &[u8]) -> Option<u32> {
+    let x = talk::item(&mut items)?;
+    let mut v = x.value.strip_prefix(&[SECRET])?;
+    let far = x.far.first().and_then(|no| h.idb.open.borrow_mut().as_mut()?.rooms.remove(no));
+    let r = match value::next(&mut v)? {
+        value::Tok::Bytes(b) => super::secret::unpack(b),
+        value::Tok::Far(..) => super::secret::unpack(&far?),
+        _ => None,
+    };
+    r.map(|r| h.secrets.keep(Arc::new(r)))
+}
+/// Puts one away. The engine has its bytes in a buffer that no script gets.
+fn put_secret(cx: &Ctx, h: &Host, tx: u32, req: u32, store: u32, no: u32) -> Result<()> {
+    let b = super::secret::pack(&*h.secrets.get(no).ok_or(Error::Unknown)?);
+    let c = cx.as_raw().as_ptr();
+    let mut o = vec![SECRET];
+    let mut far = vec![];
+    if b.len() > LARGE {
+        o.push(value::FAR);
+        value::size(&mut o, 0);
+        value::size(&mut o, b.len() as u64);
+        far.push(Own::new(c, unsafe { qjs::JS_NewArrayBufferCopy(c, b.as_ptr(), b.len() as _) })?);
+    } else {
+        o.push(value::BYTES);
+        value::size(&mut o, b.len() as u64);
+        o.extend(b);
+    }
+    *h.idb.packed.borrow_mut() = Some((o, far));
+    put(h, tx, req, store, true, None);
+    Ok(())
 }
 /// The number that an event is about, which its world has given out. Parts of values belong to one that follows.
 fn whose(e: &Event) -> Option<u32> {
@@ -948,6 +991,13 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> Result<()> 
         iFresh |c: Ctx<'js>| h.idb.fresh.set(h.idb.fresh.get() | 1 << worlds::number(&c));
         iTell |what: S, n: u32, sure: bool| tell(&h, &what.0, n, sure);
         iOpen |n: u32, name: Value<'js>, v: Value<'js>| if let Some(name) = buf(&name) { h.idb.op(Op::Open { n, name, version: v.as_number().map(|v| v as u64) }) };
+        // Those of the browser itself, see `key::hidden`.
+        iOpenOwn |n: u32, name: S, version: u32| h.idb.op(Op::Open { n, name: key::hidden(&name.0), version: Some(version as u64) });
+        iPutSecret |c: Ctx<'js>, tx: u32, req: u32, store: u32, no: u32| put_secret(&c, &h, tx, req, store, no);
+        iGetSecret |tx: u32, req: u32, store: u32, key: Value<'js>| {
+            h.idb.secret.borrow_mut().insert(req);
+            h.idb.op(Op::Get { tx, req, find: Find { store, index: 0, range: range(&key, &key, 0), skip: 0, back: false, once: false, values: true, most: 1, enough: 64 << 10, whole: false } });
+        };
         iDelete |n: u32, name: Value<'js>| if let Some(name) = buf(&name) { h.idb.op(Op::Delete { n, name }) };
         iBegin |n: u32, conn: u32, write: bool, strict: bool, stores: Vec<u32>| h.idb.op(Op::Begin { n, conn, write, strict, stores });
         iKey |c: Ctx<'js>, v: Value<'js>, help: Value<'js>| key_of(&c, &v, &help).map(|k| k.map(Buf));

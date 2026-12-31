@@ -141,11 +141,37 @@ test('frames', async () => {
 });
 test('caches', async () => {
   if (!location.protocol.startsWith('http')) return;
-  const c = await caches.open('a'); ok('same', [await caches.open('a') === c, await caches.has('a'), await caches.keys()], [true, true, ['a']]);
+  const c = await caches.open('a'); ok('there', [c instanceof Cache, await caches.has('a'), (await caches.keys()).includes('a')], [true, true, true]);
   await c.put('/x?1', new Response('one', { status: 201, headers: { a: 'b' } })); await c.add('frame.html'); const m = await c.match('/x?1#z');
   ok('found', [m.status, m.headers.get('a'), await m.text(), await (await c.match('/x?1')).text(), await c.match('/x'), (await c.match('/x', { ignoreSearch: true })).status, (await (await caches.match('frame.html')).text()).includes('frameOnly')], [201, 'b', 'one', 'one', undefined, 201, true]);
   await c.put('/x?1', new Response('two')); ok('replaced', [(await c.keys()).length, await (await c.match('/x?1')).text(), await c.delete('/x?1'), await c.delete('/x?1'), await caches.delete('a'), await caches.has('a')], [2, 'two', true, false, true, false]);
   let e = ''; try { await c.put(new Request('/p', { method: 'POST' }), new Response('')); } catch (x) { e = x.name; } ok('only GET', e, 'TypeError');
+});
+test('loops that wait', async () => {
+  const l = [], it = next => ({ [Symbol.asyncIterator]() { return this; }, next, async return() { l.push('closed'); return {}; } }), loop = async (n, next, f = () => { }) => { try { for await (const x of it(next)) f(); } catch (e) { l.push(n + e); } };
+  await loop('a', async () => { throw 1; }); await loop('b', () => { throw 2; }); await loop('c', async () => ({ get done() { throw 3; } })); await loop('d', async () => ({ get value() { throw 4; } })); await loop('e', async () => 5); await loop('f', async () => ({}), () => { throw 6; });
+  for await (const x of it(async () => ({ value: 1 }))) break; try { for await (const x of [1, Promise.reject(7)]) l.push(x); } catch (e) { l.push('g' + e); }
+  ok('only those that go on are closed', l, ['a1', 'b2', 'c3', 'd4', 'eTypeError: iterator must return an object', 'closed', 'f6', 'closed', 1, 'g7']);
+  const r = new Response('x'); await r.text(); let e = ''; try { r.body.getReader(); } catch (x) { e = x.name; } ok('what was read keeps its reader', [r.body.locked, r.bodyUsed, e], [true, true, 'TypeError']);
+});
+test('caches that last', async () => {
+  if (!location.protocol.startsWith('http')) return;
+  await caches.delete('b'); const c = await caches.open('b'), name = async f => { try { return await f(); } catch (e) { return e.name; } };
+  await c.put('/a', new Response(new Uint8Array(3e5).fill(7), { headers: { 'x-a': '1' } })); const w = new Worker(URL.createObjectURL(new Blob([`onmessage = async e => {
+    const d = await caches.open('b'), m = await d.match(e.data); postMessage([m.headers.get('x-a'), (await m.bytes()).reduce((a, b) => a + b, 0), (await caches.keys()).includes('b'), (await d.keys())[0].url]); };`])));
+  ok('a worker has the same', await new Promise(r => { w.onmessage = e => r(e.data); w.postMessage(new URL('/a', location).href); }), ['1', 21e5, true, new URL('/a', location).href]); w.terminate();
+  await c.put(new Request('/v', { headers: { 'x-b': '1' } }), new Response('one', { headers: { vary: 'x-b' } })); await c.put(new Request('/v', { headers: { 'x-b': '2' } }), new Response('two', { headers: { vary: 'x-b' } }));
+  const v = async (h, o) => { const r = await c.match(new Request('/v', { headers: h }), o); return r && r.text(); };
+  ok('vary', [await v({ 'x-b': '2' }), await v({ 'x-b': '1' }), await v({}), await v({}, { ignoreVary: true }), (await c.matchAll('/v', { ignoreVary: true })).length, (await c.keys()).map(q => q.headers.get('x-b'))], ['two', 'one', undefined, 'one', 2, [null, '1', '2']]);
+  ok('refused', [await name(() => c.put('/x', new Response('', { status: 206 }))), await name(() => c.put('/x', new Response('', { headers: { vary: '*' } }))), await name(() => c.put('data:,', new Response(''))), await name(() => c.addAll(['frame.html', 'frame.html'])), await name(() => c.addAll(['frame.html', 'nothing-there'])), (await c.keys()).length], ['TypeError', 'TypeError', 'TypeError', 'InvalidStateError', 'TypeError', 3]);
+  await c.addAll(['frame.html', 'dom.html']); ok('all of them', [(await c.keys()).length, (await c.match('dom.html')).url], [5, new URL('dom.html', location).href]);
+  // What another site has not agreed to show goes in and comes out, and nobody can see any of it.
+  const far = new URL('frame.html', location); far.hostname = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost'; const before = await navigator.storage.estimate(), o = await fetch(far, { mode: 'no-cors' });
+  await c.put(far, o.clone()); const q = await c.match(far), after = await navigator.storage.estimate();
+  ok('opaque', [o.type, q.type, q.status, q.url, (await q.text()).length, [...q.headers].length, after.usageDetails.caches - before.usageDetails.caches], ['opaque', 'opaque', 0, '', 0, 0, 7e6]);
+  const dbs = (await indexedDB.databases()).map(d => d.name); ok('no page sees where they are', dbs.some(n => /caches/.test(n)), false);
+  const late = await caches.open('b'); await caches.delete('b'); ok('taken away and still of use', [await caches.has('b'), (await late.keys()).length, await (await caches.open('b')).keys(), await (await late.match('/v', { ignoreVary: true })).text()], [false, 6, [], 'one']);
+  await caches.delete('b');
 });
 test('talking frame', async () => {
   // A frame of this site runs its scripts when it gets a message; they have a global scope of their own.

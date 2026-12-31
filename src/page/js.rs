@@ -49,6 +49,7 @@ const SHAPE_JS: &str = include_str!("js/shape.js");
 const MOVES_JS: &str = include_str!("js/moves.js");
 const TRUSTED_JS: &str = include_str!("js/trusted.js");
 const OPFS_JS: &str = include_str!("js/opfs.js");
+const CACHE_JS: &str = include_str!("js/cache.js");
 const NOTICE_JS: &str = include_str!("js/notice.js");
 const SPEECH_JS: &str = include_str!("js/speech.js");
 const PASSKEY_JS: &str = include_str!("js/passkey.js");
@@ -61,7 +62,8 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 /// The parts of the browser's own script, where `dom.js` has lines with their names.
-const PARTS: [(&str, &str); 19] = [
+const PARTS: [(&str, &str); 20] = [
+    ("__CACHE__", CACHE_JS),
     ("__PASSKEY__", PASSKEY_JS),
     ("__SPEECH__", SPEECH_JS),
     ("__NOTICE__", NOTICE_JS),
@@ -1212,6 +1214,7 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     web_assembly(cx, h, &o)?;
     super::idb::install(cx, h, &o)?;
     super::opfs::install(cx, h, &o)?;
+    super::secret::install(cx, h, &o)?;
     super::wish::install(cx, h, &o)?;
     Ok(o)
 }
@@ -2061,7 +2064,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             Ok(())
         })();
         fetchSync |c: Ctx<'js>, m: S, u: S, hd: Vec<String>, b: Value<'js>, cr: S| (|| -> rquickjs::Result<Vec<Value<'js>>> {
-            fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: files::body(&h, &c, b)?, credentials: cr.0, flows: false, tells: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into(), by: 1 }).into_values(&c)
+            fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: files::body(&h, &c, b)?, credentials: cr.0, flows: false, tells: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into(), by: 1 }).into_values(&h, &c)
         })();
         abort |id: u32| h.doc.borrow_mut().abort(id);
         wsOpen |id: u32, u: S, protocols: Vec<String>, unsafe_line: bool| fetch::open_socket(&h, id, &u.0, protocols, unsafe_line);

@@ -2741,7 +2741,11 @@ const bodyMixin = {
     const b = this._bd; if (shut(this)) throw new TypeError('body stream already read'); if (b == null) return new Uint8Array(0); hide(this, '_used', true); if (b instanceof Blob) return blobAll(b); if (!(b instanceof ReadableStream)) return b;
     const p = []; for await (const c of b) { if (!(c instanceof Uint8Array)) throw new TypeError('The stream of a body consists of Uint8Arrays'); p.push(c); } return p.length === 1 ? p[0] : new Blob(p)._b;
   },
-  get bodyUsed() { return !!this._used || this._bd instanceof ReadableStream && this._bd._str.used; }, get body() { const b = this._bd; return b == null ? null : b instanceof ReadableStream ? b : this._bd = streamOf(this._used ? new Uint8Array(0) : b); },
+  get bodyUsed() { return !!this._used || this._bd instanceof ReadableStream && this._bd._str.used; }, get body() {
+    const b = this._bd; if (b == null || b instanceof ReadableStream) return b ?? null;
+    // What has been read keeps whoever read it.
+    const s = this._bd = streamOf(this._used ? new Uint8Array(0) : b); if (this._used) s.getReader(); return s;
+  },
   // A second body for a copy.
   _twin() { if (shut(this)) throw new TypeError('body is already used'); if (!(this._bd instanceof ReadableStream)) return this._bd; const [a, b] = this._bd.tee(); this._bd = a; return b; },
   async text() { return N.decode(copyBuf(await this._take()), 'utf-8', false); }, async json() { return JSON.parse(N.decode(copyBuf(await this._take()), 'utf-8', false)); }, async arrayBuffer() { return copyBuf(await this._take()); }, async bytes() { return (await this._take()).slice(); }, async blob() { const b = this._bd, type = this.headers.get('content-type') || ''; if (b instanceof Blob && !shut(this)) { hide(this, '_used', true); return new Blob([b], { type }); } return new Blob([await this._take()], { type }); },
@@ -2782,43 +2786,13 @@ class Response {
     this._status = st; this._statusText = o.statusText === undefined ? '' : String(o.statusText); this._headers = new Headers(o.headers || undefined); this._url = ''; this._redirected = false; this._type = 'default'; hide(this, '_bd', bodyOf(b, this._headers));
   }
   get ok() { return this._status >= 200 && this._status < 300; }
-  clone() { const b = this._twin(), r = made(this._status, this._statusText, this._headers); r._bd = b; r._url = this._url; r._redirected = this._redirected; r._type = this._type; return r; }
+  clone() { const b = this._twin(), r = made(this._status, this._statusText, this._headers); r._bd = b; r._url = this._url; r._redirected = this._redirected; r._type = this._type; if (this._sec) hide(r, '_sec', this._sec); return r; }
   static json(d, o) { const s = JSON.stringify(d); if (s === undefined) throw new TypeError('The data is not JSON serializable'); const r = new Response(s, o); if (!(o && o.headers && new Headers(o.headers).has('content-type'))) r.headers.set('content-type', 'application/json'); return r; } static error() { const r = made(0, ''); r.type = 'error'; return r; } static redirect(u, s = 302) { if (![301, 302, 303, 307, 308].includes(s)) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code"); return new Response(null, { status: s, headers: { location: new URL(String(u), document.baseURI).href } }); }
 }
 // An answer with any status.
 const made = (st, text, headers) => { const r = new Response(null, { headers }); r._status = st; r._statusText = text; return r; };
 def(Response.prototype, bodyMixin);
-// Answers that a page puts aside. They are kept until the page is left; browsers may drop them at any time.
-let cachedBytes = 0;
-const cacheKey = (q, short) => { const u = new URL(q.url); u.hash = ''; if (short) u.search = ''; return u.href; };
-const varies = (q, e) => (e.r.headers.get('vary') || '').split(',').map(h => h.trim()).filter(Boolean).every(h => h !== '*' && q.headers.get(h) === e.q.headers.get(h));
-class Cache {
-  constructor() { throw new TypeError('Illegal constructor'); }
-  _find(q, o = {}) { q = new Request(q); if (q.method !== 'GET' && !o.ignoreMethod) return []; const s = o.ignoreSearch, k = cacheKey(q, s); return this._l.filter(e => (s ? cacheKey(e.q, true) : e.k) === k && (o.ignoreVary || varies(q, e))); }
-  async match(q, o) { const e = this._find(q, o)[0]; return e && e.r.clone(); }
-  async matchAll(q, o) { return (q === undefined ? this._l : this._find(q, o)).map(e => e.r.clone()); }
-  async keys(q, o) { return (q === undefined ? this._l : this._find(q, o)).map(e => e.q.clone()); }
-  async put(q, r) {
-    q = new Request(q); if (q.method !== 'GET' || !/^https?:/.test(q.url)) throw new TypeError("Failed to execute 'put' on 'Cache': only GET requests over HTTP can be stored");
-    if (r.status === 206 || (r.headers.get('vary') || '').includes('*')) throw new TypeError("Failed to execute 'put' on 'Cache': this response cannot be stored"); if (r.bodyUsed) throw new TypeError("Failed to execute 'put' on 'Cache': Response body is already used");
-    const b = r._bd === null ? null : new Uint8Array(await r.arrayBuffer()), c = made(r.status, r.statusText, r.headers), n = b ? b.length : 0;
-    if (cachedBytes + n > 5e7) throw new DOMException('The quota has been exceeded.', 'QuotaExceededError'); c._bd = b; c._url = r._url; c._redirected = r._redirected; c._type = r._type;
-    this._drop(this._find(q)); cachedBytes += n; this._l.push({ q, r: c, n, k: cacheKey(q) });
-  }
-  async add(q) { return this.addAll([q]); }
-  async addAll(l) { const r = await Promise.all([...l].map(async q => { q = new Request(q); const r = await fetch(q.clone()); if (!r.ok) throw new TypeError("Failed to execute 'addAll' on 'Cache': Request failed"); return [q, r]; })); for (const [q, x] of r) await this.put(q, x); }
-  async delete(q, o) { const l = this._find(q, o); this._drop(l); return l.length > 0; }
-  _drop(l) { for (const e of l) cachedBytes -= e.n; hide(this, '_l', this._l.filter(e => !l.includes(e))); }
-}
-const cacheMap = new Map();
-class CacheStorage {
-  constructor() { throw new TypeError('Illegal constructor'); }
-  async open(n) { n = String(n); if (!cacheMap.has(n)) { const c = Object.create(Cache.prototype); hide(c, '_l', []); cacheMap.set(n, c); } return cacheMap.get(n); }
-  async has(n) { return cacheMap.has(String(n)); } async keys() { return [...cacheMap.keys()]; }
-  async delete(n) { n = String(n); const c = cacheMap.get(n); if (c) c._drop(c._l); return cacheMap.delete(n); }
-  async match(q, o = {}) { for (const [n, c] of cacheMap) if (o.cacheName === undefined || o.cacheName === n) { const r = await c.match(q, o); if (r) return r; } }
-}
-const caches = Object.create(CacheStorage.prototype);
+__CACHE__
 const inflight = new Map(); let fid = BASE;
 const send = (o, cb) => { const id = fid = after(fid); inflight.set(id, cb); N.fetch(id, o.method, o.url, o.headers.flat(), o.body, o.credentials, o.redirect, o.cache, o.mode, !!cb.flow, !!cb.sent, o.by || 0); return id; };
 const BEACON = {};
@@ -2828,14 +2802,14 @@ async function fetch(i, o) {
   let body = q._bd;
   if (body instanceof ReadableStream) body = await q._take();
   return new Promise((ok, no) => {
-    const answer = (st, text, url, heads, body, redirected) => {
-      const q = made(st, text, headsOf(heads)); q._bd = [204, 304].includes(st) || r.method === 'HEAD' ? null : body; q.url = url.replace(/#.*/s, ''); q.redirected = redirected; q.type = !url ? 'opaque' : !st ? 'opaqueredirect' : /^(blob|data):/.test(url) || url.startsWith(location.origin + '/') ? 'basic' : 'cors'; ok(q);
+    const answer = (st, text, url, heads, body, redirected, sec) => {
+      const q = made(st, text, headsOf(heads)); q._bd = sec || [204, 304].includes(st) || r.method === 'HEAD' ? null : body; if (sec) hide(q, '_sec', chSecret(sec)); q.url = url.replace(/#.*/s, ''); q.redirected = redirected; q.type = !url ? 'opaque' : !st ? 'opaqueredirect' : /^(blob|data):/.test(url) || url.startsWith(location.origin + '/') ? 'basic' : 'cors'; ok(q);
     };
     // Large answers can be read while they arrive: then this is what their stream is fed with.
     let c = null;
-    const done = (err, st, text, url, heads, buf, redirected) => {
+    const done = (err, st, text, url, heads, buf, redirected, sec) => {
       r.signal.removeEventListener('abort', stop); if (err !== null) { const e = new TypeError('Failed to fetch: ' + err); return c ? c.error(e) : no(e); }
-      if (c) c.close(); else answer(st, text, url, heads, new Uint8Array(buf), redirected);
+      if (c) c.close(); else answer(st, text, url, heads, new Uint8Array(buf), redirected, sec);
     };
     done.flow = (head, ...a) => {
       if (!head) return c.enqueue(new Uint8Array(a[0]));

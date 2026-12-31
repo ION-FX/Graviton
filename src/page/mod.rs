@@ -30,6 +30,7 @@ pub mod wish;
 pub mod popup;
 pub mod ports;
 pub mod rest;
+pub mod secret;
 pub mod stage;
 pub mod report;
 mod wasm;

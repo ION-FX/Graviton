@@ -499,7 +499,8 @@ function idbMake() {
   };
   function came(l) {
     for (let i = 0; i < l.length; i += 4) {
-      const what = l[i], n = l[i + 1], x = l[i + 2], y = l[i + 3], q = reqs.get(n);
+      const what = l[i], n = l[i + 1], x = l[i + 2], y = l[i + 3], q = reqs.get(n), m = asked.get(n);
+      if (m !== undefined) { work.push(() => m(what, x, y)); continue; }
       if (what === 'listed' || what === 'usage') { const w = questions.get(n); questions.delete(n); if (w) w[0](what === 'usage' ? [x, y] : x); }
       else if (q === undefined || q.tx === null || q.tx.up === q) { const f = heard[what]; if (f) work.push(() => f(n, x, y)); }
       // A cursor asks for the rest when it is there.
@@ -511,7 +512,51 @@ function idbMake() {
     }
     run();
   }
+
+  // ---- databases of the browser itself (`cache.js`), which no page can name: functions instead of objects and events
+  // `asked`: who hears what is said about a number.
+  const asked = new Map(), number = f => { asked.set(last = after(last), f); return last; };
+  const mine = {
+    // `define(make)` says what stores there are: `make(name, { keyPath, autoIncrement }, [[index, path, unique]])`.
+    open: (name, define) => new Promise((ok, bad) => {
+      const d = { n: 0, stores: {}, closed: false, runs: new Set() }, keep = s => { d.stores[s.name] = { id: s.id, auto: s.auto, path: s.path, xs: Object.fromEntries(s.xs.map(x => [x.name, x.id])) }; };
+      d.n = number((what, x, y) => {
+        if (what === 'open') { y.stores.forEach(keep); ok(d); }
+        else if (what === 'upgrade') {
+          let next = y.next;
+          define((name, o, xs) => {
+            const s = { id: next++, name, path: o.keyPath || null, auto: !!o.autoIncrement, xs: xs.map(([name, path, unique]) => ({ id: next++, name, path, unique: !!unique })) };
+            N.iAddStore(d.n, s.id, N.iKey(name, brShared), s.path, s.auto); for (const x of s.xs) N.iAddIndex(d.n, s.id, x.id, N.iKey(x.name, brShared), x.path, x.unique, false); keep(s);
+          });
+          N.iTell('commit', d.n, true);
+        } else if (what === 'done') ok(d);
+        else if (what === 'version') N.iTell('told', d.n, false);
+        else if (what === 'failed' || what === 'aborted' || what === 'closed') { d.closed = true; asked.delete(d.n); const e = what === 'closed' ? err('AbortError', 'The database is gone.') : err(x, y); bad(e); for (const end of [...d.runs]) end(e); }
+      });
+      N.iOpenOwn(d.n, name, 1);
+    }),
+    // Everything that `f` and what it calls ask for is one transaction. It is over when nothing of it is left.
+    run: (d, write, stores, f) => new Promise((ok, bad) => {
+      if (d.closed) throw err('AbortError', 'The database is gone.');
+      let left = 0, over = false; const l = new Set();
+      const end = e => { if (over) return; over = true; d.runs.delete(end); asked.delete(n); for (const q of l) asked.delete(q); if (e) bad(e); else ok(); };
+      const n = number((what, x, y) => { if (what === 'done') end(); else if (what === 'aborted') end(err(x, y)); });
+      const go = f => { try { f(); if (!left && !over) N.iTell('commit', n, true); } catch (e) { if (!over) N.iTell('abort', n, false); end(e); } };
+      const ask = then => { left++; const q = number((what, x, y) => { if (what === 'some') return then(what, x, y); asked.delete(q); l.delete(q); left--; go(() => { if (then && what !== 'failed') then(what, x, y); }); }); l.add(q); return q; };
+      const key = v => N.iKey(v, brShared), to = name => d.stores[name];
+      const t = {
+        all(name, index, k, then) { const s = to(name), r = []; k = k === null ? undefined : key(k); N.iGet(n, ask((what, b, far) => { for (const v of N.iAll(b, 2, far, idbIn)) r.push(v); if (what !== 'some') then(r); }), s.id, index === null ? 0 : s.xs[index], k, k, k ? ALL | VALUES : ALL | VALUES | LOWER_OPEN | UPPER_OPEN, 0xffffffff, 0, null); },
+        get(name, k, then) { k = key(k); N.iGet(n, ask((what, b, far) => { if (b.byteLength) then(N.iRead(b, 0, 2, far, 0, idbIn)); }), to(name).id, 0, k, k, VALUES, 1, 0, null); },
+        put(name, v, then) { const s = to(name); N.iPack(v, idbOut, s.auto && s.path ? s.path : null); const k = s.path ? N.iFind(s.path) : undefined; N.iPut(n, ask((what, x) => { if (then) then(N.iUnkey(x)); }), s.id, false, typeof k === 'object' ? k : undefined); },
+        remove(name, k) { k = key(k); N.iRemove(n, ask(null), to(name).id, k, k, 0); },
+        // For what no script may see: it goes in and comes out as a number of `secret.rs`.
+        hide(name, no, then) { N.iPutSecret(n, ask((what, x) => then(N.iUnkey(x))), to(name).id, no); },
+        secret(name, k, then) { N.iGetSecret(n, ask((what, no) => { if (no) then(no); }), to(name).id, key(k)); },
+      };
+      d.runs.add(end); N.iBegin(n, d.n, write, false, stores.map(s => to(s).id)); go(() => f(t));
+    }),
+  };
   const all = { IDBCursor, IDBCursorWithValue, IDBDatabase, IDBFactory, IDBIndex, IDBKeyRange, IDBObjectStore, IDBOpenDBRequest, IDBRecord, IDBRequest, IDBTransaction, IDBVersionChangeEvent, indexedDB };
   const made = Object.values(all); tagged(made); for (const C of made) if (typeof C === 'function') F.shaped(C);
-  return { all, came, rest, question };
+  return { all, came, rest, question, mine };
 }

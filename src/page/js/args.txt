@@ -40,6 +40,7 @@ CSSStyleRule:0!
 CSSStyleSheet:0 addRule:0 replace:~
 CSSSupportsRule:0!
 Cache delete:1 keys:0 match:1 matchAll:0
+CacheStorage match:1
 CanvasGradient:0!
 CanvasPattern:0! setTransform:0
 CanvasRenderingContext2D:0 clip:0 createConicGradient:3 createImageData:1 createLinearGradient:4 createRadialGradient:6 drawFocusIfNeeded:1 drawImage:3 fill:0 fillText:3 getImageData:4 isPointInPath:2 isPointInStroke:2 measureText:1 roundRect:4 strokeText:3 arc:5 arcTo:5 bezierCurveTo:6 clearRect:4 ellipse:7 fillRect:4 lineTo:2 moveTo:2 quadraticCurveTo:4 rect:4 rotate:1 scale:2 stroke:0 strokeRect:4 transform:6 translate:2
