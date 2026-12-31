@@ -162,8 +162,16 @@ that you have built yourself finds them if `graviton-media.so` or `graviton-medi
 - `Content-Security-Policy`, from the server and from `<meta>`: what a page rules out is neither
   fetched nor run, also after a redirect, in workers and in frames without a server of their own
   (`srcdoc`, `blob:`). Scripts hear of it through `securitypolicyviolation`. Reports are not sent to
-  servers (`report-uri`, `report-to`), and Trusted Types are not supported. Extensions and the ad
+  servers (`report-uri`, `report-to`). Trusted Types are there as well. Extensions and the ad
   blocker are not bound by the policy of a page
+- Service workers: sites work without a network, answer their own requests and show notices. Each runs in a
+  locked process of its site. `caches` and files of a site's own (`navigator.storage.getDirectory()`) stay on the disk
+- Notices of websites (`Notification`), if you have allowed them, and reading aloud (`speechSynthesis`) with the voices
+  of Windows or Speech Dispatcher
+- Passkeys and security keys (WebAuthn), through the dialog of Windows
+- Connections from page to page (WebRTC): data channels, sound both ways (G.711 is sent, Opus is heard as well) and
+  receiving video in VP8, VP9 and AV1. All of it is written in Rust here, in `src/rtc`. Sites do not learn the
+  addresses of your computer in its own network
 - WebAssembly (version 2 with SIMD 1.0), checked and then turned into machine code on x86-64;
   other computers interpret it
 - `crypto.subtle` with everything that is common: AES, HMAC, HKDF, PBKDF2, RSA, ECDSA, ECDH, Ed25519
@@ -207,10 +215,8 @@ are already there. A tab with nothing to do uses next to no CPU.
 
 ## What is missing
 
-- **Live nodes moving between frames.** Same-origin frame documents reached over the bridge
-  support DOM reads, writes and events, but `instanceof` against the other window's DOM classes
-  is false on them and `adoptNode`/`appendChild` with a live node from another document is not
-  supported.
+- **Classes of nodes that move between frames.** A node that is put into the document of another frame
+  gets the classes of that window. In other browsers it keeps those it had, which `instanceof` can tell.
 - **Getting past bot checks.** Captchas (hCaptcha, reCAPTCHA, Turnstile) load and can be answered,
   but Graviton says honestly that it is Graviton. It does not pretend to be Chrome, and a site can
   turn it away for that.
@@ -219,8 +225,10 @@ are already there. A tab with nothing to do uses next to no CPU.
   before it starts. Whether signing in helps has not been tested.
 - Subtitles and picture-in-picture for videos, HEVC, decoding on the graphics
   card
-- WebAssembly threads, shared and service workers, WebRTC (voice and
-  video calls), protected video (DRM)
+- WebAssembly threads, shared workers, protected video (DRM)
+- In calls (WebRTC): microphone, camera and sending video at all, Opus for what is sent, relays over TCP or TLS
+- For service workers: push messages and background sync
+- Passkeys on Linux and macOS
 - Web Audio code of a page's own (`AudioWorklet`, `ScriptProcessorNode`), sound from media elements and
   streams in Web Audio, and panning by how heads hear (`HRTF`, which sounds like `equalpower`)
 - Windows that a page opens are tabs: pages cannot reach into each other's document or call each

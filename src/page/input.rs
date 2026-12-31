@@ -18,6 +18,9 @@ use crate::layout::{BoxId, Kind as BoxKind};
 use rquickjs::{Ctx, Object};
 use std::time::{Duration, Instant};
 
+/// Whether pages count as touched from the beginning, for tests.
+pub static AT_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Mods {
     pub ctrl: bool,

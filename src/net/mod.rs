@@ -8,7 +8,7 @@ mod hpack;
 pub mod labels;
 pub mod login;
 pub mod pieces;
-mod sock;
+pub mod sock;
 pub mod tape;
 pub mod times;
 pub mod url;

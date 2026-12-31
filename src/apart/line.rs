@@ -253,6 +253,10 @@ mod imp {
         pub fn full(&self) -> bool {
             self.q.lock().unwrap().full
         }
+        /// So much waits that whatever may get lost should.
+        pub fn behind(&self) -> bool {
+            self.q.lock().unwrap().size > 16 << 20
+        }
         pub fn reader(self: &Arc<Self>) -> Reader {
             Reader { line: self.clone(), b: vec![0; 32 << 10].into(), at: 0, end: 0, fds: VecDeque::new() }
         }
@@ -482,6 +486,10 @@ mod imp {
         }
         pub fn close(&self) {}
         pub fn full(&self) -> bool {
+            false
+        }
+        /// So much waits that whatever may get lost should.
+        pub fn behind(&self) -> bool {
             false
         }
         pub fn reader(self: &Arc<Self>) -> Reader {

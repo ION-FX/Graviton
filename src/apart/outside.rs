@@ -11,6 +11,7 @@ use crate::ext::store;
 use crate::gfx::px::Px;
 use crate::gfx::{Bitmap, IRect};
 use crate::page::wish::Wish;
+use crate::rtc::ways;
 use crate::serve::{self, talk};
 use crate::{idb, opfs};
 use crate::given::{self, Gone};
@@ -49,6 +50,8 @@ const LOTS: usize = 4096;
 /// So many requests of a tab can be under way, and so many WebSockets.
 const MOST_JOBS: usize = if cfg!(test) { 300 } else { 10_000 };
 const MOST_SOCKETS: usize = 256;
+/// Connections to other pages, each with a thread and sockets.
+const MOST_WAYS: usize = if cfg!(test) { 20 } else { 200 };
 /// Pages, frames and workers that use databases.
 const BASES: usize = 200;
 /// What a window may be called, and what a message may name as its receiver.
@@ -110,6 +113,9 @@ struct Kid {
     turns: [Arc<()>; 2],
     maps: Mutex<HashMap<u32, Arc<Map>>>,
     sockets: Mutex<HashMap<u32, Arc<Ws>>>,
+    /// Connections to other pages, and as many as there are of those here.
+    ways: Mutex<HashMap<u32, Arc<ways::Here>>>,
+    way: Arc<ways::Tab>,
     /// The databases that its pages use, and bytes that are waiting for them.
     bases: Mutex<HashMap<u32, idb::Client>>,
     /// The same for files that they make for themselves.
@@ -320,7 +326,7 @@ enum For {
 #[cfg(any(target_os = "linux", windows))]
 fn adopt(end: super::line::End, start: For, sessions: Option<Sessions>, who: u32, out: Sink) -> Result<Peer> {
     let line = Line::new(end, false);
-    let k = Arc::new(Kid { who, alone: matches!(start, For::Worker(_)), peer: OnceLock::new(), line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), http: AtomicBool::new(false), aims: Default::default(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), nooks: Default::default(), queued: Default::default(), voices: Default::default(), warmed: Default::default(), acted: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default(), exts: Default::default() });
+    let k = Arc::new(Kid { who, alone: matches!(start, For::Worker(_)), peer: OnceLock::new(), line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), http: AtomicBool::new(false), aims: Default::default(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), ways: Default::default(), way: Default::default(), bases: Default::default(), nooks: Default::default(), queued: Default::default(), voices: Default::default(), warmed: Default::default(), acted: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default(), exts: Default::default() });
 
     if let For::Tab(start) = &start {
         k.grow(start.size);
@@ -994,6 +1000,27 @@ impl Kid {
             #[cfg(not(windows))]
             Up::Font { ask, .. } | Up::Draws(ask) => self.reply(ask, vec![], None),
             Up::Socket { id, url, page, protocols } => self.socket(id, &url, page.as_ref(), protocols),
+            Up::Way(id) => {
+                let mut l = self.ways.lock().unwrap();
+                if l.len() < MOST_WAYS && !l.contains_key(&id) {
+                    let me = Arc::downgrade(self);
+                    let say = move |what, data: Vec<u8>| {
+                        // Datagrams for somebody who does not read them get lost.
+                        if let Some(k) = me.upgrade().filter(|k| data.is_empty() || !k.line.behind()) {
+                            k.send(&Down::Way { id, what }, Some(Arc::new(data)), None, false);
+                        }
+                    };
+                    if let Ok(w) = ways::Here::open(self.way.clone(), Arc::new(say)) {
+                        l.insert(id, Arc::new(w));
+                    }
+                }
+            }
+            Up::WayDo { id, what } => self.way(id, |w| w.tell(what)),
+            Up::WayData(id) => self.way(id, |w| w.send(tail)),
+            Up::WayEnd(id) => {
+                let w = self.ways.lock().unwrap().remove(&id);
+                drop(w);
+            }
             Up::Say { id, text } => self.with(id, |w| w.send(text, tail)),
             Up::Seen { id, n } => self.with(id, |w| w.seen(n)),
             Up::Hang { id, code, reason } => self.with(id, |w| w.close(code, reason)),
@@ -1046,6 +1073,10 @@ impl Kid {
         }
     }
 
+    fn way(&self, id: u32, f: impl FnOnce(&ways::Here)) {
+        let w = self.ways.lock().unwrap().get(&id).cloned();
+        w.inspect(|w| f(w));
+    }
     fn with(&self, id: u32, f: impl FnOnce(&Ws)) {
         let w = self.sockets.lock().unwrap().get(&id).cloned();
         w.inspect(|w| f(w));
@@ -1240,7 +1271,7 @@ impl Kid {
             }
         }
         // Sound fades out.
-        let gone = (std::mem::take(&mut *self.sockets.lock().unwrap()), std::mem::take(&mut *self.voices.lock().unwrap()));
+        let gone = (std::mem::take(&mut *self.sockets.lock().unwrap()), std::mem::take(&mut *self.voices.lock().unwrap()), std::mem::take(&mut *self.ways.lock().unwrap()));
         drop(gone);
         self.bases.lock().unwrap().clear();
         self.nooks.lock().unwrap().clear();
@@ -1790,6 +1821,59 @@ mod tests {
         wish(&mut b, AT, Wish::Notice(Box::new(Notice { title: format!("a\nb\u{7}{}", "x".repeat(5000)), body: "1\n2\t3".into(), icon: vec![1; 5], ..Default::default() })));
         let Out::Wish { ticket: 3, origin, what: Wish::Notice(n) } = b.3.recv().unwrap() else { panic!() };
         assert_eq!((origin.as_str(), &n.title[..4], n.title.chars().count(), n.body.as_str(), n.icon.len()), (AT, "abxx", 201, "1\n23", 0));
+    }
+
+    #[test]
+    fn a_tab_asks_only_for_passkeys_of_its_own_site() {
+        use crate::page::passkey::Passkey;
+        let b = Bad::new(Some("https://notes.example/a"));
+        let key = || Wish::Key(Box::new(Passkey { make: true, rp: "bank.example".into(), user: vec![1; 500], challenge: vec![1], user_name: "a\nb".into(), ..Default::default() }));
+        for o in ["https://bank.example", "http://notes.example", "https://notes.example/a", "null", "", "https://notes.example"] {
+            b.say(Up::Out(Out::Wish { ticket: 3, origin: o.into(), what: key() }));
+        }
+        // The window goes by the origin, and that has none of this name.
+        let Out::Wish { origin, what: Wish::Key(k), .. } = b.3.recv().unwrap() else { panic!() };
+        assert_eq!((origin.as_str(), k.user.len(), k.user_name.as_str(), k.timeout), ("https://notes.example", 64, "ab", 15_000));
+        assert!(!crate::page::passkey::owns(&Url::parse(&origin).unwrap(), &k.rp));
+    }
+
+    /// Connections to other pages are the browser's. A tab hears of names instead of addresses, and nobody hears from it
+    /// who has not shown that they want to.
+    #[test]
+    fn a_tab_reaches_only_who_answers() {
+        use crate::rtc::ways::{Do, Way};
+        let mut b = Bad::new(Some("https://evil.example/"));
+        let tell = |b: &Bad, id, what| b.say(Up::WayDo { id, what });
+        let gather = || Do::Gather { user: "abcd".into(), pass: "0123456789012345678901".into(), controlling: true, hidden: false, servers: vec![] };
+        // There has to be one before it can be told anything.
+        tell(&b, 1, gather());
+        b.say(Up::Way(1));
+        b.say(Up::Way(1));
+        assert_eq!((b.text(Up::File { ask: 1, path: "x".into() }).is_empty(), b.2.0.ways.lock().unwrap().len()), (false, 1));
+        tell(&b, 1, gather());
+        let host = b.hear(|d, _| if let Down::Way { id: 1, what: Way::Own { kind: 0, host, .. } } = d { Some(host) } else { None });
+        assert!(host.ends_with(".local") && host.len() == 42, "{host}");
+        let far = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        far.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
+        tell(&b, 1, Do::Far { user: "efgh".into(), pass: "0123456789012345678901".into(), lite: false });
+        tell(&b, 1, Do::Add { kind: 0, host, port: far.local_addr().unwrap().port(), prio: 1 });
+        let mut m = Line::message();
+        Up::WayData(1).put(&mut m);
+        b.0.send(m, Some(Arc::new(b"GET / HTTP/1.1".to_vec())), None, false);
+        // It is asked whether it wants to be talked to (STUN), and as it says nothing, nothing else comes.
+        let (mut buf, mut n) = ([0; 1500], 0);
+        while let Ok((len, _)) = far.recv_from(&mut buf) {
+            assert!(len >= 20 && buf[..2] == [0, 1] && buf[4..8] == [0x21, 0x12, 0xa4, 0x42], "{:?}", &buf[..len]);
+            n += 1;
+        }
+        assert!(n > 0);
+        // There are only so many at once.
+        (2..=30).for_each(|i| b.say(Up::Way(i)));
+        b.text(Up::File { ask: 1, path: "x".into() });
+        assert_eq!(b.2.0.ways.lock().unwrap().len(), MOST_WAYS);
+        (1..=30).for_each(|i| b.say(Up::WayEnd(i)));
+        b.text(Up::File { ask: 1, path: "x".into() });
+        assert!(b.2.0.ways.lock().unwrap().is_empty());
     }
 
     #[test]

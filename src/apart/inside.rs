@@ -81,6 +81,7 @@ pub struct Me {
     asks: Mutex<HashMap<u32, Answer>>,
     sockets: Mutex<HashMap<u32, Box<dyn Fn(Ev) + Send>>>,
     bases: Mutex<HashMap<u32, Box<dyn Fn(Vec<u8>) + Send>>>,
+    ways: Mutex<HashMap<u32, Box<crate::rtc::ways::Told>>>,
     /// Changes when cookies do.
     clock: OnceLock<Map>,
     cookies: Mutex<Seen>,
@@ -230,6 +231,14 @@ impl Me {
         self.sockets.lock().unwrap().insert(id, Box::new(out));
         self.say(&Up::Socket { id, url, page, protocols });
         Socket { id, seen: AtomicUsize::new(0), me: self }
+    }
+
+    /// A connection to another page.
+    pub fn way(&'static self, told: Box<crate::rtc::ways::Told>) -> Way {
+        let id = self.number();
+        self.ways.lock().unwrap().insert(id, told);
+        self.say(&Up::Way(id));
+        Way { id, me: self }
     }
 
     /// Something about service workers.
@@ -387,6 +396,26 @@ impl Drop for Socket {
     }
 }
 
+/// The tab's end of a connection to another page.
+pub struct Way {
+    id: u32,
+    me: &'static Me,
+}
+impl Way {
+    pub fn tell(&self, what: crate::rtc::ways::Do) {
+        self.me.say(&Up::WayDo { id: self.id, what });
+    }
+    pub fn send(&self, b: Vec<u8>) {
+        send(&self.me.line, &Up::WayData(self.id), Some(Arc::new(b)), None);
+    }
+}
+impl Drop for Way {
+    fn drop(&mut self) {
+        self.me.ways.lock().unwrap().remove(&self.id);
+        self.me.say(&Up::WayEnd(self.id));
+    }
+}
+
 /// A page's end of its databases (`page/idb.rs`).
 pub struct Databases {
     id: u32,
@@ -500,7 +529,7 @@ pub fn run(line: End) -> ! {
     let line = Line::new(line, true);
     say(&line, &Up::Hello(std::process::id()));
     shared::share(&line);
-    let me = Me { line: line.clone(), next: AtomicU32::new(1), waits: Default::default(), lends: Default::default(), asks: Default::default(), sockets: Default::default(), bases: Default::default(), clock: OnceLock::new(), cookies: Default::default(), flying: Default::default() };
+    let me = Me { line: line.clone(), next: AtomicU32::new(1), waits: Default::default(), lends: Default::default(), asks: Default::default(), sockets: Default::default(), ways: Default::default(), bases: Default::default(), clock: OnceLock::new(), cookies: Default::default(), flying: Default::default() };
     let _ = ME.set(me);
     listen(ME.get().unwrap(), line.reader());
     // Ends the process at once, without running cleanups of threads that are gone.
@@ -580,6 +609,7 @@ fn listen(me: &'static Me, mut r: Reader) {
                 let data = Arc::new(tail);
                 ports::tell(&ports::channel_of(&origin, &name), None, |gen| Msg::Cast { gen, name: name.clone(), data: data.clone(), by: None });
             }
+            Down::Way { id, what } => _ = me.ways.lock().unwrap().get(&id).inspect(|f| f(what, tail)),
             Down::Bases(id) => drop(me.bases.lock().unwrap().get(&id).map(|f| f(tail))),
             Down::Done(no) => me.landed(no),
             Down::Socket { id, ev } => {

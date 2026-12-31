@@ -552,7 +552,7 @@ impl Tab {
     }
     /// Whether somebody listens to the page, or a server wants to hear from it.
     fn needed(&self, p: &Page) -> bool {
-        self.media & super::rest::HEARD != 0 || !p.host.sockets.borrow().is_empty()
+        self.media & super::rest::HEARD != 0 || !p.host.sockets.borrow().is_empty() || p.host.peers.any()
     }
     /// How long until a page that nobody sees may run something.
     fn slow_wait(&self, p: &Page) -> Option<Duration> {
@@ -1203,7 +1203,7 @@ impl Tab {
                     timed("new page", || self.commit(l, res));
                 }
             }
-            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Timed { gen } | Msg::Sound { gen } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Own { gen, .. } | Msg::Wished { gen, .. } | Msg::Served { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
+            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Rtc { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Timed { gen } | Msg::Sound { gen } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Own { gen, .. } | Msg::Wished { gen, .. } | Msg::Served { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
             Msg::Net { gen, id, .. } if self.page.as_ref().is_some_and(|p| matches!(p.host.doc.borrow().wants.get(&id), Some((Want::Js(_), _)))) => self.arrived(gen, m),
             Msg::Net { gen, id, res } => {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
@@ -2449,7 +2449,7 @@ impl Tab {
             let mut f = host.frames.borrow_mut();
             (f.look, f.hidden) = (look, !self.seen);
         }
-        host.ui.borrow_mut().touched = touched;
+        host.ui.borrow_mut().touched = touched || super::input::AT_ONCE.load(Ordering::Relaxed);
         js.scriptlets(&shield.run, &shield.find);
         host.ui.borrow_mut().look_again(self.pointer);
         // What script left for this place in the history, and where a video was.

@@ -166,6 +166,11 @@ pub enum Up {
     Lend(u32),
     /// Something about service workers, maybe with bytes as its tail.
     Serve(Say),
+    /// A connection to another page (`crate::rtc`): there is one, something is to be done with it, a datagram as the tail, and its end.
+    Way(u32),
+    WayDo { id: u32, what: crate::rtc::ways::Do },
+    WayData(u32),
+    WayEnd(u32),
     /// What extensions put into a document. `blank`: it has no address of its own, and this is that of the page that has made it.
     Puts { ask: u32, url: Url, framed: bool, blank: bool },
 }
@@ -214,6 +219,8 @@ pub enum Down {
     Sent { id: u32, n: u64 },
     /// From service workers, or to one. Bytes may be its tail.
     Serve(Tell),
+    /// What becomes of a connection to another page. A datagram may be its tail.
+    Way { id: u32, what: crate::rtc::ways::Way },
     /// What all tabs have in common comes along, and the time zone that the user is in.
     Kit(String),
 }
@@ -231,7 +238,7 @@ choices!(Up {
     17 Socket { id, url, page, protocols }, 18 Say { id, text }, 19 Seen { id, n }, 20 Hang { id, code, reason }, 21 Unsent { ask, id }, 22 Drop(a), 23 Voice { ask, id, hz }, 24 Sound { id, what }, 25 Blocked, 26 Cast { origin, name }, 27 Font { ask, no }, 28 Draws(a),
     65 Bases { id, origin }, 66 BasesDo(a), 67 BasesEnd(a), 29 Own { id, origin }, 30 OwnDo { ask, id }, 31 OwnEnd(a), 32 May { ask, origin },
     75 Save(a),
-    55 Lend(a), 33 Serve(a),
+    55 Lend(a), 33 Serve(a), 34 Way(a), 35 WayDo { id, what }, 36 WayData(a), 37 WayEnd(a),
     85 Puts { ask, url, framed, blank },
 });
 choices!(Down {
@@ -239,7 +246,7 @@ choices!(Down {
     13 Stored { origin, key, value, mine }, 14 Done(a), 15 Socket { id, ev }, 16 Cast { origin, name },
     65 Bases(a),
     55 Lend(a), 56 Sent { id, n },
-    17 Kit(a), 18 Serve(a),
+    17 Kit(a), 18 Serve(a), 19 Way { id, what },
 });
 
 /// Files go by their numbers, and separately before this.

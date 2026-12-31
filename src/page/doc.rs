@@ -695,6 +695,15 @@ impl Doc {
         let l = csp.eval(wasm);
         !self.broken(&csp, &l, 0, if wasm { "wasm-eval" } else { "eval" }, text)
     }
+    /// Whether it may have connections to other pages.
+    pub fn may_peer(&mut self) -> bool {
+        let csp = self.csp.get();
+        if csp.is_empty() || bind::world() != 0 {
+            return true;
+        }
+        let l = csp.peers();
+        !self.broken(&csp, &l, 0, "", "")
+    }
     /// Text that is not trusted has got to where it would become markup or code: `sink` is what the place is called.
     pub fn untrusted(&mut self, sink: &str, text: &str, at: Vec<String>) -> bool {
         let csp = self.csp.get();

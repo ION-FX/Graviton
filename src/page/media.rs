@@ -236,8 +236,6 @@ fn part(r: net::Response, a: u64) -> Result<Got, String> {
 
 /// Starts a player. Without an address, the data comes from a media source.
 pub fn open(h: &Host, n: NodeId, url: &str, cors: bool) -> Result<(), String> {
-    static NO: AtomicU32 = AtomicU32::new(1);
-    let no = NO.fetch_add(1, Ordering::Relaxed);
     let stop = Arc::new(AtomicBool::new(false));
     let mut d = h.doc.borrow_mut();
     let foreign = Arc::new(AtomicBool::new(false));
@@ -256,11 +254,23 @@ pub fn open(h: &Host, n: NodeId, url: &str, cors: bool) -> Result<(), String> {
         let include = cors && d.d.attr(n, "crossorigin").is_some_and(|c| c.eq_ignore_ascii_case("use-credentials"));
         Some(fetcher(&d, &u, cors, include, &stop, &foreign, t, d.d.tag(n))?)
     };
+    drop(d);
+    put(h, n, stop, foreign, |show, tell| Player::new(fetch, show, tell))
+}
+/// Shows what comes as it happens, or goes on with other tracks.
+pub fn live(h: &Host, n: NodeId, taps: Vec<Arc<player::live::Tap>>) -> Result<(), String> {
+    if with(h, n, |e| e.player.with(|s| s.taps = taps.clone())).is_some() {
+        return Ok(());
+    }
+    put(h, n, Default::default(), Default::default(), |show, tell| Player::live(taps, show, tell))
+}
+fn put(h: &Host, n: NodeId, stop: Arc<AtomicBool>, foreign: Arc<AtomicBool>, make: impl FnOnce(player::Show, Box<dyn Fn(Ev) + Send + Sync>) -> Option<Player>) -> Result<(), String> {
+    static NO: AtomicU32 = AtomicU32::new(1);
+    let no = NO.fetch_add(1, Ordering::Relaxed);
+    let mut d = h.doc.borrow_mut();
     let (tx, gen, stage) = (d.tx.clone(), d.gen, d.stage.clone());
-    let player = Player::new(fetch, Box::new(move |new| stage.show(no, new)), Box::new(move |ev| {
-        let _ = tx.send(Msg::Media { gen, node: n, no, ev });
-    }))
-    .ok_or("No thread could be started.")?;
+    let show = Box::new(move |new: &Shown| stage.show(no, new));
+    let player = make(show, Box::new(move |ev| _ = tx.send(Msg::Media { gen, node: n, no, ev }))).ok_or("No thread could be started.")?;
     d.imgs.film.insert(n, Film { no, from: Some(player.peek()), ..Default::default() });
     drop(d);
     h.s.borrow_mut().players.insert(n, Elem { player, no, bufs: vec![], foreign, stop, was_in: false });

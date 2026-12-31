@@ -35,7 +35,7 @@ const mCan = t => {
   return r;
 };
 const mFire = (t, type) => deliver(t, new Event(type));
-const med = el => el[M] || (hide(el, M, { net: 0, ready: 0, paused: true, ended: false, seeking: false, vol: 1, muted: el.hasAttribute('muted'), rate: 1, defRate: 1, pitch: true, plays: [], auto: true, err: null, open: false, wait: null, src: '', attr: null, obj: null, ms: null, gen: 0, from: 0, dur: NaN, played: [], mark: null, first: false, rvfc: [], no: 0, told: 0 }), el[M]);
+const med = el => el[M] || (hide(el, M, { net: 0, ready: 0, paused: true, ended: false, seeking: false, vol: 1, muted: el.hasAttribute('muted'), rate: 1, defRate: 1, pitch: true, plays: [], auto: true, err: null, open: false, wait: null, src: '', attr: null, obj: null, ms: null, live: null, gen: 0, from: 0, dur: NaN, played: [], mark: null, first: false, rvfc: [], no: 0, told: 0 }), el[M]);
 // A task that is forgotten when something else is loaded.
 const later = (el, f) => { const m = med(el), g = m.gen; mTask(() => { if (m.gen === g) f(m); }); };
 const tell = (el, ...l) => { for (const t of l) later(el, () => mFire(el, t)); };
@@ -67,6 +67,7 @@ const mReturn = (el, m) => {
 const mClose = el => {
   const m = med(el);
   if (m.open) { m.open = false; N.mClose(el[I]); }
+  if (m.live) { m.live._ms.els.delete(el); m.live = null; }
   const s = m.ms; m.ms = null;
   if (s) { s._el = null; s._state = 'closed'; s._dur = NaN; for (const b of [...s.sourceBuffers]) { b._gone = true; cutBuf(s.sourceBuffers, b); cutBuf(s.activeSourceBuffers, b); } mTask(() => mFire(s, 'sourceclose')); }
 };
@@ -86,7 +87,7 @@ const mSelect = el => {
   const m = med(el);
   if (m.obj === null && m.attr === null && ![...el.children].some(c => c.localName === 'source')) { m.net = 0; return; }
   m.net = 2; tell(el, 'loadstart');
-  if (m.obj !== null) return m.obj instanceof MediaSource ? mAttach(el, m.obj) : mUnsupported(el, 'Only media sources can be played as objects.');
+  if (m.obj !== null) { if (m.obj instanceof MediaSource) return mAttach(el, m.obj); m.live = m.obj; m.live._ms.els.add(el); return mLives(el); }
   if (m.attr !== null) { m.src = m.attr === '' ? '' : el.src; return m.attr === '' ? mUnsupported(el, 'The address is empty.') : mOpen(el, m.src); }
   mNext(el, null);
 };
@@ -133,6 +134,14 @@ const mAttach = (el, s) => {
   if (e !== null) return later(el, () => mUnsupported(el, e));
   m.ms = s; s._el = el; s._state = 'open'; mStart(el); mTask(() => { if (s._el === el) mFire(s, 'sourceopen'); });
 };
+// Goes on with the tracks that a stream has now. One without any waits for the first, and has ended when all of them have.
+const mLives = el => {
+  const m = med(el), l = m.live ? [...m.live._ms.l].filter(t => !t._mt.over) : [];
+  if (!l.length) { if (m.live && m.open && !m.ended) later(el, () => { if (m.live && ![...m.live._ms.l].some(t => !t._mt.over)) mNews.ended(el, m); }); if (m.open) N.mLive(el[I], []); return; }
+  // It begins anew once there is something again.
+  if (m.open && m.ended) { if (m.auto || el.hasAttribute('autoplay')) mLoad(el); return; }
+  const e = N.mLive(el[I], l.map(strTap)); if (e !== null) return later(el, () => mUnsupported(el, e)); if (!m.open) mStart(el);
+};
 const mFail = (el, text) => {
   const m = med(el);
   if (!m.ready) return mUnsupported(el, text);
@@ -145,7 +154,7 @@ const mPlay = el => {
   const m = med(el), i = el[I];
   if (!m.net) mLoad(el); else if (m.wait) m.wait();
   // A media source may have grown since.
-  if (m.ended) if (m.ms && m.dur < Infinity && el.currentTime < m.dur - .1) m.ended = false; else mSeek(el, 0);
+  if (m.ended && !m.live) if (m.ms && m.dur < Infinity && el.currentTime < m.dur - .1) m.ended = false; else mSeek(el, 0);
   if (m.paused) {
     m.paused = false; m.auto = false; tell(el, 'play');
     if (m.ready < 3) tell(el, 'waiting'); else later(el, () => mFire(el, 'playing'));
@@ -164,7 +173,7 @@ const mPause = el => {
   const l = takePlays(m); tell(el, 'timeupdate', 'pause'); mReject(l, 'AbortError', 'The play() request was interrupted by a call to pause().'); mHold(el);
 };
 const mSeek = (el, t) => {
-  const m = med(el);
+  const m = med(el); if (m.live) return;
   if (!m.ready) { m.from = t; return; }
   mPlayed(el); m.mark = null; const stop = !m.paused && m.ready > 2;
   m.seeking = true; m.ended = false; m.ready = 1; t = Math.max(0, m.dur === m.dur ? Math.min(t, m.dur) : t);
@@ -184,7 +193,7 @@ const mNews = {
   known(el, m) {
     const s = N.mState(el[I]), d = m.ms ? m.ms._dur : s[1] === s[1] ? s[1] : Infinity;
     if (m.ready) { if (!m.ms) mDur(el, d); return; }
-    m.dur = d; m.ready = 1; mFire(el, 'durationchange'); if (s[2]) mFire(el, 'resize'); mFire(el, 'loadedmetadata');
+    m.dur = d; m.ready = 1; if (m.live) m.net = 1; mFire(el, 'durationchange'); if (s[2]) mFire(el, 'resize'); mFire(el, 'loadedmetadata');
     if (m.from > 0) { const t = m.from; m.from = 0; mSeek(el, t); }
     mReturn(el, m);
   },
@@ -210,7 +219,7 @@ const mNews = {
     mFire(el, 'timeupdate'); mFire(el, 'seeked'); if (m.seeking || m.gen !== g) return; m.ready = 1; mNews.ready(el, m, n);
   },
   ended(el, m) {
-    if (el.hasAttribute('loop')) { mSeek(el, 0); return; }
+    if (el.hasAttribute('loop') && !m.live) { mSeek(el, 0); return; }
     mPlayed(el); m.ended = true; m.mark = null; mFire(el, 'timeupdate');
     if (!m.paused) { m.paused = true; mFire(el, 'pause'); mReject(takePlays(m), 'AbortError', 'Playback has ended.'); }
     mHold(el); mFire(el, 'ended');
@@ -228,7 +237,7 @@ const mActs = { toggle(el, m) { if (m.paused) el.play().catch(() => { }); else e
 
 const HTMLMediaElement = html('HTMLMediaElement', '', { autoplay: 'b', loop: 'b', controls: 'b', defaultMuted: ['b', 'muted'], preload: ['e', 'preload', 'metadata', 'none metadata auto'] }, {
   get src() { const v = this.getAttribute('src'); return v === null ? '' : N.resolve(v) ?? v; }, set src(v) { this.setAttribute('src', v); mLoad(this); },
-  get srcObject() { return med(this).obj; }, set srcObject(v) { if (v !== null && !(v instanceof MediaSource)) throw new TypeError('The provided value is not of a supported type'); med(this).obj = v; mLoad(this); },
+  get srcObject() { return med(this).obj; }, set srcObject(v) { if (v !== null && !(v instanceof MediaSource || v instanceof MediaStream)) throw new TypeError('The provided value is not of a supported type'); med(this).obj = v; mLoad(this); },
   get paused() { return med(this).paused; }, get ended() { return med(this).ended; }, get duration() { return med(this).dur; }, get readyState() { return med(this).ready; }, get networkState() { return med(this).net; }, get error() { return med(this).err; }, get currentSrc() { return med(this).src; }, get seeking() { return med(this).seeking; },
   get currentTime() { const m = med(this); if (!m.ready) return m.from; const t = N.mNow(this[I]); return m.dur === m.dur ? Math.min(t, m.dur) : t; }, set currentTime(v) { v = +v; if (!isFinite(v)) throw new TypeError('The provided double value is non-finite.'); mSeek(this, v); },
   fastSeek(t) { this.currentTime = t; },
@@ -237,7 +246,7 @@ const HTMLMediaElement = html('HTMLMediaElement', '', { autoplay: 'b', loop: 'b'
   get playbackRate() { return med(this).rate; }, set playbackRate(v) { v = +v; if (!isFinite(v)) throw new TypeError('The provided double value is non-finite.'); if (v < 0 || v > 16 || v > 0 && v < .0625) throw new DOMException('The playback rate is not supported.', 'NotSupportedError'); const m = med(this); if (m.rate === v) return; const stop = !v || !m.rate; m.rate = v; if (m.open) { if (v) N.mDo(this[I], 3, v); if (stop) N.mDo(this[I], 0, v && !m.paused ? 1 : 0); } tell(this, 'ratechange'); },
   get defaultPlaybackRate() { return med(this).defRate; }, set defaultPlaybackRate(v) { med(this).defRate = +v; tell(this, 'ratechange'); }, get preservesPitch() { return med(this).pitch; }, set preservesPitch(v) { med(this).pitch = !!v; },
   get buffered() { const m = med(this); return new TimeRanges(m.open ? N.mRanges(this[I]) : []); }, get played() { mPlayed(this); return new TimeRanges(med(this).played); },
-  get seekable() { const m = med(this), d = m.dur; if (!m.ready || !(d > 0)) return new TimeRanges([]); if (d !== Infinity) return new TimeRanges([0, d]); const l = m.ms && m.ms._live, b = N.mRanges(this[I]); return new TimeRanges(l ? [l[0], Math.max(l[1], b.length ? b[b.length - 1] : 0)] : b.length ? [0, b[b.length - 1]] : []); },
+  get seekable() { const m = med(this), d = m.dur; if (!m.ready || m.live || !(d > 0)) return new TimeRanges([]); if (d !== Infinity) return new TimeRanges([0, d]); const l = m.ms && m.ms._live, b = N.mRanges(this[I]); return new TimeRanges(l ? [l[0], Math.max(l[1], b.length ? b[b.length - 1] : 0)] : b.length ? [0, b[b.length - 1]] : []); },
   get textTracks() {
     // Those of the <track> elements come first.
     const m = med(this), l = m.tracks || (m.tracks = new TextTrackList()), want = [...[...this.children].filter(e => e.localName === 'track').map(e => e.track), ...l._l.filter(t => !t._own)];
@@ -837,9 +846,27 @@ class OfflineAudioCompletionEvent extends Event {
   constructor(type, eventInitDict) { super(type, eventInitDict); const b = eventInitDict.renderedBuffer; if (!(b instanceof AudioBuffer)) throw new TypeError("Failed to construct 'OfflineAudioCompletionEvent': Failed to read the 'renderedBuffer' property from 'OfflineAudioCompletionEventInit': Failed to convert value to 'AudioBuffer'."); hide(this, WA, b); }
   get renderedBuffer() { return this[WA]; }
 }
+// The sound of a track, and a track with the sound of what is connected to it.
+class MediaStreamAudioSourceNode extends AudioNode {
+  constructor(context, options) {
+    const where = "Failed to construct 'MediaStreamAudioSourceNode'"; need2('MediaStreamAudioSourceNode', arguments, 2); if (!(context instanceof AudioContext)) throw new TypeError(where + ": parameter 1 is not of type 'AudioContext'."); const o = waDict(options, where), m = o.mediaStream;
+    if (!(m instanceof MediaStream)) throw new TypeError(`${where}: Failed to read the 'mediaStream' property from 'MediaStreamAudioSourceOptions': ${m === undefined ? 'Required member is undefined' : "Failed to convert value to 'MediaStream'"}.`);
+    const t = [...m._ms.l].filter(t => t._mt.kind === 'audio').sort((a, b) => a._mt.id < b._mt.id ? -1 : 1)[0]; if (!t) waNo('InvalidStateError', where + ': MediaStream has no audio track'); super(waKey, context, c => { const n = strTap(t); if (n) return N.waHear(c.id, n); const f = N.strFeed(false), x = N.strTap(f, true), r = N.waHear(c.id, x); N.strOver(x); N.strDrop(f); return r; }, { ins: 0 }, o); Object.assign(this[WA], { m, t });
+  }
+  get mediaStream() { return this[WA].m; }
+}
+class MediaStreamAudioDestinationNode extends AudioNode {
+  constructor(context, options = undefined) {
+    if (arguments.length && !(context instanceof AudioContext)) throw new TypeError("Failed to construct 'MediaStreamAudioDestinationNode': parameter 1 is not of type 'AudioContext'."); const o = waCheck(arguments, 'MediaStreamAudioDestinationNode'), src = strSrc(false, { is: () => ({ channelCount: this.channelCount, sampleRate: context.sampleRate, latency: 0 }) }); strFeed(src); super(waKey, context, c => N.waTell(c.id, src.no), { outs: 0, mode: 'explicit' }, o);
+    // As long as there is the track, somebody has to fill it.
+    src.by = this; this[WA].m = new MediaStream([strNew('audio', 'MediaStreamAudioDestinationNode', src, false)]);
+  }
+  get stream() { return this[WA].m; }
+}
+def(AudioContext.prototype, { createMediaStreamDestination() { return new MediaStreamAudioDestinationNode(this); }, createMediaStreamSource(mediaStream) { need('AudioContext', 'createMediaStreamSource', arguments, 1); return new MediaStreamAudioSourceNode(this, { mediaStream }); } });
 const waClasses = {
   BaseAudioContext, AudioContext, OfflineAudioContext, OfflineAudioCompletionEvent, AudioNode, AudioScheduledSourceNode, AudioDestinationNode, AudioListener, AudioParam, AudioBuffer, AudioBufferSourceNode, AnalyserNode, BiquadFilterNode,
-  ChannelMergerNode, ChannelSplitterNode, ConstantSourceNode, ConvolverNode, DelayNode, DynamicsCompressorNode, GainNode, IIRFilterNode, OscillatorNode, PannerNode, PeriodicWave, StereoPannerNode, WaveShaperNode,
+  ChannelMergerNode, ChannelSplitterNode, ConstantSourceNode, ConvolverNode, DelayNode, DynamicsCompressorNode, GainNode, IIRFilterNode, MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, OscillatorNode, PannerNode, PeriodicWave, StereoPannerNode, WaveShaperNode,
 };
 for (const n in waClasses) Object.defineProperty(waClasses[n].prototype, Symbol.toStringTag, { value: n, configurable: true });
 def(G, waClasses);

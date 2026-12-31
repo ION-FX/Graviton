@@ -213,6 +213,9 @@ pub struct Host {
     pub idb: super::idb::Idb,
     pub own: super::opfs::Own,
     pub secrets: super::secret::Secrets,
+    /// Connections to other pages.
+    pub peers: super::rtc::Peers,
+    pub streams: super::stream::Streams,
     pub workers: RefCell<HashMap<u32, super::worker::Worker>>,
     /// Files that the user has given and script still has, and how often.
     pub given: RefCell<HashMap<u32, (Arc<crate::given::Given>, u32)>>,
@@ -384,6 +387,8 @@ impl Host {
             idb: Default::default(),
             own: Default::default(),
             secrets: Default::default(),
+            peers: Default::default(),
+            streams: Default::default(),
             workers: Default::default(),
             given: Default::default(),
             worker: None,
@@ -1429,6 +1434,8 @@ impl Host {
         super::ext::close(self);
         self.workers.borrow_mut().clear();
         self.sockets.borrow_mut().clear();
+        self.peers.close();
+        self.streams.close();
         self.idb.close();
         self.own.close();
         self.frames.borrow_mut().kids.clear();

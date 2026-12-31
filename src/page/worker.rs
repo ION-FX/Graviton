@@ -380,6 +380,10 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
             h.arm();
             fetch::socket(cx, h, id, ev);
         }
+        Msg::Rtc { id, ev, .. } => {
+            h.arm();
+            super::rtc::news(cx, h, id, ev);
+        }
         Msg::Port { id, .. } => super::ports::came(cx, h, id),
         Msg::Sound { .. } => {
             h.arm();

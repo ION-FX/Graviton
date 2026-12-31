@@ -4,6 +4,9 @@ use super::fft::{Fft, C};
 use super::squeeze::Squeeze;
 use super::wave::Wave;
 use super::{Bus, Pcm, Q};
+use crate::media::player::live::{Ear, Feed, Piece, Tap};
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering::Relaxed;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::sync::{Arc, OnceLock};
 
@@ -29,6 +32,87 @@ pub enum Kind {
     Bend(Box<Bend>),
     Split,
     Merge,
+    /// Tracks: what comes from one, and what goes out as one.
+    Hear(Box<Hear>),
+    Tell(Box<Tell>),
+}
+
+// ---------------------------------------------------------------- tracks
+
+/// What a track brings, at the speed of this context.
+pub struct Hear {
+    ear: Arc<Ear>,
+    hz: f64,
+    l: VecDeque<[f32; 2]>,
+    /// How far into the first two of them it has come.
+    at: f64,
+    /// So many seconds are kept in reserve: more each time that it was not enough.
+    spare: f64,
+    runs: bool,
+}
+impl Hear {
+    pub fn new(tap: &Arc<Tap>) -> Hear {
+        Hear { ear: Ear::new(tap, || {}), hz: 48_000., l: VecDeque::new(), at: 0., spare: 0.05, runs: false }
+    }
+    pub fn over(&self) -> bool {
+        self.ear.tap.over.load(Relaxed)
+    }
+    pub fn run(&mut self, hz: f64, to: &mut Bus) {
+        while let Some(Piece::Sound(f, l)) = self.ear.take() {
+            if f as f64 != self.hz {
+                (self.hz, self.at, self.runs) = (f as f64, 0., false);
+                self.l.clear();
+            }
+            self.l.extend(l.iter());
+        }
+        let step = self.hz / hz;
+        let (have, need) = (self.l.len() as f64, Q as f64 * step + 4.);
+        if self.runs && have < need {
+            self.runs = false;
+            self.spare = (self.spare + 0.02).min(0.3);
+        } else if !self.runs && have >= (self.spare * self.hz).max(need) {
+            self.runs = true;
+        }
+        // What waits for too long is left out.
+        let most = (self.spare + 0.25) * self.hz;
+        if have > most {
+            self.l.drain(..(have - self.spare * self.hz) as usize);
+        }
+        if !self.runs {
+            return to.hush();
+        }
+        to.shape(2);
+        for i in 0..Q {
+            let k = self.at as usize;
+            let t = (self.at - k as f64) as f32;
+            for c in 0..2 {
+                let [a, b, d, e] = [0, 1, 2, 3].map(|j| self.l[k + j][c]);
+                // A curve through all four, of which the part between the inner two is wanted.
+                to.ch[c][i] = if t == 0. { b } else { b + 0.5 * t * (d - a + t * (2. * a - 5. * b + 4. * d - e + t * (3. * (b - d) + e - a))) };
+            }
+            self.at += step;
+        }
+        let k = self.at as usize;
+        self.l.drain(..k);
+        self.at -= k as f64;
+    }
+}
+/// Makes a track of what comes in.
+pub struct Tell {
+    feed: Arc<Feed>,
+    l: Vec<[f32; 2]>,
+}
+impl Tell {
+    pub fn new(feed: Arc<Feed>) -> Tell {
+        Tell { feed, l: vec![] }
+    }
+    pub fn run(&mut self, hz: f64, from: &Bus) {
+        let r = from.ch(from.n.min(2) - 1);
+        self.l.extend(from.ch(0).iter().zip(r).map(|(a, b)| [*a, *b].map(|v| if v.is_nan() { 0. } else { v.clamp(-1., 1.) })));
+        if self.l.len() as f64 >= hz / 100. {
+            self.feed.push(Piece::Sound(hz as u32, Arc::new(std::mem::take(&mut self.l))));
+        }
+    }
 }
 
 // ---------------------------------------------------------------- when something plays

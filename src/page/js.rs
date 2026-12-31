@@ -52,6 +52,8 @@ const OPFS_JS: &str = include_str!("js/opfs.js");
 const CACHE_JS: &str = include_str!("js/cache.js");
 const NOTICE_JS: &str = include_str!("js/notice.js");
 const SPEECH_JS: &str = include_str!("js/speech.js");
+const RTC_JS: &str = include_str!("js/rtc.js");
+const STREAM_JS: &str = include_str!("js/stream.js");
 const PASSKEY_JS: &str = include_str!("js/passkey.js");
 const SERVE_JS: &str = include_str!("js/sw.js");
 const SHARED_JS: &str = include_str!("js/shared.js");
@@ -63,11 +65,13 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 /// The parts of the browser's own script, where `dom.js` has lines with their names.
-const PARTS: [(&str, &str); 21] = [
+const PARTS: [(&str, &str); 23] = [
     ("__SERVE__", SERVE_JS),
     ("__CACHE__", CACHE_JS),
     ("__PASSKEY__", PASSKEY_JS),
     ("__SPEECH__", SPEECH_JS),
+    ("__RTC__", RTC_JS),
+    ("__STREAM__", STREAM_JS),
     ("__NOTICE__", NOTICE_JS),
     ("__OPFS__", OPFS_JS),
     ("__TRUSTED__", TRUSTED_JS),
@@ -1234,6 +1238,8 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     super::opfs::install(cx, h, &o)?;
     super::secret::install(cx, h, &o)?;
     super::wish::install(cx, h, &o)?;
+    super::rtc::install(cx, h, &o)?;
+    super::stream::install(cx, h, &o)?;
     Ok(o)
 }
 
@@ -2334,6 +2340,8 @@ fn webaudio<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         waTake |id: u32| wa::take(id).into_iter().map(Buf).collect::<Vec<_>>();
         waNode |ctx: u32, kind: u32, a: f64, b: f64, l: Rest<f64>| wa::node(ctx, kind, a, b, &l.0);
         waIir |ctx: u32, forward: Buf, back: Buf| wa::iir(ctx, doubles(&forward.0), doubles(&back.0));
+        waHear |ctx: u32, tap: u32| h.streams.tap(tap).map_or(0, |t| wa::hear(ctx, &t));
+        waTell |ctx: u32, feed: u32| h.streams.feed(feed).map_or(0, |f| wa::tell(ctx, f));
         waLeave |ctx: u32, node: u32| wa::leave(ctx, node);
         waConnect |ctx: u32, src: u32, out: u32, dst: u32, at: u32, param: bool| wa::connect(ctx, src, out, dst, at, param);
         waDisconnect |ctx: u32, src: u32, out: i32, dst: i32, at: i32, param: bool| wa::disconnect(ctx, src, out, dst, at, param);

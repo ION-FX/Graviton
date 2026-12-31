@@ -2,11 +2,11 @@
 //! can: digests, HMAC, HKDF, AES-GCM with ordinary IVs, Ed25519 and most signatures. The rest is here.
 //!
 //! Private keys of curves are the number and then the public key, so that nobody has to work that out again.
-mod aes;
-mod der;
-mod ec;
+pub mod aes;
+pub mod der;
+pub mod ec;
 mod num;
-mod rsa;
+pub mod rsa;
 
 use aes::Aes;
 use ec::Curve;

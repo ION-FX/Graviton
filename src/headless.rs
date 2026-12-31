@@ -93,6 +93,7 @@ pub const HELP: &str = "  --headless URL           load a page without a window
   --wait MS                extra time after the load event (1500)
   --timeout MS             give up waiting for the load event (25000)
   --notices yes|no         whether pages may show notices, which are printed; otherwise they have to ask
+  --touched                pages count as touched from the beginning, so they may begin with sound
   --voices                 pages find two voices that print what they say; otherwise there are none
   --keys                   pages find a security key that agrees to everything; otherwise there is none
   --dark                   prefer dark colours; --force-dark also darkens pages without a dark design
@@ -133,6 +134,8 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
     if let Some(s) = val("--notices") {
         crate::shell::notice::ALL.store(if s == "yes" { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     }
+    // Whether pages may begin with sound and the like without anybody having touched them.
+    crate::page::input::AT_ONCE.store(a.iter().any(|x| x == "--touched"), std::sync::atomic::Ordering::Relaxed);
     let (new, t0) = (tx.clone(), Instant::now());
     crate::serve::set_shell(Box::new(move |w| match w {
         Want::Notice(no, _, n) => {

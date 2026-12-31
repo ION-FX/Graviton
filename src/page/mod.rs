@@ -30,6 +30,8 @@ pub mod wish;
 pub mod popup;
 pub mod ports;
 pub mod rest;
+pub mod rtc;
+pub mod stream;
 pub mod secret;
 pub mod serve;
 pub mod stage;
@@ -65,6 +67,8 @@ pub enum Msg {
     /// A script file that was asked for.
     Script { gen: u32, id: u32, res: Result<Box<compile::Loaded>, String> },
     Socket { gen: u32, id: u32, ev: crate::net::ws::Ev },
+    /// Of a connection to another page.
+    Rtc { gen: u32, id: u32, ev: rtc::Ev },
     Worker { gen: u32, id: u32, ev: worker::Ev },
     /// To a worker, from its owner.
     Post(Vec<u8>),

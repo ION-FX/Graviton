@@ -24,6 +24,7 @@ use crate::page::passkey::Passkey;
 use crate::page::wish::{Notice, Speech, Wish};
 use crate::page::windows::{At, Coop, Do, Policy, Role};
 use crate::page::{Cmd, Filled, Look, Out};
+use crate::rtc::ways::{Do as ToWay, Server, Way};
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -268,10 +269,11 @@ names! {
     Coop: None Popups Same Alone NoOpener;
     When: Start End Idle;
     Part: Content Page Worker User Outer;
-    Dir: Script ScriptElem ScriptAttr StyleElem StyleAttr Img Font Media Connect Worker Frame Object Base Form Trusted Trusting;
+    Dir: Script ScriptElem ScriptAttr StyleElem StyleAttr Img Font Media Connect Worker Frame Object Base Form Trusted Trusting Peers;
     Cursor: Auto Default Pointer Text Move Grab Grabbing NotAllowed ColResize RowResize Wait Crosshair Help None Other;
 }
 records! {
+    Server { url, host, port, user, pass, other }
     Around { top, page, origin }
     Url { scheme, username, password, host, port, path, query, fragment, opaque, around }
     Times { moved, begin, found, joined, safe, asked, heard, packed, whole, code, http, kept, hops, open, own, sw, work }
@@ -326,6 +328,8 @@ choices!(Out {
     85 Ext(a), 86 Ran { no, frame, kids, what }, 87 Size(a, b),
 } rest);
 choices!(Wish { 1 Right, 2 Notice(a), 3 End, 4 Voices, 5 Say(a), 6 Hold(a), 7 Keys, 8 Key(a), 9 Front });
+choices!(ToWay { 1 Gather { user, pass, controlling, hidden, servers }, 2 Far { user, pass, lite }, 3 Add { kind, host, port, prio }, 4 End, 5 Count });
+choices!(Way { 1 Own { kind, host, port, prio, foundation, url }, 2 Trouble { url, code, text }, 3 Gathered, 4 State(a), 5 Chosen { own, far, prio }, 6 Count { trip, sent, got }, 7 Data });
 choices!(Step { 1 Over(a), 2 Leave, 3 Drop(a) });
 choices!(Ev { 1 Open(a), 2 Text(a), 3 Binary(a), 4 Closed { code, reason, clean } });
 

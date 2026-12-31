@@ -14,6 +14,7 @@ mod param;
 mod squeeze;
 mod wave;
 
+use super::player::live::{Feed, Tap};
 use super::sound::Speaker;
 use bus::{Bus, Q};
 use convolve::{Convolve, Room};
@@ -470,6 +471,13 @@ pub fn iir(ctx: u32, forward: Vec<f64>, back: Vec<f64>) -> u32 {
         return 0;
     }
     with(ctx, |_, g| g.add(Kind::Iir(Box::new(Iir::new(forward, back))), vec![], 1, 1))
+}
+/// A node that has the sound of a track, and one that makes a track.
+pub fn hear(ctx: u32, tap: &Arc<Tap>) -> u32 {
+    with(ctx, |_, g| g.add(Kind::Hear(Box::new(Hear::new(tap))), vec![], 0, 1))
+}
+pub fn tell(ctx: u32, feed: Arc<Feed>) -> u32 {
+    with(ctx, |_, g| g.add(Kind::Tell(Box::new(Tell::new(feed))), vec![], 1, 0))
 }
 pub fn leave(ctx: u32, node: u32) {
     with(ctx, |_, g| g.leave(node))

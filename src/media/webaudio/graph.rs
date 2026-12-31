@@ -69,6 +69,7 @@ impl Node {
             Kind::Squeeze(s) => s.rests(),
             Kind::Convolve(Some(c)) => c.rests(),
             Kind::Bend(b) => b.rests(),
+            Kind::Hear(h) => h.over(),
             _ => true,
         }
     }
@@ -411,6 +412,8 @@ impl Graph {
             (Kind::Sound(s), _, Some(to)) => s.run(frame, hz, vals, to),
             (Kind::Tone(t), _, Some(to)) => t.run(frame, hz, vals, to),
             (Kind::Steady(w), _, Some(to)) => nodes::steady(w, frame, hz, &vals[0], to),
+            (Kind::Hear(h), _, Some(to)) => h.run(hz, to),
+            (Kind::Tell(t), Some(from), _) => t.run(hz, from),
             (Kind::Late(l), from, Some(to)) => {
                 if let Some(from) = from.filter(|_| part != Part::Give) {
                     l.write(frame, from);

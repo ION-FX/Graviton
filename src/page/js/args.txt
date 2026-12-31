@@ -8,7 +8,7 @@ Attr:0
 Audio:0
 AudioBuffer copyFromChannel:2 copyToChannel:2
 AudioBufferSourceNode:1 start:0 stop:0
-AudioContext:0 close:~ resume:~ suspend:~
+AudioContext:0 close:~ createMediaStreamDestination:0 createMediaStreamSource:1 resume:~ suspend:~
 AudioDestinationNode:0
 AudioNode:0 connect:1
 AudioParam:0
@@ -120,6 +120,11 @@ MediaError:0!
 MediaList:0!
 MediaQueryList:0!
 MediaSource endOfStream:0
+MediaStream:0 addTrack:1 clone:0 getAudioTracks:0 getTrackById:1 getTracks:0 getVideoTracks:0 removeTrack:1
+MediaStreamAudioDestinationNode:1
+MediaStreamAudioSourceNode:2
+MediaStreamTrack:0! applyConstraints:0~ clone:0 getCapabilities:0 getConstraints:0 getSettings:0 stop:0
+MediaStreamTrackEvent:2
 MessagePort:0! postMessage:1
 MimeTypeArray namedItem:1
 MutationObserver observe:1
@@ -134,6 +139,7 @@ Notification:1 .requestPermission:0~
 NotificationEvent:2
 Number toLocaleString:0
 OffscreenCanvas getContext:1 convertToBlob:~
+OverconstrainedError:1
 Path2D:0 addPath:1 roundRect:4 arc:5 arcTo:5 bezierCurveTo:6 ellipse:7 lineTo:2 moveTo:2 quadraticCurveTo:4 rect:4
 Performance clearMarks:0 clearMeasures:0 getEntriesByName:1 mark:1 measure:1 setResourceTimingBufferSize:1
 PerformanceEntry:0!
@@ -151,6 +157,27 @@ Permissions query:1~
 PluginArray namedItem:1
 PromiseRejectionEvent:2
 PublicKeyCredential:0! getClientExtensionResults:0 toJSON:0 .getClientCapabilities:0~ .isConditionalMediationAvailable:0~ .isUserVerifyingPlatformAuthenticatorAvailable:0~ .parseCreationOptionsFromJSON:1 .parseRequestOptionsFromJSON:1 .signalAllAcceptedCredentials:1~ .signalCurrentUserDetails:1~ .signalUnknownCredential:1~
+RTCCertificate:0! getFingerprints:0
+RTCDTMFSender:0! insertDTMF:1
+RTCDTMFToneChangeEvent:1
+RTCDataChannel:0! close:0 send:1
+RTCDataChannelEvent:2
+RTCDtlsTransport:0! getRemoteCertificates:0
+RTCError:1
+RTCErrorEvent:2
+RTCIceCandidate:0 toJSON:0
+RTCIceCandidatePair:0!
+RTCIceTransport:0! getLocalCandidates:0 getLocalParameters:0 getRemoteCandidates:0 getRemoteParameters:0 getSelectedCandidatePair:0
+RTCPeerConnection:0 addIceCandidate:0~ addTrack:1 addTransceiver:1 close:0 createAnswer:0~ createDataChannel:1 createOffer:0~ getConfiguration:0 getReceivers:0 getSenders:0 getStats:0~ getTransceivers:0 removeTrack:1 restartIce:0 setConfiguration:0 setLocalDescription:0~ setRemoteDescription:1~ .generateCertificate:1~
+RTCPeerConnectionIceErrorEvent:2
+RTCPeerConnectionIceEvent:1
+RTCRtpReceiver:0! getContributingSources:0 getParameters:0 getStats:0~ getSynchronizationSources:0 .getCapabilities:1
+RTCRtpSender:0! getParameters:0 getStats:0~ replaceTrack:1~ setParameters:1~ setStreams:0 .getCapabilities:1
+RTCRtpTransceiver:0! getHeaderExtensionsToNegotiate:0 getNegotiatedHeaderExtensions:0 setCodecPreferences:1 setHeaderExtensionsToNegotiate:1 stop:0
+RTCSctpTransport:0!
+RTCSessionDescription:0 toJSON:0
+RTCStatsReport:0! entries:0 forEach:1 get:1 has:1 keys:0 values:0
+RTCTrackEvent:2
 RadioNodeList:0!
 ReadableStream:0 cancel:0~ getReader:0 pipeThrough:1 pipeTo:1~ values:0
 ReadableStreamBYOBReader:1 cancel:~ read:~

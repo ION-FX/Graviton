@@ -36,6 +36,8 @@ pub enum Dir {
     Trusted,
     /// Who may make such objects.
     Trusting,
+    /// Connections to other pages.
+    Peers,
 }
 impl Dir {
     /// The directives that speak about it. The first that is there counts, and the first of all is what it is called.
@@ -57,6 +59,7 @@ impl Dir {
             Dir::Form => &["form-action"],
             Dir::Trusted => &["require-trusted-types-for"],
             Dir::Trusting => &["trusted-types"],
+            Dir::Peers => &["webrtc"],
         }
     }
     pub fn name(self) -> &'static str {
@@ -325,6 +328,10 @@ impl Csp {
     pub fn policy(&self, name: &str, had: bool) -> Vec<Broken> {
         self.told(Dir::Trusting, |p| p.lets_policy(name, had))
     }
+    /// The same for connections to other pages. Anything but the one word means that there are none.
+    pub fn peers(&self) -> Vec<Broken> {
+        self.all(Dir::Peers, |p| p.list(Dir::Peers).is_none_or(|l| l.len() == 1 && Policy::has(l, "'allow'")))
+    }
     /// Those of which the beginning of the text is always told.
     fn told(&self, dir: Dir, ok: impl Fn(&Policy) -> bool) -> Vec<Broken> {
         self.all(dir, ok).into_iter().map(|b| Broken { sample: true, ..b }).collect()
@@ -591,6 +598,31 @@ mod tests {
         assert!(l.len() == 1 && !c.stops(&l));
         // The files of an extension are not for the page to rule out.
         assert!(ok("script-src 'none'", Dir::ScriptElem, "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x.js"));
+    }
+
+    #[test]
+    fn peers() {
+        let ok = |p: &str| csp(&[p]).peers().is_empty();
+        assert!(ok("default-src 'none'; connect-src 'none'") && ok("webrtc 'allow'") && ok("WebRTC 'ALLOW'") && ok("webrtc 'allow'; webrtc 'block'"));
+        assert!(!ok("webrtc 'block'") && !ok("webrtc") && !ok("webrtc 'other'") && !ok("webrtc allow") && !ok("webrtc 'allow' 'block'") && !ok("webrtc 'allow' 'allow'"));
+        // The strictest one counts.
+        let c = csp(&["webrtc 'allow'", "webrtc 'block'"]);
+        assert!(c.stops(&c.peers()) && c.peers().len() == 1 && c.peers()[0].dir.name() == "webrtc");
+    }
+    /// What wants text to be trusted, and who may do that.
+    #[test]
+    fn trusted_types() {
+        let c = |p: &str| csp(&[p]);
+        assert_eq!(["img-src x", "require-trusted-types-for 'script'", "require-trusted-types-for", "require-trusted-types-for 'style'", "require-trusted-types-for 'SCRIPT'"].map(|p| c(p).strict()), [0, 2, 0, 0, 2]);
+        let b = c("require-trusted-types-for 'script'");
+        assert!(b.stops(&b.untrusted()) && b.untrusted()[0].sample && c("trusted-types a").untrusted().is_empty());
+        let ok = |p: &str, name: &str, had: bool| c(p).policy(name, had).is_empty();
+        assert!(ok("trusted-types a b", "a", false) && ok("trusted-types a b", "b", false) && !ok("trusted-types a b", "c", false) && !ok("trusted-types a b", "A", false));
+        assert!(!ok("trusted-types a", "a", true) && ok("trusted-types a 'allow-duplicates'", "a", true) && !ok("trusted-types a 'allow-duplicates'", "b", false));
+        assert!(ok("trusted-types *", "x", false) && !ok("trusted-types *", "x", true) && !ok("trusted-types 'none'", "x", false) && !ok("trusted-types", "x", false) && ok("script-src 'none'", "x", true));
+        // Text that has been trusted may become code if a policy says so, but only if text has to be.
+        let e = |p: &str| c(p).eval(false).is_empty();
+        assert!(!e("script-src 'self' 'trusted-types-eval'") && e("script-src 'self' 'trusted-types-eval'; require-trusted-types-for 'script'") && !e("script-src 'self'; require-trusted-types-for 'script'"));
     }
 
     #[test]

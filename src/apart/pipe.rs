@@ -308,6 +308,10 @@ impl Line {
     pub fn full(&self) -> bool {
         self.q.lock().unwrap().full
     }
+    /// So much waits that whatever may get lost should.
+    pub fn behind(&self) -> bool {
+        self.q.lock().unwrap().size > 16 << 20
+    }
     /// With which code the process at the other end has ended, if it has or does so in the next moment: the pipe
     /// can end a little before it.
     pub fn exit_code(&self, most: Duration) -> Option<u32> {

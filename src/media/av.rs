@@ -459,6 +459,8 @@ pub struct Decoder {
     pub track: Arc<Track>,
     /// What the options say about colours, once the first frame is there.
     colours: Option<(bool, bool)>,
+    /// What came with the pictures about that, which counts for more.
+    pub told: Option<(bool, bool)>,
 }
 enum By {
     Lib(Context),
@@ -565,9 +567,9 @@ impl Decoder {
     pub fn new(track: &Arc<Track>, threads: i64) -> Result<Decoder, String> {
         #[cfg(windows)]
         if with(track.codec).is_none() {
-            return Ok(Decoder { by: By::Windows(mf::Decoder::new(track, threads)?), track: track.clone(), colours: None });
+            return Ok(Decoder { by: By::Windows(mf::Decoder::new(track, threads)?), track: track.clone(), colours: None, told: None });
         }
-        Ok(Decoder { by: By::Lib(Context::new(track, threads)?), track: track.clone(), colours: None })
+        Ok(Decoder { by: By::Lib(Context::new(track, threads)?), track: track.clone(), colours: None, told: None })
     }
 
     /// Hands over a packet, or with `None` says that no more will come. False if it has to be
@@ -634,7 +636,7 @@ impl Decoder {
             _ => return None,
         };
         self.colours = Some(says);
-        let (hd, full) = says;
+        let (hd, full) = self.told.unwrap_or(says);
         layout.full |= full;
         let shown = self.track.shown((w, h));
         Some(Picture { raw, layout, hd, turn: self.track.turn, shown })
