@@ -165,7 +165,7 @@ pub fn run(a: &[String], start: Start) -> i32 {    let dir = start.dir.clone();
         return 1;
     }
     #[cfg(windows)]
-    let start = Start { locked: start.locked && outside::works(), ..start };
+    let start = Start { locked: start.locked && outside::works(&dir), ..start };
     crate::util::TIMELINE.store(a.iter().any(|x| x == "--timeline"), std::sync::atomic::Ordering::Relaxed);
     let (tx, rx) = channel();
     let shown = Arc::new(Mutex::new(Shown::default()));

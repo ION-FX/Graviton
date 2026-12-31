@@ -192,9 +192,11 @@ pub fn rules(f: File, stamp: u64) {
     }
     ALL.lock().unwrap().rules = Some((f, stamp));
 }
-/// Whether tabs can have processes of their own here.
+/// Whether tabs can have processes of their own here. `dir` is where the profile is.
 #[cfg(windows)]
-pub fn works() -> bool {
+pub fn works(dir: &std::path::Path) -> bool {
+    // First of all, or the scripts would be compiled again at every start, as nobody knew yet where they are kept.
+    crate::page::kept_in(dir);
     // What all of them need is made on another thread, so that the first one does not have to wait for all of it.
     let _ = std::thread::Builder::new().name("kit".into()).spawn(kit);
     crate::util::timed("the first process", cage::works)

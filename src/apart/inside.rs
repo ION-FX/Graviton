@@ -456,8 +456,7 @@ impl Drop for OwnFiles {
 /// Does in advance what every tab would do for itself: all of them are copies of this process.
 #[cfg(not(windows))]
 pub fn prepare(dir: &std::path::Path) {
-    let _ = crate::gfx::font::LIST.set(dir.join("fonts.tsv"));
-    let _ = crate::page::compile::OWN.set(dir.join("code"));
+    crate::page::kept_in(dir);
     crate::gfx::font::system_fonts();
     crate::page::js::prepare();
     crate::page::trim_heap();

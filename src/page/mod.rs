@@ -496,6 +496,13 @@ pub fn set_up_heap() {
     }
 }
 
+/// Says where the list of fonts and the compiled scripts of the browser itself are kept between starts. Whoever needs
+/// one of them before that makes it anew.
+pub fn kept_in(dir: &std::path::Path) {
+    let _ = crate::gfx::font::LIST.set(dir.join("fonts.tsv"));
+    let _ = compile::OWN.set(dir.join("code"));
+}
+
 /// Returns freed heap pages to the system. Pages with scripts do it for theirs, see `compile::trim`.
 pub fn trim_heap() {
     unsafe { rquickjs::qjs::JS_TrimHeap(std::ptr::null_mut()) }

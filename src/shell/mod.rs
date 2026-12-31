@@ -556,8 +556,7 @@ impl Browser {
         let t = std::fs::read_to_string(o.dir.join("cookies.tsv")).unwrap_or_default();
         let cookies = filters::hash(t.as_bytes());
         *net().jar.lock().unwrap() = crate::net::cookies::Jar::deserialize(&t);
-        let _ = crate::gfx::font::LIST.set(o.dir.join("fonts.tsv"));
-        let _ = crate::page::compile::OWN.set(o.dir.join("code"));
+        crate::page::kept_in(&o.dir);
         crate::page::storage::set_dir(o.dir.join("storage"));
         crate::idb::set_dir(o.dir.join("databases"));
         crate::serve::set_dir(o.dir.join("workers"));
@@ -3002,7 +3001,7 @@ pub fn run(s: Start) -> Result<(), String> {
     }
     let guests = exts::guests(&s.exts);
     close_in(&s, false, vec![], || Ok(()))?;
-    let apart = s.locked && outside::works();
+    let apart = s.locked && outside::works(&s.dir);
     let (tx, rx) = channel();
     let (win, size, scale, screen) = win32::open(&s.dir, tx.clone())?;
     let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart, guests });
