@@ -35,6 +35,8 @@ for (const [how, l] of [[0, 'customElements history navigator crypto localStorag
   for (const k of l.split(' ')) { const d = Object.getOwnPropertyDescriptor(G, k); if (d && !d.get) ofGlobal(k, how, () => d.value); }
 for (const k of ['name', 'status']) { let v = G[k]; ofGlobal(k, 0, () => v, Object.getOwnPropertyDescriptor({ set [k](x) { v = String(x); } }, k).set); }
 ofGlobal('event', 1, () => current);
+// Whoever looks for it may only listen for the voices.
+if (!bare) ofGlobal('speechSynthesis', 0, () => { spkAsk(); return speechSynthesis; });
 { const { subtle } = crypto; prop(Crypto.prototype, 'subtle', getter('subtle', () => subtle, crypto)); }
 // All that is not the language's own, which the engine brings some parts of along. Nodes are known by their numbers, and
 // attributes, which have none, by their names.

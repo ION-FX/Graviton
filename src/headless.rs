@@ -8,10 +8,11 @@ use crate::given::{Given, Picked};
 use crate::page::wish::Wish;
 use crate::page::{ask, Cmd, Look, Out};
 use crate::shell::links::{Act, Links};
+use crate::shell::speech;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The page, with number 0, and the windows that it has opened. Those cannot be seen, but the pages can
@@ -90,6 +91,7 @@ pub const HELP: &str = "  --headless URL           load a page without a window
   --wait MS                extra time after the load event (1500)
   --timeout MS             give up waiting for the load event (25000)
   --notices yes|no         whether pages may show notices, which are printed; otherwise they have to ask
+  --voices                 pages find two voices that print what they say; otherwise there are none
   --dark                   prefer dark colours; --force-dark also darkens pages without a dark design
   --do ACTION              repeatable, runs in order after loading:
                            click:X,Y  move:X,Y  scroll:X,Y,DY  type:TEXT  key:NAME
@@ -130,6 +132,13 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
     }
     let t0 = Instant::now();
     let choice = std::cell::Cell::new((0u32, 0u32));
+    // Nothing can be heard here, but the voices of the tests print what they say.
+    let aloud = a.iter().any(|x| x == "--voices").then(|| Arc::new(Mutex::new(speech::Talk::default())));
+    let tell = |l: Vec<speech::Word>| {
+        for (_, ticket, got) in l {
+            crate::page::wish::hear(&Cmd::Wished { ticket, got });
+        }
+    };
     let sink = move |id: u32, o: Out| {
         // Nobody is there to answer.
         if let Out::Ask { ticket, kind, .. } = &o {
@@ -146,7 +155,15 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
                     println!("notice: {} | {} | {}", n.title, n.body.replace('\n', " "), if n.icon.is_empty() { "no icon" } else { "icon" });
                     ["shown", "clicked"].into_iter().for_each(say);
                 }
-                Wish::End => say("closed"),
+                Wish::End if aloud.is_none() => say("closed"),
+                Wish::Voices if aloud.is_none() => say("voices"),
+                Wish::Say(_) if aloud.is_none() => say("failed"),
+                what => {
+                    let Some(a) = &aloud else { return };
+                    let b = a.clone();
+                    let l = a.lock().unwrap().wish((id, *ticket), what.clone(), true, || speech::start(true, move |s| tell(b.lock().unwrap().said(s))));
+                    tell(l);
+                }
             }
         }
         let _ = tx.send((id, o));

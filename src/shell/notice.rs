@@ -75,7 +75,7 @@ impl Browser {
         let l = |k| self.set.list(k).iter().filter_map(|o| o.as_str().map(str::to_string)).collect();
         *SAID.write().unwrap_or_else(|e| e.into_inner()) = (l("noticesOn"), l("noticesOff"));
     }
-    fn wished(&self, tab: u32, ticket: u32, got: &str) {
+    pub(super) fn wished(&self, tab: u32, ticket: u32, got: &str) {
         if let Some(p) = self.get(tab).and_then(|t| t.live.as_ref()) {
             p.send(Cmd::Wished { ticket, got: got.into() });
         }
@@ -110,11 +110,11 @@ impl Browser {
                     self.noticed(no, Deed::Failed);
                 }
             }
-            Wish::End => {
-                if let Some(no) = self.notices.list.iter().find(|o| (o.tab, o.ticket) == (id, ticket)).map(|o| o.no) {
-                    self.end_notice(no);
-                }
-            }
+            Wish::End => match self.notices.list.iter().find(|o| (o.tab, o.ticket) == (id, ticket)).map(|o| o.no) {
+                Some(no) => self.end_notice(no),
+                None => self.wish_aloud(id, ticket, Wish::End),
+            },
+            what => self.wish_aloud(id, ticket, what),
         }
     }
     /// The user has said whether an origin may show notices.

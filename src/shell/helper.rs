@@ -139,6 +139,11 @@ fn ask_file(words: &[&str]) -> Result<(File, String)> {
     }
 }
 #[cfg(target_os = "linux")]
+/// The line to the service that reads aloud.
+pub fn voice() -> Result<UnixStream> {
+    ask_file(&["voice"]).map(|f| OwnedFd::from(f.0).into())
+}
+#[cfg(target_os = "linux")]
 /// Starts the process of a tab, and returns the line to it.
 pub fn tab() -> Result<OwnedFd> {
     ask(&["tab"]).map(Into::into)
@@ -810,6 +815,11 @@ impl Helper {
                     eprintln!("graviton: no notices: {e}");
                 }
             }
+            #[cfg(target_os = "linux")]
+            ["voice"] => drop(match super::speech::dispatcher::connect() {
+                Ok(c) => send(&s, b"y", Some(&c)),
+                Err(e) => send(&s, format!("n{e}").as_bytes(), None),
+            }),
             ["extension", "choose", how @ ..] => super::give::serve_folder(&self.dir, how, s),
             ["extension", how @ ..] => super::unpacked::serve(&self.dir, &self.exts, how, s),
             _ => reply(s, Err(ErrorKind::Unsupported.into())),

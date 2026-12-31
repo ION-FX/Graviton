@@ -1075,10 +1075,15 @@ impl Kid {
             }
             // The user reads who that is. A notice that is to go is its own anyway.
             Out::Wish { ticket, origin, what } => {
-                if !self.own(&origin) || Url::parse(&origin).is_none_or(|u| u.origin() != origin) {
-                    return;
-                }
-                Out::Wish { ticket, origin, what: if let Wish::Notice(n) = what { Wish::Notice(Box::new(n.bound())) } else { what } }
+                let what = match what {
+                    // Whoever that is may speak, once the user has done something in the tab.
+                    Wish::Voices | Wish::Hold(_) | Wish::End => what,
+                    Wish::Say(s) => Wish::Say(Box::new(s.bound())),
+                    _ if !self.own(&origin) || Url::parse(&origin).is_none_or(|u| u.origin() != origin) => return,
+                    Wish::Notice(n) => Wish::Notice(Box::new(n.bound())),
+                    Wish::Right => what,
+                };
+                Out::Wish { ticket, origin, what }
             }
             // It can only speak for extensions that are in there.
             Out::Ext(mut w) => {

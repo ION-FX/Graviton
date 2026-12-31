@@ -8,6 +8,7 @@ use super::frames::{self, Open, Within};
 use super::host::{Due, Host, Nav, Sessions};
 use super::input;
 use super::js::{self, call, fire, Js};
+use super::wish::Wish;
 use super::{local, windows, Cmd, Frame, Look, Msg, Out, Sink};
 use crate::gfx::font::Fonts;
 use crate::gfx::{Canvas, Rect};
@@ -1240,7 +1241,12 @@ impl Tab {
                 }
             }
             Msg::Post(_) => {}
-            Msg::Detached => self.detached = true,
+            Msg::Detached => {
+                self.detached = true;
+                if let Some(p) = &self.page {
+                    p.host.aloud.end_all();
+                }
+            }
             Msg::Bridge => {
                 self.stand_in();
                 if let Some(p) = &self.page {
@@ -1252,6 +1258,8 @@ impl Tab {
                 }
                 self.taken();
             }
+            // Of a frame that may not be there any more.
+            Msg::Kid { ev: ev @ Out::Wish { what: Wish::End, .. }, .. } => (self.out)(ev),
             Msg::Kid { gen, node, win, ev } => {
                 // Who has asked, if a frame wants this page to go somewhere: one for each such message, see `SENDERS`.
                 let by = if matches!(ev, Out::Leave { .. }) { senders(|s| s.get_mut(&win).and_then(|q| q.pop_front())).flatten() } else { None };

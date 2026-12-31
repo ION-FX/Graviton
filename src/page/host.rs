@@ -180,6 +180,7 @@ pub struct Host {
     pub s: RefCell<State>,
     pub ui: RefCell<super::input::Ui>,
     pub out: Sink,
+    pub aloud: super::wish::Aloud,
     /// Whose wishes to go elsewhere `out` passes on, if this is a frame.
     pub asker: Arc<Mutex<Option<Url>>>,
     pub entry: RefCell<Option<Persistent<Object<'static>>>>,
@@ -295,6 +296,7 @@ impl Host {
         let (bridge_tx, bridge_rx) = super::frame_doc::channels();
         let clock = super::timing::Clock::new(&doc.tally);
         Host {
+            aloud: super::wish::Aloud::new(out.clone()),
             doc: RefCell::new(doc),
             s: RefCell::new(State {
                 timers: HashMap::new(),

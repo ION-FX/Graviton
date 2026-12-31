@@ -155,6 +155,11 @@ ShadowRoot getHTML:0
 SourceBuffer:0
 SourceBufferList:0!
 StereoPannerNode:1
+SpeechSynthesis:0! speak:1
+SpeechSynthesisErrorEvent:2
+SpeechSynthesisEvent:2
+SpeechSynthesisUtterance:0
+SpeechSynthesisVoice:0!
 Storage:0!
 StorageManager estimate:~ persisted:~ getDirectory:~ persist:~
 String localeCompare:1

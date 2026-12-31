@@ -20,7 +20,7 @@ use crate::page::host::Nav;
 use crate::page::input::{Key, Mods, Mouse, MouseKind};
 use crate::page::rest::Rest;
 use crate::page::tab::Entry;
-use crate::page::wish::{Notice, Wish};
+use crate::page::wish::{Notice, Speech, Wish};
 use crate::page::windows::{At, Coop, Do, Policy, Role};
 use crate::page::{Cmd, Filled, Look, Out};
 use std::collections::{BTreeMap, HashMap};
@@ -288,6 +288,7 @@ records! {
     Policy { coop, origin, first }
     Word { end, ext, what }
     Notice { title, body, tag, icon, silent, stays }
+    Speech { text, lang, voice, rate, pitch, volume }
     Put { id, about, parts, outer, boxed }
     Piece { at, main, user, js, css }
     Shot { no, ext, about, hosts, frames, all, now, main, user, js, css, off }
@@ -320,7 +321,7 @@ choices!(Out {
     50 OpenExternal(a),
     85 Ext(a), 86 Ran { no, frame, kids, what }, 87 Size(a, b),
 } rest);
-choices!(Wish { 1 Right, 2 Notice(a), 3 End });
+choices!(Wish { 1 Right, 2 Notice(a), 3 End, 4 Voices, 5 Say(a), 6 Hold(a) });
 choices!(Step { 1 Over(a), 2 Leave, 3 Drop(a) });
 choices!(Ev { 1 Open(a), 2 Text(a), 3 Binary(a), 4 Closed { code, reason, clean } });
 

@@ -12,6 +12,7 @@ pub mod filters;
 mod give;
 pub mod helper;
 pub mod notice;
+pub mod speech;
 mod instead;
 #[cfg(target_os = "linux")]
 mod icon;
@@ -159,6 +160,8 @@ pub enum Ev {
     Exts(exts::Note),
     /// Whether `xdg-open` could open a confirmed link for another program, and its scheme for a failure hint.
     ExtOpened(bool, String),
+    /// From the one who reads aloud.
+    Said(speech::Said),
 }
 
 /// What runs the page of a tab: a process of its own, or a thread if Graviton is not locked in.
@@ -513,6 +516,7 @@ pub struct Browser {
     veil: Option<Instant>,
     asks: ask::Asks,
     notices: notice::Notices,
+    talk: speech::Talk,
     loads: downloads::Loads,
     exts: exts::Exts,
 }
@@ -622,6 +626,7 @@ impl Browser {
             veil: None,
             asks: Default::default(),
             notices: Default::default(),
+            talk: Default::default(),
             loads: Default::default(),
             exts: Default::default(),
             films: crate::util::logs("film").then(Vec::new),
@@ -736,7 +741,7 @@ impl Browser {
             .map(|t| {
                 let mut v = obj! {
                     "id": t.id.to_string(), "url": t.url.as_str(), "title": t.title.as_str(), "category": t.category.as_str(),
-                    "live": t.live.is_some(), "loading": t.loading, "crashed": t.crashed, "audible": t.media & rest::HEARD != 0, "parked": t.parked, "asks": asks.contains(&t.id),
+                    "live": t.live.is_some(), "loading": t.loading, "crashed": t.crashed, "audible": t.media & rest::HEARD != 0 || self.talk.heard(t.id), "parked": t.parked, "asks": asks.contains(&t.id),
                 };
                 // The interface keeps the icons that it knows.
                 let k = Some(filters::hash(t.icon.as_bytes()));
@@ -1151,7 +1156,7 @@ impl Browser {
         let asks: Vec<u32> = self.tabs.iter().map(|t| t.id).filter(|id| self.asking(*id)).collect();
         let awake: Vec<u32> = self.tabs.iter().filter(|t| t.live.is_some()).map(|t| t.id).collect();
         for t in self.tabs.iter_mut().filter(|t| t.live.is_some()) {
-            if t.media & rest::HEARD != 0 {
+            if t.media & rest::HEARD != 0 || self.talk.heard(t.id) {
                 // Somebody listens.
                 t.seen = Instant::now();
             }
@@ -1763,6 +1768,7 @@ impl Browser {
     fn close(&mut self, id: u32) {
         self.unask(id);
         self.end_notices(id);
+        self.end_aloud(id);
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         // From a window that a page has opened people get back to that page.
         let opener = self.links.opener(id).filter(|o| self.get(*o).is_some());
@@ -2086,6 +2092,7 @@ impl Browser {
             Ev::ExtOpened(false, scheme) if scheme.starts_with("roblox") => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links. For Roblox on Linux, install Sober or Vinegar and associate x-scheme-handler/{scheme}")),
             Ev::ExtOpened(false, scheme) => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links on this computer")),
             Ev::ExtOpened(true, _) => {}
+            Ev::Said(s) => self.heard_voice(s),
         }
     }
 
