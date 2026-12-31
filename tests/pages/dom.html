@@ -746,6 +746,8 @@ test('what opens and closes', async () => {
 });
 test('fonts of scripts', async () => {
   const f = new FontFace('no font', 'url(data:font/woff2,AAAA)'); ok('new', [f.status, document.fonts.has(f), document.fonts.check('12px serif')], ['unloaded', false, true]); let e; try { await f.load(); } catch (x) { e = x.name; } ok('broken', [e, f.status], ['NetworkError', 'error']);
+  // Only once it is laid out is it known that the page needs this one.
+  const s = document.createElement('style'), d = document.createElement('div'); s.textContent = '@font-face{font-family:late;src:url(data:font/woff2,AAAA)}'; d.style.fontFamily = 'late'; d.textContent = 'x'; document.body.append(s, d); await document.fonts.ready; ok('of the page', [...document.fonts].find(f => f.family === 'late').status, 'error'); s.remove(); d.remove();
 });
 test('a canvas like others', () => {
   const c = document.createElement('canvas'); document.body.append(c); const size = () => { const r = c.getBoundingClientRect(); return [r.width, r.height]; }, g = c.getContext('2d'), no = f => { try { f(); return 'fine'; } catch (e) { return e.name; } };

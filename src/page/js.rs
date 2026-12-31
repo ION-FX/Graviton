@@ -1880,7 +1880,7 @@ fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
             }
             d.d.touch(n);
         };
-        fontsBusy | | h.doc.borrow().fonts_busy();
+        fontsBusy |look: bool| { let mut d = h.doc.borrow_mut(); if look { d.flush(); } d.fonts_busy() };
         fontFaces |f: S, t: S, ask: bool| h.doc.borrow_mut().font_faces(&f.0, &t.0, ask);
         isFont |b: Buf| crate::gfx::woff::to_sfnt(&b.0).is_some();
         giveFont |u: S, b: Buf| h.doc.borrow_mut().give_font(&u.0, &b.0);
