@@ -1426,7 +1426,11 @@ JS_EXTERN void JS_RestFunctions(JSRuntime *rt);
 JS_EXTERN void JS_SetImportFunction(JSContext *ctx, JSValueConst func);
 
 /* graviton: 'func' gets every text that eval() or a constructor of functions is
-   about to make into code. If it does not return true, there is an EvalError. */
+   about to make into code, and objects that eval() got. A constructor passes a
+   list of its arguments as well. What it returns: a text that is to run
+   instead, true to go on, undefined if an object stands for no text, or
+   otherwise there is an EvalError. With null as the second argument it only
+   tells the text that an object stands for, if it does. */
 JS_EXTERN void JS_SetEvalFunction(JSContext *ctx, JSValueConst func);
 
 #define JS_READ_OBJ_BYTECODE  (1 << 0) /* allow function/module */

@@ -6,6 +6,7 @@ use super::{Response, Url};
 use crate::apart::wire::Wire;
 use crate::page::js::base64;
 use ring::digest;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// The beginning of the error of a request that the rules have stopped. After it are the numbers of those rules.
@@ -31,6 +32,10 @@ pub enum Dir {
     Object,
     Base,
     Form,
+    /// Text that becomes markup or code without being one of the objects that the page trusts.
+    Trusted,
+    /// Who may make such objects.
+    Trusting,
 }
 impl Dir {
     /// The directives that speak about it. The first that is there counts, and the first of all is what it is called.
@@ -50,6 +55,8 @@ impl Dir {
             Dir::Object => &["object-src", "default-src"],
             Dir::Base => &["base-uri"],
             Dir::Form => &["form-action"],
+            Dir::Trusted => &["require-trusted-types-for"],
+            Dir::Trusting => &["trusted-types"],
         }
     }
     pub fn name(self) -> &'static str {
@@ -106,17 +113,23 @@ pub struct Csp {
 #[derive(Debug, Default)]
 pub struct Live {
     rules: Mutex<Csp>,
+    /// See `Csp::strict`. Every text that becomes markup asks for it.
+    strict: AtomicU8,
     /// What frames have broken, with the policies of that moment and the address.
     news: Mutex<Vec<(Csp, Vec<Broken>, String)>>,
 }
 impl Live {
     pub fn new(c: Csp) -> Arc<Live> {
-        Arc::new(Live { rules: Mutex::new(c), news: Default::default() })
+        Arc::new(Live { strict: c.strict().into(), rules: Mutex::new(c), news: Default::default() })
     }
     pub fn get(&self) -> Csp {
         self.rules.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+    pub fn strict(&self) -> u8 {
+        self.strict.load(Relaxed)
+    }
     pub fn set(&self, c: Csp) {
+        self.strict.store(c.strict(), Relaxed);
         *self.rules.lock().unwrap_or_else(|e| e.into_inner()) = c;
     }
     /// A frame says what it was sent to that the page around it does not want.
@@ -189,6 +202,14 @@ impl Policy {
     }
     fn lets_eval(&self, wasm: bool) -> bool {
         self.list(Dir::Script).is_none_or(|l| Policy::has(l, "'unsafe-eval'") || wasm && Policy::has(l, "'wasm-unsafe-eval'"))
+    }
+    /// Whether text has to be trusted before it becomes markup or code.
+    fn wants_trust(&self) -> bool {
+        self.list(Dir::Trusted).is_some_and(|l| Policy::has(l, "'script'"))
+    }
+    /// Whether there may be a policy with this name. `had`: there has been one already.
+    fn lets_policy(&self, name: &str, had: bool) -> bool {
+        self.list(Dir::Trusting).is_none_or(|l| (!had || Policy::has(l, "'allow-duplicates'")) && l.iter().any(|s| s == "*" || s == name))
     }
 }
 
@@ -281,7 +302,25 @@ impl Csp {
     }
     /// The same for text that a script makes into code.
     pub fn eval(&self, wasm: bool) -> Vec<Broken> {
-        self.all(Dir::Script, |p| p.lets_eval(wasm))
+        // What the page trusts may become code if it says so, as nothing else gets this far then.
+        let trusts = !wasm && self.l.iter().any(|p| !p.quiet && p.wants_trust());
+        self.all(Dir::Script, |p| p.lets_eval(wasm) || trusts && p.list(Dir::Script).is_some_and(|l| Policy::has(l, "'trusted-types-eval'")))
+    }
+    /// Whether text has to be trusted before it becomes markup or code: 2, or 1 if the page only wants to be told.
+    fn strict(&self) -> u8 {
+        self.l.iter().filter(|p| p.wants_trust()).map(|p| if p.quiet { 1 } else { 2 }).max().unwrap_or(0)
+    }
+    /// The rules that text breaks which is not.
+    pub fn untrusted(&self) -> Vec<Broken> {
+        self.told(Dir::Trusted, |p| !p.wants_trust())
+    }
+    /// The same for a policy that makes such text, by its name.
+    pub fn policy(&self, name: &str, had: bool) -> Vec<Broken> {
+        self.told(Dir::Trusting, |p| p.lets_policy(name, had))
+    }
+    /// Those of which the beginning of the text is always told.
+    fn told(&self, dir: Dir, ok: impl Fn(&Policy) -> bool) -> Vec<Broken> {
+        self.all(dir, ok).into_iter().map(|b| Broken { sample: true, ..b }).collect()
     }
 }
 

@@ -162,6 +162,8 @@ TimeRanges:0!
 TransformStream:0
 TransformStreamDefaultController:0! enqueue:0 error:0
 TreeWalker:0
+TrustedTypePolicy createHTML:1 createScript:1 createScriptURL:1
+TrustedTypePolicyFactory createPolicy:1 getAttributeType:2 getPropertyType:2
 URL:1 canParse:1 parse:1
 URLSearchParams:0 delete:1 has:1 forEach:1
 WebAssembly instantiate:1 instantiateStreaming:1

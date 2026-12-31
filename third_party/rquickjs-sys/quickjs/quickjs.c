@@ -1447,6 +1447,8 @@ static __exception int JS_ToArrayLengthFree(JSContext *ctx, uint32_t *plen,
                                             JSValue val, bool is_array_ctor);
 static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
                              JSValueConst val, int flags, int scope_idx);
+static JSValue JS_EvalParts(JSContext *ctx, JSValueConst this_obj, JSValueConst val,
+                            int flags, int scope_idx, int argc, JSValueConst *parts);
 static JSValue js_new_suppressed_error(JSContext *ctx, JSValueConst error,
                                        JSValueConst suppressed);
 static __maybe_unused void JS_DumpString(JSRuntime *rt, JSString *p);
@@ -41803,29 +41805,56 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                               flags, scope_idx);
 }
 
-static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
-                             JSValueConst val, int flags, int scope_idx)
+/* graviton: 'parts' are the arguments that the text of a function is made of,
+   or NULL for eval(). See JS_SetEvalFunction() */
+static JSValue JS_EvalParts(JSContext *ctx, JSValueConst this_obj,
+                            JSValueConst val, int flags, int scope_idx,
+                            int argc, JSValueConst *parts)
 {
-    JSValue ret;
+    JSValue ret, text = JS_UNDEFINED;
+    JSValueConst args[2];
     const char *str;
     size_t len;
 
-    if (!JS_IsString(val))
+    if (!JS_IsString(val) &&
+        (!JS_IsObject(val) || JS_IsUndefined(ctx->eval_func)))
         return js_dup(val);
     if (!JS_IsUndefined(ctx->eval_func)) { /* graviton */
-        ret = JS_Call(ctx, ctx->eval_func, JS_UNDEFINED, 1, &val);
+        args[0] = val;
+        args[1] = JS_UNDEFINED;
+        if (parts) {
+            JSValue l = js_create_array(ctx, argc, parts);
+            if (JS_IsException(l))
+                return l;
+            args[1] = l;
+            ret = JS_Call(ctx, ctx->eval_func, JS_UNDEFINED, 2, args);
+            JS_FreeValue(ctx, l);
+        } else {
+            ret = JS_Call(ctx, ctx->eval_func, JS_UNDEFINED, 2, args);
+        }
         if (JS_IsException(ret))
             return ret;
-        if (!JS_ToBoolFree(ctx, ret))
+        if (JS_IsUndefined(ret)) /* an object that stands for no text */
+            return js_dup(val);
+        if (JS_IsString(ret))
+            val = text = ret;
+        else if (!JS_ToBoolFree(ctx, ret))
             return js_throw_eval_error(ctx, "The Content Security Policy of the page does not allow text to become code: 'unsafe-eval' is missing");
     }
     str = JS_ToCStringLen(ctx, &len, val);
+    JS_FreeValue(ctx, text);
     if (!str)
         return JS_EXCEPTION;
     ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
     JS_FreeCString(ctx, str);
     return ret;
 
+}
+
+static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
+                             JSValueConst val, int flags, int scope_idx)
+{
+    return JS_EvalParts(ctx, this_obj, val, flags, scope_idx, 0, NULL);
 }
 
 JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
@@ -46338,6 +46367,24 @@ static JSValue js_function_proto(JSContext *ctx, JSValueConst this_val,
 }
 
 /* XXX: add a specific eval mode so that Function("}), ({") is rejected */
+/* graviton: one of the texts that a function is made of. An object can stand
+   for one, which nobody but the host knows, see JS_SetEvalFunction() */
+static int js_concat_code(JSContext *ctx, StringBuffer *b, JSValueConst v)
+{
+    JSValueConst args[2] = { v, JS_NULL };
+    JSValue ret;
+    int res;
+
+    if (!JS_IsObject(v) || JS_IsUndefined(ctx->eval_func))
+        return string_buffer_concat_value(b, v);
+    ret = JS_Call(ctx, ctx->eval_func, JS_UNDEFINED, 2, args);
+    if (JS_IsException(ret))
+        return -1;
+    res = string_buffer_concat_value(b, JS_IsString(ret) ? ret : v);
+    JS_FreeValue(ctx, ret);
+    return res;
+}
+
 static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
                                        int argc, JSValueConst *argv, int magic)
 {
@@ -46364,12 +46411,12 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
         if (i != 0) {
             string_buffer_putc8(b, ',');
         }
-        if (string_buffer_concat_value(b, argv[i]))
+        if (js_concat_code(ctx, b, argv[i]))
             goto fail;
     }
     string_buffer_puts8(b, "\n) {\n");
     if (n >= 0) {
-        if (string_buffer_concat_value(b, argv[n]))
+        if (js_concat_code(ctx, b, argv[n]))
             goto fail;
     }
     string_buffer_puts8(b, "\n})");
@@ -46377,7 +46424,11 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
     if (JS_IsException(s))
         goto fail1;
 
-    obj = JS_EvalObject(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1);
+    { /* graviton */
+        JSValueConst none = JS_UNDEFINED;
+        obj = JS_EvalParts(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1,
+                           argc, argc ? argv : &none);
+    }
     JS_FreeValue(ctx, s);
     if (JS_IsException(obj))
         goto fail1;

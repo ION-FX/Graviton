@@ -47,6 +47,7 @@ const WINDOWS_JS: &str = include_str!("js/windows.js");
 const GEOMETRY_JS: &str = include_str!("js/geometry.js");
 const SHAPE_JS: &str = include_str!("js/shape.js");
 const MOVES_JS: &str = include_str!("js/moves.js");
+const TRUSTED_JS: &str = include_str!("js/trusted.js");
 const SHARED_JS: &str = include_str!("js/shared.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 const HIDE_JS: &str = include_str!("js/hide.js");
@@ -56,7 +57,8 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 /// The parts of the browser's own script, where `dom.js` has lines with their names.
-const PARTS: [(&str, &str); 14] = [
+const PARTS: [(&str, &str); 15] = [
+    ("__TRUSTED__", TRUSTED_JS),
     ("__MEDIA__", MEDIA_JS),
     ("__CANVAS__", CANVAS_JS),
     ("__WEBGL__", WEBGL_JS),
@@ -955,7 +957,7 @@ pub fn set_attr(h: &Host, n: NodeId, k: &str, v: &str) -> bool {
         "style" => d.judge_style(n, true),
         _ => {}
     }
-    let script = k == "src" && d.d.tag(n) == "script" && d.d.connected(n);
+    let script = matches!(k, "src" | "href" | "xlink:href") && d.d.tag(n) == "script" && d.script_src(n).is_some() && d.d.connected(n);
     d.attr_changed(n, k);
     drop(d);
     let mut s = h.s.borrow_mut();
@@ -981,7 +983,7 @@ pub fn after_insert(h: &Host, l: &[NodeId]) -> u32 {
         let p = d.d.n(r).parent;
         d.style_text(p);
         // A script that was empty until now.
-        if d.d.tag(p) == "script" && !s.started.contains(&p) {
+        if d.d.tag(p) == "script" && !s.started.contains(&p) && !s.parser.as_ref().is_some_and(|x| x.holds(p)) {
             s.inserted.push((p, bind::world()));
             flags |= 1;
         }
@@ -1364,8 +1366,15 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         // A script has put something else in the place of what an attribute such as `onclick` says.
         mute |n: u32, k: T| h.doc.borrow_mut().mute(n, k.0, Some(Mute::Replaced));
         // Whether a text may become code. The browser's own scripts have asked in another way before `passEval`.
-        mayEval |c: Ctx<'js>, v: Value<'js>| h.passes.replace(false) || h.doc.borrow().csp.get().is_empty() || h.doc.borrow_mut().may_eval(false, &String::from_js(&c, v).unwrap_or_default());
+        mayEval |c: Ctx<'js>, v: Value<'js>| h.doc.borrow().csp.get().is_empty() || h.doc.borrow_mut().may_eval(false, &String::from_js(&c, v).unwrap_or_default());
         passEval |on: bool| h.passes.set(on);
+        passed | | h.passes.replace(false);
+        // Whether the page wants something trusted where text becomes markup or code: 2, or 1 if it only wants to be told.
+        ttMode | | if bind::world() != 0 { 0 } else { h.doc.borrow().csp.strict() as u32 };
+        // Something is not, at a place with a name. Whether that stops it.
+        ttSink |k: T, v: T, at: Vec<String>| h.doc.borrow_mut().untrusted(k.0, v.0, at);
+        // The same for the name of a policy, which there has been before if `had`.
+        ttPolicy |k: T, had: bool, at: Vec<String>| h.doc.borrow_mut().bad_policy(k.0, had, at);
         // For which world the next call does something, see `bind::next_for`.
         actFor |w: u32| bind::next_for(w);
         // What the `style` attribute says, if the policy of the page lets it say something.
@@ -2044,7 +2053,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: files::body(&h, &c, b)?, credentials: cr.0, flows: false, tells: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into(), by: 1 }).into_values(&c)
         })();
         abort |id: u32| h.doc.borrow_mut().abort(id);
-        wsOpen |id: u32, u: S, protocols: Vec<String>| fetch::open_socket(&h, id, &u.0, protocols);
+        wsOpen |id: u32, u: S, protocols: Vec<String>, unsafe_line: bool| fetch::open_socket(&h, id, &u.0, protocols, unsafe_line);
         wsText |id: u32, t: S| if let Some(w) = h.sockets.borrow().get(&id) { w.send(true, t.0.into_bytes()); };
         wsData |id: u32, b: Buf| if let Some(w) = h.sockets.borrow().get(&id) { w.send(false, b.0); };
         wsClose |id: u32, code: u32, why: S| if let Some(w) = h.sockets.borrow().get(&id) { w.close((code != 0).then_some(code as u16), why.0); };

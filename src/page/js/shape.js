@@ -31,7 +31,7 @@ Object.setPrototypeOf(CSSStyleSheet, StyleSheet); Object.setPrototypeOf(CSSStyle
 // (1) goes away when it does; what must not change (2) cannot be replaced at all, except by a worker, which has no page.
 const replaced = k => Object.getOwnPropertyDescriptor({ set [k](v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); } }, k).set;
 const ofGlobal = (k, how, get, set) => Object.defineProperty(G, k, { get: getter(k, get), set: set || (how === 1 ? replaced(k) : undefined), enumerable: true, configurable: how !== 2 || !!bare });
-for (const [how, l] of [[0, 'customElements history navigator crypto localStorage sessionStorage caches frameElement closed crossOriginIsolated isSecureContext'], [1, 'self frames parent external screen clientInformation scheduler performance origin locationbar menubar personalbar scrollbars statusbar toolbar'], [2, 'window top']])
+for (const [how, l] of [[0, 'customElements history navigator crypto localStorage sessionStorage caches trustedTypes frameElement closed crossOriginIsolated isSecureContext'], [1, 'self frames parent external screen clientInformation scheduler performance origin locationbar menubar personalbar scrollbars statusbar toolbar'], [2, 'window top']])
   for (const k of l.split(' ')) { const d = Object.getOwnPropertyDescriptor(G, k); if (d && !d.get) ofGlobal(k, how, () => d.value); }
 for (const k of ['name', 'status']) { let v = G[k]; ofGlobal(k, 0, () => v, Object.getOwnPropertyDescriptor({ set [k](x) { v = String(x); } }, k).set); }
 ofGlobal('event', 1, () => current);

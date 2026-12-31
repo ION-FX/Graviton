@@ -264,7 +264,7 @@ names! {
     Coop: None Popups Same Alone NoOpener;
     When: Start End Idle;
     Part: Content Page Worker User Outer;
-    Dir: Script ScriptElem ScriptAttr StyleElem StyleAttr Img Font Media Connect Worker Frame Object Base Form;
+    Dir: Script ScriptElem ScriptAttr StyleElem StyleAttr Img Font Media Connect Worker Frame Object Base Form Trusted Trusting;
     Cursor: Auto Default Pointer Text Move Grab Grabbing NotAllowed ColResize RowResize Wait Crosshair Help None Other;
 }
 records! {

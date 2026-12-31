@@ -59,9 +59,18 @@ pub struct Breach {
     pub policy: Arc<str>,
     /// It was only noted, and has not been stopped.
     pub quiet: bool,
+    /// Where a script has done it: the address, the line and the column.
+    pub at: (String, u32, u32),
+}
+/// The beginning of a text that breaks a policy, as much as the page is told of it.
+fn begins(s: &str) -> String {
+    let mut n = 0;
+    s.chars().take_while(|c| (n += c.len_utf16(), n <= SAMPLE).1).collect()
 }
 /// So many of them wait for the page at most: a loop may break a rule in each turn.
 const MAX_BREACHES: usize = 1000;
+/// How much of a text that breaks a policy is told.
+const SAMPLE: usize = 40;
 
 /// What a request is for, in the words of a policy.
 pub fn dir_of(k: Kind) -> Dir {
@@ -208,6 +217,8 @@ pub struct Doc {
     sent: HashMap<u32, (Arc<Guard>, Url)>,
     /// What scripts have not been told about yet.
     pub breaches: Vec<Breach>,
+    /// Scripts whose text has been changed by others, if the policy of the page wants to know that.
+    pub touched: HashSet<NodeId>,
     pub blobs: Blobs,
     pub lent: Lent,
     /// What has been asked for before the parser got there.
@@ -356,6 +367,7 @@ impl Doc {
             status: 200,
             sent: HashMap::default(),
             breaches: vec![],
+            touched: HashSet::default(),
             blobs: Default::default(),
             lent: Default::default(),
             early: None,
@@ -531,6 +543,13 @@ impl Doc {
     pub fn trust(&self, n: NodeId, parsed: bool) -> Trust {
         Trust { nonce: self.key(n).unwrap_or("").into(), parsed, sums: self.d.attr(n, "integrity").unwrap_or("").into(), free: bind::world() != 0 }
     }
+    /// The address of a script. An SVG has another attribute for it.
+    pub fn script_src(&self, n: NodeId) -> Option<&str> {
+        match self.d.el(n)?.ns {
+            Ns::Svg => self.d.attr(n, "href").or_else(|| self.d.attr(n, "xlink:href")),
+            _ => self.d.attr(n, "src"),
+        }
+    }
     /// The nonce of an element, unless it looks as if something before it had swallowed the beginning of its tag.
     fn key(&self, n: NodeId) -> Option<&str> {
         let e = self.d.el(n)?;
@@ -582,13 +601,39 @@ impl Doc {
         let l = csp.eval(wasm);
         !self.broken(&csp, &l, 0, if wasm { "wasm-eval" } else { "eval" }, text)
     }
+    /// Text that is not trusted has got to where it would become markup or code: `sink` is what the place is called.
+    pub fn untrusted(&mut self, sink: &str, text: &str, at: Vec<String>) -> bool {
+        let csp = self.csp.get();
+        let l = csp.untrusted();
+        self.broken_at(&csp, &l, "trusted-types-sink", &format!("{sink}|{}", begins(text)), at)
+    }
+    /// Whether there may be no policy with this name that makes trusted text. `had`: there has been one.
+    pub fn bad_policy(&mut self, name: &str, had: bool, at: Vec<String>) -> bool {
+        let csp = self.csp.get();
+        if csp.is_empty() || bind::world() != 0 {
+            return false;
+        }
+        let l = csp.policy(name, had);
+        self.broken_at(&csp, &l, "trusted-types-policy", name, at)
+    }
+    /// The same as `broken`, and the page is told where in its scripts that was: the address, the line and the column.
+    fn broken_at(&mut self, csp: &Csp, l: &[Broken], blocked: &str, text: &str, at: Vec<String>) -> bool {
+        let n = self.breaches.len();
+        let stop = self.broken(csp, l, 0, blocked, text);
+        if let [file, line, col] = &at[..] {
+            let at = (file.clone(), line.parse().unwrap_or(0), col.parse().unwrap_or(0));
+            self.breaches[n..].iter_mut().for_each(|b| b.at = at.clone());
+        }
+        stop
+    }
     /// Notes what has been broken. Returns whether one of the policies stops it.
     pub fn broken(&mut self, csp: &Csp, l: &[Broken], node: NodeId, blocked: &str, text: &str) -> bool {
         // The page hears of nothing that is not its own.
         for b in l.iter().filter(|_| self.outside.is_none()) {
             let Some(p) = csp.policies().get(b.no).filter(|_| self.breaches.len() < MAX_BREACHES) else { continue };
-            let sample = if b.sample { text.chars().take(40).collect() } else { String::new() };
-            self.breaches.push(Breach { node, dir: b.dir.name(), blocked: blocked.into(), sample, policy: p.text.clone(), quiet: p.quiet });
+            // The name of the place comes in front.
+            let sample = if !b.sample { String::new() } else if b.dir == Dir::Trusted { text.into() } else { begins(text) };
+            self.breaches.push(Breach { node, dir: b.dir.name(), blocked: blocked.into(), sample, policy: p.text.clone(), quiet: p.quiet, at: Default::default() });
         }
         csp.stops(l)
     }
@@ -1157,6 +1202,9 @@ impl Doc {
     }
     /// What is in `n` changes. If it is a `<style>`, that makes a new sheet, without the edits of the old one.
     pub fn style_text(&mut self, n: NodeId) {
+        if self.csp.strict() != 0 && self.d.tag(n) == "script" {
+            self.touched.insert(n);
+        }
         if self.d.tag(n) == "style" {
             if self.sources.get(&n).is_some_and(|s| s.off || s.edited.is_some()) {
                 self.sources.remove(&n);

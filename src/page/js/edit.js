@@ -68,8 +68,11 @@ class Range extends AbstractRange {
   get commonAncestorContainer() { const p = this[S].ends(); let n = p[0]; while (!N.contains(n[I], p[2][I])) n = n.parentNode; return n; }
   cloneRange() { return rangeAt(...this[S].ends()); }
   createContextualFragment(h) {
+    need('Range', 'createContextualFragment', arguments, 1); return this._frag(ttText(0, h, 'Range createContextualFragment'));
+  }
+  _frag(h) {
     const n = this.startContainer, e = n.nodeType === 1 ? n : n.parentNode, c = e && e.nodeType === 1 && e.localName !== 'html' ? e : document.body || document.createElement('body');
-    const f = wrap(N.parse(c[I], String(h))); N.unstart(f[I]); return f;
+    const f = wrap(N.parse(c[I], h)); N.unstart(f[I]); if (N.ttMode() !== 0) ttTell(f); return f;
   }
   deleteContents() { contents(this, false, true); rangeMoved(this); } extractContents() { const f = contents(this, true, true); rangeMoved(this); return f; } cloneContents() { return contents(this, true, false); }
   insertNode(n) {
@@ -333,7 +336,7 @@ function* writing(host, type, text, html) {
     if (!r.collapsed) erase(host, r);
     if (type === 'insertParagraph') breakParagraph(host);
     else if (type === 'insertLineBreak') breakLine(host);
-    else if (html) { const q = selection.getRangeAt().cloneRange(), f = q.createContextualFragment(html), last = f.lastChild; q.insertNode(f); if (last) place(last.parentNode, indexOf(last) + 1); }
+    else if (html) { const q = selection.getRangeAt().cloneRange(), f = q._frag(html), last = f.lastChild; q.insertNode(f); if (last) place(last.parentNode, indexOf(last) + 1); }
     else if (text) text.replace(/\r\n?/g, '\n').split('\n').forEach((s, i) => { if (i) breakParagraph(host); if (s) put(host, s); });
   }
   ev('input', false); return true;
@@ -342,7 +345,7 @@ const write = (...a) => { const w = writing(...a); let r; do r = w.next(); while
 let begun = null;
 const commands = { inserttext: 'insertText', inserthtml: 'insertFromPaste', insertparagraph: 'insertParagraph', insertlinebreak: 'insertLineBreak', delete: 'deleteContentBackward', forwarddelete: 'deleteContentForward', undo: 'historyUndo', redo: 'historyRedo', bold: 'formatBold', italic: 'formatItalic', underline: 'formatUnderline', strikethrough: 'formatStrikeThrough' };
 function command(c, v) {
-  c = String(c).toLowerCase(); v = v == null ? '' : String(v); const f = document.activeElement;
+  c = String(c).toLowerCase(); v = v == null ? '' : c === 'inserthtml' ? ttText(0, v, 'Document execCommand') : String(v); const f = document.activeElement;
   if (c === 'copy' || c === 'cut') { const t = N.selText(); if (!t || !N.copy(t)) return false; if (c === 'cut') command('delete'); return true; }
   const field = f && f.selectionStart !== undefined && f.selectionStart !== null && !f.disabled && !f.readOnly;
   if (c === 'selectall') { if (field) f.select(); else selection.selectAllChildren(f && f.isContentEditable ? hostOf(f) : document.body); return true; }

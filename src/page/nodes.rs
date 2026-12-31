@@ -157,25 +157,36 @@ impl Home {
         }
     }
     fn set(&self, this: Raw, n: NodeId, k: Raw, v: Raw) -> Result<()> {
-        let (k, v) = (string(&self.cx, k)?, string(&self.cx, v)?);
+        let k = string(&self.cx, k)?;
         let k = key(&self.h.doc.borrow().d, n, k.0);
+        // Not every text may get into an attribute that is code, and an object that is trusted has to get there as such.
+        if self.world == 0 && self.h.doc.borrow().csp.strict() != 0 {
+            return self.set_by(this, &k, v);
+        }
+        let v = string(&self.cx, v)?;
         self.set_as(this, n, &k, v.0)
     }
+    /// The same by way of the script.
+    fn set_by(&self, this: Raw, k: &str, v: Raw) -> Result<()> {
+        let (w, k) = (self.web()?, k.ret(&self.cx)?);
+        // SAFETY: the name is ours, and the others belong to the caller.
+        unsafe {
+            let r = self.call(w.set, &mut [this, k, v]);
+            qjs::JS_FreeValue(self.c(), k);
+            r.map(|v| qjs::JS_FreeValue(self.c(), v))
+        }
+    }
     fn set_as(&self, this: Raw, n: NodeId, k: &str, v: &str) -> Result<()> {
-        let w = self.web()?;
         let custom = || {
             let d = &self.h.doc.borrow().d;
             !d.defined.is_empty() && d.el(n).is_some_and(|e| d.is_custom(e))
         };
         if self.world != 0 || self.h.worlds.ask(ATTRS) || self.h.askers(n, ATTRS).is_some() || k.starts_with("on") || matches!(k, "open" | "nonce") || !named_well(k) || custom() || matches!(k, "width" | "height") && self.h.s.borrow().canvases.contains_key(&n) {
-            let (k, v) = (k.ret(&self.cx)?, v.ret(&self.cx)?);
-            // SAFETY: the texts are ours, and `this` belongs to the caller.
-            unsafe {
-                let r = self.call(w.set, &mut [this, k, v]);
-                qjs::JS_FreeValue(self.c(), k);
-                qjs::JS_FreeValue(self.c(), v);
-                return r.map(|v| qjs::JS_FreeValue(self.c(), v));
-            }
+            let v = v.ret(&self.cx)?;
+            let r = self.set_by(this, k, v);
+            // SAFETY: the text is ours.
+            unsafe { qjs::JS_FreeValue(self.c(), v) }
+            return r;
         }
         if set_attr(&self.h, n, k, v) {
             self.h.run_inserted(&self.cx);

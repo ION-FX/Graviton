@@ -838,8 +838,14 @@ impl Host {
         }
     }
 
-    /// Turns a script element into a job, or nothing if it must not run.
-    fn prepare(&self, n: NodeId, by_parser: bool) -> Option<Job> {
+    /// The same for one that the parser has come to the end of. A script may have changed its text in the meantime.
+    fn prepare_parsed(&self, cx: &Ctx, n: NodeId) -> Option<Job> {
+        let touched = self.doc.borrow_mut().touched.remove(&n);
+        let text = if touched { self.trusted_text(&self.worlds.at(cx, 0), n, 0).ok()? } else { None };
+        self.prepare(n, true, text)
+    }
+    /// Turns a script element into a job, or nothing if it must not run. `text` is what it says in place of what is in it.
+    fn prepare(&self, n: NodeId, by_parser: bool, text: Option<String>) -> Option<Job> {
         if self.is_started(n) {
             return None;
         }
@@ -847,7 +853,7 @@ impl Host {
         let a = |k: &str| d.d.attr(n, k).map(str::to_string);
         let ty = a("type").or_else(|| a("language").filter(|l| !l.is_empty()).map(|l| format!("text/{l}"))).unwrap_or_default().trim().to_ascii_lowercase();
         let ty = ty.split(';').next().unwrap_or("").to_string();
-        let (src, text) = (a("src"), d.d.text_content(n));
+        let (src, text) = (d.script_src(n).map(str::to_string), text.unwrap_or_else(|| d.d.text_content(n)));
         if src.is_none() && text.trim().is_empty() || !d.d.connected(n) {
             return None;
         }
@@ -859,17 +865,22 @@ impl Host {
         drop(d);
         {
             let mut s = self.s.borrow_mut();
-            s.started.insert(n);
             if src.is_none() && base != page {
                 s.bases.insert(page.clone(), base.clone());
             }
         }
         // Not here, and not later either if it goes to a window with scripts.
         if !self.allowed(|a| a.scripts) {
+            self.s.borrow_mut().started.insert(n);
             return None;
         }
         let map = ty == "importmap";
-        if !map && !module && !classic || classic && nomodule {
+        // It can become one that runs later.
+        if !map && !module && !classic {
+            return None;
+        }
+        self.s.borrow_mut().started.insert(n);
+        if classic && nomodule {
             return None;
         }
         // There are none in files, and the text next to an address would get past the policy.
@@ -1204,7 +1215,7 @@ impl Host {
             self.adopt(cx, fresh);
             self.tell(cx, news);
             let Step::Script(n) = step else { break };
-            let Some(j) = self.prepare(n, true) else { continue };
+            let Some(j) = self.prepare_parsed(cx, n) else { continue };
             match &j.what {
                 What::Inline(t) if j.order == Order::Block && !self.doc.borrow().sheets_pending() => {
                     self.name_ids(cx);
@@ -1220,14 +1231,30 @@ impl Host {
     }
 
     /// Scripts that were just inserted by script.
+    /// What an inline script says that has just come into the page, if its policy wants to know who has written that.
+    /// It is an error if nobody has that the page trusts.
+    fn trusted_text(&self, cx: &Ctx, n: NodeId, by: u32) -> Result<Option<String>, ()> {
+        let text = {
+            let d = self.doc.borrow();
+            if by != 0 || d.csp.strict() == 0 || !d.d.connected(n) || d.script_src(n).is_some() || self.is_started(n) {
+                return Ok(None);
+            }
+            d.d.text_content(n)
+        };
+        js::call::<_, Option<String>>(cx, self, "scriptText", (n, text)).flatten().map(Some).ok_or(())
+    }
     pub fn run_inserted(&self, cx: &Ctx) {
         let l = std::mem::take(&mut self.s.borrow_mut().inserted);
         // Whoever puts a script into the page, it is one of the page.
         let cx = &self.worlds.at(cx, 0);
         for (n, by) in l {
+            let text = match self.trusted_text(cx, n, by) {
+                Ok(t) => t,
+                Err(()) => continue,
+            };
             let j = {
                 let _by = super::bind::acting(by);
-                self.prepare(n, false)
+                self.prepare(n, false, text)
             };
             let Some(j) = j else { continue };
             if let What::Inline(t) = &j.what {
@@ -1381,7 +1408,7 @@ impl Host {
                         return false;
                     }
                     if let Step::Script(n) = step {
-                        if let Some(j) = self.prepare(n, true) {
+                        if let Some(j) = self.prepare_parsed(cx, n) {
                             self.s.borrow_mut().jobs.push(j);
                         }
                     }
@@ -1608,7 +1635,7 @@ impl Host {
             let how = if b.quiet { "would not allow" } else { "does not allow" };
             self.log(if b.quiet { "warn" } else { "error" }, format!("The Content Security Policy of the page {how} {:.300} ({}): {:.300}", b.blocked, b.dir, b.policy));
             let n = if b.node != 0 && self.doc.borrow().d.connected(b.node) { b.node } else { 0 };
-            call::<_, ()>(cx, self, "breach", (n, vec![doc.clone(), b.blocked, b.dir.into(), b.policy.to_string(), b.sample], b.quiet, status));
+            call::<_, ()>(cx, self, "breach", (n, vec![doc.clone(), b.blocked, b.dir.into(), b.policy.to_string(), b.sample, b.at.0], b.quiet, status, b.at.1, b.at.2));
             js::checkpoint(cx, self);
         }
     }

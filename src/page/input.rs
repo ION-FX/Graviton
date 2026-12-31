@@ -709,7 +709,12 @@ pub fn run_address(cx: &Ctx, h: &Host, href: &str) {
         return h.log("error", format!("The Content Security Policy of the page does not allow this address: {href:.100}"));
     }
     // It is a script of the page, also if one of an extension has clicked on the link.
-    eval(&h.worlds.at(cx, 0), h, &code, "javascript:");
+    let cx = &h.worlds.at(cx, 0);
+    let strict = h.doc.borrow().csp.strict() != 0;
+    let code = if strict { super::js::call::<_, Option<String>>(cx, h, "addressText", (code,)).flatten() } else { Some(code) };
+    if let Some(code) = code {
+        eval(cx, h, &code, "javascript:");
+    }
 }
 /// `real`: the user has clicked on the link, or opened it with a key.
 fn follow(cx: &Ctx, h: &Host, href: &str, target: &str, dl: Option<String>, mods: Mods, button: u8, way: Way, real: bool) {

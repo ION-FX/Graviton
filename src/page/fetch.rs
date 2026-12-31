@@ -460,8 +460,9 @@ pub fn sync(h: &Host, c: Call) -> Done {
     }
 }
 
-/// Opens a WebSocket. What becomes of it is always told later.
-pub fn open_socket(h: &Host, id: u32, url: &str, protocols: Vec<String>) {
+/// Opens a WebSocket. What becomes of it is always told later. `unsafe_line`: it is one that a page with a safe line may
+/// not have, so that this only finds out whether its policy has something against it already. If not, it returns false.
+pub fn open_socket(h: &Host, id: u32, url: &str, protocols: Vec<String>, unsafe_line: bool) -> bool {
     let (tx, gen, page) = {
         let d = h.doc.borrow();
         (d.tx.clone(), d.gen, h.site())
@@ -473,11 +474,15 @@ pub fn open_socket(h: &Host, id: u32, url: &str, protocols: Vec<String>) {
     let u = Url::parse(url).map(|u| if up { csp::safer(&u) } else { u });
     let u = u.filter(|u| d.may_load(Dir::Connect, u, &Trust { free: super::bind::world() != 0, ..Default::default() }));
     drop(d);
+    if unsafe_line && u.is_some() {
+        return false;
+    }
     let w = u.filter(|_| l.len() < MAX_SOCKETS).map(|u| Ws::open(net(), u, Some(page), protocols, (None, crate::ext::traffic::me()), say.clone()));
     match w {
         Some(Ok(w)) => drop(l.insert(id, w)),
         _ => say(Ev::Closed { code: 1006, reason: String::new(), clean: false }),
     }
+    true
 }
 
 /// Passes on what a WebSocket has to say.
