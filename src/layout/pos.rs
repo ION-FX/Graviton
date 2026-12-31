@@ -1,4 +1,5 @@
 //! Positioned boxes, overflow bounds, stacking order and geometry queries.
+use super::grid::{area, pick, within};
 use super::*;
 use crate::gfx::Mat;
 
@@ -23,6 +24,8 @@ impl Lx<'_> {
         } else if s.position == Position::Relative && !matches!(self.b[b as usize].kind, Kind::Inline) {
             let p = self.b[b as usize].cp;
             let (pw, ph) = if p == 0 { (self.vw, Some(self.vh)) } else { ((self.b[p as usize].w - self.pbw(p)).max(0.), Some(self.b[p as usize].h - self.pbh(p)).filter(|_| !self.b[p as usize].style.height.is_auto())) };
+            // Items of a grid move by a part of their area.
+            let (pw, ph) = self.grids.get(&p).filter(|_| self.b[p as usize].kind == Kind::Grid).and_then(|g| g.area_of(b)).map_or((pw, ph), |a| (a.0, Some(a.1)));
             let dx = s.inset[3].resolve(Some(pw)).or(s.inset[1].resolve(Some(pw)).map(|v| -v)).unwrap_or(0.);
             let dy = s.inset[0].resolve(ph).or(s.inset[2].resolve(ph).map(|v| -v)).unwrap_or(0.);
             let e = &mut self.b[b as usize];
@@ -102,8 +105,20 @@ impl Lx<'_> {
             (0., 0., self.vw, self.vh)
         } else {
             let e = &self.b[cb as usize];
-            (e.bw[3], e.bw[0], (e.w - e.bw[1] - e.bw[3]).max(0.), (e.h - e.bw[0] - e.bw[2]).max(0.))
+            match area(&self.b, &self.grids, cb, s) {
+                Some([x, y, w, h]) => (e.bw[3] + x, e.bw[0] + y, w, h),
+                None => (e.bw[3], e.bw[0], (e.w - e.bw[1] - e.bw[3]).max(0.), (e.h - e.bw[0] - e.bw[2]).max(0.)),
+            }
         };
+        let par = self.b[b as usize].parent;
+        let ps = self.b[par as usize].style.clone();
+        // A child of a grid that says nothing of where it is starts in its area, or else in all that is inside of
+        // the grid, and is aligned there like an item.
+        let spot = (self.b[par as usize].kind == Kind::Grid).then(|| {
+            let q = if par == cb { [cx, cy, cw, ch] } else { [sx, sy, self.b[par as usize].w - self.pbw(par), self.b[par as usize].h - self.pbh(par)] };
+            (q, pick(s.justify_self, ps.justify_items), pick(s.align_self, ps.align_items))
+        });
+        let cb_rtl = if cb == 0 { self.view_rtl } else { self.b[cb as usize].style.rtl };
         self.edges(b, cw);
         let m = self.b[b as usize].m;
         let ins = |i: usize, base: f32| s.inset[i].resolve(Some(base));
@@ -111,12 +126,22 @@ impl Lx<'_> {
         let rep = matches!(self.b[b as usize].kind, Kind::Rep(_));
         let table = self.b[b as usize].kind == Kind::Table;
         let w = match (l, r) {
-            (Some(l), Some(r)) if s.width.is_auto() && !rep && !table && !(s.aspect.is_some() && (!s.height.is_auto() || t.is_some() && bt.is_some())) => {
+            (Some(l), Some(r)) if s.width.is_auto() && matches!(s.justify_self, Align::Normal | Align::Stretch) && !rep && !table && !(s.aspect.is_some() && (!s.height.is_auto() || t.is_some() && bt.is_some())) => {
                 let w = self.ratio_limits(b, cw - l - r - m[1] - m[3], Some(ch));
                 self.clamp_w(b, w, Some(cw))
             }
             _ => {
-                let avail = cw - m[1] - m[3] - l.or(r).unwrap_or(if l.is_none() && r.is_none() { (sx - cx).max(0.).min(cw) } else { 0. });
+                let room = match (l, r, &spot) {
+                    (None, None, Some((q, a, _))) => {
+                        // Up to the side that it does not start from, and as far to both sides from the middle.
+                        let far = within(1., [false; 2], *a, ps.rtl, s.rtl);
+                        let at = (q[0] + far * q[2] - cx).max(0.).min(cw);
+                        if far == 0. { cw - at } else if far == 1. { at } else { 2. * at.min(cw - at) }
+                    }
+                    (None, None, None) => cw - (sx - cx).max(0.).min(cw),
+                    _ => cw - l.unwrap_or(0.) - r.unwrap_or(0.),
+                };
+                let avail = room - m[1] - m[3];
                 match (s.aspect, t, bt) {
                     // Height from both insets drives the width through the ratio.
                     (Some(_), Some(t), Some(bt)) if s.width.is_auto() && s.height.is_auto() && !rep => {
@@ -128,12 +153,26 @@ impl Lx<'_> {
             }
         };
         let h = match (t, bt) {
-            (Some(t), Some(bt)) if s.height.is_auto() && !rep && !(s.aspect.is_some() && !s.width.is_auto()) => Some(self.clamp_h(b, ch - t - bt - m[0] - m[2], Some(ch))),
+            (Some(t), Some(bt)) if s.height.is_auto() && matches!(s.align_self, Align::Normal | Align::Stretch) && !rep && !(s.aspect.is_some() && !s.width.is_auto()) => Some(self.clamp_h(b, ch - t - bt - m[0] - m[2], Some(ch))),
             _ => self.def_h(b, w, Some(ch)),
         };
         self.layout(b, w, h, Some(ch), None);
         let h = self.b[b as usize].h;
-        let axis = |a: Option<f32>, z: Option<f32>, size: f32, cs: f32, ma: f32, mz: f32, aa: bool, az: bool, stat: f32, off: f32, rtl: bool| match (a, z) {
+        // The inside of the box around it, which has no end on the side to which one can scroll.
+        let ends = |i: usize, size: f32, rtl: bool| {
+            let (e, own) = (&self.b[cb as usize], s.position != Position::Fixed);
+            let (a, z, open) = if cb == 0 { (0., size, own) } else if i == 3 { (e.bw[3], e.w - e.bw[1], e.style.scrolls()) } else { (e.bw[0], e.h - e.bw[2], e.style.scrolls()) };
+            if !open { (a, z) } else if rtl { (f32::NEG_INFINITY, z) } else { (a, f32::INFINITY) }
+        };
+        let axis = |a: Option<f32>, z: Option<f32>, size: f32, cs: f32, ma: f32, mz: f32, aa: bool, az: bool, stat: f32, off: f32, rtl: bool, al: Align, ends: (f32, f32)| match (a, z) {
+            // Between the two it may be somewhere else than at the start. Where it does not fit, it is moved so that as
+            // little as possible of it is outside of the box around it.
+            (Some(a), Some(z)) if !aa && !az && !matches!(al, Align::Normal | Align::Stretch) => {
+                let all = size + ma + mz;
+                let at = off + a + within(cs - a - z - all, [false; 2], al, rtl, s.rtl);
+                let (lo, hi) = (ends.0.min(off + a), ends.1.max(off + cs - z) - all);
+                ma + if cs - a - z >= all { at } else if rtl { at.max(lo).min(hi) } else { at.min(hi).max(lo) }
+            }
             // What is said of the left counts less there.
             (Some(a), Some(z)) if rtl && (aa == az) && (!aa || cs - a - z - size - ma - mz < 0.) => off + cs - z - mz - size,
             (Some(a), Some(z)) if aa || az => {
@@ -144,37 +183,38 @@ impl Lx<'_> {
             (None, Some(z)) => off + cs - z - mz - size,
             _ => stat + ma,
         };
-        let mut x = axis(l, r, w, cw, m[3], m[1], s.margin[3].is_auto(), s.margin[1].is_auto(), sx, cx, if cb == 0 { self.view_rtl } else { self.b[cb as usize].style.rtl });
-        let mut y = axis(t, bt, h, ch, m[0], m[2], s.margin[0].is_auto(), s.margin[2].is_auto(), sy, cy, false);
-        // Static position inside flex and grid containers follows their alignment.
-        let par = self.b[b as usize].parent;
-        let pk = self.b[par as usize].kind.clone();
+        let mut x = axis(l, r, w, cw, m[3], m[1], s.margin[3].is_auto(), s.margin[1].is_auto(), sx, cx, cb_rtl, s.justify_self, ends(3, cw, cb_rtl));
+        let mut y = axis(t, bt, h, ch, m[0], m[2], s.margin[0].is_auto(), s.margin[2].is_auto(), sy, cy, false, s.align_self, ends(0, ch, false));
         let far = l.is_none() && r.is_none() && self.b[p0 as usize].style.rtl;
         if far && matches!(self.b[p0 as usize].kind, Kind::Block | Kind::Cell { .. } | Kind::Caption) {
             // It starts on the right, or ends where it would start in a line.
             let had = if s.was_inline { 0. } else { self.b[p0 as usize].w - self.pbw(p0) };
             x += had - w - m[1] - m[3];
         }
-        if matches!(pk, Kind::Flex | Kind::Grid) {
-            let ps = self.b[par as usize].style.clone();
+        if let Some((q, ja, al)) = spot {
+            if l.is_none() && r.is_none() {
+                x = q[0] + m[3] + within(q[2] - w - m[1] - m[3], [false; 2], ja, ps.rtl, s.rtl);
+            }
+            if t.is_none() && bt.is_none() {
+                y = q[1] + m[0] + within(q[3] - h - m[0] - m[2], [false; 2], al, false, false);
+            }
+        } else if self.b[par as usize].kind == Kind::Flex {
+            // The static position inside flex containers follows their alignment.
             let (pw, ph) = (self.b[par as usize].w - self.pbw(par), self.b[par as usize].h - self.pbh(par));
-            let flex = pk == Kind::Flex && ps.display != Display::WebkitBox;
-            let row = pk == Kind::Flex && !matches!(ps.flex_dir, FlexDir::Col | FlexDir::ColRev) || pk == Kind::Grid;
+            let flex = ps.display != Display::WebkitBox;
+            let row = !matches!(ps.flex_dir, FlexDir::Col | FlexDir::ColRev);
             // Whether the start of the main and of the cross axis is at the far end.
-            let rev = if flex { matches!(ps.flex_dir, FlexDir::RowRev | FlexDir::ColRev) != (row && ps.rtl) } else { pk == Kind::Grid && ps.rtl };
+            let rev = flex && matches!(ps.flex_dir, FlexDir::RowRev | FlexDir::ColRev) != (row && ps.rtl);
             let crev = flex && (ps.flex_wrap == Wrap::Rev) != (!row && ps.rtl);
-            let al = |a: Align, free: f32, rev: bool| match a {
+            let al = |a: Align, free: f32, rev: bool| match a.plain() {
                 Align::Center | Align::Around | Align::Evenly => free / 2.,
-                // Those two go by the way that lines run in.
-                Align::Start if !flex && rev => free,
-                Align::End | Align::FlexEnd if !flex && rev => 0.,
                 Align::End => free,
                 Align::FlexEnd if !rev => free,
                 Align::Normal | Align::Stretch | Align::FlexStart | Align::Between if rev => free,
                 _ => 0.,
             };
             let own = if s.align_self == Align::Normal { ps.align_items } else { s.align_self };
-            let main = if pk == Kind::Grid { if s.justify_self == Align::Normal { ps.justify_items } else { s.justify_self } } else { ps.justify_content };
+            let main = ps.justify_content;
             if l.is_none() && r.is_none() {
                 x += if row { al(main, pw - w - m[1] - m[3], rev) } else { al(own, pw - w - m[1] - m[3], crev) };
             }
@@ -301,6 +341,14 @@ impl Lx<'_> {
             let (all, drawn) = self.line_rects(b);
             (vis, sc, end) = (vis.union(&drawn), sc.union(&all), (all.right(), all.bottom()));
             start = if all.w > 0. { all.x } else { start };
+        }
+        if x.kind == Kind::Grid && x.style.scrolls() {
+            // One can also scroll to the rest of the areas that items do not fill.
+            if let Some(r) = self.grids.get(&b).map(|g| g.reach).filter(|r| r.w > 0. || r.h > 0.) {
+                let (l, t) = (x.bw[3] + x.pad[3], x.bw[0] + x.pad[0]);
+                start = start.min(l + r.x);
+                end = (end.0.max(l + r.right()), end.1.max(t + r.bottom()));
+            }
         }
         let x = &mut self.b[b as usize];
         let s = &*x.style;
@@ -432,6 +480,15 @@ impl Layout {
                 return away;
             }
         }
+    }
+
+    /// Where in the grid around it a box is that is not in the flow, or how large the area of an item is.
+    pub fn area(&self, b: BoxId) -> Option<[f32; 4]> {
+        let e = &self.b[b as usize];
+        if e.abs {
+            return area(&self.b, &self.grids, e.cp, &e.style);
+        }
+        self.grids.get(&e.cp).filter(|_| self.b[e.cp as usize].kind == Kind::Grid)?.area_of(b).map(|(w, h)| [0., 0., w, h])
     }
 
     /// The margins of a box for scripts: an automatic one is the room that it takes up.

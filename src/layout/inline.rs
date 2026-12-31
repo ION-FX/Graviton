@@ -486,8 +486,10 @@ impl Lx<'_> {
         mn = mn.max(chunk);
         mx = mx.max(line) + floats;
         self.b[b as usize].inl.as_mut().unwrap().toks = Some(toks);
-        // Rounding up a hair keeps shrink-to-fit boxes from wrapping their own text.
-        (mn, mx + 0.01)
+        // Rounding up a hair keeps shrink-to-fit boxes from wrapping their own text. Other browsers have no smaller
+        // steps than these, so that whole numbers stay what they are.
+        let up = |w: f32| ((w - 0.002) * 64.).ceil() / 64.;
+        (up(mn), up(mx).max(up(mn)))
     }
 
     /// How far a line with nothing but the strut of `b` reaches above and below its baseline.
@@ -941,6 +943,7 @@ impl Lx<'_> {
                             e.m[0] + e.h - if swatch { e.bw[2] + e.pad[2] + 4. } else { 0. }
                         }
                         (Kind::Rep(_), _) | (_, true) => mh,
+                        (Kind::Flex | Kind::Grid, _) => e.base.map_or(mh, |b| b + e.m[0]),
                         _ => e.last_base.map_or(mh, |b| b + e.m[0]),
                     };
                     let (asc, desc) = (bl, mh - bl);

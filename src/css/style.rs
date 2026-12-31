@@ -35,9 +35,23 @@ kw!(Float { None = "none", Left = "left", Right = "right", Start = "inline-start
 kw!(Clear { None = "none", Left = "left", Right = "right", Both = "both", Start = "inline-start", End = "inline-end" });
 kw!(Overflow { Visible = "visible", Hidden = "hidden", Clip = "clip", Scroll = "scroll", Auto = "auto" | "overlay" });
 kw!(Align {
-    Normal = "normal" | "auto", Stretch = "stretch", Start = "start" | "self-start" | "left", End = "end" | "self-end" | "right", FlexStart = "flex-start", FlexEnd = "flex-end",
-    Center = "center" | "anchor-center", Baseline = "baseline" | "first" | "last", Between = "space-between", Around = "space-around", Evenly = "space-evenly",
+    Normal = "normal" | "auto", Stretch = "stretch", Start = "start", End = "end", FlexStart = "flex-start", FlexEnd = "flex-end",
+    Center = "center" | "anchor-center", Baseline = "baseline", Between = "space-between", Around = "space-around", Evenly = "space-evenly",
+    // Only grids tell these from the ones that `plain` gives for them.
+    Left = "left", Right = "right", SelfStart = "self-start", SelfEnd = "self-end", Last = "last baseline", SafeEnd = "safe end", SafeCenter = "safe center",
 });
+impl Align {
+    /// The closest one of those that every kind of box knows.
+    pub fn plain(self) -> Align {
+        match self {
+            Align::Left | Align::SelfStart => Align::Start,
+            Align::Right | Align::SelfEnd | Align::SafeEnd => Align::End,
+            Align::Last => Align::Baseline,
+            Align::SafeCenter => Align::Center,
+            a => a,
+        }
+    }
+}
 kw!(FlexDir { Row = "row", RowRev = "row-reverse", Col = "column", ColRev = "column-reverse" });
 kw!(Wrap { No = "nowrap", Yes = "wrap", Rev = "wrap-reverse" });
 kw!(TextAlign { Start = "start" | "match-parent", End = "end", Left = "left" | "-webkit-left", Right = "right" | "-webkit-right", Center = "center" | "-webkit-center", Justify = "justify" });
@@ -114,7 +128,7 @@ pub enum Track {
     MinMax(Rc<Track>, Rc<Track>),
     Fit(Len),
     /// `repeat(auto-fill | auto-fit, …)`; `true` for auto-fit.
-    Auto(bool, Rc<[Track]>),
+    Auto(bool, Rc<Tracks>),
 }
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Tracks {
@@ -127,7 +141,12 @@ pub enum Line {
     Auto,
     Num(i32),
     Span(u32),
+    /// The edge of an area, or else the first line with that name.
     Name(Atom),
+    /// The line with that name that has this number.
+    Nth(Atom, i32),
+    /// As far as that many lines with the name.
+    SpanTo(Atom, u32),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
@@ -1086,17 +1105,40 @@ pub fn svg_transform(s: &str, cx: &Cx) -> Rc<[TOp]> {
     transforms(&toks, cx).unwrap_or_else(|| Rc::new([]))
 }
 
+/// How many lines a grid has at most, from the first one on and before it. Other browsers have a limit too, and
+/// `span 9999` is a way to say "all".
+const MAX_LINES: i32 = 10000;
+
 fn track(t: &Tok, cx: &Cx) -> Option<Track> {
     match t {
-        Tok::Dim(n, u) if &**u == "fr" => Some(Track::Fr(*n)),
+        Tok::Dim(n, u) if &**u == "fr" => Some(Track::Fr(*n)).filter(|_| *n >= 0.),
         Tok::Func(n, a) if &**n == "minmax" => {
             let p = split_comma(a);
-            Some(Track::MinMax(Rc::new(track(p.first()?.first()?, cx)?), Rc::new(track(p.get(1)?.first()?, cx)?)))
+            let [a, b] = p[..] else { return None };
+            let side = |t: &[Tok]| match words(t)[..] {
+                [t] if !matches!(t, Tok::Func(n, _) if matches!(&**n, "minmax" | "fit-content")) => track(t, cx),
+                _ => None,
+            };
+            // Only the largest size can be a share of the room.
+            Some(Track::MinMax(Rc::new(side(a).filter(|t| !matches!(t, Track::Fr(_)))?), Rc::new(side(b)?)))
         }
         Tok::Func(n, a) if &**n == "fit-content" => Some(Track::Fit(length(trim(a).first()?, cx)?)),
-        t if t.is_ident("none") => None,
+        t if ["none", "fit-content", "stretch"].iter().any(|k| t.is_ident(k)) || negative(t) => None,
         t => size(t, cx).map(Track::Len),
     }
+}
+/// Whether the size does not depend on what is in the track, which others need that fill the room.
+fn fixed_track(t: &Track) -> bool {
+    match t {
+        Track::Len(l) => !matches!(l, Len::Auto | Len::MinContent | Len::MaxContent | Len::FitContent),
+        Track::MinMax(a, b) => fixed_track(a) || fixed_track(b),
+        _ => false,
+    }
+}
+fn line_names(t: &[Tok]) -> Option<Vec<Atom>> {
+    let l: Option<Vec<Atom>> = words(t).iter().map(|t| if let Tok::Ident(i) = t { Some(Atom::new(i)) } else { None }).collect();
+    // These words have a meaning of their own.
+    l.filter(|l| !l.iter().any(|a| ["auto", "span", "default", "inherit", "initial", "unset", "revert", "revert-layer"].iter().any(|k| a.as_str().eq_ignore_ascii_case(k))))
 }
 
 fn tracks(t: &[Tok], cx: &Cx) -> Option<Tracks> {
@@ -1106,23 +1148,43 @@ fn tracks(t: &[Tok], cx: &Cx) -> Option<Tracks> {
         return Some(out);
     }
     fn go(t: &[Tok], cx: &Cx, out: &mut Tracks) -> Option<()> {
-        for t in t {
+        let mut named = false;
+        for t in t.iter().filter(|t| **t != Tok::Ws) {
+            // All names of a line are in one pair of brackets.
+            if std::mem::replace(&mut named, matches!(t, Tok::Square(_))) && named {
+                return None;
+            }
             match t {
-                Tok::Ws => {}
                 Tok::Square(n) => {
                     let at = out.list.len();
-                    out.names.extend(n.iter().filter_map(|t| if let Tok::Ident(i) = t { Some((Atom::new(i), at)) } else { None }));
+                    out.names.extend(line_names(n)?.into_iter().map(|n| (n, at)));
                 }
                 Tok::Func(n, a) if &**n == "repeat" => {
                     let i = a.iter().position(|t| *t == Tok::Comma)?;
-                    let (c, body) = (trim(&a[..i]).first()?, &a[i + 1..]);
+                    let (c, body) = (words(&a[..i]), &a[i + 1..]);
+                    let [c] = c[..] else { return None };
+                    let mut inner = Tracks::default();
+                    if body.iter().any(|t| matches!(t, Tok::Func(n, _) if &**n == "repeat")) {
+                        return None;
+                    }
+                    go(body, cx, &mut inner)?;
+                    if inner.list.is_empty() {
+                        return None;
+                    }
                     if c.is_ident("auto-fill") || c.is_ident("auto-fit") {
-                        let mut inner = Tracks::default();
-                        go(body, cx, &mut inner)?;
-                        out.list.push(Track::Auto(c.is_ident("auto-fit"), inner.list.into()));
+                        if out.list.iter().any(|t| matches!(t, Track::Auto(..))) {
+                            return None;
+                        }
+                        out.list.push(Track::Auto(c.is_ident("auto-fit"), Rc::new(inner)));
                     } else {
-                        for _ in 0..(number(c, cx)? as usize).min(1000) {
-                            go(body, cx, out)?;
+                        let n = number(c, cx).filter(|n| *n >= 1.)?;
+                        for _ in 0..(n as usize).min(MAX_LINES as usize) {
+                            if out.list.len() >= MAX_LINES as usize {
+                                break;
+                            }
+                            let at = out.list.len();
+                            out.names.extend(inner.names.iter().map(|(n, i)| (*n, at + i)));
+                            out.list.extend(inner.list.iter().cloned());
                         }
                     }
                 }
@@ -1132,39 +1194,125 @@ fn tracks(t: &[Tok], cx: &Cx) -> Option<Tracks> {
         Some(())
     }
     go(t, cx, &mut out)?;
+    // As many as there is room for can only be told if all the others have a size.
+    let auto = out.list.iter().any(|t| matches!(t, Track::Auto(..)));
+    if out.list.is_empty() || auto && !out.list.iter().all(|t| if let Track::Auto(_, l) = t { l.list.iter().all(fixed_track) } else { fixed_track(t) }) {
+        return None;
+    }
     Some(out)
+}
+
+/// The rows of `grid-template-areas`. All are as wide, and an area has four corners.
+fn areas<'a>(rows: impl Iterator<Item = &'a str>) -> Option<Vec<Vec<Atom>>> {
+    let cells = |s: &str| {
+        let mut l: Vec<Atom> = vec![];
+        for w in s.split_whitespace() {
+            let mut rest = w;
+            while !rest.is_empty() {
+                // Points are nobody's cell, also without spaces around them.
+                let dots = rest.bytes().take_while(|b| *b == b'.').count();
+                let n = if dots > 0 { dots } else { rest.find('.').unwrap_or(rest.len()) };
+                if dots == 0 && !rest[..n].chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()) {
+                    return None;
+                }
+                l.push(Atom::new(if dots > 0 { "." } else { &rest[..n] }));
+                rest = &rest[n..];
+            }
+        }
+        Some(l)
+    };
+    let l: Vec<Vec<Atom>> = rows.map(cells).collect::<Option<_>>()?;
+    if l.iter().any(|r| r.is_empty() || r.len() != l[0].len()) {
+        return None;
+    }
+    let mut seen: Vec<Atom> = vec![Atom::new(".")];
+    for (y, row) in l.iter().enumerate() {
+        for (x, a) in row.iter().enumerate() {
+            if seen.contains(a) {
+                continue;
+            }
+            seen.push(*a);
+            let w = row[x..].iter().take_while(|b| *b == a).count();
+            let h = l[y..].iter().take_while(|r| r[x] == *a).count();
+            let inside = l[y..y + h].iter().all(|r| r[x..x + w].iter().all(|b| b == a));
+            if !inside || l.iter().flatten().filter(|b| *b == a).count() != w * h {
+                return None;
+            }
+        }
+    }
+    Some(l)
 }
 
 fn grid_line(t: &[Tok], cx: &Cx) -> Option<Line> {
     let w = words(t);
-    // Other browsers have a limit too, and `span 9999` is a way to say "all".
-    let number = |t: &Tok, cx: &Cx| number(t, cx).map(|n| n.clamp(-9999., 9999.));
-    match w[..] {
-        [t] if t.is_ident("auto") => Some(Line::Auto),
-        [t] => match number(t, cx) {
-            Some(n) => Some(Line::Num(n as i32)),
-            None => match t {
-                Tok::Ident(i) => Some(Line::Name(Atom::new(i))),
-                _ => None,
-            },
-        },
-        [a, b] if a.is_ident("span") => Some(Line::Span(number(b, cx).unwrap_or(1.).max(1.) as u32)),
-        [b, a] if a.is_ident("span") => Some(Line::Span(number(b, cx)?.max(1.) as u32)),
-        [a, _] => number(a, cx).map(|n| Line::Num(n as i32)),
-        _ => None,
+    let (mut span, mut num, mut name) = (false, None, None);
+    for (i, t) in w.iter().enumerate() {
+        match t {
+            t if t.is_ident("auto") => return (w.len() == 1).then_some(Line::Auto),
+            // It comes first or last.
+            t if t.is_ident("span") && !span && (i == 0 || i + 1 == w.len()) => span = true,
+            Tok::Ident(i) if name.is_none() && !t.is_ident("span") => name = Some(Atom::new(i)),
+            Tok::Num(n) if n.fract() != 0. || *n == 0. => return None,
+            // What is worked out is rounded.
+            t if num.is_none() => num = Some(number(t, cx)?.round().clamp(-MAX_LINES as f32, MAX_LINES as f32) as i32).filter(|n| *n != 0),
+            _ => return None,
+        }
+    }
+    match (span, num, name) {
+        (true, None, None) => None,
+        (true, Some(n), _) if n < 1 => None,
+        (true, n, None) => Some(Line::Span(n? as u32)),
+        (true, n, Some(a)) => Some(Line::SpanTo(a, n.unwrap_or(1) as u32)),
+        (false, Some(n), Some(a)) => Some(Line::Nth(a, n)),
+        (false, Some(n), None) => Some(Line::Num(n)),
+        (false, None, a) => a.map(Line::Name),
     }
 }
-fn grid_lines(t: &[Tok], cx: &Cx) -> Option<Vec<Line>> {
-    t.split(|t| *t == Tok::Delim('/')).map(|p| grid_line(p, cx)).collect()
+fn grid_lines(t: &[Tok], cx: &Cx, most: usize) -> Option<Vec<Line>> {
+    t.split(|t| *t == Tok::Delim('/')).map(|p| grid_line(p, cx)).collect::<Option<Vec<_>>>().filter(|l| l.len() <= most)
 }
 fn second_line(v: &[Line], i: usize, from: Line) -> Line {
     v.get(i).copied().unwrap_or(if let Line::Name(_) = from { from } else { Line::Auto })
 }
 
-fn align_kw(t: &[Tok]) -> Option<Align> {
+/// Whether it tells of the left or of the right.
+fn sideways(w: &[&Tok]) -> bool {
+    w.iter().any(|t| t.is_ident("left") || t.is_ident("right"))
+}
+/// The first alignment of a list, and how many words it has.
+fn align_first(w: &[&Tok]) -> Option<(Align, usize)> {
+    let has = |i: usize, s: &str| w.get(i).is_some_and(|t| t.is_ident(s));
+    if has(0, "first") || has(0, "last") {
+        return has(1, "baseline").then(|| (if has(0, "last") { Align::Last } else { Align::Baseline }, 2));
+    }
+    if has(0, "safe") || has(0, "unsafe") {
+        let a = Align::parse(w.get(1)?)?;
+        return Some((
+            match a {
+                Align::Center if has(0, "safe") => Align::SafeCenter,
+                Align::End | Align::FlexEnd | Align::SelfEnd | Align::Right if has(0, "safe") => Align::SafeEnd,
+                a => a,
+            },
+            2,
+        ));
+    }
+    Some((Align::parse(w.first()?)?, 1))
+}
+/// `across` says that it is for the way that lines run in, the only one where left and right mean something.
+fn align_kw(t: &[Tok], across: bool) -> Option<Align> {
     let w = words(t);
-    let w: Vec<&Tok> = w.iter().copied().filter(|t| !t.is_ident("safe") && !t.is_ident("unsafe") && !t.is_ident("legacy")).collect();
-    Align::parse(w.first()?)
+    align_first(&w).filter(|a| a.1 == w.len() && (across || !sideways(&w))).map(|a| a.0)
+}
+/// `justify-items`, the only property that knows `legacy`, alone or beside one of three words.
+fn align_legacy(t: &[Tok]) -> Option<Align> {
+    match words(t)[..] {
+        [t] if t.is_ident("legacy") => Some(Align::Normal),
+        [a, b] if a.is_ident("legacy") || b.is_ident("legacy") => {
+            let t = if a.is_ident("legacy") { b } else { a };
+            Align::parse(t).filter(|a| matches!(a, Align::Left | Align::Right | Align::Center))
+        }
+        _ => align_kw(t, true),
+    }
 }
 
 fn bg_repeat(t: &[Tok]) -> Option<(Repeat, Repeat)> {
@@ -1634,15 +1782,20 @@ impl Style {
             P::flex_shrink => set!(shrink, if negative(one) { None } else { number(one, cx) }),
             P::flex_basis => set!(basis, basis(one)),
             P::order => self.order = number(one, cx)? as i32,
-            P::align_items => set!(align_items, align_kw(t)),
-            P::align_self => set!(align_self, align_kw(t)),
-            P::align_content => set!(align_content, align_kw(t)),
-            P::justify_content => set!(justify_content, align_kw(t)),
-            P::justify_items => set!(justify_items, align_kw(t)),
-            P::justify_self => set!(justify_self, align_kw(t)),
+            P::align_items => set!(align_items, align_kw(t, false)),
+            P::align_self => set!(align_self, align_kw(t, false)),
+            P::align_content => set!(align_content, align_kw(t, false)),
+            P::justify_content => set!(justify_content, align_kw(t, true)),
+            P::justify_items => set!(justify_items, align_legacy(t)),
+            P::justify_self => set!(justify_self, align_kw(t, true)),
             P::place_items | P::place_content | P::place_self => {
-                let a = Align::parse(one)?;
-                let b = w.get(1).map_or(Some(a), |t| Align::parse(t))?;
+                let (a, n) = align_first(&w).filter(|a| !sideways(&w[..a.1]))?;
+                let rest: Vec<Tok> = w[n..].iter().flat_map(|t| [Tok::Ws, (*t).clone()]).collect();
+                let b = match &rest[..] {
+                    [] => a,
+                    t if p == P::place_items => align_legacy(t)?,
+                    t => align_kw(t, true)?,
+                };
                 match p {
                     P::place_items => (self.align_items, self.justify_items) = (a, b),
                     P::place_content => (self.align_content, self.justify_content) = (a, b),
@@ -1694,7 +1847,7 @@ impl Style {
                         return Some(());
                     }
                 }
-                let strs: Vec<Vec<Atom>> = rows.iter().filter_map(|t| if let Tok::Str(s) = t { Some(s.split_whitespace().map(Atom::new).collect()) } else { None }).collect();
+                let strs = areas(rows.iter().filter_map(|t| if let Tok::Str(s) = t { Some(&**s) } else { None }))?;
                 let mut rest: Vec<Tok> = vec![];
                 // Rows of areas without a size of their own are `auto`.
                 let mut open = false;
@@ -1711,6 +1864,13 @@ impl Style {
                                 rest.push(Tok::Ident("auto".into()));
                             }
                             open = false;
+                            // The end of one row and the start of the next are the same line.
+                            if let (Tok::Square(n), Some(Tok::Square(l))) = (t, rest.last()) {
+                                let both = l.iter().chain([&Tok::Ws]).chain(n.iter()).cloned().collect::<Vec<_>>();
+                                rest.pop();
+                                rest.push(Tok::Square(both.into()));
+                                continue;
+                            }
                             rest.push((*t).clone());
                         }
                     }
@@ -1727,7 +1887,11 @@ impl Style {
                 self.grid_cols = Rc::new(c);
                 self.grid_areas = strs.into();
             }
-            P::grid_template_areas => self.grid_areas = w.iter().filter_map(|t| if let Tok::Str(s) = t { Some(s.split_whitespace().map(Atom::new).collect()) } else { None }).collect::<Vec<_>>().into(),
+            P::grid_template_areas if single && one.is_ident("none") => self.grid_areas = Rc::new([]),
+            P::grid_template_areas => {
+                let l = w.iter().map(|t| if let Tok::Str(s) = t { Some(&**s) } else { None }).collect::<Option<Vec<&str>>>()?;
+                self.grid_areas = areas(l.into_iter())?.into();
+            }
             P::grid_auto_columns => self.auto_cols = w.iter().map(|t| track(t, cx)).collect::<Option<Vec<_>>>()?.into(),
             P::grid_auto_rows => self.auto_rows = w.iter().map(|t| track(t, cx)).collect::<Option<Vec<_>>>()?.into(),
             P::grid_auto_flow => {
@@ -1735,7 +1899,7 @@ impl Style {
                 self.grid_dense = w.iter().any(|t| t.is_ident("dense"));
             }
             P::grid_column | P::grid_row => {
-                let v = grid_lines(t, cx)?;
+                let v = grid_lines(t, cx, 2)?;
                 let l = [v[0], second_line(&v, 1, v[0])];
                 if p == P::grid_column {
                     self.grid_col = l
@@ -1748,7 +1912,7 @@ impl Style {
             P::grid_row_start => set!(grid_row[0], grid_line(t, cx)),
             P::grid_row_end => set!(grid_row[1], grid_line(t, cx)),
             P::grid_area => {
-                let v = grid_lines(t, cx)?;
+                let v = grid_lines(t, cx, 4)?;
                 let cs = second_line(&v, 1, v[0]);
                 self.grid_row = [v[0], second_line(&v, 2, v[0])];
                 self.grid_col = [cs, second_line(&v, 3, cs)];

@@ -22,7 +22,9 @@ struct Fi {
 pub(super) fn distribute(a: Align, free: f32, n: usize, rev: bool) -> (f32, f32) {
     let n = n as f32;
     let pos = free.max(0.);
-    match a {
+    match a.plain() {
+        // Whoever asks for it to be safe wants nothing to stick out at the start.
+        _ if free < 0. && matches!(a, Align::SafeEnd | Align::SafeCenter) => (if rev { free } else { 0. }, 0.),
         Align::End => (free, 0.),
         Align::FlexEnd => (if rev { 0. } else { free }, 0.),
         Align::Center => (free / 2., 0.),
@@ -93,14 +95,18 @@ impl Lx<'_> {
         x.kind != Kind::Rep(Rep::Control) || !matches!(self.d.attr(x.node, "type"), Some("checkbox" | "radio"))
     }
 
+    /// Where the baseline of an item is that takes up `size` across the line, from the side where lines start on. In a
+    /// column this is its left edge.
+    fn line_base(&self, k: BoxId, size: f32, row: bool, rtl: bool, last: bool) -> f32 {
+        let c = &self.b[k as usize];
+        if row { c.base_of(last) + c.m[0] } else if rtl { size - c.m[3] } else { c.m[3] }
+    }
+
     pub(super) fn self_align(&self, k: BoxId, s: &Style) -> Align {
-        let a = self.b[k as usize].style.align_self;
-        if a != Align::Normal {
-            return a;
-        }
-        match s.align_items {
+        match super::grid::pick(self.b[k as usize].style.align_self, s.align_items) {
             Align::Normal => Align::Stretch,
-            a => a,
+            Align::Last => Align::Last,
+            a => a.plain(),
         }
     }
 
@@ -217,7 +223,8 @@ impl Lx<'_> {
             let its = &mut items[l.clone()];
             flex_lengths(its, avail - gm * its.len().saturating_sub(1) as f32, &self.b);
             let mut line_cross = 0f32;
-            let (mut asc, mut desc) = (0f32, 0f32);
+            // How far items that share a baseline reach to both sides of it, those that do so by their last lines apart.
+            let (mut asc, mut desc) = ([0f32; 2], [0f32; 2]);
             for it in its.iter_mut() {
                 let k = it.b;
                 if row {
@@ -235,16 +242,17 @@ impl Lx<'_> {
                     self.layout(k, w, h, ih, None);
                     it.cross = w;
                 }
-                if row && self.self_align(k, &s) == Align::Baseline {
-                    let c = &self.b[k as usize];
-                    let bl = c.base.unwrap_or(c.h) + c.m[0];
-                    asc = asc.max(bl);
-                    desc = desc.max(it.cross + it.mc - bl);
+                let al = self.self_align(k, &s);
+                if matches!(al, Align::Baseline | Align::Last) {
+                    let i = (al == Align::Last) as usize;
+                    let bl = self.line_base(k, it.cross + it.mc, row, s.rtl, i == 1);
+                    asc[i] = asc[i].max(bl);
+                    desc[i] = desc[i].max(it.cross + it.mc - bl);
                 } else {
                     line_cross = line_cross.max(it.cross + it.mc);
                 }
             }
-            cross_sizes.push((line_cross.max(asc + desc), asc));
+            cross_sizes.push((line_cross.max(asc[0] + desc[0]).max(asc[1] + desc[1]), asc, desc));
         }
         let cross_avail = if row { ih } else { Some(iw) };
         if wrap == Wrap::No {
@@ -273,10 +281,14 @@ impl Lx<'_> {
         }
         let mut cpos = coff;
         let order: Vec<usize> = if wrap == Wrap::Rev { (0..lines.len()).rev().collect() } else { (0..lines.len()).collect() };
-        // That of the first item, or of the first one that is aligned by it, in the first line.
-        let (mut first_base, mut sure) = (None, false);
+        // That of the first item, or of the first one that is aligned by it, in the first line. The last one is found
+        // the same way from the end.
+        let mut first: Option<((usize, usize), f32)> = None;
+        let mut last: Option<((usize, usize), f32)> = None;
+        let (from, to) = (order[0], order[order.len() - 1]);
+        let from_end = matches!(s.flex_dir, FlexDir::RowRev | FlexDir::ColRev);
         for li in order {
-            let (lc, asc) = cross_sizes[li];
+            let (lc, asc, desc) = cross_sizes[li];
             let range = lines[li].clone();
             let n = range.len();
             let used: f32 = items[range.clone()].iter().map(|i| i.main + i.mm).sum::<f32>() + gm * n.saturating_sub(1) as f32;
@@ -338,9 +350,11 @@ impl Lx<'_> {
                         Align::FlexEnd => if wrap == Wrap::Rev { 0. } else { space },
                         Align::FlexStart | Align::Start | Align::Stretch if wrap == Wrap::Rev => space,
                         Align::Center => space / 2.,
-                        Align::Baseline if row => {
-                            let c = &self.b[k as usize];
-                            asc - c.base.unwrap_or(c.h) - c.m[0]
+                        // All of them together are at the start of the line, or at its end if it is the last baseline.
+                        Align::Baseline | Align::Last => {
+                            let i = (al == Align::Last) as usize;
+                            let bl = self.line_base(k, cross + it.mc, row, s.rtl, i == 1);
+                            if (i == 1) == (wrap == Wrap::Rev) { asc[i] - bl } else { lc - desc[i] - bl }
                         }
                         _ => 0.,
                     },
@@ -355,17 +369,21 @@ impl Lx<'_> {
                     let x = if turned { cross_box - cpos - co - cross - it.mc } else { cpos + co };
                     self.put(k, left + x + m[3], top + mpos + m[0]);
                 }
-                let own = row && al == Align::Baseline;
-                if li == 0 && !sure && (own || i == 0) {
-                    let c = &self.b[k as usize];
-                    (first_base, sure) = (Some(c.base.unwrap_or(c.h) + c.y), own);
+                let own = if !row { 2 } else if al == Align::Baseline { 0 } else if al == Align::Last { 1 } else { 2 };
+                let (c, nr) = (&self.b[k as usize], if from_end { range.end - i } else { i });
+                if li == from && first.is_none_or(|f| (own, nr) < f.0) {
+                    first = Some(((own, nr), c.base_of(own == 1) + c.y));
+                }
+                let own = [1, 2, 0][own];
+                if li == to && last.is_none_or(|f| (own, nr) > f.0) {
+                    last = Some(((own, nr), c.base_of(own != 1) + c.y));
                 }
                 mpos += it.main + it.mm + gm + jgap + if a1 { am } else { 0. };
             }
             cpos += lc + gc + cgap;
         }
         let e = &mut self.b[b as usize];
-        (e.base, e.last_base) = (first_base, first_base);
+        (e.base, e.last_base) = (first.map(|f| f.1), last.map(|f| f.1));
         // Static positions for out-of-flow children honour the container's alignment.
         for k in self.b[b as usize].kids.clone() {
             if self.is_abs(k) {
