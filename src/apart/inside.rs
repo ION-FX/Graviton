@@ -29,7 +29,7 @@ use std::os::fd::OwnedFd;
 #[cfg(windows)]
 use std::os::windows::io::OwnedHandle as OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,7 @@ struct Wait {
     body: Vec<u8>,
 }
 type Reply = (Vec<u8>, Option<OwnedFd>);
+type Answer = Box<dyn FnOnce(Reply) + Send>;
 /// What script sees of the cookies for an address, at which state of them and when.
 type Seen = HashMap<String, (u64, Instant, String)>;
 
@@ -77,7 +78,7 @@ pub struct Me {
     waits: Mutex<HashMap<u32, Wait>>,
     /// Whoever sends files does that alone.
     lends: Mutex<()>,
-    asks: Mutex<HashMap<u32, SyncSender<Reply>>>,
+    asks: Mutex<HashMap<u32, Answer>>,
     sockets: Mutex<HashMap<u32, Box<dyn Fn(Ev) + Send>>>,
     bases: Mutex<HashMap<u32, Box<dyn Fn(Vec<u8>) + Send>>>,
     /// Changes when cookies do.
@@ -118,7 +119,7 @@ impl Me {
             return Default::default();
         }
         let (ask, (tx, rx)) = (self.number(), sync_channel(1));
-        self.asks.lock().unwrap().insert(ask, tx);
+        self.asks.lock().unwrap().insert(ask, Box::new(move |r| drop(tx.send(r))));
         self.say(&m(ask));
         rx.recv().unwrap_or_default()
     }
@@ -233,6 +234,13 @@ impl Me {
         self.bases.lock().unwrap().insert(id, hear);
         self.say(&Up::Bases { id, origin });
         Databases { id, me: self }
+    }
+
+    /// The files that the pages of an origin make for themselves.
+    pub fn own_files(&'static self, origin: String) -> OwnFiles {
+        let id = self.number();
+        self.say(&Up::Own { id, origin });
+        OwnFiles { id, me: self }
     }
 
     pub fn code(&self, key: &str) -> Option<Arc<Code>> {
@@ -386,6 +394,24 @@ impl Drop for Databases {
     }
 }
 
+/// A page's end of the files that it makes for itself (`page/opfs.rs`).
+pub struct OwnFiles {
+    id: u32,
+    me: &'static Me,
+}
+impl OwnFiles {
+    pub fn ask(&self, b: Vec<u8>, back: crate::opfs::Back) {
+        let ask = self.me.number();
+        self.me.asks.lock().unwrap().insert(ask, Box::new(move |(b, f): Reply| back(b, f.map(Into::into))));
+        send(&self.me.line, &Up::OwnDo { ask, id: self.id }, Some(Arc::new(b)), None);
+    }
+}
+impl Drop for OwnFiles {
+    fn drop(&mut self) {
+        self.me.say(&Up::OwnEnd(self.id));
+    }
+}
+
 // ---------------------------------------------------------------- the process
 
 /// Does in advance what every tab would do for itself: all of them are copies of this process.
@@ -520,15 +546,17 @@ fn listen(me: &'static Me, mut r: Reader) {
             Down::Head { id, res } => me.head(id, res),
             Down::Body(id) => me.body(id, tail),
             Down::Reply(ask) => {
-                if let Some(tx) = me.asks.lock().unwrap().remove(&ask) {
-                    let _ = tx.send((tail, fd));
+                let f = me.asks.lock().unwrap().remove(&ask);
+                if let Some(f) = f {
+                    f((tail, fd));
                 }
             }
             Down::Storage { ask, origin, map } => {
                 // Before anything that has changed since then.
                 storage::fill(&origin, map);
-                if let Some(tx) = me.asks.lock().unwrap().remove(&ask) {
-                    let _ = tx.send(Default::default());
+                let f = me.asks.lock().unwrap().remove(&ask);
+                if let Some(f) = f {
+                    f(Default::default());
                 }
             }
             Down::Stored { origin, key, value, mine } => storage::changed(&origin, key, value, mine),

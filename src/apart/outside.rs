@@ -10,7 +10,7 @@ use super::{Beyond, Down, Lent, Part, Settings, Sound, Start, Up, ELSEWHERE, SAV
 use crate::ext::store;
 use crate::gfx::px::Px;
 use crate::gfx::{Bitmap, IRect};
-use crate::idb;
+use crate::{idb, opfs};
 use crate::given::{self, Gone};
 use crate::media::sound;
 use crate::net::csp::Dir;
@@ -106,6 +106,8 @@ struct Kid {
     sockets: Mutex<HashMap<u32, Arc<Ws>>>,
     /// The databases that its pages use, and bytes that are waiting for them.
     bases: Mutex<HashMap<u32, idb::Client>>,
+    /// The same for files that they make for themselves.
+    nooks: Mutex<HashMap<u32, opfs::Client>>,
     queued: Arc<AtomicU64>,
     voices: Mutex<HashMap<u32, sound::Here>>,
     /// How many servers it has had connected ahead of time, and since when.
@@ -206,6 +208,7 @@ pub fn cleared() {
     let _one = ORDER.lock().unwrap();
     storage::clear();
     idb::clear();
+    opfs::clear();
     for k in kids() {
         for origin in k.origins.lock().unwrap().iter() {
             k.say(&Down::Stored { origin: origin.clone(), key: None, value: None, mine: false });
@@ -213,11 +216,18 @@ pub fn cleared() {
     }
 }
 
-/// The databases of an origin, as `Kid::stores` has it. What is part of a site counts for that site.
-pub fn databases(origin: &str, queued: Arc<AtomicU64>, hear: Box<dyn Fn(Vec<u8>) + Send>) -> idb::Client {
+/// The site that what an origin stores counts for, which is the one that it is part of.
+fn group(origin: &str) -> String {
     let part = origin.split_once('^').map(|(_, p)| p.to_string());
-    let group = part.or_else(|| Url::parse(origin).map(|u| site(&u))).unwrap_or_else(|| origin.into());
-    idb::connect(&group, origin, queued, hear)
+    part.or_else(|| Url::parse(origin).map(|u| site(&u))).unwrap_or_else(|| origin.into())
+}
+/// The databases of an origin, as `Kid::stores` has it.
+pub fn databases(origin: &str, queued: Arc<AtomicU64>, hear: Box<dyn Fn(Vec<u8>) + Send>) -> idb::Client {
+    idb::connect(&group(origin), origin, queued, hear)
+}
+/// The files that its pages make for themselves.
+pub fn own_files(origin: &str, queued: Arc<AtomicU64>) -> opfs::Client {
+    opfs::connect(&group(origin), origin, queued)
 }
 
 /// Goes up whenever a cookie changes. Tabs see it.
@@ -280,7 +290,7 @@ pub fn spawn(start: Start, sessions: Option<Sessions>, who: u32, out: Sink) -> R
 #[cfg(any(target_os = "linux", windows))]
 fn adopt(end: super::line::End, start: Start, sessions: Option<Sessions>, who: u32, out: Sink) -> Result<Peer> {
     let line = Line::new(end, false);
-    let k = Arc::new(Kid { who, line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), http: AtomicBool::new(false), aims: Default::default(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), queued: Default::default(), voices: Default::default(), warmed: Default::default(), acted: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default(), exts: Default::default() });
+    let k = Arc::new(Kid { who, line: line.clone(), out, talk: Default::default(), heard: Condvar::new(), pid: AtomicU32::new(0), #[cfg(windows)] own: Default::default(), bound: OnceLock::new(), http: AtomicBool::new(false), aims: Default::default(), over: AtomicBool::new(false), jobs: Default::default(), lent: Default::default(), files: Default::default(), turns: Default::default(), maps: Default::default(), sockets: Default::default(), bases: Default::default(), nooks: Default::default(), queued: Default::default(), voices: Default::default(), warmed: Default::default(), acted: Default::default(), most: Default::default(), origins: Default::default(), sessions: Mutex::new(sessions), told: Condvar::new(), kin: Default::default(), exts: Default::default() });
 
     k.grow(start.size);
     if start.home.is_some() {
@@ -860,6 +870,26 @@ impl Kid {
             }
             Up::BasesDo(id) => drop(self.bases.lock().unwrap().get(&id).map(|c| c.send(tail))),
             Up::BasesEnd(id) => drop(self.bases.lock().unwrap().remove(&id)),
+            Up::Own { id, origin } => {
+                let mut l = self.nooks.lock().unwrap();
+                let here = origin.split_once('^').is_none_or(|(_, part)| part == &*self.site());
+                if here && origin != "null" && self.stores(&origin) && l.len() < BASES {
+                    l.insert(id, own_files(&origin, self.queued.clone()));
+                }
+            }
+            Up::OwnDo { ask, id } => {
+                let k = Arc::downgrade(self);
+                let back: opfs::Back = Box::new(move |b, f| {
+                    if let Some(k) = k.upgrade() {
+                        k.reply(ask, b, f.map(Into::into));
+                    }
+                });
+                match self.nooks.lock().unwrap().get_mut(&id) {
+                    Some(c) => c.ask(tail, back),
+                    None => opfs::refuse(back),
+                }
+            }
+            Up::OwnEnd(id) => drop(self.nooks.lock().unwrap().remove(&id)),
             // Tabs compile their scripts themselves. What one of them kept here was under a name of its choice,
             // next to what servers have answered, and would be run by the next one.
             Up::Code { ask, .. } => self.reply(ask, vec![], None),
@@ -1136,6 +1166,7 @@ impl Kid {
         let gone = (std::mem::take(&mut *self.sockets.lock().unwrap()), std::mem::take(&mut *self.voices.lock().unwrap()));
         drop(gone);
         self.bases.lock().unwrap().clear();
+        self.nooks.lock().unwrap().clear();
         self.maps.lock().unwrap().clear();
         if !self.over.load(Ordering::Relaxed) {
             self.tell(Out::Crashed(why), 0);
@@ -1634,6 +1665,34 @@ mod tests {
         assert!(matches!(hear(&mut bad, 6), Event::Closed(1)));
         send(&shop, 1, ops(&[Op::List(4)]));
         assert!(matches!(hear(&mut shop, 1), Event::Listed { n: 4, all } if all.len() == 1));
+    }
+
+    #[test]
+    fn files_of_pages_stay_with_their_site() {
+        use crate::opfs::{Answer, Op};
+        const SHOP: &str = "https://files.example";
+        let ask = |b: &mut Bad, ask: u32, id: u32, op: Op| {
+            let (mut m, mut t) = (Line::message(), vec![]);
+            Up::OwnDo { ask, id }.put(&mut m);
+            op.put(&mut t);
+            b.0.send(m, Some(Arc::new(t)), None, false);
+            b.hear(|d, tail| if let Down::Reply(i) = d { assert_eq!(i, ask); Answer::get(&mut &tail[..]) } else { None })
+        };
+        let file = |make| Op::Get { path: vec!["secret".into()], dir: false, make };
+        let (mut shop, mut bad) = (Bad::new(Some(SHOP)), Bad::new(Some("https://evil.example/")));
+        shop.say(Up::Own { id: 1, origin: SHOP.into() });
+        assert!(matches!(ask(&mut shop, 1, 1, file(true)), Answer::Fine));
+        // Every question has an answer, and none of these leads to it.
+        for (i, o) in [SHOP, "https://files.example^evil.example", "https://evil.example^files.example", "https:_/files.example", "../https_3a_2f_2ffiles.example", "null", ""].into_iter().enumerate() {
+            bad.say(Up::Own { id: 5, origin: o.into() });
+            // What a frame has on a page of another site is something else.
+            let want = if i == 1 { "NotFoundError" } else { "InvalidStateError" };
+            assert!(matches!(ask(&mut bad, i as u32 + 9, 5, file(false)), Answer::No { name, .. } if name == want), "{o}");
+            bad.say(Up::OwnEnd(5));
+        }
+        bad.say(Up::Own { id: 6, origin: "https://evil.example".into() });
+        assert!(matches!(ask(&mut bad, 30, 6, file(false)), Answer::No { name, .. } if name == "NotFoundError"));
+        assert!(matches!(ask(&mut shop, 2, 1, file(false)), Answer::Fine));
     }
 
     #[test]

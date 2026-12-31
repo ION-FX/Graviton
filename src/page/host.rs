@@ -197,6 +197,7 @@ pub struct Host {
     pub fetches: RefCell<HashMap<u32, super::fetch::Info>>,
     pub sockets: RefCell<HashMap<u32, crate::net::ws::Ws>>,
     pub idb: super::idb::Idb,
+    pub own: super::opfs::Own,
     pub workers: RefCell<HashMap<u32, super::worker::Worker>>,
     /// Files that the user has given and script still has, and how often.
     pub given: RefCell<HashMap<u32, (Arc<crate::given::Given>, u32)>>,
@@ -350,6 +351,7 @@ impl Host {
             fetches: Default::default(),
             sockets: Default::default(),
             idb: Default::default(),
+            own: Default::default(),
             workers: Default::default(),
             given: Default::default(),
             worker: None,
@@ -483,6 +485,10 @@ impl Host {
             Some(w) if self.doc.borrow().url.scheme == "blob" => w.site.clone(),
             _ => self.doc.borrow().site(),
         }
+    }
+    /// Whether nobody on the way can have changed this page or one around it. Some things are only for such pages.
+    pub fn secure(&self) -> bool {
+        self.site().is_secure() && self.within.iter().flat_map(|w| &w.above).all(|a| a.1.is_secure())
     }
     pub fn origin(&self) -> String {
         self.doc.borrow().site().origin()
@@ -1309,6 +1315,7 @@ impl Host {
         self.workers.borrow_mut().clear();
         self.sockets.borrow_mut().clear();
         self.idb.close();
+        self.own.close();
         self.frames.borrow_mut().kids.clear();
         self.s.borrow_mut().players.clear();
         crate::media::webaudio::close_host_key(self as *const Self as usize);

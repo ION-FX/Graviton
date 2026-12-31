@@ -48,6 +48,7 @@ const GEOMETRY_JS: &str = include_str!("js/geometry.js");
 const SHAPE_JS: &str = include_str!("js/shape.js");
 const MOVES_JS: &str = include_str!("js/moves.js");
 const TRUSTED_JS: &str = include_str!("js/trusted.js");
+const OPFS_JS: &str = include_str!("js/opfs.js");
 const SHARED_JS: &str = include_str!("js/shared.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 const HIDE_JS: &str = include_str!("js/hide.js");
@@ -57,7 +58,8 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 /// The parts of the browser's own script, where `dom.js` has lines with their names.
-const PARTS: [(&str, &str); 15] = [
+const PARTS: [(&str, &str); 16] = [
+    ("__OPFS__", OPFS_JS),
     ("__TRUSTED__", TRUSTED_JS),
     ("__MEDIA__", MEDIA_JS),
     ("__CANVAS__", CANVAS_JS),
@@ -343,6 +345,7 @@ impl Drop for Js {
         self.host.rejections.borrow_mut().clear();
         self.host.wasm.clear();
         self.host.idb.close();
+        self.host.own.close();
         self.rt.set_host_promise_rejection_tracker(None);
         self.rt.set_interrupt_handler(None);
     }
@@ -1202,6 +1205,7 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     webaudio(cx, h, &o)?;
     web_assembly(cx, h, &o)?;
     super::idb::install(cx, h, &o)?;
+    super::opfs::install(cx, h, &o)?;
     Ok(o)
 }
 

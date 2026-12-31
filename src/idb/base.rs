@@ -612,7 +612,7 @@ mod tests {
     use std::cell::RefCell;
 
     fn group() -> Arc<Group> {
-        let g = Group::new(None);
+        let g = Group::new(None, None);
         g.most.store(MOST, Relaxed);
         Arc::new(g)
     }

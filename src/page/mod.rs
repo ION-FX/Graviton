@@ -24,6 +24,7 @@ pub mod modules;
 mod moves;
 pub mod moving;
 mod nodes;
+pub mod opfs;
 pub mod popup;
 pub mod ports;
 pub mod rest;
@@ -84,6 +85,8 @@ pub enum Msg {
     Cast { gen: u32, name: String, data: std::sync::Arc<Vec<u8>>, by: Option<u32> },
     /// Something from the databases of a document (`idb.rs`).
     Idb { gen: u32, data: Vec<u8> },
+    /// The answer to a question about files that pages make for themselves (`opfs.rs`).
+    Own { gen: u32, id: u32, data: Vec<u8>, file: Option<std::fs::File> },
     /// `postMessage()` from the window `from`, for a page of the origin `to`.
     Mail { from: u32, origin: String, to: String, data: Vec<u8> },
     /// A same-origin window left a request in this engine's bridge inbox, or wants a callback run.

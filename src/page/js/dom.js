@@ -2549,7 +2549,7 @@ class URL {
   get searchParams() { if (!this._sp) { hide(this, '_sp', new URLSearchParams(this._p[7])); hide(this._sp, '_u', this); } return this._sp; }
   toString() { return this._p[0]; } toJSON() { return this._p[0]; }
   static canParse(u, b) { return !!N.url(usv(u), b === undefined ? '' : usv(b)); } static parse(u, b) { try { return new URL(u, b); } catch { return null; } }
-  static createObjectURL(b) { const u = 'blob:' + N.origin() + '/' + crypto.randomUUID(); if (b instanceof MediaSource) { msUrls.set(u, b); return u; } N.blobPut(u, blobWire(b), b.type); return u; } static revokeObjectURL(u) { u = String(u); msUrls.delete(u); if ([...document.getElementsByTagName('iframe')].some(f => f.src === u)) setTimeout(() => N.blobDel(u), 2000); else N.blobDel(u); }
+  static createObjectURL(b) { const u = 'blob:' + N.origin() + '/' + uuid(); if (b instanceof MediaSource) { msUrls.set(u, b); return u; } N.blobPut(u, blobWire(b), b.type); return u; } static revokeObjectURL(u) { u = String(u); msUrls.delete(u); if ([...document.getElementsByTagName('iframe')].some(f => f.src === u)) setTimeout(() => N.blobDel(u), 2000); else N.blobDel(u); }
 }
 ['protocol', 'username', 'password', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach((k, i) => prop(URL.prototype, k, function () { return this._p[i + 1]; }, function (v) { this._set(i + 1, v); }));
 
@@ -2665,7 +2665,7 @@ class WritableStreamDefaultController { get signal() { return this._s._str.stop.
 class WritableStreamDefaultWriter {
   constructor(s) { if (s.locked) throw new TypeError('WritableStream is locked'); hide(this, '_s', s); hide(this, '_no', null); s._str.lock = this; }
   _w(f) { return this._no || f(this._s); } get closed() { return this._w(s => s._str.closed.p); } get ready() { return this._w(s => s._str.ready.p); } get desiredSize() { if (this._no) throw new TypeError('The writer has been released'); const s = this._s._str; return s.err ? null : s.shut ? 0 : s.hwm - s.size; }
-  write(v = undefined) { return this._w(s => s._write(v)); } close() { return this._w(s => s._close()); } abort(r = undefined) { return this._w(s => s._abort(r)); }
+  write(v = undefined) { return this._w(s => s._write(v)); } close() { return this._w(s => s._str.err ? Promise.reject(new TypeError('The stream is closed or errored')) : s._close()); } abort(r = undefined) { return this._w(s => s._abort(r)); }
   releaseLock() { if (this._no) return; this._s._str.lock = null; this._no = Promise.reject(new TypeError('The writer has been released')); this._no.catch(() => { }); }
 }
 class WritableStream {
@@ -2675,7 +2675,7 @@ class WritableStream {
     const r = sink.start && sink.start(c); s.busy = Promise.resolve(r).then(() => { s.busy = null; this._next(); }, e => { s.busy = null; this._fail(e); });
   }
   get locked() { return !!this._str.lock; } getWriter() { return new WritableStreamDefaultWriter(this); }
-  close() { return this.locked ? Promise.reject(new TypeError('WritableStream is locked')) : this._close(); } abort(r = undefined) { return this.locked ? Promise.reject(new TypeError('WritableStream is locked')) : this._abort(r); }
+  close() { return this.locked ? Promise.reject(new TypeError('WritableStream is locked')) : this._str.err ? Promise.reject(new TypeError('The stream is closed or errored')) : this._close(); } abort(r = undefined) { return this.locked ? Promise.reject(new TypeError('WritableStream is locked')) : this._abort(r); }
   _room() { const s = this._str, full = !s.shut && s.size >= s.hwm; if (full && !s.full) s.ready = pledge(); else if (!full && s.full) s.ready.ok(); s.full = full; }
   _write(v) {
     const s = this._str; if (s.err) return Promise.reject(s.err.e); if (s.shut) return Promise.reject(new TypeError('The stream is closed or closing')); let n; try { n = +(0, s.sz)(v); } catch (e) { this._fail(e); return Promise.reject(e); }
@@ -2712,6 +2712,7 @@ class TextDecoderStream {
   get encoding() { return this._t.encoding; } get fatal() { return this._t.fatal; } get ignoreBOM() { return this._t.ignoreBOM; }
 }
 const streamOf = u => u instanceof Blob ? u.stream() : new ReadableStream({ type: 'bytes', start(c) { if (u.length) c.enqueue(u.slice()); c.close(); } });
+__OPFS__
 // Both work on the whole when all of it is there.
 const zipped = (n, f, pack) => {
   if (!/^(gzip|deflate|deflate-raw)$/.test(f = String(f))) throw new TypeError(`Failed to construct '${n}': Unsupported compression format: '${f}'`);
@@ -2926,12 +2927,13 @@ function copyOf(v, x, seen = new Map(), l = []) {
     if (v instanceof WasmModule) return x ? swap(v, 'module', N.wasmCode(numOf(v, WasmModule))) : v;
     if (v instanceof MessagePort) { if (!x) return v; if (!l.includes(v)) throw new DOMException('A MessagePort could not be cloned because it was not transferred.', 'DataCloneError'); return swap(v, 'port', l.indexOf(v)); }
     if (x) {
+      if (v instanceof FileSystemHandle) return swap(v, 'handle', v._dir, [...v._way], N.origin());
       if (v instanceof File) return swap(v, 'file', blobTo(v), v.type, v.name, v.lastModified); if (v instanceof Blob) return swap(v, 'blob', blobTo(v), v.type);
       if (v instanceof DOMException) return swap(v, 'dom', v.message, v.name); if (v instanceof Error) return swap(v, 'error', String(v.name), String(v.message), String(v.stack));
       if (v instanceof DataView) return swap(v, 'view', go(v.buffer), v.byteOffset, v.byteLength); if (v instanceof RegExp) return swap(v, 'regexp', v.source, v.flags);
       if (v instanceof ArrayBuffer) return keep(v);
     }
-    if (v instanceof Date) return keep(new Date(+v)); if (v instanceof RegExp) return keep(new RegExp(v.source, v.flags)); if (v instanceof ArrayBuffer) return keep(v.slice(0)); if (v instanceof Blob) return keep(v instanceof File ? new File([v], v.name, v) : new Blob([v], v));
+    if (v instanceof FileSystemHandle) return keep(ownHandle(v._dir, [...v._way])); if (v instanceof Date) return keep(new Date(+v)); if (v instanceof RegExp) return keep(new RegExp(v.source, v.flags)); if (v instanceof ArrayBuffer) return keep(v.slice(0)); if (v instanceof Blob) return keep(v instanceof File ? new File([v], v.name, v) : new Blob([v], v));
     if (ArrayBuffer.isView(v)) { const b = go(v.buffer); return keep(v instanceof DataView ? new DataView(b, v.byteOffset, v.byteLength) : new v.constructor(b, v.byteOffset, v.length)); }
     if (v instanceof Map) { o = keep(new Map()); for (const [k, x] of v) o.set(go(k), go(x)); return o; } if (v instanceof Set) { o = keep(new Set()); for (const x of v) o.add(go(x)); return o; }
     if (v instanceof Error) { o = keep(Object.create(Object.getPrototypeOf(v))); for (const k of ['name', 'message', 'stack', 'cause']) if (k in v) hide(o, k, v[k]); return o; }
@@ -2951,13 +2953,15 @@ const build = {
   __proto__: null,
   regexp: (s, f) => new RegExp(s, f),
   view: (b, at, n) => new DataView(b, at, n),
-  image: (d, w, h) => new ImageData(d, w, h), bitmap: (d, w, h) => bitmapOf(d, w, h), blob: (b, type) => blobFrom(new Blob([], { type }), b), file: (b, type, n, lastModified) => blobFrom(new File([], n, { type, lastModified }), b), dom: (m, n) => new DOMException(m, n), module: b => new WasmModule(b), key: k => newCryptoKey(k),
+  image: (d, w, h) => new ImageData(d, w, h), bitmap: (d, w, h) => bitmapOf(d, w, h), blob: (b, type) => blobFrom(new Blob([], { type }), b), file: (b, type, n, lastModified) => blobFrom(new File([], n, { type, lastModified }), b), dom: (m, n) => new DOMException(m, n), module: b => new WasmModule(b), handle: (dir, path, o) => { if (o !== N.origin() || !N.ownOpen() || !Array.isArray(path)) throw new DOMException('A file of another origin.', 'DataCloneError'); return ownHandle(!!dir, path.map(String)); }, key: k => newCryptoKey(k),
   error(n, m, stack) { const e = new ({ EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError }[n] || Error)(m); if (e.name !== n) hide(e, 'name', n); hide(e, 'stack', stack); return e; },
 };
 // A value for another thread, and back again with the ports that came along.
 const packed = (v, o) => { const x = [], l = transfers(o), p = l.filter(p => p instanceof MessagePort), c = copyOf(v, x, undefined, p), r = [c, x, p.map(p => p._leave())]; return [r, () => detach(l)]; };
 const sendTo = (id, v, o) => { const [p, done] = packed(v, o); N.post(id, p); done(); };
 const received = ([v, x, ids]) => { const ports = ids.map(portHere); return { data: x.length ? copyOf(v, null, new Map(x.map(([p, how, ...a]) => [p, how === 'port' ? ports[a[0]] : build[how](...a)]))) : v, ports }; };
+// The event for something that has come from somewhere else.
+const arrival = (v, o) => { let r; try { r = received(v); } catch { return new MessageEvent('messageerror', o); } return new MessageEvent('message', { ...r, ...o }); };
 const workers = new Map(); let workId = BASE;
 class Worker extends EventTarget {
   constructor(u, o) {
@@ -2972,9 +2976,9 @@ class Worker extends EventTarget {
 }
 addHandlers(Worker.prototype, ['message', 'messageerror', 'error']);
 function workerNews(id, what, a, file, line, all) {
-  if (id === 0) return deliver(G, new MessageEvent('message', received(a)));
+  if (id === 0) return deliver(G, arrival(a));
   const w = workers.get(id); if (!w) return;
-  if (what === 'message') deliver(w, new MessageEvent('message', received(a)));
+  if (what === 'message') deliver(w, arrival(a));
   else if (what === 'missing') { N.log('error', 'A worker could not be loaded: ' + a); deliver(w, new Event('error')); }
   else if (what === 'closed') workers.delete(id);
   else if (deliver(w, new ErrorEvent('error', { message: a, filename: file, lineno: line, cancelable: true }))) { if (N.inWorker === null) N.log('error', 'Uncaught in a worker: ' + all); else N.workerError(a, file, line, all); }
@@ -2987,6 +2991,7 @@ function workerScope() {
     IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRecord IDBRequest IDBTransaction IDBVersionChangeEvent indexedDB
     WebAssembly Cache CacheStorage caches ByteLengthQueuingStrategy structuredClone queueMicrotask MessagePort MessageChannel BroadcastChannel WebSocket EventSource Worker setTimeout setInterval clearTimeout clearInterval requestAnimationFrame cancelAnimationFrame Crypto SubtleCrypto
     crypto CryptoKey console performance Performance PerformanceObserver PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserverEntryList PerformanceResourceTiming PerformanceServerTiming navigator location self origin isSecureContext crossOriginIsolated scheduler reportError
+    StorageManager LockManager Permissions PermissionStatus MediaCapabilities FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle
     trustedTypes TrustedHTML TrustedScript TrustedScriptURL TrustedTypePolicy TrustedTypePolicyFactory createImageBitmap ImageBitmap ImageData OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern TextMetrics Path2D FontFace`.split(/\s+/));
   for (const k of Object.getOwnPropertyNames(G)) if (!bare.has(k) && !keep.has(k)) delete G[k];
   Object.setPrototypeOf(G, DedicatedWorkerGlobalScope.prototype); delete G[Symbol.toStringTag];
@@ -3009,7 +3014,7 @@ class MessagePort extends EventTarget {
   }
   // What came waits in `_bk`, and goes along if the port is sent away before its turn.
   _got(m, later) { this._bk.push(m); if (!this._on) return; if (later) soon(() => this._next()); else this._next(); }
-  _next() { const m = this._cl ? null : this._bk.shift(); if (m) deliver(this, new MessageEvent('message', m)); }
+  _next() { const m = this._cl ? null : this._bk.shift(); if (m) deliver(this, m.bad ? new MessageEvent('messageerror') : new MessageEvent('message', m)); }
   _leave() {
     if (this._gone) throw new DOMException('A port that has been sent away cannot be sent again.', 'DataCloneError');
     if (this._id) ports.delete(this._id);
@@ -3168,7 +3173,7 @@ const handlerAt = (s, u) => {
 const navigator = Object.create(Navigator.prototype), langs = Object.freeze(N.langs());
 def(Navigator.prototype, { userAgent: N.ua, appVersion: N.ua.replace('Mozilla/', ''), appName: 'Netscape', appCodeName: 'Mozilla', product: 'Gecko', productSub: '20100101', oscpu: /\(([^)]*)\)/.exec(N.ua)?.[1] ?? N.system, vendor: '', vendorSub: '', platform: N.system, language: langs[0], languages: langs, cookieEnabled: true, onLine: true, hardwareConcurrency: N.cores, deviceMemory: 4, maxTouchPoints: 0, doNotTrack: null, webdriver: N.headless, pdfViewerEnabled: false, plugins: [], mimeTypes: [], globalPrivacyControl: false, userActivation: { get isActive() { return N.touched(); }, get hasBeenActive() { return N.touched(); } }, mediaCapabilities,
   javaEnabled() { return false; }, unregisterProtocolHandler(s, u) { handlerAt(s, u); }, taintEnabled() { return false; }, sendBeacon(u, d = null) { if (!/^https?:/.test(new URL(String(u), document.baseURI).href)) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S)."); try { fetch(u, { method: 'POST', body: d, keepalive: true, mode: d instanceof Blob && !/^(|text\/plain|multipart\/form-data|application\/x-www-form-urlencoded)(;|$)/.test(d.type) ? 'cors' : 'no-cors', credentials: 'include' }, BEACON).catch(() => { }); return true; } catch { return false; } }, vibrate() { return false; }, getGamepads() { return []; }, registerProtocolHandler(s, u) { handlerAt(s, u); },
-  clipboard: { writeText: async t => { if (!N.copy(String(t))) throw new DOMException('Write permission denied.', 'NotAllowedError'); }, readText: () => Promise.reject(new DOMException('Read permission denied.', 'NotAllowedError')), write: () => Promise.reject(new DOMException('Not supported', 'NotAllowedError')) }, permissions: { query: d => Promise.resolve(brand('PermissionStatus', assignTo(new EventTarget(), { state: 'denied', name: d.name }), EventTarget)) }, storage: { estimate: () => idbUsage(), persist: () => Promise.resolve(true), persisted: () => Promise.resolve(true) }, locks: { request: takeLock, query: async () => { const l = k => [...locks].flatMap(([name, l]) => [...l[k]].map(r => ({ name, mode: r.mode, clientId: '' }))); return { held: l('on'), pending: l('q') }; } },
+  clipboard: { writeText: async t => { if (!N.copy(String(t))) throw new DOMException('Write permission denied.', 'NotAllowedError'); }, readText: () => Promise.reject(new DOMException('Read permission denied.', 'NotAllowedError')), write: () => Promise.reject(new DOMException('Not supported', 'NotAllowedError')) }, permissions: { query: d => Promise.resolve(brand('PermissionStatus', assignTo(new EventTarget(), { state: 'denied', name: d.name }), EventTarget)) }, storage: { estimate: () => storageUse(), persist: () => Promise.resolve(true), persisted: () => Promise.resolve(true), getDirectory: () => ownRoot() }, locks: { request: takeLock, query: async () => { const l = k => [...locks].flatMap(([name, l]) => [...l[k]].map(r => ({ name, mode: r.mode, clientId: '' }))); return { held: l('on'), pending: l('q') }; } },
   mediaDevices: assignTo(new EventTarget(), { enumerateDevices: () => Promise.resolve([]), getUserMedia: () => Promise.reject(new DOMException('Requested device not found', 'NotFoundError')) }), geolocation: { getCurrentPosition(ok, no) { if (no) setTimeout(() => no({ code: 1, message: 'User denied Geolocation' }), 0); }, watchPosition() { return 0; }, clearWatch() { } } });
 // A worker is no window that could be asked these.
 if (bare) for (const k of 'productSub vendor vendorSub oscpu taintEnabled javaEnabled sendBeacon cookieEnabled registerProtocolHandler unregisterProtocolHandler getGamepads vibrate maxTouchPoints pdfViewerEnabled'.split(' ')) delete Navigator.prototype[k];
@@ -3739,10 +3744,10 @@ def(G, evs);
 delete G.SharedArrayBuffer;
 const plainText = m => String(m).replace(/\r\n?/g, '\n');
 hide(G, 'WebAssembly', WebAssembly);
-const own = { trustedTypes, TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, XPathEvaluator, XPathExpression, XPathResult, EventTarget, SVGTextContentElement, Node, Element, HTMLElement, HTMLUnknownElement, CharacterData, Text, CDATASection, ProcessingInstruction, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument, XMLDocument, Attr, NamedNodeMap, NodeList, HTMLCollection, HTMLAllCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, StyleSheet, MediaList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSScopeRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSImportRule, CSSPropertyRule, CSSPageRule, CSSNamespaceRule, CSSCounterStyleRule, CSS, HTMLOptionsCollection, HTMLFormControlsCollection, RadioNodeList, MathMLElement, FormDataEvent, SVGRect: DOMRect, SVGPoint: DOMPoint, SVGMatrix: DOMMatrix, DOMRect, DOMRectReadOnly, DOMPoint, DOMPointReadOnly, DOMQuad, DOMMatrix, DOMMatrixReadOnly, SVGTextPositioningElement, WebKitCSSMatrix: DOMMatrix, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, SVGPathElement, SVGUseElement,
+const own = { FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream, ...bare ? { FileSystemSyncAccessHandle } : null, trustedTypes, TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, XPathEvaluator, XPathExpression, XPathResult, EventTarget, SVGTextContentElement, Node, Element, HTMLElement, HTMLUnknownElement, CharacterData, Text, CDATASection, ProcessingInstruction, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument, XMLDocument, Attr, NamedNodeMap, NodeList, HTMLCollection, HTMLAllCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, StyleSheet, MediaList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSScopeRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSImportRule, CSSPropertyRule, CSSPageRule, CSSNamespaceRule, CSSCounterStyleRule, CSS, HTMLOptionsCollection, HTMLFormControlsCollection, RadioNodeList, MathMLElement, FormDataEvent, SVGRect: DOMRect, SVGPoint: DOMPoint, SVGMatrix: DOMMatrix, DOMRect, DOMRectReadOnly, DOMPoint, DOMPointReadOnly, DOMQuad, DOMMatrix, DOMMatrixReadOnly, SVGTextPositioningElement, WebKitCSSMatrix: DOMMatrix, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, SVGPathElement, SVGUseElement,
   Cache, CacheStorage, caches, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry, PerformanceObserver, PerformanceObserverEntryList, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceEventTiming, PerformancePaintTiming, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceLongTaskTiming, PerformanceServerTiming, VisibilityStateEntry, ReportingObserver, AbstractRange, Highlight, HighlightRegistry, StaticRange, Range, Selection, TreeWalker, NodeIterator, NodeFilter, DOMImplementation, DOMParser, XMLSerializer, DOMException, AbortController, AbortSignal, TextEncoder, TextDecoder, TextDecoderStream, btoa, atob, URL, webkitURL: URL, URLSearchParams, Blob, File, FileReader, FormData, Headers, Request, Response, fetch, XMLHttpRequest, XMLHttpRequestUpload, XMLHttpRequestEventTarget, ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, TextEncoderStream, CompressionStream, DecompressionStream, CountQueuingStrategy, ByteLengthQueuingStrategy, structuredClone, MessagePort, MessageChannel, BroadcastChannel, WebSocket, EventSource, Worker,
   setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback: clearTimeout, Window, Location, History, Navigator, Screen, Storage, Crypto, SubtleCrypto, CustomElementRegistry, MediaQueryList, FontFace, FontFaceSet, Animation: Animation_, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, console, navigator, clientInformation: navigator, history, screen, performance, crypto, customElements: new CustomElementRegistry(), localStorage: store(true), sessionStorage: store(false), getComputedStyle,
-  window: G, self: G, frames: G, parent: N.above.length ? windowOf(N.above[0]) : G, top: N.above.length ? windowOf(N.above[N.above.length - 1]) : G, frameElement: null, closed: false, name: N.frameName, status: '', isSecureContext: true, origin: N.origin(), crossOriginIsolated: false, external: brand('External', { AddSearchProvider() { }, IsSearchProviderInstalled() { } }), scheduler: brand('Scheduler', { postTask: (f, o) => new Promise((ok, no) => { const g = () => { try { ok(f()); } catch (e) { no(e); } }, t = o && o.delay; t > 0 ? setTimeout(g, t) : soon(g); }), yield: () => new Promise(soon) }),
+  window: G, self: G, frames: G, parent: N.above.length ? windowOf(N.above[0]) : G, top: N.above.length ? windowOf(N.above[N.above.length - 1]) : G, frameElement: null, closed: false, name: N.frameName, status: '', isSecureContext: N.secure(), origin: N.origin(), crossOriginIsolated: false, external: brand('External', { AddSearchProvider() { }, IsSearchProviderInstalled() { } }), scheduler: brand('Scheduler', { postTask: (f, o) => new Promise((ok, no) => { const g = () => { try { ok(f()); } catch (e) { no(e); } }, t = o && o.delay; t > 0 ? setTimeout(g, t) : soon(g); }), yield: () => new Promise(soon) }),
   ...Object.fromEntries(['locationbar', 'menubar', 'toolbar', 'statusbar', 'personalbar', 'scrollbars'].map(k => [k, brand('BarProp', { visible: true })])),
   matchMedia: q => new MediaQueryList(String(q)), getSelection: () => selection, alert(...m) { N.ask(0, m.length ? plainText(m[0]) : '', ''); }, confirm(m = '') { return N.ask(1, plainText(m), '') !== null; }, prompt(m = '', v = '') { return N.ask(2, plainText(m), String(v)); }, print() { }, stop() { }, focus() { }, blur() { }, close() { N.closeWindow(); }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { }, find() { return false; }, captureEvents() { }, releaseEvents() { },
   open(u, t, f) {
@@ -3897,7 +3902,7 @@ return {
   crypted: cryptoAnswer,
   fetched(id, ...a) { const f = inflight.get(id); if (f) { inflight.delete(id); try { f(...a); } catch (e) { report(e); } } },
   flow(id, ...a) { const f = inflight.get(id); if (f) try { f.flow(...a); } catch (e) { report(e); } },
-  sent(id, n) { const f = inflight.get(id); if (f) f.sent(n); }, blobRead(id, b) { const r = blobReads.get(id); blobReads.delete(id); if (b) r[0](new Uint8Array(b)); else r[1](unreadable()); }, chosen: fileChosen, choose(id) { filePick(wrap(id)); },
+  sent(id, n) { const f = inflight.get(id); if (f) f.sent(n); }, ownCame(id, r) { const p = ownAsks.get(id); if (!p) return; ownAsks.delete(id); if (r[0] !== null) p[1](new DOMException(r[1], r[0])); else p[0](r); }, blobRead(id, b) { const r = blobReads.get(id); blobReads.delete(id); if (b) r[0](new Uint8Array(b)); else r[1](unreadable()); }, chosen: fileChosen, choose(id) { filePick(wrap(id)); },
   popstate(json) { let s = null; try { s = JSON.parse(json); } catch { } hide(history, '_s', s); deliver(G, new PopStateEvent('popstate', { state: s })); },
   // A negative time means that the user has stopped it.
   refresh(ms, u) { clearTimeout(again); if (ms >= 0) again = setTimeout(() => u ? N.navigate(u, ms <= 1000, 'GET', '', null, '') : N.reload(), ms); },
@@ -3934,12 +3939,12 @@ return {
   imported(id, p, err) { const i = imps.get(id); imps.delete(id); if (i) err === null ? i[0](p) : i[1](new TypeError(err)); },
   moduleDone(p, id) { p.then(() => { if (id) deliver(wrap(id), new Event('load')); }, e => { report(e); if (id) deliver(wrap(id), new Event('load')); }); },
   farMail,
-  mail(from, origin, v) { deliver(G, new MessageEvent('message', { ...received(v), origin, source: windowOf(from) })); },
+  mail(from, origin, v) { deliver(G, arrival(v, { origin, source: windowOf(from) })); },
   stored(session, key, oldValue, newValue, url) { deliver(G, new StorageEvent('storage', { key: stBack(key), oldValue: stBack(oldValue), newValue: stBack(newValue), url, storageArea: session ? G.sessionStorage : G.localStorage })); },
   // A channel never brings ports, and what is said in it may come from another process, which may have been taken
   // over: nothing is taken for the numbers that it names.
-  cast(name, v) { const { data } = received([v[0], v[1], []]); for (const c of [...chans]) if (c.name === name) deliver(c, new MessageEvent('message', { data, origin: location.origin })); },
-  port(id, v) { const p = ports.get(id); if (p) p._got(received(v)); },
+  cast(name, v) { for (const c of [...chans]) if (c.name === name) deliver(c, arrival([v[0], v[1], []], { origin: location.origin })); },
+  port(id, v) { const p = ports.get(id); if (!p) return; let m; try { m = received(v); } catch { m = { bad: true }; } p._got(m); },
   frameFull(n, on) { const e = wrap(n); if (on) fsEnter(e, '').catch(() => { }); else if (fsList.some(x => x[0] === e)) fsLeave().catch(() => { }); },
   wasmFn, wasmFnId: f => { const i = wasmFnIds.get(f); return i === undefined ? -1 : i; }, wasmError, wasmList: r => [...r],
   typed(id, type, text) { begun = writing(wrap(id), type, text); return !outside(() => begun.next()).done; }, typedOn() { const w = begun; begun = null; if (w) outside(() => w.next()); },

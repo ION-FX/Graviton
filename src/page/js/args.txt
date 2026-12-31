@@ -61,6 +61,11 @@ EventSource:1
 EventTarget addEventListener:2 removeEventListener:2
 File:2
 FileReader readAsText:1
+FileSystemDirectoryHandle:0! getDirectoryHandle:1~ getFileHandle:1~ removeEntry:1~ resolve:1~
+FileSystemFileHandle:0! createWritable:0~ createSyncAccessHandle:0~ getFile:0~ move:1~
+FileSystemHandle:0! isSameEntry:1~ queryPermission:0~ remove:0~ requestPermission:0~
+FileSystemSyncAccessHandle:0! read:1 write:1 truncate:1
+FileSystemWritableFileStream:0! seek:1~ truncate:1~ write:1~
 FontFace:2 load:0~
 FontFaceSet:0! forEach:1 load:~
 FormData:0 append:2 set:2 forEach:1

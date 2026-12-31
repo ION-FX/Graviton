@@ -40,3 +40,10 @@ ofGlobal('event', 1, () => current);
 // attributes, which have none, by their names.
 F.brands(I, AN, TO, farCall);
 F.listed(G, atFirst.filter(k => k !== 'queueMicrotask' && k !== 'atob' && k !== 'btoa' && k !== 'DOMException'), Node, EventTarget);
+// What pages only have if nobody on the way can have changed them.
+if (!N.secure()) {
+  const gone = (o, l) => { for (const k of l.split(' ')) delete o[k]; };
+  gone(G, 'Cache CacheStorage caches Clipboard SubtleCrypto CryptoKey Lock LockManager MediaDevices StorageManager FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle');
+  gone(Crypto.prototype, 'randomUUID subtle');
+  gone(Object.getPrototypeOf(navigator), 'clipboard credentials deviceMemory getUserMedia locks login mediaDevices registerProtocolHandler unregisterProtocolHandler share canShare storage');
+}

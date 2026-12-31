@@ -2847,6 +2847,7 @@ impl Browser {
         }
         crate::page::storage::save();
         crate::idb::quit();
+        crate::opfs::quit();
     }
 }
 

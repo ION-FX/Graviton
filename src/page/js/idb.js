@@ -24,6 +24,7 @@ const idbForms = {
   object: [v => (v instanceof Boolean || v instanceof Number || v instanceof String || v instanceof BigInt) && [v.valueOf()], l => Object(l[0])],
   image: [v => v instanceof ImageData && [idbWhole(v.data), v.width, v.height], l => new ImageData(new Uint8ClampedArray(l[0]), l[1], l[2])],
   key: [v => { const k = idbKeyParts(v); return k && [k]; }, l => typeof newCryptoKey === 'function' ? newCryptoKey(l[0]) : cryptoKey(l[0].type, { name: l[0].name, hash: { name: l[0].hash }, length: l[0].bits }, l[0].ext, l[0].uses, l[0].b)],
+  handle: [v => v instanceof FileSystemHandle && [v._dir, [...v._way]], l => ownHandle(l[0], [...l[1]])],
   view: [() => null, l => new DataView(l[0], l[1], l[2])],
 };
 // `bad`: the native side knows already that this cannot be stored, unless it stands for something of another window.

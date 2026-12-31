@@ -348,6 +348,7 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
         }
         Msg::Cast { name, data, by, .. } => super::ports::said(cx, h, &name, &data, by),
         Msg::Idb { data, .. } => super::idb::came(cx, h, data),
+        Msg::Own { id, data, file, .. } => super::opfs::came(cx, h, id, data, file),
         Msg::Worker { id, ev, .. } => {
             h.arm();
             news(cx, h, id, ev);

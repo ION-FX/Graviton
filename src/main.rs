@@ -18,6 +18,7 @@ mod lock;
 mod lz;
 mod media;
 mod net;
+mod opfs;
 mod page;
 mod paint;
 mod pool;

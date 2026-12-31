@@ -153,6 +153,10 @@ pub enum Up {
     Bases { id: u32, origin: String },
     BasesDo(u32),
     BasesEnd(u32),
+    /// The same for the files that pages make for themselves (`crate::opfs`), but each question has an answer.
+    Own { id: u32, origin: String },
+    OwnDo { ask: u32, id: u32 },
+    OwnEnd(u32),
     /// A file that the page has made is to be saved. It is the tail.
     Save(String),
     /// A file comes along that the next request with this number in its body sends.
@@ -218,7 +222,7 @@ choices!(Up {
     1 Hello(a), 2 Out(a), 3 Frame { size, full, moved, parts, film }, 4 Memory(a), 5 Forget(a), 6 Fetch { id, req, flows, lasts }, 7 Cancel(a), 8 Warm { url, page }, 9 Cookies { ask, url, reach, part },
     10 Cookie { url, text, reach, part }, 11 Storage { ask, origin }, 12 Store { origin, key, value }, 13 Code { ask, key }, 14 Keep(a), 15 Trouble { ask, origin }, 16 File { ask, path },
     17 Socket { id, url, page, protocols }, 18 Say { id, text }, 19 Seen { id, n }, 20 Hang { id, code, reason }, 21 Unsent { ask, id }, 22 Drop(a), 23 Voice { ask, id, hz }, 24 Sound { id, what }, 25 Blocked, 26 Cast { origin, name }, 27 Font { ask, no }, 28 Draws(a),
-    65 Bases { id, origin }, 66 BasesDo(a), 67 BasesEnd(a),
+    65 Bases { id, origin }, 66 BasesDo(a), 67 BasesEnd(a), 29 Own { id, origin }, 30 OwnDo { ask, id }, 31 OwnEnd(a),
     75 Save(a),
     55 Lend(a),
     85 Puts { ask, url, framed, blank },
