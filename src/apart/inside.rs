@@ -197,6 +197,11 @@ impl Me {
         self.text(|ask| Up::Trouble { ask, origin: origin.into() }).lines().map(String::from).collect()
     }
 
+    /// 0 if the user has to be asked whether an origin may show notices, 1 if it may.
+    pub fn may(&self, origin: &str) -> u32 {
+        self.ask(|ask| Up::May { ask, origin: origin.into() }).0.first().map_or(2, |n| *n as u32)
+    }
+
     pub fn cookies(&self, u: &Url, reach: Reach, part: &str) -> String {
         // SAFETY: a page of memory of the browser, which only ever counts this up.
         let now = self.clock.get().map_or(0, |c| unsafe { &*c.place::<AtomicU64>() }.load(Ordering::Acquire));

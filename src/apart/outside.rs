@@ -10,6 +10,7 @@ use super::{Beyond, Down, Lent, Part, Settings, Sound, Start, Up, ELSEWHERE, SAV
 use crate::ext::store;
 use crate::gfx::px::Px;
 use crate::gfx::{Bitmap, IRect};
+use crate::page::wish::Wish;
 use crate::{idb, opfs};
 use crate::given::{self, Gone};
 use crate::media::sound;
@@ -894,6 +895,10 @@ impl Kid {
             // next to what servers have answered, and would be run by the next one.
             Up::Code { ask, .. } => self.reply(ask, vec![], None),
             Up::Keep(_) => {}
+            Up::May { ask, origin } => {
+                let may = if self.own(&origin) { crate::shell::notice::may(&origin) } else { crate::shell::notice::May::No };
+                self.reply(ask, vec![may as u8], None);
+            }
             Up::Trouble { ask, origin } => {
                 let l: Vec<String> = if self.own(&origin) { net().trouble(&origin).into_iter().map(tokenless).collect() } else { vec![] };
                 self.reply(ask, l.join("\n").into_bytes(), None);
@@ -1067,6 +1072,13 @@ impl Kid {
                 let at = format!("{}://{from}/", self.scheme());
                 let own = from.is_empty() || plain(&from) && self.own(&at) && Url::parse(&at).is_some_and(|u| u.host_port() == from);
                 Out::Ask { ticket, kind, from: if own { from } else { String::new() }, framed: framed || !own, text: short(&text, 10_001), default: short(&default, 100_001) }
+            }
+            // The user reads who that is. A notice that is to go is its own anyway.
+            Out::Wish { ticket, origin, what } => {
+                if !self.own(&origin) || Url::parse(&origin).is_none_or(|u| u.origin() != origin) {
+                    return;
+                }
+                Out::Wish { ticket, origin, what: if let Wish::Notice(n) = what { Wish::Notice(Box::new(n.bound())) } else { what } }
             }
             // It can only speak for extensions that are in there.
             Out::Ext(mut w) => {
@@ -1693,6 +1705,24 @@ mod tests {
         bad.say(Up::Own { id: 6, origin: "https://evil.example".into() });
         assert!(matches!(ask(&mut bad, 30, 6, file(false)), Answer::No { name, .. } if name == "NotFoundError"));
         assert!(matches!(ask(&mut shop, 2, 1, file(false)), Answer::Fine));
+    }
+
+    #[test]
+    fn a_tab_wishes_only_for_its_own_site() {
+        use crate::page::wish::Notice;
+        const AT: &str = "https://notes.example";
+        let mut b = Bad::new(Some("https://notes.example/a"));
+        let wish = |b: &mut Bad, origin: &str, what| b.say(Up::Out(Out::Wish { ticket: 3, origin: origin.into(), what }));
+        for o in ["https://bank.example", "http://notes.example", "https://notes.example/", "https://notes.example/a", "https://notes.example@bank.example", "null", ""] {
+            wish(&mut b, o, Wish::Right);
+            b.say(Up::May { ask: 1, origin: o.into() });
+            let may = b.hear(|d, t| matches!(d, Down::Reply(1)).then_some(t));
+            assert_eq!(may, [if o.starts_with("https://notes.example/") { 0 } else { 2 }], "{o}");
+            assert!(b.3.try_recv().is_err(), "{o}");
+        }
+        wish(&mut b, AT, Wish::Notice(Box::new(Notice { title: format!("a\nb\u{7}{}", "x".repeat(5000)), body: "1\n2\t3".into(), icon: vec![1; 5], ..Default::default() })));
+        let Out::Wish { ticket: 3, origin, what: Wish::Notice(n) } = b.3.recv().unwrap() else { panic!() };
+        assert_eq!((origin.as_str(), &n.title[..4], n.title.chars().count(), n.body.as_str(), n.icon.len()), (AT, "abxx", 201, "1\n23", 0));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::net::url::Url;
 use crate::page::frames::Open;
 use crate::page::tab::{spawn, Config, Handle};
 use crate::given::{Given, Picked};
+use crate::page::wish::Wish;
 use crate::page::{ask, Cmd, Look, Out};
 use crate::shell::links::{Act, Links};
 use std::cell::RefCell;
@@ -88,6 +89,7 @@ pub const HELP: &str = "  --headless URL           load a page without a window
   --scale N                device pixels per CSS pixel
   --wait MS                extra time after the load event (1500)
   --timeout MS             give up waiting for the load event (25000)
+  --notices yes|no         whether pages may show notices, which are printed; otherwise they have to ask
   --dark                   prefer dark colours; --force-dark also darkens pages without a dark design
   --do ACTION              repeatable, runs in order after loading:
                            click:X,Y  move:X,Y  scroll:X,Y,DY  type:TEXT  key:NAME
@@ -122,12 +124,30 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
     }
     let (tx, rx) = channel();
     let quiet = a.iter().any(|x| x == "--quiet");
+    // Whether pages may show notices, as nobody can be asked.
+    if let Some(s) = val("--notices") {
+        crate::shell::notice::ALL.store(if s == "yes" { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    }
     let t0 = Instant::now();
     let choice = std::cell::Cell::new((0u32, 0u32));
     let sink = move |id: u32, o: Out| {
         // Nobody is there to answer.
         if let Out::Ask { ticket, kind, .. } = &o {
             ask::answer(*ticket, *kind == ask::Kind::Leave, String::new(), false);
+        }
+        if let Out::Wish { ticket, what, .. } = &o {
+            let say = |got: &str| {
+                crate::page::wish::hear(&Cmd::Wished { ticket: *ticket, got: got.into() });
+            };
+            match what {
+                Wish::Right => say("ask"),
+                // Whoever wants to see what a page does then has clicked on it by now, and put it away.
+                Wish::Notice(n) => {
+                    println!("notice: {} | {} | {}", n.title, n.body.replace('\n', " "), if n.icon.is_empty() { "no icon" } else { "icon" });
+                    ["shown", "clicked"].into_iter().for_each(say);
+                }
+                Wish::End => say("closed"),
+            }
         }
         let _ = tx.send((id, o));
     };

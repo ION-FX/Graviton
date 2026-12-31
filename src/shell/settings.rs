@@ -37,6 +37,9 @@ fn defaults() -> Json {
         "pageZoom": 1.,
         "ntpShowClock": true,
         "suspendToasts": true,
+        // Origins that may show notices, and those that must not even ask.
+        "noticesOn": Vec::<Json>::new(),
+        "noticesOff": Vec::<Json>::new(),
         "clearOnExit": obj! {"cache": false, "cookies": false, "history": false},
         // Minutes; 0 never suspends background tabs.
         "suspendAfterMin": 10.,

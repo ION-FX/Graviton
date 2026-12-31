@@ -11,6 +11,7 @@ mod unpacked;
 pub mod filters;
 mod give;
 pub mod helper;
+pub mod notice;
 mod instead;
 #[cfg(target_os = "linux")]
 mod icon;
@@ -81,6 +82,8 @@ pub enum WinEv {
     Paste(String),
     /// The clipboard has more than text: files, by their addresses, or a picture.
     Clip { text: String, uris: Vec<String>, png: Option<Vec<u8>> },
+    /// Something has happened to a notice.
+    Notice(u16, notice::Deed),
     /// Files from another program are dragged across the window.
     Drag(give::Guest),
     Expose,
@@ -128,6 +131,11 @@ pub trait Window {
     fn dragged(&mut self, _ok: bool) {}
     /// They have been taken, or not.
     fn dropped(&mut self, _ok: bool) {}
+    /// Shows a notice of a page outside of the window; `WinEv::Notice` tells what becomes of it. False if that does not work.
+    fn notice(&mut self, _: &notice::Card) -> bool {
+        false
+    }
+    fn hide_notice(&mut self, _no: u16) {}
 }
 
 pub enum Ev {
@@ -504,6 +512,7 @@ pub struct Browser {
     /// How long the last picture of a page that wakes up in front may stay.
     veil: Option<Instant>,
     asks: ask::Asks,
+    notices: notice::Notices,
     loads: downloads::Loads,
     exts: exts::Exts,
 }
@@ -612,6 +621,7 @@ impl Browser {
             report: None,
             veil: None,
             asks: Default::default(),
+            notices: Default::default(),
             loads: Default::default(),
             exts: Default::default(),
             films: crate::util::logs("film").then(Vec::new),
@@ -944,6 +954,7 @@ impl Browser {
     }
 
     fn apply_settings(&mut self) {
+        self.set_rights();
         let s = &self.set;
         let (blocks, hides) = (s.group("adblock", "enabled"), s.group("adblock", "cosmetic"));
         let spared: Vec<String> = s.v.get("adblock").and_then(|a| a.get("spared")).map_or(&[][..], Json::as_arr).iter().filter_map(|h| h.as_str().map(str::to_string)).collect();
@@ -1700,7 +1711,7 @@ impl Browser {
             }
             Out::Beyond(_) | Out::Download { .. } | Out::Load(_) | Out::Notify(_) | Out::Advise(_) => self.page_out(id, o),
             // A script that asks before the page is there gets no.
-            Out::Ask { .. } | Out::Login(_) | Out::Object(_) => self.page_out(id, o),
+            Out::Ask { .. } | Out::Wish { .. } | Out::Login(_) | Out::Object(_) => self.page_out(id, o),
             _ => {}
         }
     }
@@ -1751,6 +1762,7 @@ impl Browser {
 
     fn close(&mut self, id: u32) {
         self.unask(id);
+        self.end_notices(id);
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         // From a window that a page has opened people get back to that page.
         let opener = self.links.opener(id).filter(|o| self.get(*o).is_some());
@@ -2385,6 +2397,7 @@ impl Browser {
                 hand_on(&t.sessions, &t.coming.as_ref().unwrap().page);
             }
             o @ Out::Ask { .. } => self.page_asks(id, o),
+            Out::Wish { ticket, origin, what } => self.wish(id, ticket, origin, what),
             Out::Object(yes) => self.objects(id, yes),
             Out::Login(l) => self.server_asks(id, *l),
             Out::Crashed(e) => {
@@ -2544,6 +2557,7 @@ impl Browser {
         }
         match e {
             WinEv::Close => self.want_quit(),
+            WinEv::Notice(no, what) => self.noticed(no, what),
             WinEv::Expose => self.damage_all(),
             WinEv::Size(w, h) => {
                 if (w, h) != self.size {

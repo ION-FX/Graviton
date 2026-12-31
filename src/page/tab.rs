@@ -69,7 +69,7 @@ impl Handle {
         // 1 only says that the next page is there.
         let first = leaves(&c) && [0, 1].iter().any(|a| self.away.compare_exchange(*a, now, Ordering::SeqCst, Ordering::SeqCst).is_ok());
         // Its thread may be waiting for the user.
-        if ask::hear(&self.stop, &c) {
+        if ask::hear(&self.stop, &c) || super::wish::hear(&c) {
             return;
         }
         let _ = self.tx.send(Msg::Cmd(c));
@@ -1195,7 +1195,7 @@ impl Tab {
                     timed("new page", || self.commit(l, res));
                 }
             }
-            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Timed { gen } | Msg::Sound { gen } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Own { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
+            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Timed { gen } | Msg::Sound { gen } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Own { gen, .. } | Msg::Wished { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
             Msg::Net { gen, id, .. } if self.page.as_ref().is_some_and(|p| matches!(p.host.doc.borrow().wants.get(&id), Some((Want::Js(_), _)))) => self.arrived(gen, m),
             Msg::Net { gen, id, res } => {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };

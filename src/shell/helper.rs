@@ -804,6 +804,12 @@ impl Helper {
             }
             ["choose", how @ ..] => super::give::serve(&self.dir, how, s),
             ["give"] => super::give::bring(&self.dir, s),
+            #[cfg(target_os = "linux")]
+            ["notices"] => {
+                if let Err(e) = super::portal::notices(s) {
+                    eprintln!("graviton: no notices: {e}");
+                }
+            }
             ["extension", "choose", how @ ..] => super::give::serve_folder(&self.dir, how, s),
             ["extension", how @ ..] => super::unpacked::serve(&self.dir, &self.exts, how, s),
             _ => reply(s, Err(ErrorKind::Unsupported.into())),

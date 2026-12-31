@@ -32,6 +32,8 @@ enum About {
     Login(Box<Login>),
     /// The page wants to save one file after the other.
     Save,
+    /// Pages of this origin want to show notices. One of them waits for the answer, with this ticket.
+    Notices(u32, String),
     /// Whether a program on this computer may open this address. The address is kept here, never trusted from an answer.
     External(String),
     /// An extension wants to do so much, and works only with things that Graviton does not have. The user has just
@@ -78,6 +80,11 @@ pub struct Told {
     /// How many files the page has saved since the user has done something in it, and what the user thinks of that.
     pub(super) saves: u32,
     pub(super) saver: Option<bool>,
+}
+impl Told {
+    pub(super) fn used(&self) -> Option<Instant> {
+        self.used
+    }
 }
 
 impl Browser {
@@ -130,6 +137,17 @@ impl Browser {
             let who = self.host_of(id);
             self.ask(id, About::Save).who = who;
         }
+    }
+
+    /// Asks whether an origin may show notices, if that can be asked now.
+    pub(super) fn ask_right(&mut self, id: u32, ticket: u32, origin: &str) -> bool {
+        let hushed = self.get(id).is_none_or(|t| t.told.hushed || t.told.leaving.is_some());
+        if hushed || self.asks.list.iter().any(|a| a.tab == id && matches!(a.about, About::Notices(..))) {
+            return false;
+        }
+        let who = Url::parse(origin).map_or(String::new(), |u| u.host_port());
+        self.ask(id, About::Notices(ticket, origin.into())).who = who;
+        true
     }
 
     /// Offers to open a link for another program. Only within a bounded time after the user did something,
@@ -210,6 +228,7 @@ impl Browser {
             match (&a.about, self.get(id).and_then(|t| t.live.as_ref())) {
                 (About::Page(ticket, _), Some(p)) => p.send(Cmd::Answer { ticket: *ticket, ok: false, text: String::new(), hush: false }),
                 (About::Save, _) => self.may_save(id, false),
+                (About::Notices(ticket, _), Some(p)) => p.send(Cmd::Wished { ticket: *ticket, got: "ask".into() }),
                 (About::Extension(x, _), _) => self.exts.said(Said::Agreed(x.clone(), None)),
                 (About::Grant(t, _), _) => self.exts.said(Said::Granted(*t, false)),
                 _ => {}
@@ -219,8 +238,9 @@ impl Browser {
     /// There is another page in a tab.
     pub(super) fn new_page(&mut self, id: u32) {
         self.unask(id);
+        self.end_notices(id);
         let Some(t) = self.get_mut(id) else { return };
-        (t.told.hushed, t.told.saver) = (false, None);
+        (t.told.used, t.told.hushed, t.told.saver) = (None, false, None);
         if let Some((_, then)) = t.told.leaving.take() {
             self.go_on(id, then);
         }
@@ -349,6 +369,7 @@ impl Browser {
                 self.get_mut(a.tab).into_iter().for_each(|t| t.told.saver = Some(ok));
                 self.may_save(a.tab, ok);
             }
+            About::Notices(ticket, origin) => self.said_right(a.tab, ticket, &origin, ok),
             About::Extension(x, _) => self.exts.said(Said::Agreed(x, Some(ok))),
             About::Grant(t, _) => self.exts.said(Said::Granted(t, ok)),
             About::External(url) => {
@@ -388,6 +409,7 @@ impl Ask {
             About::Quit(..) => "quit",
             About::Login(_) => "login",
             About::Save => "save",
+            About::Notices(..) => "notices",
             About::External(_) => "external",
             About::Extension(..) => "extension",
             About::Grant(..) => "grant",

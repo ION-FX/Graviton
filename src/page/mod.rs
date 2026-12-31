@@ -25,6 +25,7 @@ mod moves;
 pub mod moving;
 mod nodes;
 pub mod opfs;
+pub mod wish;
 pub mod popup;
 pub mod ports;
 pub mod rest;
@@ -87,6 +88,8 @@ pub enum Msg {
     Idb { gen: u32, data: Vec<u8> },
     /// The answer to a question about files that pages make for themselves (`opfs.rs`).
     Own { gen: u32, id: u32, data: Vec<u8>, file: Option<std::fs::File> },
+    /// Something has come of a wish (`wish.rs`).
+    Wished { gen: u32, id: u32, got: String },
     /// `postMessage()` from the window `from`, for a page of the origin `to`.
     Mail { from: u32, origin: String, to: String, data: Vec<u8> },
     /// A same-origin window left a request in this engine's bridge inbox, or wants a callback run.
@@ -195,6 +198,8 @@ pub enum Cmd {
     Close,
     /// To a question of the page or of one of its frames, `Out::Ask`. `hush`: it must not ask more.
     Answer { ticket: u32, ok: bool, text: String, hush: bool },
+    /// What has come of `Out::Wish` with this ticket, in a word.
+    Wished { ticket: u32, got: String },
     /// Asks whether the page would rather be kept, `Out::Object`, because somebody wants to leave it.
     Leaving,
     /// The window is made for the page: `Out::Size` tells how large it wants to be.
@@ -443,6 +448,8 @@ pub enum Out {
     /// The page waits for `Cmd::Answer`. `from`: the host that asks, unless it is `framed`, a stranger in the page.
     Ask { ticket: u32, kind: ask::Kind, from: String, framed: bool, text: String, default: String },
     Object(bool),
+    /// A page of this origin wants something that is outside of it, see `wish.rs`.
+    Wish { ticket: u32, origin: String, what: wish::Wish },
     /// A server wants a login for something that the page has asked for. This comes from the browser itself.
     Login(Box<crate::net::login::Login>),
     /// A file has begun to arrive, or the page has made one. This does not come from a page itself either.

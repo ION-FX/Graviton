@@ -117,6 +117,7 @@ Navigator:0! sendBeacon:1 vibrate:1 registerProtocolHandler:2
 Node hasChildNodes:0
 NodeIterator:0
 NodeList:0! forEach:1
+Notification:1 .requestPermission:0~
 Number toLocaleString:0
 OffscreenCanvas getContext:1 convertToBlob:~
 Path2D:0 addPath:1 roundRect:4 arc:5 arcTo:5 bezierCurveTo:6 ellipse:7 lineTo:2 moveTo:2 quadraticCurveTo:4 rect:4
@@ -131,7 +132,8 @@ PerformanceObserver observe:0
 PerformanceObserverEntryList:0! getEntriesByName:1
 PerformancePaintTiming:0!
 PerformanceResourceTiming:0!
-Permissions query:~
+PermissionStatus:0!
+Permissions query:1~
 PluginArray namedItem:1
 PromiseRejectionEvent:2
 RadioNodeList:0!

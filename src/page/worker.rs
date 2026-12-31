@@ -193,7 +193,7 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
     let (to, gen, id) = (inside.tx.clone(), inside.gen, inside.id);
     let out = Arc::new(move |o| match o {
         Out::Console(level, text) => drop(to.send(Msg::Worker { gen, id, ev: Ev::Log(level, text) })),
-        Out::Ext(_) => up(o),
+        Out::Ext(_) | Out::Wish { .. } => up(o),
         _ => {}
     });
     let mut h = Host::new(d, None, out, Default::default(), false, headless, (0., 0.), stop.clone());
@@ -349,6 +349,7 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
         Msg::Cast { name, data, by, .. } => super::ports::said(cx, h, &name, &data, by),
         Msg::Idb { data, .. } => super::idb::came(cx, h, data),
         Msg::Own { id, data, file, .. } => super::opfs::came(cx, h, id, data, file),
+        Msg::Wished { id, got, .. } => super::wish::came(cx, h, id, got),
         Msg::Worker { id, ev, .. } => {
             h.arm();
             news(cx, h, id, ev);

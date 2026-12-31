@@ -20,6 +20,7 @@ use crate::page::host::Nav;
 use crate::page::input::{Key, Mods, Mouse, MouseKind};
 use crate::page::rest::Rest;
 use crate::page::tab::Entry;
+use crate::page::wish::{Notice, Wish};
 use crate::page::windows::{At, Coop, Do, Policy, Role};
 use crate::page::{Cmd, Filled, Look, Out};
 use std::collections::{BTreeMap, HashMap};
@@ -286,6 +287,7 @@ records! {
     Rest { hist, at, sessions, film, back }
     Policy { coop, origin, first }
     Word { end, ext, what }
+    Notice { title, body, tag, icon, silent, stays }
     Put { id, about, parts, outer, boxed }
     Piece { at, main, user, js, css }
     Shot { no, ext, about, hosts, frames, all, now, main, user, js, css, off }
@@ -297,7 +299,7 @@ choices!(Cmd {
     1 Navigate(a), 2 Sleep(a), 3 Trim, 4 Restore(a), 5 Open(a), 6 Seen(a), 7 TabIn(a), 8 Reload(a), 9 Stop, 10 Go(a), 11 Resize { w, h, scale, outer }, 12 Show(a), 13 Look(a), 14 Focus(a),
     15 Fullscreen(a), 16 Mouse(a), 17 Wheel { x, y, dx, dy, mods, smooth }, 18 Key(a), 19 Paste(a), 20 Copy, 21 Cut, 22 SelectAll, 23 Find { text, step }, 24 Eval(a), 25 Emit { chan, args },
     26 Reply { id, ok, json }, 27 AskLogins, 28 Logins { ticket, head, rows }, 29 Fill(a), 30 Report, 31 Mem, 32 Bare(a), 33 Verify, 34 Close, 35 Around(a, b),
-    75 Answer { ticket, ok, text, hush }, 76 Leaving, 77 Redraw,
+    75 Answer { ticket, ok, text, hush }, 76 Leaving, 77 Redraw, 78 Wished { ticket, got },
     55 Chosen { ticket, files }, 56 Drag(a), 57 PasteFiles { text, files },
     85 Ext { end, text }, 86 Inject(a), 87 Fit, 88 Ground(a), 89 Come,
     45 Kin { win, no, name, role, at, was },
@@ -308,7 +310,7 @@ choices!(Out {
     1 Title(a), 2 Favicon(a), 3 Url(a), 4 Committed, 5 Loading(a), 6 Slept(a), 7 Media(a), 8 Nav { back, forward }, 9 Cursor(a), 10 Status(a), 11 OpenTab { url, background, from },
     12 Download { url, name, body }, 13 Copy(a), 14 Fullscreen(a), 15 Console(a, b), 16 Notify(a), 17 Advise(a), 18 Report(a), 19 Menu { x, y, link, img, text, editable }, 20 Found { count, at },
     21 Field { ticket, url, code, asked }, 22 Pick { ticket, url, code, key }, 23 Closed, 24 Crashed(a), 25 Past(a), 26 Anew,
-    75 Ask { ticket, kind, from, framed, text, default }, 76 Object(a),
+    75 Ask { ticket, kind, from, framed, text, default }, 76 Object(a), 77 Wish { ticket, origin, what },
     55 Choose { ticket, many, folder, accept }, 56 Dragged(a),
     45 OpenWin { no, win, name, nav, from, policy },
     46 WinSay { no, origin, to, text, data },
@@ -318,6 +320,7 @@ choices!(Out {
     50 OpenExternal(a),
     85 Ext(a), 86 Ran { no, frame, kids, what }, 87 Size(a, b),
 } rest);
+choices!(Wish { 1 Right, 2 Notice(a), 3 End });
 choices!(Step { 1 Over(a), 2 Leave, 3 Drop(a) });
 choices!(Ev { 1 Open(a), 2 Text(a), 3 Binary(a), 4 Closed { code, reason, clean } });
 

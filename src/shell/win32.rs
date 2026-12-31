@@ -7,6 +7,7 @@
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
 
 use super::give::{names, Guest};
+use super::notice::{Card, Deed};
 use super::{Edge, Ev, WinEv, Window};
 use crate::css::style::Cursor;
 use crate::gfx::{image::encode_png, Bitmap, IRect};
@@ -239,12 +240,16 @@ extern "system" {
     fn GetClipboardData(format: u32) -> *mut c_void;
     fn SetClipboardData(format: u32, h: *mut c_void) -> *mut c_void;
     fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    fn CreateIconIndirect(i: *const IconInfo) -> *mut c_void;
+    fn DestroyIcon(h: *mut c_void) -> i32;
 }
 
 #[link(name = "gdi32")]
 extern "system" {
     fn StretchDIBits(dc: HDC, dx: i32, dy: i32, dw: i32, dh: i32, sx: i32, sy: i32, sw: i32, sh: i32, bits: *const c_void, bmi: *const BitmapInfoHeader, usage: u32, rop: u32) -> i32;
     fn GdiFlush() -> i32;
+    fn CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, px: *const c_void) -> *mut c_void;
+    fn DeleteObject(h: *mut c_void) -> i32;
     fn GetDIBits(dc: HDC, bitmap: *mut c_void, from: u32, rows: u32, bits: *mut c_void, bmi: *mut BitmapInfoHeader, usage: u32) -> i32;
 }
 
@@ -265,6 +270,7 @@ extern "system" {
     fn DragFinish(drop: HDROP);
     fn DragQueryPoint(drop: HDROP, p: *mut Point) -> i32;
     fn SHAppBarMessage(what: u32, d: *mut AppBar) -> usize;
+    fn Shell_NotifyIconW(what: u32, d: *const TrayIcon) -> i32;
 }
 
 #[link(name = "dwmapi")]
@@ -319,6 +325,8 @@ const DO_GRAB: u32 = 0x8002;
 const DO_LOCK: u32 = 0x8003;
 const DO_FULL: u32 = 0x8004;
 const DO_END: u32 = 0x8005;
+/// Something has happened to an icon next to the clock.
+const TRAY: u32 = 0x8010;
 const HTCLIENT: isize = 1;
 const GWLP_USERDATA: i32 = -21;
 const GWL_STYLE: i32 = -16;
@@ -536,7 +544,108 @@ impl Drop for WinWindow {
     }
 }
 
+/// What an icon next to the clock is told, as `NOTIFYICONDATAW`.
+#[repr(C)]
+struct TrayIcon {
+    cbSize: u32,
+    hWnd: HWND,
+    uID: u32,
+    uFlags: u32,
+    uCallbackMessage: u32,
+    hIcon: *mut c_void,
+    szTip: [u16; 128],
+    dwState: u32,
+    dwStateMask: u32,
+    szInfo: [u16; 256],
+    uVersion: u32,
+    szInfoTitle: [u16; 64],
+    dwInfoFlags: u32,
+    guidItem: [u32; 4],
+    hBalloonIcon: *mut c_void,
+}
+#[repr(C)]
+struct IconInfo {
+    fIcon: i32,
+    xHotspot: u32,
+    yHotspot: u32,
+    hbmMask: *mut c_void,
+    hbmColor: *mut c_void,
+}
+impl TrayIcon {
+    fn new(hwnd: HWND, no: u16) -> TrayIcon {
+        TrayIcon {
+            cbSize: size_of::<TrayIcon>() as u32, hWnd: hwnd, uID: no as u32, uFlags: 0, uCallbackMessage: TRAY, hIcon: NULL_HWND, szTip: [0; 128], dwState: 0, dwStateMask: 0,
+            szInfo: [0; 256], uVersion: 4, szInfoTitle: [0; 64], dwInfoFlags: 0, guidItem: [0; 4], hBalloonIcon: NULL_HWND,
+        }
+    }
+}
+/// Puts a text where there is room for so much of it, with a zero at the end and no half characters.
+fn fill<const N: usize>(to: &mut [u16; N], t: &str) {
+    let mut n = 0;
+    for c in t.chars() {
+        if n + c.len_utf16() >= N {
+            break;
+        }
+        n += c.encode_utf16(&mut to[n..]).len();
+    }
+}
+/// An icon of a picture with `SIDE` rows of as many RGBA pixels; 0 if there is none. `DestroyIcon` has to follow.
+fn icon_of(rgba: &[u8]) -> *mut c_void {
+    let side = crate::page::wish::SIDE;
+    if rgba.len() != side * side * 4 {
+        return NULL_HWND;
+    }
+    let px: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+    // Rows of whole words, one bit for each pixel.
+    let mask = vec![0u8; side.div_ceil(16) * 2 * side];
+    // SAFETY: both bitmaps have as many bytes as they need, and are given back once the icon has its own.
+    unsafe {
+        let (c, m) = (CreateBitmap(side as i32, side as i32, 1, 32, px.as_ptr().cast()), CreateBitmap(side as i32, side as i32, 1, 1, mask.as_ptr().cast()));
+        let h = CreateIconIndirect(&IconInfo { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: m, hbmColor: c });
+        DeleteObject(c);
+        DeleteObject(m);
+        h
+    }
+}
+
 impl Window for WinWindow {
+    fn notice(&mut self, c: &Card) -> bool {
+        const ADD: u32 = 0;
+        const CHANGE: u32 = 1;
+        const VERSION: u32 = 4;
+        let mut i = TrayIcon::new(self.hwnd, c.no);
+        fill(&mut i.szTip, &format!("Graviton: {}", c.from));
+        // SAFETY: the icon is a resource of this program, which the system keeps, and `i` is what the system expects.
+        unsafe {
+            i.hIcon = LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as *const u16, 1, 16, 16, 0x8000);
+            // Message, icon and tip, which is there without the pointer staying on it.
+            i.uFlags = 1 | 2 | 4 | 0x80;
+            if Shell_NotifyIconW(ADD, &i) == 0 {
+                return false;
+            }
+            Shell_NotifyIconW(VERSION, &i);
+            fill(&mut i.szInfoTitle, if c.what.title.is_empty() { "Graviton" } else { &c.what.title });
+            // Who shows it comes first, so that nothing pushes it out.
+            fill(&mut i.szInfo, &format!("{}{}{}", c.from, if c.what.body.is_empty() { "" } else { "\n" }, c.what.body));
+            i.uFlags = 0x10;
+            i.hBalloonIcon = icon_of(&c.what.icon);
+            // The page's own icon, in the large size, and without a sound.
+            i.dwInfoFlags = if i.hBalloonIcon.is_null() { 0 } else { 4 | 0x20 } | if c.what.silent { 0x10 } else { 0 };
+            let ok = Shell_NotifyIconW(CHANGE, &i) != 0;
+            if !i.hBalloonIcon.is_null() {
+                DestroyIcon(i.hBalloonIcon);
+            }
+            if !ok {
+                self.hide_notice(c.no);
+            }
+            ok
+        }
+    }
+    fn hide_notice(&mut self, no: u16) {
+        const DELETE: u32 = 2;
+        // SAFETY: as above.
+        unsafe { Shell_NotifyIconW(DELETE, &TrayIcon::new(self.hwnd, no)) };
+    }
     fn buffer(&mut self, w: i32, h: i32) -> &mut [u32] {
         let (w, h) = (w.max(1), h.max(1));
         if (self.bw, self.bh) != (w, h) {
@@ -995,6 +1104,17 @@ unsafe fn message(s: &WndState, hwnd: HWND, msg: u32, wparam: usize, lparam: isi
             fill_screen(s, hwnd, wparam != 0);
             s.send(WinEv::Fullscreen(wparam != 0));
         }
+        TRAY => {
+            // The messages of version 4: what it is, and the number of the icon.
+            let deed = match lparam as u32 & 0xffff {
+                0x402 => Deed::Shown,
+                0x405 => Deed::Clicked,
+                // Its time is over, or the user has put it away.
+                0x404 => Deed::Closed,
+                _ => return Some(0),
+            };
+            s.send(WinEv::Notice((lparam >> 16) as u16, deed));
+        }
         DO_END => {
             lock_mouse(s, hwnd, false);
             DestroyWindow(hwnd);
@@ -1239,11 +1359,6 @@ mod tests {
     /// The pixels of a copied picture: from top to bottom, and none that can be seen through.
     #[test]
     fn a_copied_picture() {
-        #[link(name = "gdi32")]
-        extern "system" {
-            fn CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, px: *const c_void) -> *mut c_void;
-            fn DeleteObject(h: *mut c_void) -> i32;
-        }
         let px = [0x0011_2233u32, 0xff44_5566, 0x8000_00ff, 0, 0x00ff_ffff, 0x0000_ff00];
         // SAFETY: the bitmap has as many pixels as it says, and is given back once.
         unsafe {

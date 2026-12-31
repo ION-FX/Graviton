@@ -176,6 +176,7 @@ impl Browser {
                 p.page.send(Cmd::Answer { ticket, ok: false, text: String::new(), hush: false });
                 self.pop_lacks("alert, confirm and prompt do not work in pages that a button opens. Use elements of the page instead.");
             }
+            Out::Wish { ticket, .. } => p.page.send(Cmd::Wished { ticket, got: "no".into() }),
             Out::Choose { ticket, .. } => {
                 p.page.send(Cmd::Chosen { ticket, files: None });
                 self.pop_lacks("Files cannot be chosen in pages that a button opens. Open a page of the extension in a tab for that.");

@@ -49,6 +49,7 @@ const SHAPE_JS: &str = include_str!("js/shape.js");
 const MOVES_JS: &str = include_str!("js/moves.js");
 const TRUSTED_JS: &str = include_str!("js/trusted.js");
 const OPFS_JS: &str = include_str!("js/opfs.js");
+const NOTICE_JS: &str = include_str!("js/notice.js");
 const SHARED_JS: &str = include_str!("js/shared.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 const HIDE_JS: &str = include_str!("js/hide.js");
@@ -58,7 +59,8 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 /// The parts of the browser's own script, where `dom.js` has lines with their names.
-const PARTS: [(&str, &str); 16] = [
+const PARTS: [(&str, &str); 17] = [
+    ("__NOTICE__", NOTICE_JS),
     ("__OPFS__", OPFS_JS),
     ("__TRUSTED__", TRUSTED_JS),
     ("__MEDIA__", MEDIA_JS),
@@ -1206,6 +1208,7 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     web_assembly(cx, h, &o)?;
     super::idb::install(cx, h, &o)?;
     super::opfs::install(cx, h, &o)?;
+    super::wish::install(cx, h, &o)?;
     Ok(o)
 }
 
