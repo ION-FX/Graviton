@@ -117,10 +117,10 @@ const WHOLE = /^(detail|buttons?|location|(key|char)Code|(line|col)no|pointerId|
 const real = (v, k, name) => { v = +v; if (!Number.isFinite(v)) throw new TypeError(`Failed to construct '${name}': Failed to read the '${k}' property: The provided double value is non-finite.`); return v; };
 const typed = { number: (v, k, name) => name !== 'CustomEvent' && WHOLE.test(k) ? v | 0 : real(v, k, name), string: v => String(v), boolean: v => !!v };
 const isWin = v => v === G || typeof v === 'object' && v !== null && !!(brRefs.get(v) || {}).win;
-const evClass = (name, base, fields, extra) => {
+const evClass = (name, base, fields, extra, more) => {
   const ks = Object.keys(fields), at = ks.map(k => '$' + k), as = ks.map(k => k === 'view' || k === 'relatedTarget' ? (v, k) => { if (v !== null && !(k === 'view' ? isWin(v) : v instanceof EventTarget || isWin(v) || foreign(v))) throw new TypeError(`Failed to construct '${name}': Failed to read the '${k}' property: it is not of the right type.`); return v; } : k === 'code' && name === 'KeyboardEvent' ? typed.string : typed[typeof fields[k]]);
   const C = { [name]: class extends base {
-    constructor(t, o = undefined) { super(t, o); o = o || {}; const s = this[S]; for (let i = 0; i < ks.length; i++) { const k = ks[i], v = o[k]; s[at[i]] = v === undefined ? fields[k] : as[i] ? as[i](v, k, name) : v; } }
+    constructor(t, o = undefined) { super(t, o); o = o || {}; const s = this[S]; for (let i = 0; i < ks.length; i++) { const k = ks[i], v = o[k]; s[at[i]] = v === undefined ? fields[k] : as[i] ? as[i](v, k, name) : v; } if (more) more(s, o); }
   } }[name];
   ks.forEach((k, i) => prop(C.prototype, k, fieldOf(at[i])));
   if (extra) def(C.prototype, extra);
@@ -135,15 +135,25 @@ const mods = { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false };
 const moreMods = ['AltGraph', 'CapsLock', 'Fn', 'FnLock', 'Hyper', 'NumLock', 'ScrollLock', 'Super', 'Symbol', 'SymbolLock'];
 const modState = { getModifierState(k) { k = String(k); return { Control: this.ctrlKey, Shift: this.shiftKey, Alt: this.altKey, Meta: this.metaKey }[k] || (this[S].mods || '').includes(' ' + k + ' '); } };
 const withMods = C => class extends C { constructor(t, o = undefined) { super(t, o); if (o) { const l = moreMods.filter(k => o['modifier' + k]); if (l.length) this[S].mods = ' ' + l.join(' ') + ' '; } } };
+// Where the element that others are placed by begins: the target itself or the next one around it that has a `position`.
+const layerOf = (e, side, by) => { for (; e instanceof Element; e = e.parentElement) if (getComputedStyle(e).position !== 'static') return e.getBoundingClientRect()[side] + by; return 0; };
 const MouseEvent = evClass('MouseEvent', UIEvent, { clientX: 0, clientY: 0, screenX: 0, screenY: 0, button: 0, buttons: 0, relatedTarget: null, movementX: 0, movementY: 0, ...mods }, {
   get x() { return this.clientX; }, get y() { return this.clientY; },
   get pageX() { return this.clientX + G.scrollX; }, get pageY() { return this.clientY + G.scrollY; },
   get offsetX() { const t = this.target; return t && t.getBoundingClientRect ? this.clientX - t.getBoundingClientRect().left - (t.clientLeft || 0) : this.clientX; },
   get offsetY() { const t = this.target; return t && t.getBoundingClientRect ? this.clientY - t.getBoundingClientRect().top - (t.clientTop || 0) : this.clientY; },
-  get layerX() { return this.offsetX; }, get layerY() { return this.offsetY; }, get which() { return !this.buttons && /^mouse(move|over|out|enter|leave)$/.test(this.type) ? 0 : this.button + 1; }, ...modState,
+  get layerX() { return this.pageX - layerOf(this.target, 'left', G.scrollX); }, get layerY() { return this.pageY - layerOf(this.target, 'top', G.scrollY); }, get which() { return !this.buttons && /^mouse(move|over|out|enter|leave)$/.test(this.type) ? 0 : this.button + 1; }, ...modState,
   initMouseEvent(t, b = false, c = false, view = null, detail = 0, sx = 0, sy = 0, x = 0, y = 0, ctrl, alt, shift, meta, button = 0, rel = null) { this.initUIEvent(t, b, c, view, detail); if (this[S].phase === 0) assignTo(this[S], { $screenX: sx, $screenY: sy, $clientX: x, $clientY: y, $ctrlKey: !!ctrl, $altKey: !!alt, $shiftKey: !!shift, $metaKey: !!meta, $button: button, $relatedTarget: rel }); },
 });
-const PointerEvent = evClass('PointerEvent', MouseEvent, { pointerId: 1, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, altitudeAngle: Math.PI / 2, azimuthAngle: 0, persistentDeviceId: 0, pointerType: 'mouse', isPrimary: true }, { getCoalescedEvents() { return this.isTrusted && this.type === 'pointermove' ? [this] : []; }, getPredictedEvents() { return []; } });
+const PointerEvent = evClass('PointerEvent', MouseEvent, { pointerId: 1, width: 1, height: 1, pressure: 0, tangentialPressure: 0, tiltX: 0, tiltY: 0, twist: 0, altitudeAngle: Math.PI / 2, azimuthAngle: 0, persistentDeviceId: 0, pointerType: 'mouse', isPrimary: true }, {
+  // One event stands for all the places the pointer was at since the last one. Each of them is an event of its own here.
+  getCoalescedEvents() {
+    const s = this[S]; if (!s.trusted || !/^pointer(move|rawupdate)$/.test(s.type)) return [...s.all || []];
+    if (!s.all) { const p = s.places || [s.$clientX, s.$clientY, s.$screenX, s.$screenY, s.$movementX, s.$movementY]; s.all = []; for (let i = 0; i < p.length; i += 6) { const e = new PointerEvent(s.type); assignTo(e[S], { ...s, bubbles: false, cancelable: false, cur: null, phase: 0, stop: false, now: false, prevented: false, path: null, places: null, all: [], $clientX: p[i], $clientY: p[i + 1], $screenX: p[i + 2], $screenY: p[i + 3], $movementX: p[i + 4], $movementY: p[i + 5] }); s.all[i / 6] = e; } }
+    return [...s.all];
+  }, getPredictedEvents() { return [...this[S].next || []]; },
+}, (s, o) => { for (const [k, to] of [['coalescedEvents', 'all'], ['predictedEvents', 'next']]) { const v = o[k]; if (v === undefined) continue; s[to] = [...v]; for (const e of s[to]) if (!(e instanceof PointerEvent)) throw new TypeError(`Failed to construct 'PointerEvent': Failed to read the '${k}' property from 'PointerEventInit': Failed to convert value to 'PointerEvent'.`); } });
+if (!N.secure()) { delete PointerEvent.prototype.getCoalescedEvents; delete PointerEvent.prototype.getPredictedEvents; }
 const WheelEvent = evClass('WheelEvent', MouseEvent, { deltaX: 0, deltaY: 0, deltaZ: 0, deltaMode: 0 }, { get wheelDelta() { return -this.deltaY * 1.2; }, get wheelDeltaY() { return -this.deltaY * 1.2; }, get wheelDeltaX() { return -this.deltaX * 1.2; } });
 class DataTransferItem {
   constructor(l, i) { hide(this, '_l', l); hide(this, '_i', i); }
@@ -1315,7 +1325,7 @@ const handlersOf = l => { for (const id of l) { const e = wrap(id), a = N.attrs(
 // The same for copies and for nodes that have come from elsewhere, with the names of those that said something there. Whether they do here as well is up to the policy of this page.
 // Without `came` they are new ones.
 const handlersIn = (l, came = true) => { for (const [id, n] of l) attrHandler(wrap(id), n, N.attr(id, n), 0, came); };
-const handlers = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend wheel'.split(' ');
+const handlers = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerrawupdate pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend wheel'.split(' ').filter(k => k !== 'pointerrawupdate' || N.secure());
 const onProps = [Object.create(null), Object.create(null)];
 // Three may be asked for on a prototype too, see `JS_GuardProperties()`: then they are nothing.
 const lenient = { __proto__: null, readystatechange: 1, mouseenter: 1, mouseleave: 1 }, isProto = o => o != null && hasOwn(o, 'constructor');
@@ -3910,7 +3920,7 @@ return {
     if (o.relatedTarget !== undefined) o.relatedTarget = o.relatedTarget ? wrap(o.relatedTarget) : null;
     if (o.carried) o.dataTransfer = carry(type, wrap(id));
     if (o.submitter) o.submitter = wrap(o.submitter);
-    const ev = new evs[cls](type, o);
+    const ev = new evs[cls](type, o); if (o.places) ev[S].places = o.places;
     // These are about the document, although only the window hears them.
     if (id === -1 && /^(load|pageshow|pagehide|beforeunload)$/.test(type)) ev[S].about = document;
     const to = id === -1 ? G : wrap(id); if (type === 'visibilitychange') { if (!states.length) states.push(stateOf(document.hidden ? 'visible' : 'hidden', 0)); states.push(inform(stateOf(document.visibilityState, N.now()))); } else if (type === 'pageshow' && id === -1) soon(() => inform(visit()));

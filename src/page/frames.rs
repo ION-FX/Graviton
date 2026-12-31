@@ -753,8 +753,8 @@ pub fn focus_moved(cx: &Ctx, h: &Host, from: NodeId, to: NodeId) {
     }
 }
 
-/// Lets a frame have what the pointer does in it. Returns whether one did.
-pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) -> bool {
+/// Lets a frame have what the pointer does in it, and where it was `before` that. Returns whether one did.
+pub fn mouse(cx: &Ctx, h: &Host, m: Mouse, before: &[Mouse]) -> bool {
     if h.frames.borrow().kids.is_empty() {
         return false;
     }
@@ -783,7 +783,9 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) -> bool {
         input::hover(cx, h, t);
     }
     let Some((r, k)) = place(&h.doc.borrow(), t) else { return true };
-    to(t, Mouse { x: (m.x - r.x) / k, y: (m.y - r.y) / k, ..m });
+    for m in before.iter().chain([&m]) {
+        to(t, Mouse { x: (m.x - r.x) / k, y: (m.y - r.y) / k, ..*m });
+    }
     if m.kind == MouseKind::Down {
         // After the frame has heard of it, as the focus only moves after `mousedown`.
         input::focus(cx, h, t, false, false);

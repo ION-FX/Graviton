@@ -452,10 +452,14 @@ impl Tab {
             let t = Instant::now();
             while let Some(m) = got {
                 let next = self.rx.try_recv().ok();
-                // Only the latest pointer position matters.
-                let skip = matches!((&m, &next), (Msg::Cmd(Cmd::Mouse(a)), Some(Msg::Cmd(Cmd::Mouse(b)))) if a.kind == input::MouseKind::Move && b.kind == input::MouseKind::Move);
-                if !skip {
-                    self.message(m);
+                // One event stands for all the places that the pointer was at since the last one.
+                match (&m, &next) {
+                    (Msg::Cmd(Cmd::Mouse(a)), Some(Msg::Cmd(Cmd::Mouse(b)))) if a.kind == input::MouseKind::Move && b.kind == input::MouseKind::Move => {
+                        if let Some(p) = &self.page {
+                            p.host.ui.borrow_mut().passed(*a);
+                        }
+                    }
+                    _ => self.message(m),
                 }
                 if self.closing {
                     return;

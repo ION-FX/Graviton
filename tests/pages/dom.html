@@ -1657,6 +1657,13 @@ test('duration format', () => {
   ok('uptime de', [0, 500, 65000, 3661000, 90061000].map(v => uptime('de')(v)), ['0 Sek.', '500 ms', '1 Min., 5 Sek.', '1h, 1 Min. und 1 Sek.', '1 T, 1h, 1 Min. und 1 Sek.']);
   const dateStr = new Date(3661000).toLocaleString('en', { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric' }); ok('uptime date sibling', typeof dateStr === 'string' && dateStr.length > 5, true);
 });
+test('pointer events that stand for more', () => {
+  const a = new PointerEvent('pointermove', { clientX: 5 }), e = new PointerEvent('pointermove', { coalescedEvents: [a], predictedEvents: [a, a] }), n = f => { try { f(); return 'fine'; } catch (x) { return x.name; } };
+  ok('given', [e.getCoalescedEvents()[0] === a, e.getCoalescedEvents().length, e.getPredictedEvents().length, e.getCoalescedEvents() === e.getCoalescedEvents(), a.getCoalescedEvents().length, a.getPredictedEvents().length], [true, 1, 2, false, 0, 0]);
+  ok('others', [n(() => new PointerEvent('x', { coalescedEvents: [1] })), n(() => new PointerEvent('x', { predictedEvents: 1 })), 'onpointerrawupdate' in window], ['TypeError', 'TypeError', isSecureContext]);
+  const d = document.createElement('div'); d.style = 'position:absolute;left:30px;top:20px;width:50px;height:50px'; d.innerHTML = '<p style="margin:7px 0 0 9px"><b>x</b></p>'; document.body.append(d); let l;
+  d.onclick = e => { l = [e.layerX, e.layerY]; }; d.querySelector('b').dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 42 - scrollX, clientY: 31 - scrollY })); d.remove(); ok('layer', l, [12, 11]);
+});
 test('pointer lock api and activation', async () => {
   const d = document.createElement('div'); document.body.append(d);
   ok('pointer lock initial', [document.pointerLockElement, document.webkitPointerLockElement, typeof d.requestPointerLock, typeof d.webkitRequestPointerLock, typeof document.exitPointerLock, typeof document.webkitExitPointerLock, document.onpointerlockchange], [null, null, 'function', 'function', 'function', 'function', null]);
