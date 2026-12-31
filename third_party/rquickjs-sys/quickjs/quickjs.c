@@ -1807,6 +1807,33 @@ static inline bool js_arith_to_float64(JSValue v, double *pd)
     return true;
 }
 
+/* graviton: whether these are the same value, if it is none that has parts elsewhere */
+static inline bool js_same_bits(JSValue v1, JSValue v2)
+{
+#if JS_NAN_BOXING
+    return v1 == v2;
+#else
+    return JS_VALUE_GET_TAG(v1) == JS_VALUE_GET_TAG(v2) &&
+        JS_VALUE_GET_INT(v1) == JS_VALUE_GET_INT(v2);
+#endif
+}
+
+/* graviton: both numbers as `|` and the like see them, if they are numbers and a
+   conversion that every processor does in one step is enough. Unsigned results
+   from 2^31 on are doubles, so programs that count with bits meet them all the time. */
+static inline bool js_both_to_int32(JSValue v1, JSValue v2, int32_t *p1, int32_t *p2)
+{
+    double d1, d2;
+    if (!js_arith_to_float64(v1, &d1) || !js_arith_to_float64(v2, &d2))
+        return false;
+    /* not true for NaN either */
+    if (!(d1 > -0x1p63 && d1 < 0x1p63 && d2 > -0x1p63 && d2 < 0x1p63))
+        return false;
+    *p1 = (int32_t)(int64_t)d1;
+    *p2 = (int32_t)(int64_t)d2;
+    return true;
+}
+
 static JSValue __JS_NewShortBigInt(JSContext *ctx, int32_t d)
 {
     (void)&ctx;
@@ -18005,9 +18032,18 @@ static no_inline __exception int js_binary_logic_slow(JSContext *ctx,
     JSValue op1, op2;
     uint32_t tag1, tag2;
     uint32_t v1, v2, r;
+    int32_t i1, i2;
 
     op1 = sp[-2];
     op2 = sp[-1];
+    if (likely(js_both_to_int32(op1, op2, &i1, &i2))) {
+        sp[-2] = js_int32(op == OP_and ? i1 & i2 :
+                          op == OP_or ? i1 | i2 :
+                          op == OP_xor ? i1 ^ i2 :
+                          op == OP_shl ? (int32_t)((uint32_t)i1 << (i2 & 0x1f)) :
+                          i1 >> (i2 & 0x1f));
+        return 0;
+    }
     tag1 = JS_VALUE_GET_NORM_TAG(op1);
     tag2 = JS_VALUE_GET_NORM_TAG(op2);
 
@@ -18263,11 +18299,16 @@ static no_inline int js_relational_slow(JSContext *ctx, JSValue *sp,
     JSValue op1, op2;
     int res;
     uint32_t tag1, tag2;
+    double d1, d2;
 
     op1 = sp[-2];
     op2 = sp[-1];
-    tag1 = JS_VALUE_GET_NORM_TAG(op1);
-    tag2 = JS_VALUE_GET_NORM_TAG(op2);
+    if (likely(js_arith_to_float64(op1, &d1) && js_arith_to_float64(op2, &d2))) {
+        sp[-2] = js_bool(op == OP_lt ? d1 < d2 :
+                         op == OP_lte ? d1 <= d2 :
+                         op == OP_gt ? d1 > d2 : d1 >= d2);
+        return 0;
+    }
 
     op1 = JS_ToPrimitiveFree(ctx, op1, HINT_NUMBER);
     if (JS_IsException(op1)) {
@@ -18526,9 +18567,14 @@ static no_inline int js_shr_slow(JSContext *ctx, JSValue *sp)
 {
     JSValue op1, op2;
     uint32_t v1, v2, r;
+    int32_t i1, i2;
 
     op1 = sp[-2];
     op2 = sp[-1];
+    if (likely(js_both_to_int32(op1, op2, &i1, &i2))) {
+        sp[-2] = js_uint32((uint32_t)i1 >> (i2 & 0x1f));
+        return 0;
+    }
     op1 = JS_ToNumericFree(ctx, op1);
     if (JS_IsException(op1)) {
         JS_FreeValue(ctx, op2);
@@ -20717,7 +20763,14 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #include "quickjs-opcode.h"
         [ OP_COUNT ... 255 ] = &&case_default
     };
-#define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ goto *dispatch_table[opcode = *pc++]; });
+/* graviton: every opcode needs these three. With counts of what runs, Clang had them in registers or in memory
+   depending on small differences in the counts, which made 10 % of the speed of all scripts. */
+#ifdef __clang__
+#define KEEP_IN_REGISTERS __asm__("" : "+r"(pc), "+r"(sp), "+r"(var_buf))
+#else
+#define KEEP_IN_REGISTERS (void)0
+#endif
+#define SWITCH(pc)      DUMP_BYTECODE_OR_DONT(pc) __extension__ ({ KEEP_IN_REGISTERS; goto *dispatch_table[opcode = *pc++]; });
 #define CASE(op)        case_ ## op
 #define DEFAULT         case_default
 #define BREAK           SWITCH(pc)
@@ -21023,6 +21076,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             sp--;
             BREAK;
         CASE(OP_dup):
+            /* graviton: `a && b`, `a || b` */
+            if ((*pc == OP_if_false8 || *pc == OP_if_true8) &&
+                (uint32_t)JS_VALUE_GET_TAG(sp[-1]) <= JS_TAG_UNDEFINED) {
+                bool yes = JS_VALUE_GET_INT(sp[-1]) != 0;
+                pc += 2;
+                if (yes == (pc[-2] == OP_if_true8))
+                    pc += (int8_t)pc[-1] - 1;
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
+                BREAK;
+            }
             sp[0] = js_dup(sp[-1]);
             sp++;
             BREAK;
@@ -23257,15 +23321,39 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
 
 
-#define OP_CMP(opcode, binary_op, slow_call)              \
+/* graviton: what a comparison says is mostly for the jump behind it, which is done at once then. */
+#define JUMP_OR_PUSH(r)                                                 \
+                {                                                       \
+                    bool yes = (r);                                     \
+                    if (*pc == OP_if_false8 || *pc == OP_if_true8) {    \
+                        pc += 2;                                        \
+                        if (yes == (pc[-2] == OP_if_true8))             \
+                            pc += (int8_t)pc[-1] - 1;                   \
+                        sp -= 2;                                        \
+                        if (unlikely(js_poll_interrupts(ctx)))          \
+                            goto exception;                             \
+                    } else {                                            \
+                        sp[-2] = js_bool(yes);                          \
+                        sp--;                                           \
+                    }                                                   \
+                }
+
+/* `simple`: nothing is converted, so what is undefined, null or a boolean only equals itself. */
+#define OP_CMP(opcode, binary_op, simple, slow_call)      \
             CASE(opcode):                                 \
                 {                                         \
                 JSValue op1, op2;                         \
                 op1 = sp[-2];                             \
                 op2 = sp[-1];                                   \
                 if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {           \
-                    sp[-2] = js_bool(JS_VALUE_GET_INT(op1) binary_op JS_VALUE_GET_INT(op2)); \
-                    sp--;                                               \
+                    JUMP_OR_PUSH(JS_VALUE_GET_INT(op1) binary_op JS_VALUE_GET_INT(op2)); \
+                } else if (simple && ((uint32_t)JS_VALUE_GET_TAG(op1) - JS_TAG_BOOL <= JS_TAG_UNDEFINED - JS_TAG_BOOL || \
+                                      (uint32_t)JS_VALUE_GET_TAG(op2) - JS_TAG_BOOL <= JS_TAG_UNDEFINED - JS_TAG_BOOL)) { \
+                    bool same = js_same_bits(op1, op2);                 \
+                    sf->cur_pc = pc;                                    \
+                    JS_FreeValue(ctx, op1);                             \
+                    JS_FreeValue(ctx, op2);                             \
+                    JUMP_OR_PUSH(same binary_op true);                  \
                 } else {                                                \
                     sf->cur_pc = pc;                                    \
                     if (slow_call)                                      \
@@ -23275,14 +23363,14 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 }                                                       \
             BREAK
 
-            OP_CMP(OP_lt, <, js_relational_slow(ctx, sp, opcode));
-            OP_CMP(OP_lte, <=, js_relational_slow(ctx, sp, opcode));
-            OP_CMP(OP_gt, >, js_relational_slow(ctx, sp, opcode));
-            OP_CMP(OP_gte, >=, js_relational_slow(ctx, sp, opcode));
-            OP_CMP(OP_eq, ==, js_eq_slow(ctx, sp, 0));
-            OP_CMP(OP_neq, !=, js_eq_slow(ctx, sp, 1));
-            OP_CMP(OP_strict_eq, ==, js_strict_eq_slow(ctx, sp, 0));
-            OP_CMP(OP_strict_neq, !=, js_strict_eq_slow(ctx, sp, 1));
+            OP_CMP(OP_lt, <, 0, js_relational_slow(ctx, sp, opcode));
+            OP_CMP(OP_lte, <=, 0, js_relational_slow(ctx, sp, opcode));
+            OP_CMP(OP_gt, >, 0, js_relational_slow(ctx, sp, opcode));
+            OP_CMP(OP_gte, >=, 0, js_relational_slow(ctx, sp, opcode));
+            OP_CMP(OP_eq, ==, 0, js_eq_slow(ctx, sp, 0));
+            OP_CMP(OP_neq, !=, 0, js_eq_slow(ctx, sp, 1));
+            OP_CMP(OP_strict_eq, ==, 1, js_strict_eq_slow(ctx, sp, 0));
+            OP_CMP(OP_strict_neq, !=, 1, js_strict_eq_slow(ctx, sp, 1));
 
         CASE(OP_in):
             sf->cur_pc = pc;
@@ -53294,8 +53382,6 @@ static int getTimezoneOffset(int64_t time) {
     SYSTEMTIME utc, local;
 
     time = time < first ? first : time > end ? end : time;
-    if (time / 900000 == last)
-        return offset;
     a.QuadPart = (uint64_t)(time - first) * 10000;
     f.dwLowDateTime = a.LowPart;
     f.dwHighDateTime = a.HighPart;
