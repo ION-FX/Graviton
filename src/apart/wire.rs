@@ -10,6 +10,7 @@ use crate::given::Picked;
 use crate::page::drag::{Drag, Step};
 use crate::net::cookies::Reach;
 use crate::net::csp::{Dir, Guard, Trust};
+use crate::net::times::Times;
 use crate::net::url::{Around, Url};
 use crate::net::ws::Ev;
 use crate::net::{Kept, Kind, Response};
@@ -269,6 +270,7 @@ names! {
 records! {
     Around { top, page, origin }
     Url { scheme, username, password, host, port, path, query, fragment, opaque, around }
+    Times { moved, begin, found, joined, safe, asked, heard, packed, whole, code, http, kept, hops, open, own }
     Rect { x, y, w, h }
     IRect { x0, y0, x1, y1 }
     Look { dark, force, except }
@@ -280,7 +282,6 @@ records! {
     Guard { rules, dir, trust, upgrade, also }
     Picked { name, path, date, body }
     Drag { x, y, mods, step }
-    Open { nav, from, text }
     Entry { url, title, state, doc, scroll, post, rules }
     Rest { hist, at, sessions, film, back }
     Policy { coop, origin, first }
@@ -329,15 +330,25 @@ impl Wire for Filled {
         Some(Filled { ticket: Wire::get(i)?, user: Wire::get(i)?, pass: Wire::get(i)?, code: Wire::get(i)? })
     }
 }
+/// Without who hears of it, which is only for a frame, whose page is in the same process.
+impl Wire for Open {
+    fn put(&self, o: &mut Vec<u8>) {
+        let Open { nav, from, text, note: _ } = self;
+        (nav.put(o), from.put(o), text.put(o));
+    }
+    fn get(i: &mut &[u8]) -> Option<Open> {
+        Some(Open { nav: Wire::get(i)?, from: Wire::get(i)?, text: Wire::get(i)?, note: None })
+    }
+}
 /// The body goes separately.
 impl Wire for Response {
     fn put(&self, o: &mut Vec<u8>) {
-        let Response { url, status, status_text, headers, body: _, redirected } = self;
+        let Response { url, status, status_text, headers, body: _, redirected, times } = self;
         (url.put(o), status.put(o), status_text.put(o), headers.put(o));
-        redirected.put(o);
+        (redirected.put(o), times.put(o));
     }
     fn get(i: &mut &[u8]) -> Option<Response> {
-        Some(Response { url: Wire::get(i)?, status: Wire::get(i)?, status_text: Wire::get(i)?, headers: Wire::get(i)?, body: Default::default(), redirected: Wire::get(i)? })
+        Some(Response { url: Wire::get(i)?, status: Wire::get(i)?, status_text: Wire::get(i)?, headers: Wire::get(i)?, body: Default::default(), redirected: Wire::get(i)?, times: Wire::get(i)? })
     }
 }
 
@@ -366,7 +377,7 @@ mod tests {
         let u = Url::parse("https://a.b:81/c?d#e").unwrap();
         let rest = Rest { hist: vec![Entry { url: "u".into(), title: "é".into(), state: "{}".into(), doc: 3, scroll: (1., 2.5), post: Some(("t".into(), vec![1, 2].into())), rules: Default::default() }], at: 0, sessions: HashMap::from([("o".into(), BTreeMap::from([("k".into(), "v".into())]))]), film: "f".into(), back: true };
         for c in [
-            Cmd::Open(Box::new(Open { nav: Nav { url: "x".into(), replace: true, post: None, target: "_top".into(), rules: Default::default(), form: true }, from: u.clone(), text: Some(("t".into(), u.clone())) })),
+            Cmd::Open(Box::new(Open { nav: Nav { url: "x".into(), replace: true, post: None, target: "_top".into(), rules: Default::default(), form: true }, from: u.clone(), text: Some(("t".into(), u.clone())), note: None })),
             Cmd::Restore(Box::new(rest)),
             Cmd::Resize { w: 1.5, h: 2., scale: 1.25, outer: (3., 4.5) },
             Cmd::Mouse(Mouse { kind: MouseKind::Up, x: 1., y: -1., on: (3., 4.5), button: 2, mods: Mods { ctrl: true, ..Default::default() } }),
@@ -379,7 +390,7 @@ mod tests {
         ] {
             same(&c);
         }
-        same(&Response { url: u, status: 200, status_text: "OK".into(), headers: vec![("a".into(), "b".into())], body: Default::default(), redirected: true });
+        same(&Response { url: u, status: 200, status_text: "OK".into(), headers: vec![("a".into(), "b".into())], body: Default::default(), redirected: true, times: Times { moved: 1, begin: 2, found: 3, joined: 4, safe: 5, asked: 6, heard: 7, packed: 8, whole: 9, code: 2, http: 2, kept: 1, hops: 3, open: true, own: false } });
         same(&Ok::<(u8, i64), String>((1, -5)));
         same(&(Instant::now(), Some(Duration::from_millis(5)), Kind::Frame, (Cursor::Other, Asked::Leave)));
         let mut b = vec![];

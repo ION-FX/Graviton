@@ -1555,7 +1555,7 @@ impl Browser {
                 Cmd::Restore(r)
             }
             None => match t.from.take() {
-                Some(from) => Cmd::Open(Box::new(Open { nav: Nav { url: t.url.clone(), post: post.map(|(t, b)| (t, b.into())), rules, form, ..Default::default() }, from, text: None })),
+                Some(from) => Cmd::Open(Box::new(Open { nav: Nav { url: t.url.clone(), post: post.map(|(t, b)| (t, b.into())), rules, form, ..Default::default() }, from, text: None, note: None })),
                 None => Cmd::Navigate(t.url.clone()),
             },
         });
@@ -1839,7 +1839,7 @@ impl Browser {
         let Some(u) = Url::parse(&nav.url).filter(|u| u.is_http() || own(u) || nav.url == "about:blank") else { return };
         let Some(t) = self.get_mut(id) else { return };
         let (url, from) = (nav.url.clone(), from.or_else(|| Url::parse("about:blank")));
-        let (way, c) = (if nav.replace { Way::Replace } else { Way::Push }, |nav| Cmd::Open(Box::new(Open { nav, from: from.clone().unwrap(), text: None })));
+        let (way, c) = (if nav.replace { Way::Replace } else { Way::Push }, |nav| Cmd::Open(Box::new(Open { nav, from: from.clone().unwrap(), text: None, note: None })));
         match &t.live {
             Some(Page::Process(p)) if p.site().is_some_and(|s| *s != *outside::site(&u)) => {
                 self.swap_as(id, &url, way, c(nav), false);
@@ -2240,7 +2240,7 @@ impl Browser {
                 // The new-tab page is the browser's own, and goes where the user has said there.
                 let own = matches!(&t.live, Some(Page::Process(p)) if p.site() == Some("graviton:"));
                 let c = match from {
-                    Some(from) => Cmd::Open(Box::new(Open { nav, from, text: None })),
+                    Some(from) => Cmd::Open(Box::new(Open { nav, from, text: None, note: None })),
                     None => Cmd::Navigate(url.clone()),
                 };
                 self.swap_as(id, &url, way, c, own);

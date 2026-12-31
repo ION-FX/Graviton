@@ -1798,7 +1798,7 @@ mod tests {
         // A page that somebody else has written makes it a process for nothing else.
         let b = Bad::new(None);
         let u = Url::parse("https://evil.example/").unwrap();
-        let text = || Cmd::Open(Box::new(crate::page::frames::Open { nav: Nav { url: "about:blank".into(), ..Default::default() }, from: u.clone(), text: Some((String::new(), u.clone())) }));
+        let text = || Cmd::Open(Box::new(crate::page::frames::Open { nav: Nav { url: "about:blank".into(), ..Default::default() }, from: u.clone(), text: Some((String::new(), u.clone())), note: None }));
         b.2.send(text());
         assert_eq!(b.2.site(), Some("about:"));
         // One that has the page of a site by now does not get such a text: there it would be a page of that site.

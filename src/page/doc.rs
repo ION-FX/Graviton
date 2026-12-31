@@ -17,6 +17,7 @@ use crate::given::Body;
 use crate::layout::{BoxId, LBox, Layout, Res};
 use super::bind;
 use crate::net::csp::{self, Broken, Csp, Dir, Guard, Live, Trust};
+use crate::net::times::{Note, Tally};
 use crate::net::url::Url;
 use crate::net::{self, Kind, Request, Response};
 use crate::paint::{Icons, Mark, Painter, Tiles};
@@ -167,6 +168,8 @@ pub struct Doc {
     pub stage: Arc<Stage>,
     /// Something has been painted since the page can be seen.
     pub painted: bool,
+    /// Whether anything of the page has ever been painted, and whether text or a picture was among it.
+    pub first: (bool, bool),
     /// What times of animations count from.
     pub t0: Instant,
     /// When the last frame knew what had to be drawn.
@@ -209,6 +212,8 @@ pub struct Doc {
     pub lent: Lent,
     /// What has been asked for before the parser got there.
     pub early: Option<Arc<Early>>,
+    /// What has been asked for, and when all of it was there.
+    pub tally: Arc<Tally>,
     /// Stops the page itself from arriving.
     pub stop: Arc<AtomicBool>,
     /// `loading=lazy` images waiting to come near the viewport.
@@ -287,7 +292,7 @@ impl Drop for Lent {
 
 fn unblob(u: &Url, (body, mime): (Body, String)) -> Option<Response> {
     let body = body.whole().ok()?;
-    Some(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-length".into(), body.len().to_string()), ("content-type".into(), mime)], body, redirected: false })
+    Some(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-length".into(), body.len().to_string()), ("content-type".into(), mime)], body, redirected: false, times: Default::default() })
 }
 
 pub fn env_for(w: f32, h: f32, dpr: f32, dark: bool) -> Env {
@@ -327,6 +332,7 @@ impl Doc {
             media: vec![],
             stage: Arc::default(),
             painted: false,
+            first: (false, false),
             recorded: Instant::now(),
             tiles: Tiles::default(),
             icons: Icons::default(),
@@ -353,6 +359,7 @@ impl Doc {
             blobs: Default::default(),
             lent: Default::default(),
             early: None,
+            tally: Arc::default(),
             stop: Arc::default(),
             lazy: vec![],
             caret_on: true,
@@ -435,6 +442,9 @@ impl Doc {
         }
         if !icon {
             self.remember(id, &req);
+            if req.note.is_none() {
+                req.note = self.wants.get(&id).and_then(|w| self.note(&w.0, req.late));
+            }
         }
         match req.url.scheme.as_str() {
             "blob" => {
@@ -462,6 +472,18 @@ impl Doc {
                 net::net().fetch(req, move |res| done(super::fetch::unmixed(res, &page, kind)));
             }
         }
+    }
+    fn note(&self, w: &Want, late: bool) -> Option<Note> {
+        let (by, held) = match w {
+            Want::Sheet(..) => ("link", !late),
+            Want::Import(..) => ("css", true),
+            Want::Font(_) => ("css", false),
+            Want::Image(_) => ("css", false),
+            Want::Module(_) => ("script", false),
+            // Those know themselves what they are.
+            Want::Js(_) | Want::Icon => return None,
+        };
+        Some(Note { to: self.tally.clone(), by, held })
     }
     /// The answer to a request by the same rules, for somebody who waits for it.
     pub fn request_now(&mut self, mut req: Request) -> Result<Response, String> {
@@ -889,7 +911,7 @@ impl Doc {
         self.imgs.start_over(n, &u);
         self.imgs.of.insert(n, (u.clone(), k));
         if self.imgs.begin(u.clone()) {
-            if !self.get_image(&u) {
+            if !self.get_image(&u, self.d.tag(n)) {
                 self.imgs.loaded(&u, None);
                 self.img_events.push((n, false));
             }
@@ -930,18 +952,20 @@ impl Doc {
     }
     fn load_asked(&mut self) {
         let asked = std::mem::take(&mut *self.imgs.asked.borrow_mut());
-        for u in asked {
-            if self.imgs.begin(u.clone()) && !self.get_image(&u) {
+        for (u, by) in asked {
+            if self.imgs.begin(u.clone()) && !self.get_image(&u, by) {
                 self.imgs.loaded(&u, None);
             }
         }
     }
 
-    fn get_image(&mut self, key: &Rc<str>) -> bool {
+    /// `by`: the element, or `css`.
+    fn get_image(&mut self, key: &Rc<str>, by: &'static str) -> bool {
         let (u, how) = key.split_once(images::CORS).unwrap_or((&**key, ""));
         let Some(u) = self.resolve(u) else { return false };
         let r = Request { cors: !how.is_empty(), credentials: how != "a" || super::fetch::same(&self.site(), &u), ..Request::get(u, Kind::Image, Some(self.site())) };
-        self.request(r, Want::Image(key.clone()));
+        let note = Some(Note { to: self.tally.clone(), by, held: false });
+        self.request(Request { note, ..r }, Want::Image(key.clone()));
         true
     }
     pub fn image_done(&mut self, u: &str, r: Option<Response>) {
@@ -1517,6 +1541,9 @@ impl Doc {
         }
         let mut list = List::new(&mut c, blank, &set.kept, &news);
         drop(news);
+        if !self.first.1 {
+            self.first = list.shows();
+        }
         let (moved, areas) = match set.drawn.take().filter(|d| d.view == view && d.blank == blank) {
             Some(d) => changes(&d, &list, open),
             _ => (None, vec![view]),
@@ -1998,7 +2025,7 @@ mod tests {
                 d.d.set_attr(n, "crossorigin", now);
                 d.sources.insert(n, Source { url: from.into(), ..Default::default() });
                 let headers = allow.split(';').filter_map(|h| h.split_once(": ")).map(|(k, v)| (k.into(), v.into())).collect();
-                d.sheet_done(n, how, Ok(Response { url, status: 200, status_text: String::new(), headers, body: Arc::new(b"a{color:red}".to_vec()), redirected: false }));
+                d.sheet_done(n, how, Ok(Response { url, status: 200, status_text: String::new(), headers, body: Arc::new(b"a{color:red}".to_vec()), redirected: false, times: Default::default() }));
                 d.sources[&n].rules.is_some().then(|| !d.sheet_shut(n) && d.sheet_list(n).len() == 1)
             };
             let (own, other) = ("https://shop.example/a.css", "https://cdn.example/a.css");

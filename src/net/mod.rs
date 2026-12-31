@@ -10,6 +10,7 @@ pub mod login;
 pub mod pieces;
 mod sock;
 pub mod tape;
+pub mod times;
 pub mod url;
 pub mod ws;
 
@@ -123,6 +124,8 @@ pub struct Request {
     pub track: Option<Arc<Track>>,
     /// What the page has ruled out, which goes for every address that a server sends it on to.
     pub guard: Option<Arc<csp::Guard>>,
+    /// The document that hears of it, see `performance`.
+    pub note: Option<times::Note>,
 }
 #[derive(Clone)]
 pub struct Away(pub Arc<dyn Fn(Request) + Send + Sync>);
@@ -144,7 +147,7 @@ pub fn kept_apart(part: String, site: &str, bound: Option<&str>, from: Option<&s
 
 impl Request {
     pub fn get(url: Url, kind: Kind, initiator: Option<Url>) -> Self {
-        Request { url, method: "GET".into(), headers: vec![], body: Body::default(), gone: None, kind, initiator, cors: false, credentials: true, follow: true, kept: Kept::Fresh, late: false, cancel: None, pieces: None, replace: false, bound: None, away: None, asks: None, who: traffic::me(), track: None, guard: None }
+        Request { url, method: "GET".into(), headers: vec![], body: Body::default(), gone: None, kind, initiator, cors: false, credentials: true, follow: true, kept: Kept::Fresh, late: false, cancel: None, pieces: None, replace: false, bound: None, away: None, asks: None, who: traffic::me(), track: None, guard: None, note: None }
     }
     /// How soon it is needed, in the words of RFC 9218.
     fn urgency(&self) -> &'static str {
@@ -240,6 +243,8 @@ pub struct Response {
     pub headers: Vec<(String, String)>,
     pub body: Arc<Vec<u8>>,
     pub redirected: bool,
+    /// When what of it has happened.
+    pub times: times::Times,
 }
 
 impl Response {
@@ -655,6 +660,12 @@ struct Raw {
     text: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// The version of HTTP.
+    http: u8,
+    /// When it was asked for and the first line of the answer came, and the connection if it was made for this.
+    asked: Option<Instant>,
+    heard: Option<Instant>,
+    line: Option<times::Line>,
 }
 
 struct Job {
@@ -676,6 +687,7 @@ struct Job {
     tries: u8,
     /// The login that went along, see `login.rs`.
     login: Option<String>,
+    clock: times::Clock,
 }
 
 /// How to talk to a server.
@@ -717,6 +729,10 @@ impl Job {
     /// Whether no server is needed any more.
     fn here(&self) -> bool {
         self.got.is_some() || self.local
+    }
+    /// When all of it has happened, now that the last answer is there.
+    fn timed(&self, r: &Response) -> times::Times {
+        self.clock.done(&self.req, r)
     }
 }
 impl Queue {
@@ -776,7 +792,7 @@ pub fn stand_in(req: &Request, mime: &str, body: &[u8]) -> Response {
     let mut headers = vec![("content-type".into(), mime.into()), ("access-control-allow-origin".into(), from), ("access-control-allow-credentials".into(), "true".into())];
     let asked = [("access-control-allow-methods", sent("access-control-request-method")), ("access-control-allow-headers", sent("access-control-request-headers"))];
     headers.extend(asked.into_iter().filter_map(|(k, v)| Some((k.into(), v?))));
-    Response { url: req.url.clone(), status: 200, status_text: "OK".into(), headers, body: Arc::new(body.into()), redirected: false }
+    Response { url: req.url.clone(), status: 200, status_text: "OK".into(), headers, body: Arc::new(body.into()), redirected: false, times: Default::default() }
 }
 
 /// The answer that leads a request elsewhere. Nobody has asked the server, so it cannot allow the page to see
@@ -784,7 +800,7 @@ pub fn stand_in(req: &Request, mime: &str, body: &[u8]) -> Response {
 fn lead(req: &Request, to: String) -> Response {
     let from = req.initiator.as_ref().map_or("*".into(), Url::origin);
     let headers = vec![("location".into(), to), ("access-control-allow-origin".into(), from), ("access-control-allow-credentials".into(), "true".into())];
-    Response { url: req.url.clone(), status: 307, status_text: "Internal Redirect".into(), headers, body: Default::default(), redirected: false }
+    Response { url: req.url.clone(), status: 307, status_text: "Internal Redirect".into(), headers, body: Default::default(), redirected: false, times: Default::default() }
 }
 
 /// A request that is under way or has failed, for reports.
@@ -873,9 +889,20 @@ impl Net {
         if req.url.scheme == "data" {
             return done(data_url(&req.url));
         }
+        let done: Callback = match req.note.take().map(|n| n.begin(&req.url)) {
+            Some(n) => {
+                let seen = times::seen(&req);
+                Box::new(move |r| {
+                    n.end(&r, r.as_ref().is_ok_and(&seen), true);
+                    done(r)
+                })
+            }
+            None => Box::new(done),
+        };
         if let Some(t) = inside::me() {
-            return t.fetch(req, Box::new(done));
+            return t.fetch(req, done);
         }
+        let clock = times::Clock::new();
         let id = self.begin(&req);
         req.track = Track::new(&req);
         let track = req.track.clone();
@@ -910,14 +937,14 @@ impl Net {
             if !req.follow {
                 let from = req.initiator.iter().flat_map(|i| [("access-control-allow-origin".to_string(), i.origin()), ("access-control-allow-credentials".to_string(), "true".to_string())]);
                 let headers = std::iter::once(("location".to_string(), to.to_string())).chain(from).collect();
-                return done(Ok(Response { url: req.url, status: 307, status_text: "Internal Redirect".into(), headers, body: Default::default(), redirected: false }));
+                return done(Ok(Response { url: req.url, status: 307, status_text: "Internal Redirect".into(), headers, body: Default::default(), redirected: false, times: Default::default() }));
             }
             req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
             (req.url, hops) = (to, 1);
         }
         let key = req.url.server();
         let local = self.cache.has_fresh(&req);
-        let job = Job { req, done, key, got: None, local, old: None, led: false, cleaned: false, hops, tries: 0, login: None };
+        let job = Job { req, done, key, got: None, local, old: None, led: false, cleaned: false, hops, tries: 0, login: None, clock };
         // A one-time link from a certificate warning, which only a document navigation may follow.
         if job.req.url.scheme == "graviton-cert" {
             return self.open_cert_token(job);
@@ -1185,7 +1212,7 @@ impl Net {
         }
         let mut req = Request::get(u, Kind::Fetch, Some(page.clone()));
         req.method = "CONNECT".into();
-        self.push(Job { req, done: Box::new(|_| ()), key, got: None, local: false, old: None, led: false, cleaned: false, hops: 0, tries: 0, login: None }, false);
+        self.push(Job { req, done: Box::new(|_| ()), key, got: None, local: false, old: None, led: false, cleaned: false, hops: 0, tries: 0, login: None, clock: times::Clock::new() }, false);
     }
 
     fn begin(&self, req: &Request) -> u64 {
@@ -1342,6 +1369,7 @@ impl Net {
             if let (Some(t), Ok(raw)) = (tape::tape(), &got) {
                 t.record(&job, raw);
             }
+            got.iter().for_each(|raw| job.clock.heard(raw));
             let r = got.and_then(|raw| guard(|| self.finish(&job.req, raw)));
             return match r {
                 Ok((resp, packed)) => self.answer(job, resp, packed),
@@ -1356,7 +1384,14 @@ impl Net {
             return match r {
                 // A rule of an extension leads elsewhere.
                 Ok(r) if std::mem::take(&mut job.led) => self.answer(job, r, None),
-                r => (job.done)(r.map(|r| Response { redirected: job.hops > 0, ..r })),
+                r => {
+                    job.clock.t.kept = 1;
+                    let r = r.map(|r| {
+                        (job.clock.t.packed, job.clock.t.code) = (r.times.packed, r.times.code);
+                        Response { redirected: job.hops > 0, times: job.timed(&r), ..r }
+                    });
+                    (job.done)(r)
+                }
             };
         }
         if let Some(t) = tape::tape().filter(|t| t.plays() && way.is_some()) {
@@ -1370,9 +1405,10 @@ impl Net {
                 job.local = false;
                 return self.push(job, true);
             }
-            Some(Way::Trying) => match guard(|| self.connect(&job.req.url, false, job.req.kind == Kind::Document)).and_then(|(s, tls)| self.link(&job.key, s, tls)) {
-                Ok((way, c)) => {
+            Some(Way::Trying) => match guard(|| self.connect(&job.req.url, false, job.req.kind == Kind::Document)).and_then(|(s, tls, line)| Ok((self.link(&job.key, s, tls)?, line))) {
+                Ok(((way, c), line)) => {
                     conn = c;
+                    job.clock.line(&line);
                     let mut q = self.queue.lock().unwrap();
                     q.hosts.entry(job.key.clone()).or_default().way = way.clone();
                     self.staff(&mut q);
@@ -1428,7 +1464,12 @@ impl Net {
             let r = guard(|| if self.on_trust(&job.req.url) { e.open() } else { self.cache.renew(&job.req, e, &resp).open() });
             // It may have been kept with another fragment.
             let url = job.req.url.clone();
-            return (job.done)(r.map(|r| Response { redirected: job.hops > 0, url, ..r }));
+            job.clock.t.kept = 2;
+            let r = r.map(|r| {
+                (job.clock.t.packed, job.clock.t.code) = (r.times.packed, r.times.code);
+                Response { redirected: job.hops > 0, url, times: job.clock.done(&job.req, &r), ..r }
+            });
+            return (job.done)(r);
         }
         if (200..400).contains(&resp.status) && !matches!(job.req.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
             self.cache.changed(&job.req);
@@ -1441,6 +1482,7 @@ impl Net {
                     Ok(u) => u,
                     Err(e) => return (job.done)(Err(e)),
                 };
+                job.clock.moved(&job.req, &resp, &next);
                 let req = &mut job.req;
                 if job.hops >= 20 {
                     return (job.done)(Err("too many redirects".into()));
@@ -1485,7 +1527,7 @@ impl Net {
 
     /// The end of a job.
     fn done(&'static self, job: Job, mut resp: Response, packed: Option<Packed>) {
-        resp.redirected = job.hops > 0;
+        (resp.redirected, resp.times) = (job.hops > 0, job.timed(&resp));
         if !job.req.endless() && !self.on_trust(&job.req.url) {
             self.cache.put(&job.req, &resp, packed);
         }
@@ -1595,24 +1637,27 @@ impl Net {
     }
 
     /// `page`: for the page in a tab, which may be offered to go on where the certificate is wrong.
-    fn connect(&self, u: &Url, old: bool, page: bool) -> Result<(Sock, Option<rustls::ClientConnection>), String> {
+    fn connect(&self, u: &Url, old: bool, page: bool) -> Result<(Sock, Option<rustls::ClientConnection>, times::Line), String> {
         let port = u.port.or(url::default_port(&u.scheme)).unwrap_or(80);
         if BAD_PORTS.contains(&port) {
             return Err(format!("port {port} is not for the web"));
         }
         let host = u.host.trim_matches(['[', ']']);
+        let begin = Instant::now();
         let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("DNS lookup failed for {host}: {e}"))?.collect();
         let mut last = "no address".to_string();
+        let found = Instant::now();
         // IPv4 first: broken IPv6 is far more common than broken IPv4.
         for a in addrs.iter().filter(|a| a.is_ipv4()).chain(addrs.iter().filter(|a| a.is_ipv6())) {
             match TcpStream::connect_timeout(a, Duration::from_secs(8)).and_then(sock) {
                 Ok(mut s) => {
+                    let line = times::Line { begin, found, joined: Instant::now(), safe: None };
                     let _ = s.set_nodelay(true);
                     watch(&s);
                     let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
                     let _ = s.set_write_timeout(Some(Duration::from_secs(30)));
                     if !matches!(u.scheme.as_str(), "https" | "wss") {
-                        return Ok((s, None));
+                        return Ok((s, None, line));
                     }
                     let name = ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
                     let host_key = host.to_ascii_lowercase();
@@ -1623,7 +1668,7 @@ impl Net {
                         }
                     }
                     self.note_tls(&host_key, port, u, &c);
-                    return Ok((s, Some(c)));
+                    return Ok((s, Some(c), times::Line { safe: Some(Instant::now()), ..line }));
                 }
                 Err(e) => last = e.to_string(),
             }
@@ -1747,18 +1792,23 @@ impl Net {
                 }
             };
             let reused = pooled.is_some();
+            let mut line = None;
             let mut conn = match pooled.or(first.take()) {
                 Some(c) => c,
                 // Not HTTP/2, even if the server could: it may have asked for this.
-                None => self.connect(&req.url, true, req.kind == Kind::Document).map(|(s, tls)| plain(s, tls))?,
+                None => self.connect(&req.url, true, req.kind == Kind::Document).map(|(s, tls, l)| {
+                    line = Some(l);
+                    plain(s, tls)
+                })?,
             };
+            let asked = Instant::now();
             let w = conn.get_mut();
             (w.cancel, w.patience, w.heard) = (req.cancel.clone(), req.patience(), false);
             let sent = w.put(&msg).and_then(|_| w.pass(req, begun)).map_err(why);
             let r = match sent {
                 Err(e) if !e.starts_with("closed") => Err(e),
                 // Some answer and hang up before they have heard everything.
-                sent => read_response(self, req, &mut conn).map_err(|e| sent.err().unwrap_or(e)),
+                sent => read_response(self, req, &mut conn, Raw { http: 1, asked: Some(asked), line, ..Raw::default() }, job.clock).map_err(|e| sent.err().unwrap_or(e)),
             };
             match r {
                 Ok((raw, keep)) => {
@@ -1791,9 +1841,10 @@ impl Net {
 
     /// Takes in cookies and unpacks the body.
     fn finish(&self, req: &Request, raw: Raw) -> Result<(Response, Option<Packed>), String> {
-        let Raw { status, text, mut headers, mut body } = raw;
+        let Raw { status, text, mut headers, mut body, .. } = raw;
         self.bytes_in.fetch_add(body.len() as u64, Ordering::Relaxed);
-        let taken = req.pieces.as_ref().and_then(|p| p.end()).transpose()?.is_some();
+        let parts = req.pieces.as_ref().and_then(|p| p.end()).transpose()?;
+        let taken = parts.is_some();
         if !taken {
             // An extension can keep the server from setting some. What the cache keeps is as the server has sent it.
             match &req.track {
@@ -1810,7 +1861,7 @@ impl Net {
             packed = Some((raw, enc));
             headers.retain(|(k, _)| k != "content-encoding" && k != "content-length");
         }
-        Ok((Response { url: req.url.clone(), status, status_text: text, headers, body: Arc::new(body), redirected: false }, packed))
+        Ok((Response { url: req.url.clone(), status, status_text: text, headers, body: Arc::new(body), redirected: false, times: times::Times { whole: parts.unwrap_or(0) as u64, ..Default::default() } }, packed))
     }
 }
 
@@ -1837,8 +1888,8 @@ fn read_part(req: &Request, c: &mut Conn, mut n: usize, body: &mut Vec<u8>) -> R
     Ok(())
 }
 
-/// Reads a response over HTTP/1.1. Also returns whether the connection can be used again.
-fn read_response(net: &Net, req: &Request, c: &mut Conn) -> Result<(Raw, bool), String> {
+/// Reads a response over HTTP/1.1 into `raw`. Also returns whether the connection can be used again.
+fn read_response(net: &Net, req: &Request, c: &mut Conn, mut raw: Raw, clock: times::Clock) -> Result<(Raw, bool), String> {
     let line = |c: &mut Conn| -> Result<String, String> {
         let mut b = Vec::new();
         c.by_ref().take(64 << 10).read_until(b'\n', &mut b).map_err(why)?;
@@ -1891,12 +1942,14 @@ fn read_response(net: &Net, req: &Request, c: &mut Conn) -> Result<(Raw, bool), 
     // A server could go on for ever with answers that come before the answer. More than a few are rare.
     for _ in 0..100 {
         let mut st = line(c)?;
+        raw.heard = Some(Instant::now());
         // Some have sent an empty line too many after the answer before.
         while st.is_empty() {
             st = line(c)?;
         }
         let mut p = st.splitn(3, ' ');
         let v10 = p.next() == Some("HTTP/1.0");
+        raw.http = if v10 { 3 } else { 1 };
         let status: u16 = p.next().and_then(|s| s.parse().ok()).ok_or("malformed response")?;
         let text = p.next().unwrap_or("").to_string();
         let mut headers: Vec<(String, String)> = Vec::new();
@@ -1924,7 +1977,7 @@ fn read_response(net: &Net, req: &Request, c: &mut Conn) -> Result<(Raw, bool), 
         let get = |n: &str| headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.to_ascii_lowercase());
         let mut keep = !v10 && get("connection").map_or(true, |v| !v.contains("close"));
         if let Some(p) = &req.pieces {
-            p.head(net, req, status, &text, &headers);
+            p.head(net, req, status, &text, &headers, clock.with(&raw));
             if let Some(s) = p.stop() {
                 (c.get_mut().cancel, c.get_mut().patience) = (Some(s), req.patience());
             }
@@ -1935,7 +1988,7 @@ fn read_response(net: &Net, req: &Request, c: &mut Conn) -> Result<(Raw, bool), 
             c.get_mut().patience = Duration::from_secs(1);
         }
         let body = body(c, status, &headers, &mut keep).or_else(|e| if goes && !req.cancelled() { keep = false; Ok(vec![]) } else { Err(e) })?;
-        return Ok((Raw { status, text, headers, body }, keep));
+        return Ok((Raw { status, text, headers, body, ..raw }, keep));
     }
     Err("malformed response".into())
 }
@@ -2322,7 +2375,7 @@ pub fn data_url(u: &Url) -> Result<Response, String> {
         None => (meta, raw),
     };
     let mime = if mime.is_empty() { "text/plain;charset=US-ASCII" } else { mime };
-    Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), mime.into())], body: Arc::new(body), redirected: false })
+    Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), mime.into())], body: Arc::new(body), redirected: false, times: Default::default() })
 }
 
 #[cfg(test)]
@@ -2863,7 +2916,7 @@ mod names {
     fn of_downloads() {
         let of = |head: &str, url: &str, mime: &str, wish: &str| {
             let headers = vec![("content-type".into(), mime.into()), ("content-disposition".into(), head.into())];
-            Response { url: Url::parse(url).unwrap(), status: 200, status_text: String::new(), headers, body: Default::default(), redirected: false }.file_name(wish)
+            Response { url: Url::parse(url).unwrap(), status: 200, status_text: String::new(), headers, body: Default::default(), redirected: false, times: Default::default() }.file_name(wish)
         };
         for (head, name) in [
             ("attachment; filename=\"a;b, c.txt\"", "a;b, c.txt"),

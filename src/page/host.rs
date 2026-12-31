@@ -231,7 +231,9 @@ pub struct Host {
     /// When the page could be used, `DOMContentLoaded` began and ended, it was complete, and `load` began and ended:
     /// milliseconds after the start, 0 for what has not been yet.
     pub stages: Cell<[f64; 6]>,
-    pub start: Instant,
+    pub clock: super::timing::Clock,
+    /// What timers count from.
+    start: Instant,
     /// Script called into native code that dispatches events.
     pub nested: Cell<bool>,
     /// The next text that becomes code is the browser's own doing.
@@ -290,6 +292,7 @@ impl Host {
 
     pub fn new(doc: Doc, parser: Option<Parser>, out: Sink, sessions: Sessions, privileged: bool, headless: bool, screen: (f32, f32), stop: Arc<AtomicBool>) -> Host {
         let (bridge_tx, bridge_rx) = super::frame_doc::channels();
+        let clock = super::timing::Clock::new(&doc.tally);
         Host {
             doc: RefCell::new(doc),
             s: RefCell::new(State {
@@ -358,6 +361,7 @@ impl Host {
             outer: Cell::new(screen),
             stages: Default::default(),
             start: Instant::now(),
+            clock,
             shown: Cell::new(false),
             popped: Cell::new((None, false)),
             wasm: Default::default(),
@@ -385,8 +389,9 @@ impl Host {
         }
     }
 
+    /// For scripts and animations. Timers have a clock of their own, as this one is set back for a new page.
     pub fn now(&self) -> f64 {
-        (self.start.elapsed().as_micros() as f64) / 1000.
+        self.clock.now()
     }
     /// `quiet`: the page there must not learn where it has been opened (`noreferrer`).
     pub fn open_tab(&self, url: String, background: bool, quiet: bool) {
@@ -1144,6 +1149,7 @@ impl Host {
         *d = new;
         let mut s = self.s.borrow_mut();
         (s.ready, s.written, s.opened, s.auto) = (0, false, false, 0);
+        self.clock.turn(&d.tally);
         // Whom the policy of the page before has trusted does not matter to this one.
         (s.imports, s.bases, s.trust, s.barred, s.src) = Default::default();
         s.jobs.clear();

@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn headers_and_elements() {
-        let r = |h: &[(&str, &str)]| Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: h.iter().map(|h| (h.0.into(), h.1.into())).collect(), body: Default::default(), redirected: false };
+        let r = |h: &[(&str, &str)]| Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: h.iter().map(|h| (h.0.into(), h.1.into())).collect(), body: Default::default(), redirected: false, times: Default::default() };
         let c = Csp::of(&r(&[("Content-Security-Policy", "img-src 'self', , font-src x ;; "), ("content-security-policy-report-only", "default-src 'none'"), ("x", "img-src y")]));
         let l = c.policies().iter().map(|p| (&*p.text, p.quiet)).collect::<Vec<_>>();
         assert_eq!(l, [("img-src 'self'", false), ("font-src x ;;", false), ("default-src 'none'", true)]);

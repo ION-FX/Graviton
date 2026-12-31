@@ -233,7 +233,7 @@ impl Links {
                     }
                     Do::Write(text, base, rules) if mine && first && text.len() <= MOST => {
                         let nav = Nav { url: "about:blank".into(), replace: true, rules, ..Default::default() };
-                        vec![Act::Tell(far, Cmd::Open(Box::new(Open { nav, from: base.clone(), text: Some((text, base)) })))]
+                        vec![Act::Tell(far, Cmd::Open(Box::new(Open { nav, from: base.clone(), text: Some((text, base)), note: None })))]
                     }
                     // Script may close what script has opened.
                     Do::Close if mine || self.l.iter().any(|l| l.b == far) => vec![Act::Close(far)],

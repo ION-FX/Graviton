@@ -12,6 +12,7 @@ use crate::css::style::Cursor;
 use crate::dom::{NodeId, BUILD};
 use crate::gfx::{Bitmap, Rect};
 use crate::net::csp::{self, Live};
+use crate::net::times::Note;
 use crate::net::url::Url;
 use crate::net::{net, Kind, Response, Verdict};
 use rquickjs::{Ctx, Value};
@@ -104,6 +105,8 @@ pub struct Open {
     pub from: Url,
     /// The text of the page, for `srcdoc`, and what its links are relative to.
     pub text: Option<(String, Url)>,
+    /// The document of the frame's element hears of it, if that has a new address.
+    pub note: Option<Note>,
 }
 
 pub struct Kid {
@@ -337,7 +340,7 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
         }
     }));
     windows(|w| w.insert(win, handle.tx.clone()));
-    let mut o = open(src, from, &d);
+    let mut o = open(src, from, &d, n);
     if let Some(by) = by {
         (o.nav.post, o.nav.form) = (by.post, by.form);
     }
@@ -360,13 +363,14 @@ fn stale(h: &Host, n: NodeId) -> bool {
     let old = h.frames.borrow().kids.get(&n).map(|k| k.allow);
     old.is_some_and(|a| a != sandbox(h, &h.doc.borrow(), n))
 }
-fn open(s: Source, from: Url, d: &Doc) -> Open {
+fn open(s: Source, from: Url, d: &Doc, n: NodeId) -> Open {
+    let note = Some(Note { to: d.tally.clone(), by: d.d.tag(n), held: false });
     let (url, text) = match s {
         Source::Blank => ("about:blank".into(), Some((String::new(), d.base.clone()))),
         Source::At(u) => (u.to_string(), None),
         Source::Text(t) => ("about:srcdoc".into(), Some((t, d.base.clone()))),
     };
-    Open { nav: Nav { url, replace: true, rules: d.csp.get(), ..Default::default() }, from, text }
+    Open { nav: Nav { url, replace: true, rules: d.csp.get(), ..Default::default() }, from, text, note }
 }
 fn drop_kid(h: &Host, n: NodeId) {
     let k = h.frames.borrow_mut().kids.remove(&n);
@@ -451,7 +455,7 @@ pub fn look(h: &Host) {
                     drop_kid(h, n);
                     make(h, n, s, None);
                 }
-                Some(s) => h.frames.borrow().kids[&n].handle.send(Cmd::Open(Box::new(open(s, d.site(), &d)))),
+                Some(s) => h.frames.borrow().kids[&n].handle.send(Cmd::Open(Box::new(open(s, d.site(), &d, n)))),
                 None => {
                     drop(d);
                     drop_kid(h, n);
@@ -675,7 +679,7 @@ pub fn send(h: &Host, n: NodeId, nav: Nav) {
         drop_kid(h, n);
     }
     if let Some(k) = h.frames.borrow().kids.get(&n) {
-        return k.handle.send(Cmd::Open(Box::new(Open { nav, from: h.site(), text: None })));
+        return k.handle.send(Cmd::Open(Box::new(Open { nav, from: h.site(), text: None, note: None })));
     }
     if let Some(u) = u {
         make(h, n, Source::At(u), Some(nav));
@@ -824,7 +828,7 @@ mod tests {
         let u = |s: &str| Url::parse(s).unwrap();
         let ok = |head: (&str, &str), above: &[&str]| {
             let w = Within { win: 1, above: above.iter().map(|a| (0, u(a))).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default() };
-            let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![(head.0.into(), head.1.into())], body: Default::default(), redirected: false };
+            let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![(head.0.into(), head.1.into())], body: Default::default(), redirected: false, times: Default::default() };
             may_show(&r, &w)
         };
         let xfo = "x-frame-options";
@@ -836,7 +840,7 @@ mod tests {
         assert!(csp("https:", "https://b.example/") && !csp("https:", "http://b.example/") && !csp("", "https://a.example/"));
         assert!(ok(("content-security-policy", "default-src 'none'"), &["https://b.example/"]));
         let sand = |v: &str, outer: Option<&str>| {
-            let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![("Content-Security-Policy".into(), v.into())], body: Default::default(), redirected: false };
+            let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![("Content-Security-Policy".into(), v.into())], body: Default::default(), redirected: false, times: Default::default() };
             Allow::of(&r, outer.map(Allow::read))
         };
         assert!(sand("default-src 'none'; img-src x", None).is_none() && sand("default-src 'none'; Sandbox", None) == Some(Allow::read("")));
@@ -856,7 +860,7 @@ mod tests {
         assert_eq!(source(&d, by_id("d")), Some(Source::Text("<p>hi</p>".into())));
         assert_eq!(source(&d, by_id("e")), Some(Source::At(Url::parse("https://site.test/dir/sub/f.html").unwrap())));
         assert_eq!(source(&d, by_id("f")), Some(Source::At(Url::parse("data:text/html,x").unwrap())));
-        let o = open(Source::Blank, d.site(), &d);
+        let o = open(Source::Blank, d.site(), &d, 0);
         assert_eq!(o.nav.url, "about:blank");
         assert_eq!(o.text.as_ref().map(|t| &t.1), Some(&Url::parse("https://site.test/dir/page.html").unwrap()));
     }

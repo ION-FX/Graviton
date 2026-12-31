@@ -6,6 +6,7 @@ use super::js::{self, call, Js};
 use super::compile::Loaded;
 use super::{fetch, Cmd, Msg, Out};
 use crate::net::csp::{self, Csp, Dir, Guard, Live, Trust};
+use crate::net::times::Note;
 use crate::net::url::Url;
 use crate::net::{Kind, Request, Response};
 use rquickjs::function::Rest;
@@ -108,6 +109,8 @@ struct Start {
     /// The policies of the page, for a script that no server has given any, and what they say about others.
     rules: Csp,
     guard: Option<Arc<Guard>>,
+    /// The page hears of the script.
+    note: Note,
 }
 
 /// `new Worker()`. An error here means that the page is not allowed to use the address.
@@ -138,7 +141,7 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
     }
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let s = Start { url, module, body, blobs: d.blobs.clone(), headless: h.headless, visible: d.visible, inside, up: h.out.clone(), rules: if t.free { Csp::default() } else { d.csp.get() }, guard: d.guard(Dir::Worker, t) };
+    let s = Start { url, module, body, blobs: d.blobs.clone(), headless: h.headless, visible: d.visible, inside, up: h.out.clone(), rules: if t.free { Csp::default() } else { d.csp.get() }, guard: d.guard(Dir::Worker, t), note: Note { to: d.tally.clone(), by: "other", held: false } };
     let (t, halt) = (tx.clone(), stop.clone());
     let made = std::thread::Builder::new().name("worker".into()).stack_size(8 << 20).spawn(move || {
         run(s, t, rx, halt);
@@ -150,12 +153,12 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
     Ok(())
 }
 
-fn load(u: &Url, site: &Url, guard: Option<Arc<Guard>>, stop: &Arc<AtomicBool>) -> Result<Response, String> {
+fn load(u: &Url, site: &Url, guard: Option<Arc<Guard>>, stop: &Arc<AtomicBool>, note: Note) -> Result<Response, String> {
     let r = if u.scheme == "file" {
         super::local(u)?
     } else {
         let mut q = Request::get(u.clone(), Kind::Script, Some(site.clone()));
-        (q.cancel, q.guard) = (Some(stop.clone()), guard);
+        (q.cancel, q.guard, q.note) = (Some(stop.clone()), guard, Some(note));
         // Not over an open line for a secure page.
         fetch::wait(q, site)?
     };
@@ -173,8 +176,8 @@ fn load(u: &Url, site: &Url, guard: Option<Arc<Guard>>, stop: &Arc<AtomicBool>) 
 }
 
 fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
-    let Start { url, module, body, blobs, headless, visible, inside, up, rules, guard } = s;
-    let r = match body.map_or_else(|| load(&url, &inside.site, guard, &stop), Ok) {
+    let Start { url, module, body, blobs, headless, visible, inside, up, rules, guard, note } = s;
+    let r = match body.map_or_else(|| load(&url, &inside.site, guard, &stop, note), Ok) {
         Ok(r) => r,
         Err(e) => {
             inside.say(Ev::Missing(format!("{:.200}: {e}", url.to_string())));
@@ -321,6 +324,12 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
             fetch::socket(cx, h, id, ev);
         }
         Msg::Port { id, .. } => super::ports::came(cx, h, id),
+        Msg::Timed { .. } => {
+            h.arm();
+            for no in std::iter::once(0).chain(h.worlds.list().iter().map(|w| w.no)) {
+                call::<_, ()>(&h.worlds.at(cx, no), h, "timed", ());
+            }
+        }
         Msg::Ext { end, text, .. } => super::ext::came(cx, h, end, text),
         Msg::Crypto { id, res, .. } => {
             h.arm();
@@ -383,6 +392,7 @@ pub fn import(cx: &Ctx, h: &Host, url: &str) -> rquickjs::Result<Option<String>>
         (_, "http" | "https" | "data" | crate::ext::store::SCHEME) => {
             let mut q = Request::get(u, Kind::Script, Some(site.clone()));
             (q.cancel, q.guard) = (Some(h.stop.clone()), guard);
+            q.note = Some(Note { to: h.doc.borrow().tally.clone(), by: "other", held: true });
             // Not over an open line for a secure page, also not in the end.
             fetch::wait(q, &site)
         }

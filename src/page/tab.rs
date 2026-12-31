@@ -21,6 +21,7 @@ use crate::apart::{inside, ELSEWHERE, SAVED};
 use crate::shell::downloads::{self, Saver, Source};
 use crate::util::timed;
 use crate::net::pieces::Took;
+use crate::net::times::{Note, Tally};
 use crate::net::{net, Kept, Kind, Request, Response, BLOCKED};
 use rquickjs::Ctx;
 use std::collections::{HashMap, VecDeque};
@@ -165,6 +166,8 @@ pub struct Load {
     rules: Csp,
     stop: Arc<AtomicBool>,
     early: Option<Arc<Early>>,
+    /// Hears of it, and of all that the page asks for then.
+    tally: Arc<Tally>,
 }
 impl Load {
     /// Whether a server has to be asked for it. All else is there in a moment.
@@ -300,6 +303,8 @@ pub struct Tab {
     cert: Option<String>,
     /// `navigate` has seen that click, for the load that `start` begins next.
     agreed: bool,
+    /// Who hears of the load that `start` begins next: the page around, if this is a frame.
+    note: Option<Note>,
 }
 impl Drop for Tab {
     fn drop(&mut self) {
@@ -415,7 +420,7 @@ impl Tab {
         super::frame_doc::register(win, above, &bridge_tx, &tx);
         let focused = cfg.within.is_none();
         let calm = Calm { since: Instant::now(), ran: (0, 0), hold: Instant::now(), pause: Instant::now(), spent: Duration::ZERO, packed: 0 };
-        Tab { win, bridge_rx, bridge_tx, calm, seen: true, fresh: cfg.within.is_some(), held: None, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), fit: None, bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![], cert: None, agreed: false }
+        Tab { win, bridge_rx, bridge_tx, calm, seen: true, fresh: cfg.within.is_some(), held: None, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), fit: None, bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![], cert: None, agreed: false, note: None }
     }
 
     fn run(mut self) {
@@ -1011,9 +1016,12 @@ impl Tab {
             (self.out)(Out::Size(d.l.needs.0, d.l.needs.1));
         }
         let layout = self.last_frame.elapsed();
+        // What scripts of the page want to know about that.
+        let (tx, gen) = (self.tx.clone(), p.doc);
+        let tell = |seen| if h.clock.painted(seen) { drop(tx.send(Msg::Timed { gen })) };
         if !d.need_paint {
             self.still += 1;
-            return;
+            return tell((false, false));
         }
         p.painted = true;
         let (ui, k) = (h.ui.borrow(), d.scale);
@@ -1036,6 +1044,7 @@ impl Tab {
                 out(Out::Frame(Frame { size, full, moved, parts, hole, over, dim, film }));
             }
         }));
+        tell(d.first);
         let (rec, all) = (d.recorded.saturating_duration_since(self.last_frame), self.last_frame.elapsed());
         drop(d);
         let ms = |d: Duration| d.as_secs_f32() * 1e3;
@@ -1186,7 +1195,7 @@ impl Tab {
                     timed("new page", || self.commit(l, res));
                 }
             }
-            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
+            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Timed { gen } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
             Msg::Net { gen, id, .. } if self.page.as_ref().is_some_and(|p| matches!(p.host.doc.borrow().wants.get(&id), Some((Want::Js(_), _)))) => self.arrived(gen, m),
             Msg::Net { gen, id, res } => {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
@@ -1684,7 +1693,7 @@ impl Tab {
 
     /// Where a frame goes is decided outside.
     fn open(&mut self, o: Open) {
-        let Open { nav, from, text } = o;
+        let Open { nav, from, text, note } = o;
         let Some(u) = Url::parse(&nav.url).filter(|u| u.scheme != "javascript") else { return };
         let how = if nav.replace || self.hist.is_empty() { How::Replace } else { How::Push };
         let same = self.page.as_ref().is_some_and(|p| p.host.doc.borrow().url.without_fragment() == u.without_fragment());
@@ -1694,9 +1703,10 @@ impl Tab {
         let referrer = if !from.is_http() || from.scheme == "https" && u.scheme == "http" { String::new() } else if from.origin() == u.origin() { from.without_fragment().to_string() } else { format!("{}/", from.origin()) };
         // Such a text is in standards mode without saying so.
         let Some((text, base)) = text else {
+            self.note = note;
             return self.start(u, how, nav.post, referrer, Some(from), Kept::Fresh, (nav.rules, nav.form));
         };
-        let r = Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(format!("<!doctype html>{text}").into_bytes()), redirected: false };
+        let r = Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(format!("<!doctype html>{text}").into_bytes()), redirected: false, times: Default::default() };
         self.start(u, how, None, referrer, Some(from), Kept::Fresh, (nav.rules, false));
         if let Some(l) = &mut self.load {
             // Not the empty page that `start` has found.
@@ -1722,6 +1732,7 @@ impl Tab {
     pub fn start(&mut self, u: Url, how: How, post: Option<(String, Body)>, referrer: String, from: Option<Url>, kept: Kept, (rules, form): (Csp, bool)) {
         // Only `navigate` says so, and for this one load: frames, other windows and the history never do.
         let agreed = std::mem::take(&mut self.agreed);
+        let note = self.note.take();
         if external_url_ok(&u.to_string()) {
             return self.open_external(&u, from.is_some());
         }
@@ -1742,7 +1753,7 @@ impl Tab {
         }
         let id = self.next;
         self.next += 1;
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, tally) = (Arc::new(AtomicBool::new(false)), Arc::new(Tally::default()));
         if self.cfg.within.is_none() && u.is_http() {
             crate::util::mark(|| "go".into());
         }
@@ -1754,7 +1765,7 @@ impl Tab {
         }
         // Nobody goes back to the empty page.
         let how = if first && how == How::Push && self.page.is_some() { How::Replace } else { how };
-        self.load = Some(Load { id, how, kept, post: post.clone(), referrer, asked: u.to_string(), from: from.clone(), base: None, rules: rules.clone(), stop: stop.clone(), early: None });
+        self.load = Some(Load { id, how, kept, post: post.clone(), referrer, asked: u.to_string(), from: from.clone(), base: None, rules: rules.clone(), stop: stop.clone(), early: None, tally: tally.clone() });
         let (tx, halt, away) = (self.tx.clone(), self.stop.clone(), self.away.clone());
         let send = move |res| {
             // The page that is there may have asked something. It is over, and must not hold the next one.
@@ -1776,7 +1787,7 @@ impl Tab {
             let b = l.lock().unwrap().get(&u.to_string()).cloned();
             // A page around a picture would not find it.
             let save = |m: &str| framed.is_none() && ["image/", "video/", "audio/"].iter().any(|t| m.starts_with(t));
-            return send(b.and_then(|(b, mime)| Some((b.whole().ok()?, mime))).map(|(body, mime)| Response { url: u, status: 200, status_text: "OK".into(), headers: [save(&mime).then(|| ("content-disposition".into(), "attachment".into())), Some(("content-type".into(), mime))].into_iter().flatten().collect(), body, redirected: false }).ok_or("The address does not exist any more.".into()));
+            return send(b.and_then(|(b, mime)| Some((b.whole().ok()?, mime))).map(|(body, mime)| Response { url: u, status: 200, status_text: "OK".into(), headers: [save(&mime).then(|| ("content-disposition".into(), "attachment".into())), Some(("content-type".into(), mime))].into_iter().flatten().collect(), body, redirected: false, times: Default::default() }).ok_or("The address does not exist any more.".into()));
         }
         if !u.is_http() && !u.is_ext() && u.scheme != "data" && !(u.scheme == "graviton-cert" && agreed && framed.is_none() && post.is_none()) {
             // Web pages must not open local files.
@@ -1798,7 +1809,7 @@ impl Tab {
             r.body = body;
         }
         (r.kept, r.replace) = (kept, how != How::Push || self.hist.is_empty());
-        r.cancel = Some(stop);
+        (r.cancel, r.note) = (Some(stop), note);
         let guard = |rules: Csp, dir, also| Guard { rules, dir, trust: Trust::default(), upgrade, also };
         let of_frame = around.filter(|c| !c.is_empty()).map(|c| guard(c, Dir::Frame, None));
         r.guard = if form && !rules.is_empty() { Some(guard(rules, Dir::Form, of_frame.map(Box::new))) } else { of_frame.or_else(|| upgrade.then(|| guard(Csp::default(), Dir::Frame, None))) }.map(Arc::new);
@@ -1818,12 +1829,14 @@ impl Tab {
                 out(Out::Load(l));
                 Some(Took::File(Box::new(s)))
             };
-            let e = Early::follow(&mut r, self.cfg.within.clone(), save, move |r| begin(Ok(r)));
+            let e = Early::follow(&mut r, tally.clone(), self.cfg.within.clone(), save, move |r| begin(Ok(r)));
             l.early = Some(e.clone());
+            tally.ask();
             net().fetch(r, move |res| {
                 if let Some(s) = saver.lock().unwrap().take() {
                     return s.end(res);
                 }
+                res.iter().for_each(|r| tally.came(r, true));
                 // Some of the page is better than none.
                 if !e.finish() {
                     if let Ok(r) = &res {
@@ -2165,7 +2178,7 @@ impl Tab {
                 let u = Url::parse("about:blank").unwrap();
                 let (body, token) = if within.is_some() && (e == BLOCKED || csp::told(&e).is_some()) { (String::new(), None) } else { error_page(&e) };
                 cert = token.filter(|_| within.is_none()).and_then(|t| Url::parse(&format!("graviton-cert:{t}"))).map(|u| u.to_string());
-                Response { url: u, status: 0, status_text: String::new(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(body.into_bytes()), redirected: false }
+                Response { url: u, status: 0, status_text: String::new(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(body.into_bytes()), redirected: false, times: Default::default() }
             }
         };
         let mime = r.mime();
@@ -2241,7 +2254,11 @@ impl Tab {
                 self.push(Entry { url: shown.clone(), title: String::new(), state: "null".into(), doc, scroll: (0., 0.), post: l.post.clone(), rules: handed });
             }
         }
-        let early = l.early.clone().filter(|_| !failed).unwrap_or_default();
+        if l.tally.page().is_none() {
+            // Of one that a server still sends the rest follows.
+            l.tally.came(&r, !l.is_http());
+        }
+        let early = l.early.clone().filter(|_| !failed).unwrap_or_else(|| Arc::new(Early::new(l.tally.clone())));
         let known = html && early.knows();
         let mut open = false;
         let src = if known {
@@ -2312,7 +2329,7 @@ impl Tab {
         if html && !known {
             d.charset = crate::net::page_charset(&r.body, r.header("content-type"));
         }
-        d.early = Some(early.clone());
+        (d.early, d.tally) = (Some(early.clone()), l.tally.clone());
         d.stop = l.stop.clone();
         (d.visible, d.focused, d.transparent) = (self.cfg.visible, self.focused, self.cfg.privileged || within.is_some());
         d.force_dark = self.cfg.look.forces(&r.url, within.is_some());
@@ -2362,7 +2379,8 @@ impl Tab {
             }
         };
         let host = js.host.clone();
-        host.doc.borrow_mut().t0 = host.start;
+        host.clock.turn(&l.tally);
+        host.doc.borrow_mut().t0 = l.tally.zero;
         host.allow.set(allow);
         {
             let (mut s, mut parser) = (host.s.borrow_mut(), Parser::new(src).with_shades());
@@ -2389,6 +2407,8 @@ impl Tab {
         }
         self.calm.packed = 0;
         super::frame_doc::is_from(self.win, host.origin());
+        // As many files as `performance` has room for.
+        super::timing::wake(&host, 250);
         self.page = Some(Page { restore, ..Page::new(js, doc) });
         if self.cfg.within.is_none() {
             crate::util::mark(|| "committed".into());

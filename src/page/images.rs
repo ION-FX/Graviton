@@ -68,7 +68,7 @@ pub struct Images {
     pub film: HashMap<NodeId, super::media::Film>,
     pub base: Url,
     /// URLs that layout or paint needed but nobody has requested yet.
-    pub asked: RefCell<Vec<Rc<str>>>,
+    pub asked: RefCell<Vec<(Rc<str>, &'static str)>>,
     pub tx: Sender<Msg>,
     pub gen: u32,
     /// Decode on the calling thread; used for one-off renders.
@@ -295,11 +295,12 @@ impl Images {
         r
     }
 
-    fn ask(&self, u: &Rc<str>) {
+    /// `by`: see `Entry::by` in `times.rs`.
+    fn ask(&self, u: &Rc<str>, by: &'static str) {
         if !u.is_empty() && !self.map.contains_key(u) {
             let mut a = self.asked.borrow_mut();
-            if !a.contains(u) {
-                a.push(u.clone());
+            if !a.iter().any(|x| x.0 == *u) {
+                a.push((u.clone(), by));
             }
         }
     }
@@ -353,18 +354,22 @@ impl Pics for Images {
     }
     fn url(&mut self, url: &str, w: i32, h: i32) -> Option<Arc<Bitmap>> {
         let u = self.resolve(url);
-        self.ask(&u);
+        self.ask(&u, "css");
         self.get(&u, w, h)
+    }
+    fn image_size(&self, url: &str) -> Option<(f32, f32)> {
+        self.ask(&self.resolve(url), "image");
+        self.url_size(url)
     }
     fn url_size(&self, url: &str) -> Option<(f32, f32)> {
         let u = self.resolve(url);
-        self.ask(&u);
+        self.ask(&u, "css");
         self.size_of(&u)
     }
     fn sheet(&mut self, url: &str) -> Option<Box<SvgImage>> {
         let u = self.resolve(url);
         let web = Url::parse(&u).filter(|u| u.origin() == self.base.origin())?.is_http();
-        self.ask(&u);
+        self.ask(&u, "css");
         // `<base>` can call any site the page's own. On the web only what was found to be that is read into the page.
         let s = &mut self.map.get_mut(&u).filter(|i| i.open || !web)?.state;
         if !matches!(s, State::Svg(_)) {

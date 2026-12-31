@@ -2237,28 +2237,127 @@ class IntersectionObserver {
   constructor(cb, o = {}) { hide(this, '_cb', cb); hide(this, '_t', new Map()); this._root = o.root || null; this._rootMargin = o.rootMargin || '0px 0px 0px 0px'; this._thresholds = [].concat(o.threshold ?? 0).map(Number).sort((a, b) => a - b); if (!this._thresholds.length) this._thresholds.push(0); const m = this._rootMargin.trim().split(/\s+/); hide(this, '_m', [m[0], m[1] ?? m[0], m[2] ?? m[0], m[3] ?? m[1] ?? m[0]].map(s => [parseFloat(s) || 0, s.endsWith('%')])); hide(this, '_q', []); }
   observe(e) { const to = foreign(e); if (to) return farWatch(this, 'io', to, aimOf(this)); ids(e); if (!this._t.has(e)) { this._t.set(e, -1); hide(this, '_f', null); } IOs.add(this); N.watch(); } unobserve(e) { const to = foreign(e); if (to) return farUnwatch(this, to); hide(this, '_f', null); this._t.delete(e); if (!this._t.size) IOs.delete(this); } disconnect() { farRest(this); hide(this, '_f', null); this._t.clear(); IOs.delete(this); } takeRecords() { return this._q.splice(0); }
 }
-const POs = new Set(), byStart = (a, b) => a.startTime - b.startTime;
-class PerformanceObserverEntryList { getEntries() { return this._l.slice(); } getEntriesByName(n, t) { return this._l.filter(e => e.name === String(n) && (t === undefined || e.entryType === t)); } getEntriesByType(t) { return this._l.filter(e => e.entryType === String(t)); } }
+// ---- how long everything takes
+const POs = new Set(), byStart = (a, b) => a.startTime - b.startTime, stage = i => N.stage(i);
+const ofType = (l, t) => l.filter(e => e.entryType === String(t)), ofName = (l, n, t) => l.filter(e => e.name === String(n) && (t === undefined || e.entryType === String(t)));
+class PerformanceObserverEntryList { getEntries() { return this._l.slice(); } getEntriesByName(n, t) { return ofName(this._l, n, t); } getEntriesByType(t) { return ofType(this._l, t); } }
 named.PerformanceObserverEntryList = PerformanceObserverEntryList; named.CaretPosition = CaretPosition;
+// What can be observed here. Of the rest scripts ask whether it is in this list.
+const watchable = Object.freeze(bare ? ['mark', 'measure', 'resource'] : ['event', 'first-input', 'mark', 'measure', 'navigation', 'paint', 'resource', 'visibility-state']);
 class PerformanceObserver {
-  constructor(cb) { if (typeof cb !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'."); hide(this, '_f', cb); hide(this, '_k', new Set()); hide(this, '_l', []); }
-  observe(o) { if (!o || !o.entryTypes && !o.type) throw new TypeError("Failed to execute 'observe' on 'PerformanceObserver': An observe() call must not include both or neither of entryTypes and type arguments."); if (this._ty && this._ty !== (o.type ? 'type' : 'entryTypes')) throw new DOMException("Failed to execute 'observe' on 'PerformanceObserver': This PerformanceObserver has performed observe({type:...}), therefore it cannot perform observe({entryTypes:...}), or the other way round.", 'InvalidModificationError'); hide(this, '_ty', o.type ? 'type' : 'entryTypes'); if (o.entryTypes) this._k = new Set(o.entryTypes); else this._k.add(o.type); POs.add(this); if (o.type && o.buffered) for (const e of marks) if (e.entryType === o.type) this._add(e); }
-  _add(e) { if (this._l.push(e) === 1) soon(() => { const l = this.takeRecords().sort(byStart); if (l.length) this._f(hide(Object.create(PerformanceObserverEntryList.prototype), '_l', l), this); }); }
-  disconnect() { POs.delete(this); this._l = []; } takeRecords() { const l = this._l; this._l = []; return l; }
+  static get supportedEntryTypes() { return watchable; }
+  constructor(cb) { if (typeof cb !== 'function') throw new TypeError("Failed to construct 'PerformanceObserver': parameter 1 is not of type 'Function'."); hide(this, '_f', cb); hide(this, '_k', new Set()); hide(this, '_l', []); hide(this, '_ty', ''); hide(this, '_d', 104); hide(this, '_n', 0); }
+  observe(o) {
+    const no = t => `Failed to execute 'observe' on 'PerformanceObserver': ${t}`, many = o?.entryTypes !== undefined, how = many ? 'entryTypes' : 'type';
+    if (!o || !many && o.type === undefined) throw new TypeError(no('An observe() call must include either entryTypes or type arguments.'));
+    if (many && (o.type !== undefined || o.buffered !== undefined || o.durationThreshold !== undefined)) throw new TypeError(no('An observe() call must not include both entryTypes and other arguments.'));
+    if (this._ty && this._ty !== how) throw new DOMException(no('This PerformanceObserver has performed observe({type:...}), therefore it cannot perform observe({entryTypes:...}), or the other way round.'), 'InvalidModificationError');
+    const l = (many ? [...o.entryTypes].map(String) : [String(o.type)]).filter(t => watchable.includes(t));
+    if (!l.length) return;
+    hide(this, '_ty', how);
+    // What has been there before is only for those who ask for it.
+    look(); if (many) this._k = new Set(l); else this._k.add(l[0]);
+    if (l.includes('event')) this._d = Math.max(16, o.durationThreshold === undefined ? 104 : +o.durationThreshold || 0);
+    POs.add(this);
+    if (!many && o.buffered) for (const e of buffered(l[0])) this._add(e);
+    if (l.includes('resource')) arm();
+  }
+  _add(e) { if (this._l.push(e) === 1) soon(() => { const l = this.takeRecords().sort(byStart); if (l.length) this._f(hide(Object.create(PerformanceObserverEntryList.prototype), '_l', l), this, this._n++ ? {} : { droppedEntriesCount: 0 }); }); }
+  disconnect() { POs.delete(this); this._l = []; this._k.clear(); } takeRecords() { const l = this._l; this._l = []; return l; }
 }
-PerformanceObserver.supportedEntryTypes = Object.freeze(['mark', 'measure']);
-// Only marks, measures and the page itself are ever there; of the others scripts ask whether the classes exist.
-class PerformanceEntry { toJSON() { return { ...this._e }; } }
-for (const k of ['name', 'entryType', 'startTime', 'duration']) Object.defineProperty(PerformanceEntry.prototype, k, { get() { return this._e[k]; }, enumerable: true, configurable: true });
-class PerformanceMark extends PerformanceEntry { constructor(n, o) { super(); if (o != null && typeof o !== 'object') throw new TypeError("Failed to construct 'PerformanceMark': The provided value is not of type 'PerformanceMarkOptions'."); if (o && o.startTime !== undefined) { const t = +o.startTime; if (!isFinite(t) || t < 0) throw new TypeError("Failed to construct 'PerformanceMark': The start time is not a time."); o = { startTime: t, detail: o.detail }; } if (!bare && String(n) in performance.timing) throw new DOMException(`Failed to construct 'PerformanceMark': '${n}' is part of the PerformanceTiming interface, and cannot be used as a mark name.`, 'SyntaxError'); hide(this, '_e', { name: String(n), entryType: 'mark', startTime: (o && o.startTime) ?? N.now(), duration: 0, detail: structuredClone((o && o.detail) ?? null) }); } get detail() { return this._e.detail; } }
-class PerformanceMeasure extends PerformanceEntry { get detail() { return this._e.detail; } } class PerformanceEventTiming extends PerformanceEntry { } class PerformancePaintTiming extends PerformanceEntry { }
+const inform = e => { for (const o of POs) if (o._k.has(e.entryType) && !(e.entryType === 'event' && e.duration < o._d)) o._add(e); return e; };
+// Only this script makes them, except for marks.
+let making = false;
+class PerformanceEntry { constructor() { if (!making) throw new TypeError('Illegal constructor'); making = false; } toJSON() { return { ...this._e }; } }
+const entry = (C, e) => hide(Object.create(C.prototype), '_e', e);
+class PerformanceMark extends PerformanceEntry {
+  constructor(n, o) {
+    if (arguments.length === 0) throw new TypeError("Failed to construct 'PerformanceMark': 1 argument required, but only 0 present.");
+    making = true; super(); if (o != null && typeof o !== 'object') throw new TypeError("Failed to construct 'PerformanceMark': The provided value is not of type 'PerformanceMarkOptions'.");
+    if (o && o.startTime !== undefined) { const t = +o.startTime; if (!isFinite(t) || t < 0) throw new TypeError("Failed to construct 'PerformanceMark': The start time is not a time."); o = { startTime: t, detail: o.detail }; }
+    if (!bare && String(n) in performance.timing) throw new DOMException(`Failed to construct 'PerformanceMark': '${n}' is part of the PerformanceTiming interface, and cannot be used as a mark name.`, 'SyntaxError');
+    hide(this, '_e', { name: String(n), entryType: 'mark', startTime: (o && o.startTime) ?? N.now(), duration: 0, detail: structuredClone((o && o.detail) ?? null) });
+  }
+}
+class PerformanceMeasure extends PerformanceEntry { } class PerformancePaintTiming extends PerformanceEntry { } class VisibilityStateEntry extends PerformanceEntry { } class PerformanceLongTaskTiming extends PerformanceEntry { }
+class PerformanceEventTiming extends PerformanceEntry { get target() { const e = this._to; return e && document.contains(e) ? e : null; } }
 class PerformanceResourceTiming extends PerformanceEntry { } class PerformanceNavigationTiming extends PerformanceResourceTiming { }
-for (const [C, l] of [[PerformanceResourceTiming, 'initiatorType nextHopProtocol workerStart redirectStart redirectEnd fetchStart domainLookupStart domainLookupEnd connectStart connectEnd secureConnectionStart requestStart responseStart responseEnd transferSize encodedBodySize decodedBodySize serverTiming'], [PerformanceNavigationTiming, 'unloadEventStart unloadEventEnd domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd type redirectCount']])
+class PerformanceServerTiming { constructor() { throw new TypeError('Illegal constructor'); } toJSON() { return { ...this._e }; } }
+for (const [C, l] of [[PerformanceEntry, 'name entryType startTime duration'], [PerformanceMark, 'detail'], [PerformanceMeasure, 'detail'], [PerformancePaintTiming, 'paintTime presentationTime'], [PerformanceEventTiming, 'processingStart processingEnd cancelable interactionId'], [PerformanceServerTiming, 'name duration description'],
+  [PerformanceResourceTiming, 'initiatorType deliveryType nextHopProtocol renderBlockingStatus contentType contentEncoding workerStart redirectStart redirectEnd fetchStart domainLookupStart domainLookupEnd connectStart connectEnd secureConnectionStart requestStart responseStart firstInterimResponseStart finalResponseHeadersStart responseEnd transferSize encodedBodySize decodedBodySize responseStatus serverTiming'],
+  [PerformanceNavigationTiming, 'unloadEventStart unloadEventEnd domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd type redirectCount activationStart criticalCHRestart notRestoredReasons']])
   for (const k of l.split(' ')) prop(C.prototype, k, Object.getOwnPropertyDescriptor({ get [k]() { return this._e[k]; } }, k).get);
-// How far the page has come, in milliseconds after its start; 0 is not yet. That begins with the answer of the server, so
-// what comes before that takes no time here.
+// What a server says of its own times: `db;dur=5.5;desc="a b", cache`.
+const serverTimes = s => {
+  const l = [], word = /\s*([^\s,;="]+)\s*/y, value = /=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,;"]*))[^,;]*/y; let i = 0;
+  const take = r => { r.lastIndex = i; const m = r.exec(s); if (m !== null) i = r.lastIndex; return m; };
+  while (i < s.length) {
+    const n = take(word), t = { name: n && n[1], duration: 0, description: '' }, had = new Set();
+    while (s[i] === ';') {
+      i++; const k = take(word), v = take(value); if (k === null) continue;
+      const name = k[1].toLowerCase(), x = v === null ? '' : v[1] !== undefined ? v[1].replace(/\\(.)/g, '$1') : v[2];
+      if (had.has(name)) continue; had.add(name);
+      if (name === 'dur') t.duration = parseFloat(x) || 0; else if (name === 'desc') t.description = x;
+    }
+    if (n !== null) l.push(entry(PerformanceServerTiming, t));
+    i = s.indexOf(',', i) + 1; if (i === 0) break;
+  }
+  return l;
+};
+// What a file or the page itself has to say, in the order that `told` in `timing.rs` gives it.
+const fileOf = ([name, initiatorType, nextHopProtocol, contentType, contentEncoding, server, startTime, redirectStart, redirectEnd, fetchStart, domainLookupStart, domainLookupEnd, connectStart, connectEnd, secureConnectionStart, requestStart, responseStart, responseEnd, transferSize, encodedBodySize, decodedBodySize, responseStatus, cached, held], entryType) =>
+  ({ name, entryType, startTime, duration: responseEnd - startTime, initiatorType, deliveryType: cached ? 'cache' : '', nextHopProtocol, renderBlockingStatus: held ? 'blocking' : 'non-blocking', contentType, contentEncoding, workerStart: 0, redirectStart, redirectEnd, fetchStart, domainLookupStart, domainLookupEnd, connectStart, secureConnectionStart, connectEnd, requestStart, responseStart, firstInterimResponseStart: 0, finalResponseHeadersStart: responseStart, responseEnd, transferSize, encodedBodySize, decodedBodySize, responseStatus, serverTiming: serverTimes(server) });
+// How far the page has come, in milliseconds after its start; 0 is not yet.
 const STAGES = ['domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'], KINDS = ['navigate', 'reload', 'back_forward'];
-const visit = () => { const e = Object.create(PerformanceNavigationTiming.prototype), t = { name: location.href, entryType: 'navigation', startTime: 0, duration: N.stage(5), initiatorType: 'navigation', nextHopProtocol: '' }; for (const k of 'workerStart redirectStart redirectEnd fetchStart domainLookupStart domainLookupEnd connectStart connectEnd secureConnectionStart requestStart responseStart responseEnd transferSize encodedBodySize decodedBodySize'.split(' ')) t[k] = 0; t.serverTiming = []; t.unloadEventStart = t.unloadEventEnd = 0; STAGES.forEach((k, i) => { t[k] = N.stage(i); }); t.type = KINDS[N.opened()]; t.redirectCount = 0; return hide(e, '_e', t); }; class PerformanceLongTaskTiming extends PerformanceEntry { }
+const pageNow = () => { const t = N.visited(), e = fileOf(t ?? ['', '', '', '', '', '', ...Array(18).fill(0)], 'navigation'); e.name = location.href; e.initiatorType = 'navigation'; e.duration = stage(5); e.unloadEventStart = 0; e.unloadEventEnd = 0; STAGES.forEach((k, i) => { e[k] = stage(i); }); e.type = KINDS[N.opened()]; e.redirectCount = t ? t[24] : 0; e.activationStart = 0; e.criticalCHRestart = 0; e.notRestoredReasons = null; return e; };
+// There is one for each page, which says more and more as the page goes on.
+let visited = null, states = [];
+const visit = () => visited || (visited = Object.defineProperty(Object.create(PerformanceNavigationTiming.prototype), '_e', { get: pageNow }));
+const stateOf = (name, startTime) => entry(VisibilityStateEntry, { name, entryType: 'visibility-state', startTime, duration: 0 });
+const stated = () => { if (!states.length) states.push(stateOf(document.visibilityState, 0)); return states; };
+// The files, as many as there is room for, and those that wait for room, which a page can make when it hears of that.
+let marks = [], files = [], waiting = [], from = 0, room = 250, full = false, painted = 0, slow = [];
+const roomless = () => {
+  while (waiting.length) {
+    const was = waiting.length; if (files.length >= room) deliver(performance, new Event('resourcetimingbufferfull'));
+    while (waiting.length && files.length < room) files.push(waiting.shift());
+    if (was <= waiting.length) waiting = [];
+  }
+  full = false; arm();
+};
+const look = () => {
+  const [n, l] = N.timings(from); from = n;
+  for (const a of l) { const e = inform(entry(PerformanceResourceTiming, fileOf(a, 'resource'))); if (files.length < room && !full) files.push(e); else { waiting.push(e); if (!full) { full = true; soon(roomless); } } }
+  while (!bare && painted < 2 && N.firstPaint(painted) > 0) { const t = N.firstPaint(painted); noted(entry(PerformancePaintTiming, { name: ['first-paint', 'first-contentful-paint'][painted++], entryType: 'paint', startTime: t, duration: 0, paintTime: t, presentationTime: t })); }
+};
+// Has `timed` called for the next file if somebody waits for it, or else when there is no room any more.
+const arm = () => { const heard = [...POs].some(o => o._k.has('resource')); if (heard || files.length < room) N.timed(from + (heard ? 0 : room - files.length)); else if (performance[H]?.resourcetimingbufferfull || performance[L]?.resourcetimingbufferfull?.length) N.timed(from); };
+const buffered = t => t === 'resource' ? files : t === 'event' ? slow : t === 'visibility-state' ? stated() : t === 'navigation' ? stage(5) ? [visit()] : [] : ofType(marks, t);
+const allEntries = () => { look(); return bare ? [...files, ...marks] : [visit(), ...stated(), ...files, ...marks]; };
+const noted = e => { marks.push(e); if (marks.length > 10000) marks.shift(); return inform(e); };
+// ---- how long it takes until what somebody does can be seen
+const COUNTED = new Set('auxclick click contextmenu dblclick mousedown mouseenter mouseleave mouseout mouseover mouseup pointerover pointerenter pointerdown pointerup pointercancel pointerout pointerleave gotpointercapture lostpointercapture keydown keypress keyup beforeinput input compositionstart compositionupdate compositionend dragstart dragend dragenter dragleave dragover drop'.split(' '));
+const counts = new Map(); for (const k of COUNTED) counts.set(k, 0);
+const eventCounts = brand('EventCounts', {}); def(named.EventCounts.prototype, { get(k) { return counts.get(String(k)); }, has(k) { return counts.has(String(k)); }, keys() { return counts.keys(); }, values() { return counts.values(); }, entries() { return counts.entries(); }, forEach(f, t) { counts.forEach((v, k) => f.call(t, v, k, this)); } });
+prop(named.EventCounts.prototype, 'size', Object.getOwnPropertyDescriptor({ get size() { return counts.size; } }, 'size').get); hide(named.EventCounts.prototype, Symbol.iterator, named.EventCounts.prototype.entries);
+let unseen = [], firstIn = false, acts = 0, act = 0, actNo = 100 + Math.floor(Math.random() * 9900);
+// Which of what the user does it belongs to: a key or a click with all that comes of it.
+const actOf = t => { if (t === 'pointerdown' || t === 'keydown') { acts++; act = actNo += 7; } return /^(pointerdown|pointerup|click|keydown|keyup)$/.test(t) ? act : 0; };
+const counted = (ev, on, f) => {
+  const s = ev[S], n = counts.get(s.type); if (n === undefined || bare) return f();
+  counts.set(s.type, n + 1); const interactionId = actOf(s.type), start = N.now(), startTime = Math.min(s.time, start);
+  try { return f(); } finally { unseen.push([{ name: s.type, entryType: 'event', startTime, duration: 0, processingStart: start, processingEnd: N.now(), cancelable: s.cancelable, interactionId }, on]); if (!N.nextPaint()) seenAt(N.now()); else if (unseen.length > 1000) seenAt(N.now()); }
+};
+const seenAt = at => {
+  const l = unseen; unseen = [];
+  for (const [e, on] of l) {
+    e.duration = Math.max(0, Math.round((at - e.startTime) / 8) * 8);
+    const of = e => hide(entry(PerformanceEventTiming, e), '_to', on instanceof Node ? on : null);
+    if (!firstIn && /^(pointerdown|mousedown|click|keydown)$/.test(e.name)) { firstIn = true; noted(of({ ...e, entryType: 'first-input' })); }
+    if (e.duration < 16) continue;
+    const x = inform(of(e)); if (e.duration >= 104 && slow.length < 150) slow.push(x);
+  }
+};
 class ReportingObserver { observe() { } disconnect() { } takeRecords() { return []; } }
 // What an observer looks at, for the native side: elements, their numbers and what they were
 // like at the last look. Kept until the observer gets other targets.
@@ -2662,7 +2761,8 @@ class CacheStorage {
 }
 const caches = Object.create(CacheStorage.prototype);
 const inflight = new Map(); let fid = BASE;
-const send = (o, cb) => { const id = fid = after(fid); inflight.set(id, cb); N.fetch(id, o.method, o.url, o.headers.flat(), o.body, o.credentials, o.redirect, o.cache, o.mode, !!cb.flow, !!cb.sent); return id; };
+const send = (o, cb) => { const id = fid = after(fid); inflight.set(id, cb); N.fetch(id, o.method, o.url, o.headers.flat(), o.body, o.credentials, o.redirect, o.cache, o.mode, !!cb.flow, !!cb.sent, o.by || 0); return id; };
+const BEACON = {};
 async function fetch(i, o) {
   const q = new Request(i, o), r = q._r;
   r.signal.throwIfAborted();
@@ -2682,7 +2782,7 @@ async function fetch(i, o) {
       if (!head) return c.enqueue(new Uint8Array(a[0]));
       const s = new ReadableStream({ type: 'bytes', start(x) { c = x; }, cancel() { if (inflight.delete(id)) N.abort(id); } }); answer(a[1], a[2], a[3], a[4], s, a[6]);
     };
-    const id = send({ method: r.method, url: r.url, headers: [...r.headers], body: body ? blobWire(body) : null, credentials: r.credentials, redirect: r.redirect, cache: r.cache, mode: r.mode }, done);
+    const id = send({ method: r.method, url: r.url, headers: [...r.headers], body: body ? blobWire(body) : null, credentials: r.credentials, redirect: r.redirect, cache: r.cache, mode: r.mode, by: arguments[2] === BEACON ? 2 : 0 }, done);
     const stop = () => { if (inflight.delete(id)) { N.abort(id); if (c) c.error(r.signal.reason); else no(r.signal.reason); } }; r.signal.addEventListener('abort', stop);
   });
 }
@@ -2724,7 +2824,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       if (this._readyState < 2) { head(st, text, url, heads); if (!same()) return; more(buf); if (!same()) return; } hide(this, '_id', 0); hide(this, '_sent', false); this._s(4); if (this._readyState !== 4) return; this._e('load'); this._e('loadend');
     };
     done.flow = (first, ...a) => first ? head(a[1], a[2], a[3], a[4]) : more(a[0]); done.sent = sent;
-    const o = { method, url, headers: [...h], body: body ? blobWire(body) : null, credentials: this.withCredentials ? 'include' : 'same-origin', redirect: 'follow', cache: 'default', mode: 'cors' };
+    const o = { method, url, headers: [...h], body: body ? blobWire(body) : null, credentials: this.withCredentials ? 'include' : 'same-origin', redirect: 'follow', cache: 'default', mode: 'cors', by: 1 };
     if (!later) {
       const r = N.fetchSync(o.method, o.url, o.headers.flat(), o.body, o.credentials); hide(this, '_up', 0); if (r[0] !== null) { this._clear(); this._readyState = 4; throw new DOMException(`Failed to load '${url}'.`, 'NetworkError'); } return done(...r);
     }
@@ -2831,7 +2931,7 @@ function workerScope() {
     URL URLSearchParams Blob File FileReader FormData Headers Request Response fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget ReadableStream ReadableStreamDefaultReader ReadableStreamBYOBReader ReadableStreamDefaultController WritableStream WritableStreamDefaultWriter WritableStreamDefaultController TransformStream TransformStreamDefaultController CountQueuingStrategy
     IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRecord IDBRequest IDBTransaction IDBVersionChangeEvent indexedDB
     WebAssembly Cache CacheStorage caches ByteLengthQueuingStrategy structuredClone queueMicrotask MessagePort MessageChannel BroadcastChannel WebSocket EventSource Worker setTimeout setInterval clearTimeout clearInterval requestAnimationFrame cancelAnimationFrame Crypto SubtleCrypto
-    crypto CryptoKey console performance Performance PerformanceObserver PerformanceEntry PerformanceMark PerformanceMeasure PerformanceResourceTiming navigator location self origin isSecureContext crossOriginIsolated scheduler reportError
+    crypto CryptoKey console performance Performance PerformanceObserver PerformanceEntry PerformanceMark PerformanceMeasure PerformanceObserverEntryList PerformanceResourceTiming PerformanceServerTiming navigator location self origin isSecureContext crossOriginIsolated scheduler reportError
     createImageBitmap ImageBitmap ImageData OffscreenCanvas OffscreenCanvasRenderingContext2D CanvasGradient CanvasPattern TextMetrics Path2D FontFace`.split(/\s+/));
   for (const k of Object.getOwnPropertyNames(G)) if (!bare.has(k) && !keep.has(k)) delete G[k];
   Object.setPrototypeOf(G, DedicatedWorkerGlobalScope.prototype);
@@ -2921,7 +3021,7 @@ class EventSource extends EventTarget {
     const done = (err, st, text, url, heads, b) => { if (err !== null) return this._end(/blocked/.test(err) ? 2 : 0); if (!e.st) head(st, heads); if (e.st === 1 && b.byteLength) feed(b); this._end(0); };
     done.flow = (first, ...a) => first ? head(a[1], a[4]) : e.st === 1 && feed(a[0]);
     const headers = [['Accept', 'text/event-stream']]; if (e.last && from === location.origin) headers.push(['Last-Event-ID', e.last]);
-    e.id = send({ method: 'GET', url: e.url, headers, body: null, credentials: e.cred ? 'include' : 'same-origin', redirect: 'follow', cache: 'no-store', mode: 'cors' }, done);
+    e.id = send({ method: 'GET', url: e.url, headers, body: null, credentials: e.cred ? 'include' : 'same-origin', redirect: 'follow', cache: 'no-store', mode: 'cors', by: 3 }, done);
   }
 }
 ['CONNECTING', 'OPEN', 'CLOSED'].forEach((k, i) => { for (const o of [EventSource, EventSource.prototype]) Object.defineProperty(o, k, { value: i, enumerable: true }); }); addHandlers(EventSource.prototype, ['open', 'message', 'error']);
@@ -2981,16 +3081,18 @@ const store = local => {
 };
 const stm = { getItem(p) { return stBack(N.stGet(this[SK], stSafe(p))); }, setItem(p, v) { stPut(this[SK], p, v); }, removeItem(p) { N.stDel(this[SK], stSafe(p)); }, clear() { N.stClear(this[SK]); }, key(i) { return stBack(N.stKeys(this[SK])[i] ?? null); } };
 Object.defineProperty(Storage.prototype, 'length', { get() { return N.stKeys(this[SK]).length; }, enumerable: true, configurable: true });
-const performance = assignTo(new EventTarget(), { now: () => N.now(), timeOrigin: N.born(), mark(n, o) { return noted(new PerformanceMark(n, o)); }, measure(n, a, b) {
+const performance = assignTo(new EventTarget(), { now: () => N.now(), mark(n, o) { return noted(new PerformanceMark(...arguments)); }, measure(n, a, b) {
+  if (arguments.length === 0) throw new TypeError("Failed to execute 'measure' on 'Performance': 1 argument required, but only 0 present.");
   const dict = a && typeof a === 'object', o = dict ? a : { start: a, end: b }, no = (t, k) => { t = `Failed to execute 'measure' on 'Performance': ${t}`; throw k ? new DOMException(t, k) : new TypeError(t); };
   if (dict && Object.keys(a).length) { if (b !== undefined) no('If a non-empty PerformanceMeasureOptions object was passed, |end_mark| must not be passed.'); if (a.start === undefined && a.end === undefined) no("If a non-empty PerformanceMeasureOptions object was passed, at least one of its 'start' or 'end' properties must be present."); if (a.start !== undefined && a.end !== undefined && a.duration !== undefined) no("If a non-empty PerformanceMeasureOptions object was passed, it must not have all of its 'start', 'duration', and 'end' properties defined"); }
   const at = x => { if (typeof x === 'number' && dict) { if (!(x >= 0)) no('A time stamp cannot be negative.'); return x; } const m = marks.findLast(m => m.name === String(x) && m.entryType === 'mark'); if (m) return m.startTime; if (!bare && x in performance.timing) { const t = performance.timing[x]; if (!t) no(`'${x}' is empty: either the event hasn't happened yet, or it would provide cross-origin timing information.`, 'InvalidAccessError'); return t - performance.timing.navigationStart; } throw new DOMException(`Failed to execute 'measure' on 'Performance': The mark '${x}' does not exist.`, 'SyntaxError'); };
   const e = o.end != null ? at(o.end) : o.start != null && o.duration != null ? at(o.start) + o.duration : N.now(), s = o.start != null ? at(o.start) : o.duration != null ? e - o.duration : 0, m = Object.create(PerformanceMeasure.prototype); hide(m, '_e', { name: String(n), entryType: 'measure', startTime: s, duration: e - s, detail: structuredClone(o.detail ?? null) }); return noted(m);
-}, clearMarks(n) { marks = marks.filter(m => m.entryType !== 'mark' || n !== undefined && m.name !== n); }, clearMeasures(n) { marks = marks.filter(m => m.entryType !== 'measure' || n !== undefined && m.name !== n); }, clearResourceTimings() { }, setResourceTimingBufferSize() { }, getEntries: () => [visit(), ...marks].sort(byStart), getEntriesByName: (n, t) => [visit(), ...marks].filter(m => m.name === String(n) && (t === undefined || m.entryType === t)).sort(byStart), getEntriesByType: t => (t = String(t)) === 'navigation' ? [visit()] : marks.filter(m => m.entryType === t).sort(byStart), toJSON() { return { timeOrigin: performance.timeOrigin, timing: performance.timing, navigation: performance.navigation }; } });
-let marks = [];
-const noted = e => { marks.push(e); if (marks.length > 1000) marks.shift(); for (const o of POs) if (o._k.has(e.entryType)) o._add(e); return e; };
-performance.timing = {}; { const start = Math.round(performance.timeOrigin); for (const k of 'navigationStart fetchStart domainLookupStart domainLookupEnd connectStart connectEnd requestStart responseStart responseEnd domLoading'.split(' ')) performance.timing[k] = start; for (const k of ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'secureConnectionStart']) performance.timing[k] = 0; STAGES.forEach((k, i) => Object.defineProperty(performance.timing, k, { get: () => { const t = N.stage(i); return t && Math.round(performance.timeOrigin + t); }, configurable: true })); }
-performance.navigation = { get type() { return N.opened(); }, redirectCount: 0 };
+}, clearMarks(n) { marks = marks.filter(m => m.entryType !== 'mark' || n !== undefined && m.name !== n); }, clearMeasures(n) { marks = marks.filter(m => m.entryType !== 'measure' || n !== undefined && m.name !== n); }, clearResourceTimings() { look(); files = []; arm(); }, setResourceTimingBufferSize(n) { look(); room = n >>> 0; arm(); }, getEntries: () => allEntries().sort(byStart), getEntriesByName(n, t) { return ofName(allEntries(), n, t).sort(byStart); }, getEntriesByType(t) { return ofType(allEntries(), t).sort(byStart); }, toJSON() { return bare ? { timeOrigin: performance.timeOrigin } : { timeOrigin: performance.timeOrigin, timing: performance.timing, navigation: performance.navigation, eventCounts: Object.fromEntries(counts), interactionCount: acts }; } });
+prop(performance, 'timeOrigin', () => N.born());
+if (!bare) { performance.eventCounts = eventCounts; prop(performance, 'interactionCount', () => acts); }
+// The same as `visit` by the clock on the wall. 0 stays that where it means that something has not happened.
+performance.timing = {}; for (const k of 'navigationStart unloadEventStart unloadEventEnd redirectStart redirectEnd fetchStart domainLookupStart domainLookupEnd connectStart connectEnd secureConnectionStart requestStart responseStart responseEnd domLoading domInteractive domContentLoadedEventStart domContentLoadedEventEnd domComplete loadEventStart loadEventEnd'.split(' ')) prop(performance.timing, k, () => { const t = k === 'navigationStart' ? 0 : k === 'domLoading' ? N.begun() : pageNow()[k]; return t || !/^(unload|redirect|secure|dom[A-Z]|load|response)/.test(k) ? Math.round(N.born() + t) : 0; });
+performance.navigation = { get type() { return N.opened(); }, get redirectCount() { return pageNow().redirectCount; } };
 // Locks hold within the document only.
 const locks = new Map(), nextLock = n => { const l = locks.get(n); if (!l) return; while (l.q.length) { const r = l.q[0]; if (l.on.size && (r.mode === 'exclusive' || [...l.on][0].mode === 'exclusive')) return; l.q.shift(); l.on.add(r); r.go({ name: n, mode: r.mode }); } if (!l.on.size) locks.delete(n); };
 async function takeLock(n, o, f) {
@@ -3010,7 +3112,7 @@ const handlerAt = (s, u) => {
 };
 const navigator = Object.create(Navigator.prototype), langs = Object.freeze(N.langs());
 def(Navigator.prototype, { userAgent: N.ua, appVersion: N.ua.replace('Mozilla/', ''), appName: 'Netscape', appCodeName: 'Mozilla', product: 'Gecko', productSub: '20100101', oscpu: /\(([^)]*)\)/.exec(N.ua)?.[1] ?? N.system, vendor: '', vendorSub: '', platform: N.system, language: langs[0], languages: langs, cookieEnabled: true, onLine: true, hardwareConcurrency: N.cores, deviceMemory: 4, maxTouchPoints: 0, doNotTrack: null, webdriver: N.headless, pdfViewerEnabled: false, plugins: [], mimeTypes: [], globalPrivacyControl: false, userActivation: { get isActive() { return N.touched(); }, get hasBeenActive() { return N.touched(); } }, mediaCapabilities,
-  javaEnabled() { return false; }, unregisterProtocolHandler(s, u) { handlerAt(s, u); }, taintEnabled() { return false; }, sendBeacon(u, d = null) { if (!/^https?:/.test(new URL(String(u), document.baseURI).href)) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S)."); try { fetch(u, { method: 'POST', body: d, keepalive: true, mode: d instanceof Blob && !/^(|text\/plain|multipart\/form-data|application\/x-www-form-urlencoded)(;|$)/.test(d.type) ? 'cors' : 'no-cors', credentials: 'include' }).catch(() => { }); return true; } catch { return false; } }, vibrate() { return false; }, getGamepads() { return []; }, registerProtocolHandler(s, u) { handlerAt(s, u); },
+  javaEnabled() { return false; }, unregisterProtocolHandler(s, u) { handlerAt(s, u); }, taintEnabled() { return false; }, sendBeacon(u, d = null) { if (!/^https?:/.test(new URL(String(u), document.baseURI).href)) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S)."); try { fetch(u, { method: 'POST', body: d, keepalive: true, mode: d instanceof Blob && !/^(|text\/plain|multipart\/form-data|application\/x-www-form-urlencoded)(;|$)/.test(d.type) ? 'cors' : 'no-cors', credentials: 'include' }, BEACON).catch(() => { }); return true; } catch { return false; } }, vibrate() { return false; }, getGamepads() { return []; }, registerProtocolHandler(s, u) { handlerAt(s, u); },
   clipboard: { writeText: async t => { if (!N.copy(String(t))) throw new DOMException('Write permission denied.', 'NotAllowedError'); }, readText: () => Promise.reject(new DOMException('Read permission denied.', 'NotAllowedError')), write: () => Promise.reject(new DOMException('Not supported', 'NotAllowedError')) }, permissions: { query: d => Promise.resolve(brand('PermissionStatus', assignTo(new EventTarget(), { state: 'denied', name: d.name }), EventTarget)) }, storage: { estimate: () => idbUsage(), persist: () => Promise.resolve(true), persisted: () => Promise.resolve(true) }, locks: { request: takeLock, query: async () => { const l = k => [...locks].flatMap(([name, l]) => [...l[k]].map(r => ({ name, mode: r.mode, clientId: '' }))); return { held: l('on'), pending: l('q') }; } },
   mediaDevices: assignTo(new EventTarget(), { enumerateDevices: () => Promise.resolve([]), getUserMedia: () => Promise.reject(new DOMException('Requested device not found', 'NotFoundError')) }), geolocation: { getCurrentPosition(ok, no) { if (no) setTimeout(() => no({ code: 1, message: 'User denied Geolocation' }), 0); }, watchPosition() { return 0; }, clearWatch() { } } });
 // A worker is no window that could be asked these.
@@ -3548,7 +3650,7 @@ delete G.SharedArrayBuffer;
 const plainText = m => String(m).replace(/\r\n?/g, '\n');
 hide(G, 'WebAssembly', WebAssembly);
 const own = { XPathEvaluator, XPathExpression, XPathResult, EventTarget, SVGTextContentElement, Node, Element, HTMLElement, HTMLUnknownElement, CharacterData, Text, CDATASection, ProcessingInstruction, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument, XMLDocument, Attr, NamedNodeMap, NodeList, HTMLCollection, HTMLAllCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, StyleSheet, MediaList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSScopeRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSImportRule, CSSPropertyRule, CSSPageRule, CSSNamespaceRule, CSSCounterStyleRule, CSS, HTMLOptionsCollection, HTMLFormControlsCollection, RadioNodeList, MathMLElement, FormDataEvent, SVGRect: DOMRect, SVGPoint: DOMPoint, SVGMatrix: DOMMatrix, DOMRect, DOMRectReadOnly, DOMPoint, DOMPointReadOnly, DOMQuad, DOMMatrix, DOMMatrixReadOnly, SVGTextPositioningElement, WebKitCSSMatrix: DOMMatrix, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, SVGPathElement, SVGUseElement,
-  Cache, CacheStorage, caches, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry, PerformanceObserver, PerformanceObserverEntryList, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceEventTiming, PerformancePaintTiming, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceLongTaskTiming, ReportingObserver, AbstractRange, Highlight, HighlightRegistry, StaticRange, Range, Selection, TreeWalker, NodeIterator, NodeFilter, DOMImplementation, DOMParser, XMLSerializer, DOMException, AbortController, AbortSignal, TextEncoder, TextDecoder, TextDecoderStream, btoa, atob, URL, webkitURL: URL, URLSearchParams, Blob, File, FileReader, FormData, Headers, Request, Response, fetch, XMLHttpRequest, XMLHttpRequestUpload, XMLHttpRequestEventTarget, ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, TextEncoderStream, CompressionStream, DecompressionStream, CountQueuingStrategy, ByteLengthQueuingStrategy, structuredClone, MessagePort, MessageChannel, BroadcastChannel, WebSocket, EventSource, Worker,
+  Cache, CacheStorage, caches, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry, PerformanceObserver, PerformanceObserverEntryList, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceEventTiming, PerformancePaintTiming, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceLongTaskTiming, PerformanceServerTiming, VisibilityStateEntry, ReportingObserver, AbstractRange, Highlight, HighlightRegistry, StaticRange, Range, Selection, TreeWalker, NodeIterator, NodeFilter, DOMImplementation, DOMParser, XMLSerializer, DOMException, AbortController, AbortSignal, TextEncoder, TextDecoder, TextDecoderStream, btoa, atob, URL, webkitURL: URL, URLSearchParams, Blob, File, FileReader, FormData, Headers, Request, Response, fetch, XMLHttpRequest, XMLHttpRequestUpload, XMLHttpRequestEventTarget, ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, TextEncoderStream, CompressionStream, DecompressionStream, CountQueuingStrategy, ByteLengthQueuingStrategy, structuredClone, MessagePort, MessageChannel, BroadcastChannel, WebSocket, EventSource, Worker,
   setTimeout, setInterval, clearTimeout, clearInterval: clearTimeout, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback: clearTimeout, Window, Location, History, Navigator, Screen, Storage, Crypto, SubtleCrypto, CustomElementRegistry, MediaQueryList, FontFace, FontFaceSet, Animation: Animation_, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, console, navigator, clientInformation: navigator, history, screen, performance, crypto, customElements: new CustomElementRegistry(), localStorage: store(true), sessionStorage: store(false), getComputedStyle,
   window: G, self: G, frames: G, parent: N.above.length ? windowOf(N.above[0]) : G, top: N.above.length ? windowOf(N.above[N.above.length - 1]) : G, frameElement: null, closed: false, name: N.frameName, status: '', isSecureContext: true, origin: N.origin(), crossOriginIsolated: false, external: brand('External', { AddSearchProvider() { }, IsSearchProviderInstalled() { } }), scheduler: brand('Scheduler', { postTask: (f, o) => new Promise((ok, no) => { const g = () => { try { ok(f()); } catch (e) { no(e); } }, t = o && o.delay; t > 0 ? setTimeout(g, t) : soon(g); }), yield: () => new Promise(soon) }),
   ...Object.fromEntries(['locationbar', 'menubar', 'toolbar', 'statusbar', 'personalbar', 'scrollbars'].map(k => [k, brand('BarProp', { visible: true })])),
@@ -3688,7 +3790,8 @@ return {
     const ev = new evs[cls](type, o);
     // These are about the document, although only the window hears them.
     if (id === -1 && /^(load|pageshow|pagehide|beforeunload)$/.test(type)) ev[S].about = document;
-    return outside(() => deliver(id === -1 ? G : wrap(id), ev)) && !(cls === 'BeforeUnloadEvent' && ev.returnValue);
+    const to = id === -1 ? G : wrap(id); if (type === 'visibilitychange') { if (!states.length) states.push(stateOf(document.hidden ? 'visible' : 'hidden', 0)); states.push(inform(stateOf(document.visibilityState, N.now()))); } else if (type === 'pageshow' && id === -1) soon(() => inform(visit()));
+    return counted(ev, to, () => outside(() => deliver(to, ev))) && !(cls === 'BeforeUnloadEvent' && ev.returnValue);
   },
   timer(id) { const t = timers.get(id); if (!t) return; if (!t.rep) timers.delete(id); try { t.f.apply(G, t.a); } catch (e) { reportOf(t.f, e); } },
   glShow,
@@ -3782,9 +3885,12 @@ return {
   },
   // Detached trees nobody references any more are handed back to be freed.
   sweep(roots, gc) { attrsOf = attrList = null; holdRanges(); const cand = loosen(roots); gc(); return fasten(cand); },
+  // There is news for `performance`: files, or something new can be seen.
+  timed() { look(); arm(); if (unseen.length) seenAt(N.lastPaint()); },
   bridge: bridgeEntry, bequeath,
   // Another document comes into this window, and what scripts have put on the one before is not on it.
   turn() {
+    [visited, states, files, waiting, from, painted, marks] = [null, [], [], [], 0, 0, []];
     for (const l of Object.values(document[L] || {})) for (const x of l) x.gone = true;
     const k = Object.keys(document), l = regs.get(N.doc) || []; for (let i = 0; i < l.length; i += 2) { count(l[i + 1], -1); l[i]._t.delete(document); }
     regsAt(N.doc, []); delete document[L]; delete document[H]; for (let i = 0; i < k.length; i++) delete document[k[i]]; if (adopted(document).length) setAdopted(document, []);

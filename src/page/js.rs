@@ -1892,7 +1892,15 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
     prims! { o, cx, h;
         now | | h.now();
         // When that was 0, by the clock.
-        born | | std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |t| t.as_micros() as f64 / 1000.) - h.now();
+        born | | h.clock.wall();
+        timings |c: Ctx<'js>, from: u32| super::timing::list(&c, &h, from);
+        timed |n: u32| super::timing::wake(&h, n);
+        visited |c: Ctx<'js>| super::timing::page(&c, &h).map(Nul);
+        nextPaint | | super::timing::next_paint(&h);
+        lastPaint | | super::timing::last_paint(&h);
+        // When there was something to see, and something to read or a picture; 0 is not yet.
+        firstPaint |k: u32| h.clock.first.get()[(k == 1) as usize];
+        begun | | h.clock.begun.get();
         inModule | | h.worker.as_ref().is_some_and(|w| w.module);
         timer |c: Ctx<'js>, ms: f64, rep: bool| h.add_timer(ms, rep, worlds::number(&c));
         clearTimer |id: f64| h.clear_timer(id as u32);
@@ -2004,11 +2012,11 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             let c = a.0[0].ctx().clone();
             let g = |i: usize| a.0.get(i).cloned().unwrap_or_else(|| Value::new_null(c.clone()));
             let s = |i: usize| S::from_js(&c, g(i)).map(|s| s.0);
-            fetch::start(&h, fetch::Call { id: u32::from_js(&c, g(0))?, method: s(1)?, url: s(2)?, headers: Vec::<String>::from_js(&c, g(3))?, body: files::body(&h, &c, g(4))?, credentials: s(5)?, redirect: s(6)?, cache: s(7)?, mode: s(8)?, flows: bool::from_js(&c, g(9))?, tells: bool::from_js(&c, g(10))? });
+            fetch::start(&h, fetch::Call { id: u32::from_js(&c, g(0))?, method: s(1)?, url: s(2)?, headers: Vec::<String>::from_js(&c, g(3))?, body: files::body(&h, &c, g(4))?, credentials: s(5)?, redirect: s(6)?, cache: s(7)?, mode: s(8)?, flows: bool::from_js(&c, g(9))?, tells: bool::from_js(&c, g(10))?, by: u32::from_js(&c, g(11))? });
             Ok(())
         })();
         fetchSync |c: Ctx<'js>, m: S, u: S, hd: Vec<String>, b: Value<'js>, cr: S| (|| -> rquickjs::Result<Vec<Value<'js>>> {
-            fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: files::body(&h, &c, b)?, credentials: cr.0, flows: false, tells: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into() }).into_values(&c)
+            fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: files::body(&h, &c, b)?, credentials: cr.0, flows: false, tells: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into(), by: 1 }).into_values(&c)
         })();
         abort |id: u32| h.doc.borrow_mut().abort(id);
         wsOpen |id: u32, u: S, protocols: Vec<String>| fetch::open_socket(&h, id, &u.0, protocols);

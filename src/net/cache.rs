@@ -56,7 +56,9 @@ impl Entry {
     }
     pub fn open(self) -> Result<Response, String> {
         let mut r = self.resp;
+        r.times.packed = self.packed.as_ref().map_or(r.body.len(), |p| p.0.len()) as u64;
         if let Some((b, enc)) = self.packed {
+            r.times.code = super::times::code(&enc);
             r.body = Arc::new(unpack(&enc, &b)?);
         }
         Ok(r)
@@ -87,7 +89,7 @@ impl Entry {
         l.next()?.parse().ok().filter(|n: &usize| *n == body.len())?;
         let enc = l.next()?.to_string();
         let headers = l.map(|l| l.split_once(": ").map(|(k, v)| (k.to_string(), v.to_string()))).collect::<Option<_>>()?;
-        let mut resp = Response { url, status: status.parse().ok()?, status_text: text.into(), headers, body: Default::default(), redirected: false };
+        let mut resp = Response { url, status: status.parse().ok()?, status_text: text.into(), headers, body: Default::default(), redirected: false, times: Default::default() };
         let packed = if enc == "-" {
             resp.body = body;
             None
@@ -602,7 +604,7 @@ mod tests {
         Request::get(Url::parse(url).unwrap(), kind, Url::parse(from))
     }
     fn resp(headers: &[(&str, &str)], body: &[u8]) -> Response {
-        Response { url: Url::parse("https://cdn.example/a.js").unwrap(), status: 200, status_text: "OK".into(), headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: Arc::new(body.to_vec()), redirected: false }
+        Response { url: Url::parse("https://cdn.example/a.js").unwrap(), status: 200, status_text: "OK".into(), headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: Arc::new(body.to_vec()), redirected: false, times: Default::default() }
     }
     fn at(t: u64) -> String {
         // Days to date, after Howard Hinnant.

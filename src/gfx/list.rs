@@ -234,6 +234,26 @@ pub enum By {
     Hole,
     Light,
 }
+/// Whether these draw anything, and whether text or a picture is among it.
+fn shows(l: &[Op]) -> (bool, bool) {
+    let picture = |p: &Paint| matches!(p, Paint::Image { .. });
+    let one = |o: &Op| match &o.k {
+        _ if o.r.is_empty() => (false, false),
+        Kind::Glyphs(g, ..) => (true, !g.is_empty()),
+        Kind::Fill(p) | Kind::Round(_, p) | Kind::Ring(_, p) | Kind::Polys(_, p) => (true, picture(p)),
+        Kind::Group(g) => shows(&g.ops),
+        _ => (true, false),
+    };
+    let mut any = false;
+    for o in l {
+        let (a, b) = one(o);
+        any |= a;
+        if b {
+            return (true, true);
+        }
+    }
+    (any, false)
+}
 /// Lines that enclose something, displaced by `at`. They may be kept between frames.
 #[derive(Clone)]
 pub struct Polys {
@@ -434,6 +454,10 @@ impl List {
         }
         l.again(kept);
         l
+    }
+    /// Whether anything is drawn, and whether text or a picture is among it.
+    pub fn shows(&self) -> (bool, bool) {
+        shows(&self.ops)
     }
 
     /// Puts new pictures in the place of others of the same size. The list has to be flattened

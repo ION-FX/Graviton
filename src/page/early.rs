@@ -8,6 +8,7 @@ use super::Msg;
 use crate::html::{lines, Scan, TWICE};
 use crate::net::csp::{self, Csp, Dir, Guard, Trust};
 use crate::net::pieces::{Piece, Pieces, Took, Utf8};
+use crate::net::times::{Note, Tally};
 use crate::net::url::Url;
 use crate::net::{charset, decode_as, decode_text, net, old_charset, page_charset, unsaid, Kept, Kind, Request, Response};
 use std::collections::HashMap;
@@ -90,13 +91,20 @@ pub struct Early {
     site: Mutex<Option<(Url, bool)>>,
     /// The policies of the page, as far as it has come. The document asks them again and tells the page.
     rules: Mutex<Csp>,
+    /// Hears of what is asked for.
+    tally: Arc<Tally>,
 }
 
 impl Early {
+    pub fn new(tally: Arc<Tally>) -> Early {
+        let mut e = Early::default();
+        e.tally = tally;
+        e
+    }
     /// Reads along while the answer to `r` arrives.
     /// `save` may take it for a file.
-    pub fn follow(r: &mut Request, within: Option<Arc<Within>>, mut save: impl FnMut(&Response) -> Option<Took> + Send + 'static, begin: impl FnOnce(Response) + Send + 'static) -> Arc<Early> {
-        let e: Arc<Early> = Arc::default();
+    pub fn follow(r: &mut Request, tally: Arc<Tally>, within: Option<Arc<Within>>, mut save: impl FnMut(&Response) -> Option<Took> + Send + 'static, begin: impl FnOnce(Response) + Send + 'static) -> Arc<Early> {
+        let e = Arc::new(Early::new(tally));
         e.text.lock().unwrap().begin = Some(Box::new(begin));
         let me = Arc::downgrade(&e);
         r.pieces = Some(Pieces::new(move |p| {
@@ -232,7 +240,7 @@ impl Early {
                             if let Some(u) = base.join(s.trim()) {
                                 let t = trust();
                                 found.push((at, Found::Script(u.to_string(), ty == "module", t.clone())));
-                                self.script(u, ty == "module", a("async").or(a("defer")).is_some(), t);
+                                self.script(u, ty == "module", a("async").or(a("defer")).is_some(), t, "script");
                             }
                         }
                         _ => {}
@@ -251,7 +259,7 @@ impl Early {
         let u = base.join(href.trim()).filter(|_| !href.trim().is_empty())?;
         if has("modulepreload") {
             let t = trust(a);
-            self.script(u.clone(), true, true, t.clone());
+            self.script(u.clone(), true, true, t.clone(), "other");
             return Some(Found::Script(u.to_string(), true, t));
         }
         if has("preconnect") {
@@ -259,33 +267,39 @@ impl Early {
                 net().warm(u, site);
             }
         } else if has("stylesheet") && !has("alternate") && a("disabled").is_none() {
-            self.style(u, a("crossorigin"), a("media").is_some_and(|m| m.trim().eq_ignore_ascii_case("print")), trust(a));
+            let late = a("media").is_some_and(|m| m.trim().eq_ignore_ascii_case("print"));
+            self.style(u, a("crossorigin"), late, !late, trust(a));
         } else if has("preload") && a("media").is_none_or(|m| matches!(m.trim(), "" | "all" | "screen")) {
             match a("as").unwrap_or("").to_ascii_lowercase().as_str() {
-                "script" => self.script(u, false, false, trust(a)),
-                "style" => self.style(u, a("crossorigin"), false, trust(a)),
-                "font" if a("type").is_none_or(|t| t.is_empty() || t.contains("woff") || t.contains("ttf") || t.contains("otf")) => self.file(false, Trust::default(), |site| Request::get(u, Kind::Font, Some(site))),
+                "script" => self.script(u, false, false, trust(a), "link"),
+                "style" => self.style(u, a("crossorigin"), false, false, trust(a)),
+                "font" if a("type").is_none_or(|t| t.is_empty() || t.contains("woff") || t.contains("ttf") || t.contains("otf")) => self.file(false, false, Trust::default(), |site| Request::get(u, Kind::Font, Some(site))),
                 _ => {}
             }
         }
         None
     }
 
-    fn script(self: &Arc<Self>, u: Url, module: bool, late: bool, t: Trust) {
+    fn script(self: &Arc<Self>, u: Url, module: bool, late: bool, t: Trust, by: &'static str) {
         let Some((site, true)) = self.site.lock().unwrap().clone() else { return };
         let (name, from) = (u.to_string(), site.origin());
         let r = script_request(u, module, &site);
-        self.ask(Request { late: late || r.late, ..r }, t, move |res| {
+        let note = self.note(by, by == "script" && !module && !late);
+        self.ask(Request { late: late || r.late, note, ..r }, t, move |res| {
             let res = Loaded::new(res, &name, module, &from).map(Box::new);
             Box::new(move |gen, id| Msg::Script { gen, id, res })
         });
     }
-    fn style(self: &Arc<Self>, u: Url, how: Option<&str>, late: bool, t: Trust) {
-        self.file(late, t, |site| style_request(u, how, site));
+    fn style(self: &Arc<Self>, u: Url, how: Option<&str>, late: bool, held: bool, t: Trust) {
+        self.file(late, held, t, |site| style_request(u, how, site));
     }
-    fn file(self: &Arc<Self>, late: bool, t: Trust, make: impl FnOnce(Url) -> Request) {
+    fn note(&self, by: &'static str, held: bool) -> Option<Note> {
+        Some(Note { to: self.tally.clone(), by, held })
+    }
+    /// `held`: the page is not painted without it.
+    fn file(self: &Arc<Self>, late: bool, held: bool, t: Trust, make: impl FnOnce(Url) -> Request) {
         let Some((site, _)) = self.site.lock().unwrap().clone() else { return };
-        self.ask(Request { late, ..make(site) }, t, |res| Box::new(move |gen, id| Msg::Net { gen, id, res }));
+        self.ask(Request { late, note: self.note("link", held), ..make(site) }, t, |res| Box::new(move |gen, id| Msg::Net { gen, id, res }));
     }
     fn ask(self: &Arc<Self>, mut req: Request, t: Trust, make: impl FnOnce(Result<Response, String>) -> Make + Send + 'static) {
         // What a secure page runs or is styled by is not asked for over an open line, as in `Doc::request_as`.
@@ -532,7 +546,7 @@ mod tests {
         for (raw, ct) in [("<p>\u{e9}\u{20ac}</p>".repeat(300).into_bytes(), "text/html"), (b"\xef\xbb\xbfab".repeat(1).to_vec(), "text/html; charset=utf-8"), (b"caf\xe9 ".repeat(400), "text/html; charset=iso-8859-1"), (b"caf\xe9 ".repeat(400), "text/html"), ([&b"<p>".repeat(500)[..], b"\xe9"].concat(), "text/html"), (b"\xef\xf0\xe8 <p>".repeat(400), "text/html; charset=windows-1251"), (vec![], "text/html"), ("<meta charset=latin1>caf\u{e9}".into(), "text/html")] {
             for step in [1, 500, 1 << 20] {
                 let e: Arc<Early> = Arc::default();
-                let r = Response { url: Url::parse("https://x.org/").unwrap(), status: 200, status_text: String::new(), headers: vec![("content-type".into(), ct.into())], body: Default::default(), redirected: false };
+                let r = Response { url: Url::parse("https://x.org/").unwrap(), status: 200, status_text: String::new(), headers: vec![("content-type".into(), ct.into())], body: Default::default(), redirected: false, times: Default::default() };
                 assert!(e.head(&r, None));
                 raw.chunks(step).for_each(|c| e.body(c.to_vec()));
                 let begun = e.text.lock().unwrap().begun;

@@ -498,7 +498,7 @@ wait(Promise.resolve(41)).then(v => later = v);
     }
     fn loaded(text: &str, name: &str) -> Loaded {
         let mime = if name.ends_with("json") { "application/json" } else { "text/javascript" };
-        let r = Response { url: crate::net::url::Url::parse("data:x").unwrap(), status: 200, status_text: String::new(), headers: vec![("content-type".into(), mime.into())], body: Arc::new(text.into()), redirected: false };
+        let r = Response { url: crate::net::url::Url::parse("data:x").unwrap(), status: 200, status_text: String::new(), headers: vec![("content-type".into(), mime.into())], body: Arc::new(text.into()), redirected: false, times: Default::default() };
         Loaded::new(Ok(r), name, true, "").unwrap()
     }
     /// Imports a module; those marked are compiled ahead. Returns what they left in `log`.
@@ -566,7 +566,7 @@ wait(Promise.resolve(41)).then(v => later = v);
     #[test]
     fn what_may_run() {
         fn load(url: &str, h: &[(&str, &str)], module: bool) -> Result<Loaded, String> {
-            let r = Response { url: crate::net::url::Url::parse(url).unwrap(), status: 200, status_text: String::new(), headers: h.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), body: Arc::new(b"1".to_vec()), redirected: false };
+            let r = Response { url: crate::net::url::Url::parse(url).unwrap(), status: 200, status_text: String::new(), headers: h.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), body: Arc::new(b"1".to_vec()), redirected: false, times: Default::default() };
             Loaded::new(Ok(r), url, module, "https://a.test")
         }
         let (js, text) = (("content-type", "text/javascript"), ("content-type", "text/plain"));

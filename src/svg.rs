@@ -749,7 +749,7 @@ impl Ctx<'_, '_> {
 
     fn image(&mut self, n: NodeId, s: &Style) {
         let Some(u) = self.d.attr(n, "href").or(self.d.attr(n, "xlink:href")).map(str::to_string) else { return };
-        let Some((nw, nh)) = self.pics.url_size(&u) else {
+        let Some((nw, nh)) = self.pics.image_size(&u) else {
             self.pics.url(&u, 1, 1);
             return;
         };

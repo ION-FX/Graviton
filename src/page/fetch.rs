@@ -9,6 +9,7 @@ use crate::net::csp::{self, Dir, Trust};
 use crate::net::url::Url;
 use crate::net::ws::{Ev, Ws};
 use crate::net::pieces::{Piece, Pieces};
+use crate::net::times::{self, Note, Noted};
 use crate::net::{net, Callback, Kept, Kind, Request, Response};
 use rquickjs::function::Rest;
 use rquickjs::{Ctx, IntoJs, Value};
@@ -34,7 +35,11 @@ pub struct Call {
     pub flows: bool,
     /// It wants to know how much of the body has gone out.
     pub tells: bool,
+    /// What it is, see `BY`.
+    pub by: u32,
 }
+/// What scripts ask with, in the words of `initiatorType`.
+const BY: [&str; 4] = ["fetch", "xmlhttprequest", "beacon", "other"];
 /// What there is of an answer so far.
 pub enum Part {
     Head(Box<Done>),
@@ -52,8 +57,13 @@ pub struct Info {
     far: Arc<AtomicU8>,
     /// For an extension: the websites that the user lets it read as if they were its own.
     free: Arc<Vec<Pattern>>,
+    noted: Arc<Mutex<Option<Noted>>>,
 }
 impl Info {
+    /// Whether script may read an answer.
+    fn sees(&self, r: &Response) -> bool {
+        self.far() == 0 && self.own(&r.url) || self.mode != "no-cors" && self.allowed(r)
+    }
     fn own(&self, u: &Url) -> bool {
         same(&self.page, u) || self.free.iter().any(|p| p.reaches(u))
     }
@@ -186,11 +196,12 @@ fn prepare(h: &Host, c: &Call) -> Result<(Request, Info), String> {
     }
     // Every origin on the way has to agree, see `turn`.
     r.follow = c.redirect == "follow" && !u.is_http();
+    r.note = Some(Note { to: h.doc.borrow().tally.clone(), by: BY[c.by as usize % BY.len()], held: false });
     r.headers.push(("Sec-Fetch-Mode".into(), c.mode.clone()));
     if matches!(c.cache.as_str(), "no-store" | "reload" | "no-cache") {
         r.kept = Kept::Never;
     }
-    Ok((r, Info { page, include, mode: c.mode.clone(), redirect: c.redirect.clone(), far: Arc::new(AtomicU8::new(!own as u8)), free }))
+    Ok((r, Info { page, include, mode: c.mode.clone(), redirect: c.redirect.clone(), far: Arc::new(AtomicU8::new(!own as u8)), free, noted: Arc::default() }))
 }
 
 /// What another origin has to be asked before it may get the request.
@@ -232,6 +243,20 @@ fn preflight_ok(res: &Result<Response, String>, req: &Request, info: &Info) -> R
     Ok(())
 }
 
+/// Sends a request that the page hears of in `performance`: of all of it as one, wherever servers send it on to.
+fn noted(mut req: Request, info: Info, done: Callback) {
+    let Some(n) = req.note.take().map(|n| n.begin(&req.url)) else { return send(req, info, 0, done) };
+    let n = Arc::new(Mutex::new(Some(n)));
+    let of = info.clone();
+    let info = Info { noted: n.clone(), ..info };
+    send(req, info, 0, Box::new(move |r| {
+        if let Some(n) = n.lock().unwrap().take() {
+            let (seen, open) = r.as_ref().map_or((false, false), |r| (of.sees(r), times::open(Some(&of.page), r, of.far() > 0)));
+            n.end(&r, seen, open);
+        }
+        done(r)
+    }));
+}
 /// Sends a request, after a preflight if there has to be one, and goes where it is sent from there.
 fn send(req: Request, info: Info, hops: u8, done: Callback) {
     match preflight(&req) {
@@ -245,10 +270,13 @@ fn send(req: Request, info: Info, hops: u8, done: Callback) {
 fn ask(req: Request, info: Info, hops: u8, done: Callback) {
     let again = (!req.follow && info.redirect == "follow").then(|| req.clone());
     net().fetch(req, move |r| match (r, again) {
-        (Ok(r), Some(q)) if matches!(r.status, 301 | 302 | 303 | 307 | 308) && r.header("location").is_some() => match turn(q, &r, &info, hops) {
-            Err(e) => done(Err(e)),
-            Ok(q) => send(q, info, hops + 1, done),
-        },
+        (Ok(r), Some(q)) if matches!(r.status, 301 | 302 | 303 | 307 | 308) && r.header("location").is_some() => {
+            info.noted.lock().unwrap().iter_mut().for_each(|n| n.moved(times::open(Some(&info.page), &r, info.far() > 0)));
+            match turn(q, &r, &info, hops) {
+                Err(e) => done(Err(e)),
+                Ok(q) => send(q, info, hops + 1, done),
+            }
+        }
         (r, _) => done(r.map(|r| Response { redirected: r.redirected || hops > 0, ..r })),
     })
 }
@@ -324,7 +352,7 @@ pub fn start(h: &Host, c: Call) {
             d.remember(want, &req);
             let (tx, gen) = (d.tx.clone(), d.gen);
             req.cancel = Some(stop);
-            send(req, info, 0, Box::new(move |res| drop(tx.send(Msg::Net { gen, id: want, res }))));
+            noted(req, info, Box::new(move |res| drop(tx.send(Msg::Net { gen, id: want, res }))));
         }
     }
 }
@@ -417,7 +445,7 @@ pub fn sync(h: &Host, c: Call) -> Done {
         h.doc.borrow().blob(&req.url).ok_or("blob not found".to_string())
     } else if req.url.is_http() || req.url.is_ext() || req.url.scheme == "data" {
         let (tx, rx) = std::sync::mpsc::channel();
-        send(req, info.clone(), 0, Box::new(move |r| drop(tx.send(r))));
+        noted(req, info.clone(), Box::new(move |r| drop(tx.send(r))));
         rx.recv().unwrap_or_else(|e| Err(e.to_string()))
     } else {
         super::local(&req.url)
@@ -480,10 +508,10 @@ pub fn socket(cx: &Ctx, h: &Host, id: u32, ev: Ev) {
 mod tests {
     use super::*;
     fn res(url: &str, status: u16, h: &[(&str, &str)]) -> Response {
-        Response { url: Url::parse(url).unwrap(), status, status_text: String::new(), headers: h.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), body: Arc::new(b"x".to_vec()), redirected: false }
+        Response { url: Url::parse(url).unwrap(), status, status_text: String::new(), headers: h.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(), body: Arc::new(b"x".to_vec()), redirected: false, times: Default::default() }
     }
     fn info(include: bool, mode: &str) -> Info {
-        Info { page: Url::parse("https://a.test/p").unwrap(), include, mode: mode.into(), redirect: "follow".into(), far: Arc::new(AtomicU8::new(1)), free: Default::default() }
+        Info { page: Url::parse("https://a.test/p").unwrap(), include, mode: mode.into(), redirect: "follow".into(), far: Arc::new(AtomicU8::new(1)), free: Default::default(), noted: Default::default() }
     }
     fn near(mode: &str) -> Info {
         Info { far: Default::default(), ..info(false, mode) }

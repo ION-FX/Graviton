@@ -32,6 +32,7 @@ pub mod report;
 mod wasm;
 pub mod storage;
 pub mod tab;
+pub mod timing;
 pub mod windows;
 mod words;
 pub mod worker;
@@ -73,6 +74,8 @@ pub enum Msg {
     Crypto { gen: u32, id: u32, res: crate::crypto::Answer },
     /// Something came through a channel.
     Port { gen: u32, id: u32 },
+    /// News for `performance`.
+    Timed { gen: u32 },
     /// Another document has changed what is stored. Without a key everything is gone.
     Stored { gen: u32, session: bool, key: Option<String>, old: Option<String>, new: Option<String>, url: String },
     /// Another document has said something in a `BroadcastChannel`, or the world `by` of this one.
@@ -603,5 +606,5 @@ pub fn local(u: &Url) -> Result<Response, String> {
         "txt" | "md" | "rs" | "toml" | "log" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     };
-    Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), mime.into())], body: Arc::new(body), redirected: false })
+    Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), mime.into())], body: Arc::new(body), redirected: false, times: Default::default() })
 }
