@@ -2155,9 +2155,10 @@ class FontFace {
   }
 }
 let fontNo = 0;
+// Only when the page has been laid out is it known which fonts it needs.
 class FontFaceSet extends EventTarget {
   constructor() { super(); hide(this, '_f', new Set()); hide(this, '_c', new Map()); }
-  get ready() { return new Promise(ok => { const t = () => N.fontsBusy() ? setTimeout(t, 40) : ok(this); t(); }); } get status() { return N.fontsBusy() ? 'loading' : 'loaded'; } get size() { return this._all().length; }
+  get ready() { return new Promise(ok => { const t = () => N.fontsBusy(true) ? setTimeout(t, 40) : ok(this); setTimeout(t); }); } get status() { return N.fontsBusy(false) ? 'loading' : 'loaded'; } get size() { return this._all().length; }
   // Faces of style sheets, and those that were added.
   _faces(f, t, ask) {
     const l = N.fontFaces(f, t, ask), o = [];

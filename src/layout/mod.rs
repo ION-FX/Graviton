@@ -30,6 +30,7 @@ mod tests;
 #[cfg(test)]
 pub use patch::layout;
 pub use block::legend;
+pub use grid::Grid;
 pub use pos::{ops_matrix, own_matrix};
 pub use table::captions;
 
@@ -181,6 +182,14 @@ pub struct LBox {
     /// Made in the pass `seen`.
     fresh: bool,
 }
+impl LBox {
+    /// The first or the last baseline, for boxes that are aligned by it. That is the lower edge if there is none, and
+    /// never outside of a box that scrolls.
+    fn base_of(&self, last: bool) -> f32 {
+        let v = if last { self.last_base } else { self.base }.unwrap_or(self.h);
+        if self.style.scrolls() { v.clamp(0., self.h.max(0.)) } else { v }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Item {
@@ -280,8 +289,8 @@ pub struct Layout {
     pub conts: Vec<BoxId>,
     /// Generated content shows an image, whose size matters.
     pub gen_images: bool,
-    /// Widths of the columns and heights of the rows of grids, for scripts that ask.
-    pub grids: HashMap<BoxId, (Vec<f32>, Vec<f32>)>,
+    /// The columns and rows of grids.
+    pub grids: HashMap<BoxId, Rc<Grid>>,
     /// Generated content shows counters, which run through the whole document.
     counts: bool,
     /// Positioned boxes in tree order.
@@ -310,7 +319,7 @@ pub struct Lx<'a> {
     counters: HashMap<Atom, Vec<(NodeId, i32)>>,
     counts: bool,
     gen_images: bool,
-    grids: HashMap<BoxId, (Vec<f32>, Vec<f32>)>,
+    grids: HashMap<BoxId, Rc<Grid>>,
     vw: f32,
     vh: f32,
     view_overflow: (Overflow, Overflow),

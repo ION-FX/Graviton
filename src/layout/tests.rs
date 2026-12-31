@@ -290,6 +290,187 @@ fn grid_minimums_and_baselines() {
     let p = page("#g{display:grid;grid:auto-flow/50px 50px;align-items:baseline}#a{padding-top:30px}", "<div id=g><div id=a>a</div><div id=b>b</div><div id=c>c</div></div>");
     assert_eq!((r(&p, "b"), r(&p, "c")), ([50, 30, 50, 20], [0, 50, 50, 20]));
 }
+/// A grid with two columns and two rows that are 50px and 100px, or 30px and 60px. All else starts from it.
+const TWO: &str = "#g{display:grid;position:relative;grid-template:30px 60px/50px 100px;width:150px}";
+/// What is out of the flow finds its place in the part of the grid that it asks for.
+#[test]
+fn boxes_outside_the_flow_in_grids() {
+    let css = |s: &str| format!("{TWO}#g{{padding:5px;gap:10px;width:160px}}#g i{{position:absolute}}{s}");
+    // All of its area, also for what is deeper inside. Lines that are not there are the edges, and so is `auto`.
+    let p = page(&css("#g i{inset:0}#a{grid-area:2/2/3/3}#b{grid-column:2}#c{grid-column:auto/2}#d{grid-area:1/7/9/9}"), "<div id=g><i id=a></i><i id=b></i><p><i id=c></i></p><i id=d></i></div>");
+    assert_eq!((r(&p, "a"), r(&p, "b")), ([65, 45, 100, 60], [65, 0, 105, 110]));
+    assert_eq!((r(&p, "c"), r(&p, "d")), ([0, 0, 55, 110], [0, 5, 170, 105]));
+    // Sizes and offsets are parts of the area.
+    let p = page(&css("#a{grid-area:2/2/3/3;width:50%;height:50%;left:10%;bottom:10%}"), "<div id=g><i id=a></i></div>");
+    assert_eq!(r(&p, "a"), [75, 69, 50, 30]);
+    // Without offsets it is aligned there as an item is, and takes no more room than it needs.
+    let p = page(&css("#g i{width:20px;height:10px}#a{grid-area:2/2/3/3;place-self:end center}#b{grid-column:2;justify-self:end}#g #c{width:auto;height:auto;grid-area:1/2/2/3;justify-self:end}"), "<div id=g><i id=a></i><i id=b></i><i id=c>ab</i></div>");
+    assert_eq!((r(&p, "a"), r(&p, "b"), r(&p, "c")), ([105, 95, 20, 10], [150, 0, 20, 10], [153, 5, 12, 20]));
+    // A grid that does not hold it has one place for all: what is inside of its padding.
+    let p = page(&css("#g{position:static}#a{grid-area:2/2}#b{place-self:end}#g i{width:20px;height:10px}"), "<div id=g><i id=a></i><i id=b></i></div>");
+    assert_eq!((r(&p, "a"), r(&p, "b")), ([5, 5, 20, 10], [145, 95, 20, 10]));
+    // Columns count from the right there.
+    let p = page(&css("#g{direction:rtl}#a{grid-area:1/1/2/2;inset:0}#b{grid-area:1/2/2/3;width:20px;height:10px}"), "<div id=g><i id=a></i><i id=b></i></div>");
+    assert_eq!((r(&p, "a"), r(&p, "b")), ([115, 5, 50, 30], [85, 5, 20, 10]));
+}
+/// Between two offsets, alignment decides where a box is and that it is no larger than needed.
+#[test]
+fn alignment_between_offsets() {
+    let p = page("#g{position:relative;width:200px;height:100px}i{position:absolute;inset:10px 20px}#a{place-self:center}#b{justify-self:end;height:20px}#c{align-self:end;height:200px}", "<div id=g><i id=a>ab</i><i id=b>ab</i><i id=c></i><i id=d></i></div>");
+    assert_eq!((r(&p, "a"), r(&p, "b")), ([94, 40, 12, 20], [168, 10, 12, 20]));
+    // What is too large is moved so that as little as possible of it is outside, and the start is not.
+    assert_eq!((r(&p, "c"), r(&p, "d")), ([20, 0, 160, 200], [20, 10, 160, 80]));
+    let y = |s: &str| r(&page(&format!("#g{{position:relative;width:100px;height:100px}}#a{{position:absolute;{s}}}"), "<div id=g><i id=a></i></div>"), "a")[1];
+    assert_eq!([y("top:20px;bottom:10px;height:95px;align-self:center"), y("top:-20px;bottom:-10px;height:160px;align-self:center"), y("top:20px;bottom:10px;height:95px")], [5, -20, 20]);
+    // One can scroll to the end, which may be outside then.
+    assert_eq!([y("top:20px;bottom:10px;height:95px;align-self:start} #g{overflow:auto"), y("top:20px;bottom:10px;height:95px;align-self:end} #g{overflow:auto")], [20, 0]);
+    // It is the box that counts for this and not the area in the grid.
+    assert_eq!(y("top:20px;bottom:10px;height:95px;align-self:start;grid-area:2/1/3/2} #g{display:grid;grid:20px 50px/100px"), 5);
+}
+/// Offsets in percent of items that are moved are parts of their area.
+#[test]
+fn moved_grid_items() {
+    let p = page(&format!("{TWO}i{{position:relative;left:10%;top:50%}}"), "<div id=g><i id=a></i><i id=b></i><i></i><i id=c></i></div>");
+    assert_eq!((r(&p, "a"), r(&p, "b"), r(&p, "c")), ([5, 15, 50, 30], [60, 15, 100, 30], [60, 60, 100, 60]));
+}
+/// Parts of a height that comes from the rows are told once that height is known.
+#[test]
+fn rows_in_percent_of_the_content() {
+    let p = page("#g{display:grid;grid-template-rows:50% 25%;row-gap:10%}i{height:40px}", "<div id=g><i id=a></i><i id=b></i></div><div id=z>x</div>");
+    assert_eq!((r(&p, "g")[3], r(&p, "b")[1], r(&p, "z")[1]), (80, 48, 80));
+}
+/// How often tracks repeat depends on the limits of a size that is not known, and empty rows collapse as well.
+#[test]
+fn repeated_rows() {
+    let auto = |s: &str| r(&page(&format!("#g{{display:grid;grid:repeat(auto-fill,30px)/50px;{s}}}#a{{grid-row:-2}}"), "<div id=g><i id=a></i></div>"), "a")[1];
+    assert_eq!([auto("max-height:100px"), auto("min-height:100px"), auto("height:100px"), auto("max-height:20px;min-height:70px"), auto("")], [60, 90, 60, 30, 0]);
+    let p = page("#g{display:grid;grid:repeat(auto-fit,30px)/50px;gap:10px;height:200px;align-content:end}#b{grid-row:4}", "<div id=g><i id=a></i><i id=b></i></div>");
+    assert_eq!((r(&p, "a")[1], r(&p, "b")[1]), (130, 170));
+    // It is not only the first 1000 that count.
+    let p = page("#g{display:grid;grid-template-rows:repeat(5000,1px)}#a{grid-row:-1001}", "<div id=g><i id=a></i></div>");
+    assert_eq!(r(&p, "a")[1], 4000);
+}
+/// Lines are found by their names, how often these come, and areas.
+#[test]
+fn named_grid_lines() {
+    let at = |s: &str| {
+        let p = page(&format!("#g{{display:grid;grid-template:'. b b .' 10px/[a] 10px [a] 20px [a c] 30px [a] 40px;grid-auto-columns:5px}}#a{{grid-column:{s}}}"), "<div id=g><i id=a></i></div>");
+        let [x, _, w, _] = r(&p, "a");
+        (x, w)
+    };
+    assert_eq!([at("a 2"), at("a -1"), at("a 2/a 4"), at("a 5")], [(10, 20), (60, 40), (10, 50), (105, 5)]);
+    assert_eq!([at("1/span a 2"), at("a 2/span c"), at("span a 2/5"), at("span a/span a")], [(0, 30), (10, 20), (30, 70), (0, 10)]);
+    assert_eq!([at("b"), at("b-start/b-end"), at("c"), at("nobody/span 1")], [(10, 50), (10, 50), (30, 30), (105, 5)]);
+    // Those of tracks that repeat come again each time. If both lines are in the wrong order, they change places.
+    let p = page("#g{display:grid;grid-template-columns:repeat(auto-fill,[x] 20px [y] 30px);width:150px}#a{grid-column:x 2/y 3}#b{grid-column:4/2}", "<div id=g><i id=a></i><i id=b></i></div>");
+    assert_eq!((r(&p, "a"), r(&p, "b")), ([50, 0, 70, 0], [20, 0, 50, 0]));
+}
+/// Tracks without a size in the style take turns, and before the grid they do so backwards.
+#[test]
+fn implicit_tracks_take_turns() {
+    let p = page("#g{display:grid;grid-template-columns:50px;grid-auto-columns:10px 20px}#a{grid-column:-5}#b{grid-column:3}", "<div id=g><i id=a></i><i id=b></i></div>");
+    assert_eq!((r(&p, "a")[0], r(&p, "a")[2], r(&p, "b")[0], r(&p, "b")[2]), (0, 20, 110, 20));
+}
+/// Flexible rows share the least height of the grid, and grow no further than its largest one.
+#[test]
+fn flexible_rows_within_limits() {
+    let rows = |s: &str| {
+        let p = page(&format!("#g{{display:grid;grid-template-rows:1fr 2fr;{s}}}#a{{min-height:20px}}#c{{height:90px}}#b{{min-height:0}}"), "<div id=g><i id=a></i><i id=b><i id=c style='display:block'></i></i></div>");
+        (r(&p, "a")[3], r(&p, "b")[3], r(&p, "g")[3])
+    };
+    assert_eq!([rows(""), rows("min-height:300px"), rows("max-height:80px")], [(45, 90, 135), (100, 200, 300), (27, 53, 80)]);
+}
+/// An item that covers several flexible tracks makes them larger by their shares.
+#[test]
+fn wide_items_over_flexible_columns() {
+    let p = page("#g{display:inline-grid;grid-template-columns:minmax(auto,1fr) minmax(auto,3fr)}#a{grid-column:1/3;min-width:80px}#g>*{height:10px}", "<div id=g><i id=a></i><i id=b></i><i id=c></i></div>");
+    assert_eq!((r(&p, "b")[2], r(&p, "c")[2]), (20, 60));
+}
+/// Tracks with a largest size do not grow past it for what is in them, and items that scroll need no room.
+#[test]
+fn smallest_sizes_of_items() {
+    let p = page("#g{display:grid;grid-template-columns:minmax(auto,40px) minmax(auto,40px) 1fr;width:0}#g>i{height:10px}u{display:block;width:90px;height:5px}#b{overflow:hidden}", "<div id=g><i id=a><u></u></i><i id=b><u></u></i></div>");
+    assert_eq!((r(&p, "a")[2], r(&p, "b")[2]), (40, 0));
+    // The height of a row, too, and what aligned items need above them is a part of that.
+    let p = page("#g{display:grid;grid-template:minmax(auto,45px)/50px 50px;height:0;align-items:baseline}#a{padding-top:20px}#b{padding-bottom:20px}#c{grid-row:2}", "<div id=g><i id=a>a</i><i id=b>b</i><i id=c></i></div>");
+    assert_eq!((r(&p, "b")[1], r(&p, "c")[1]), (20, 45));
+}
+/// Alignment by the direction of the item itself, by left and right, and not beyond the start if that is asked for.
+#[test]
+fn items_on_all_sides() {
+    let x = |s: &str, dir: &str| r(&page(&format!("{TWO}#g{{direction:{dir}}}#a{{width:20px;height:10px;{s}}}"), "<div id=g><i id=a></i></div>"), "a")[0];
+    let ltr = |s| x(s, "ltr");
+    assert_eq!([ltr("justify-self:left"), ltr("justify-self:right"), ltr("justify-self:self-end"), ltr("justify-self:self-start;direction:rtl"), ltr("justify-self:self-end;direction:rtl")], [0, 30, 30, 30, 0]);
+    assert_eq!([x("justify-self:left", "rtl"), x("justify-self:right", "rtl"), x("justify-self:self-start;direction:ltr", "rtl"), x("justify-self:end", "rtl")], [100, 130, 100, 100]);
+    assert_eq!([ltr("width:70px;justify-self:end"), ltr("width:70px;justify-self:safe end"), ltr("width:70px;justify-self:safe center"), ltr("width:70px;justify-self:unsafe center")], [-20, 0, 0, -10]);
+    // Automatic margins only take the room that there is.
+    assert_eq!([ltr("margin-left:auto"), ltr("width:70px;margin-left:auto")], [30, 0]);
+    let y = |s: &str| r(&page(&format!("#g{{display:grid;grid-template-rows:30px;height:20px;{s}}}"), "<div id=g><i id=a></i></div>"), "a")[1];
+    assert_eq!([y("align-content:end"), y("align-content:safe end"), y("align-content:right")], [-10, 0, 0]);
+}
+/// Items can be aligned by their last lines, and the grid itself by its first and by its last row.
+#[test]
+fn last_baselines() {
+    let p = page("#g{display:grid;grid-template-columns:50px 50px 50px;align-items:last baseline}#a{padding-bottom:7px}", "<div id=g><i id=a>a<br>a</i><i id=b>b</i><i id=c>c<br>c<br>c</i></div>");
+    assert_eq!((r(&p, "a")[1], r(&p, "b")[1], r(&p, "c")[1], r(&p, "g")[3]), (20, 40, 0, 67));
+    // On a line it is the first row that counts, with the item that is aligned by it.
+    let p = page("#g{display:inline-grid;grid-template-columns:50px 50px}#b{align-self:baseline;padding-top:9px}#x{display:inline-block}", "<div><b id=x>x</b><div id=g><i id=a>a</i><i id=b>b</i><i>c</i></div></div>");
+    assert_eq!((r(&p, "x")[1], r(&p, "g")[1]), (9, 0));
+    // Other items of a grid are aligned by what is last in there.
+    let p = page("#g{display:grid;grid-template-columns:50px 50px;align-items:last baseline}#a{display:flex;flex-wrap:wrap}#a>*{width:50px}", "<div id=g><div id=a><i>a</i><i>b</i></div><i id=b>b</i></div>");
+    assert_eq!(r(&p, "b")[1], 20);
+    // What scrolls has no baseline outside of it.
+    let p = page("#g{display:grid;grid-template-columns:50px 50px;align-items:baseline}#a{overflow:hidden;height:30px}#a>i{display:block;margin-top:90px}", "<div id=g><div id=a><i>a</i></div><canvas id=b></canvas></div>");
+    assert_eq!((r(&p, "a")[1], r(&p, "g")[3]), (120, 150));
+}
+/// So can those of flex containers. All that share a baseline are together at the end of the line for that.
+#[test]
+fn last_baselines_of_flex() {
+    let at = |s: &str| {
+        let p = page(&format!("#g{{display:flex;width:200px;height:100px;{s}}}#a{{width:30px;padding-bottom:7px}}#b{{width:50px;padding-top:4px}}"), "<div id=g><i id=a>a<br>a</i><i id=b>b</i></div>");
+        let of = |id| [r(&p, id)[0], r(&p, id)[1]];
+        [of("a"), of("b")]
+    };
+    assert_eq!([at("align-items:baseline"), at("align-items:last baseline")], [[[0, 4], [30, 0]], [[0, 53], [30, 69]]]);
+    assert_eq!([at("align-items:baseline;flex-wrap:wrap-reverse"), at("align-items:last baseline;flex-wrap:wrap-reverse")], [[[0, 53], [30, 49]], [[0, 0], [30, 16]]]);
+    // In a column it is the left edges that are on one line.
+    assert_eq!([at("align-items:last baseline;flex-flow:column"), at("align-items:baseline;flex-flow:column;direction:rtl")], [[[150, 0], [150, 47]]; 2]);
+    // The baseline of a container is that of the item that one sees first, whatever the order in the page is.
+    let p = page("#f,#g{display:flex}#g{flex-direction:row-reverse}#f{align-items:baseline}#d{padding-top:9px}", "<div id=f><i id=a>a</i><div id=g><i>c</i><i id=d>d</i></div></div>");
+    assert_eq!(r(&p, "a")[1], 9);
+}
+/// Pictures keep their size in an area unless they are told to fill it.
+#[test]
+fn pictures_in_grids() {
+    let size = |s: &str| {
+        let [_, _, w, h] = r(&page(&format!("{TWO}#g{{grid-template:60px/100px}}#a{{{s}}}"), "<div id=g><img id=a></div>"), "a");
+        (w, h)
+    };
+    assert_eq!([size(""), size("justify-self:stretch"), size("align-self:stretch"), size("place-self:stretch")], [(40, 20), (100, 50), (120, 60), (100, 60)]);
+}
+/// One can scroll to all of the areas of items, not only to the items.
+#[test]
+fn areas_that_scroll() {
+    let p = page("#g{display:grid;grid:200px/300px;width:100px;height:50px;overflow:auto;padding:5px}#a{width:9px;height:9px}", "<div id=g><i id=a></i></div>");
+    let b = &p.1.b[p.1.box_of(p.0.by_id("g")) as usize];
+    assert_eq!((b.sw, b.sh), (310., 210.));
+}
+/// An item is drawn as a whole, above those before it with all that sticks out of them.
+#[test]
+fn items_one_after_the_other() {
+    for how in ["grid", "flex;flex-direction:column"] {
+        let p = page(&format!("#g{{display:{how}}}#g>i{{height:30px}}#f{{float:left;width:50px;height:60px}}"), "<div id=g><i id=a><b id=f></b></i><i id=b></i></div>");
+        assert_eq!((p.1.hits(&p.0, 10., 45.)[0], p.1.hits(&p.0, 10., 15.)[0]), (p.0.by_id("b"), p.0.by_id("f")));
+    }
+}
+/// Text is as wide as its letters, without anything added to it.
+#[test]
+fn whole_widths() {
+    let p = page("#g{display:inline-grid}i{letter-spacing:4px}", "<div id=g><i id=a>abcde</i></div>");
+    let w = p.1.bounding(&p.0, p.0.by_id("g")).w;
+    assert_eq!((w * 64.).fract(), 0., "{w}");
+    assert!((50. ..50.2).contains(&w), "{w}");
+}
 #[test]
 fn table_corners() {
     let css = "table{border-spacing:0}td,th{padding:0;height:20px}";
@@ -383,19 +564,21 @@ const RULES: &str = "
     .center{text-align:center} .just{text-align:justify} .mid{vertical-align:middle} .vtop{vertical-align:top} .upper{text-transform:uppercase} .clamp{display:-webkit-box;-webkit-line-clamp:2} .dots{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .bef::before{content:'>> '} .aft::after{content:attr(title);position:absolute;left:3px} .dec{list-style:decimal} .ins{list-style-position:inside} .coll{border-collapse:collapse} .fixed{table-layout:fixed;width:100%}
     .moved{transform:translate(5px,5px)} .shade{box-shadow:0 0 8px} .glow{text-shadow:1px 1px 4px red} .red{color:red} .faint{opacity:.5} .blur{filter:blur(2px)} .line{outline:3px solid}
+    .hold{position:relative;display:grid;grid:20px auto/30% 1fr} .area{grid-area:2/2} .last{align-items:last baseline;justify-items:end} .part{left:10%;top:20%}
     .cont{container-type:inline-size} @container (min-width:200px){.q{width:50px;height:20px}} .v{width:var(--w)} .mid2{align-content:center;height:50px} .ord{order:-1} .self{align-self:flex-end} .base{align-items:baseline}
     p:first-child{padding-top:2px} li:nth-child(2n){margin-left:4px} .def{--a:5px} .calc{--b:calc(var(--a)*2);min-height:var(--b)} .use{margin-left:var(--b,var(--a))} .gen::before{content:'v';padding-left:var(--a,3px)} .red + *{padding-left:6px} div:empty{height:4px}
 ";
 const CLASSES: &[&str] = &[
     "flex", "col", "wrap", "grid", "auto", "grow", "basis", "left", "right", "clear", "root", "cols", "hide", "bare", "ib", "in", "blk", "rel", "abs", "stat", "fill", "fix", "stick", "z", "scroll", "clip", "half", "tall", "pct", "minh", "maxw", "ratio", "fit", "m", "neg", "mauto",
     "pad", "bord", "big", "loose", "pre", "nowrap", "break", "center", "just", "mid", "vtop", "upper", "clamp", "dots", "bef", "aft", "dec", "ins", "coll", "fixed", "moved", "shade", "glow", "red", "faint", "blur", "line", "cont", "q", "v", "def", "calc", "use", "gen", "mid2", "ord", "self", "base",
+    "hold", "area", "last", "part",
 ];
 const STYLES: &[&str] = &[
     "", "width:80px", "height:33px", "height:auto;width:20%", "margin:5px 10%", "padding:3px", "top:7px;left:9px", "left:20%;bottom:4px", "color:blue", "--w:55px", "--a:22px", "--b:7px;--w:1em", "--a:inherit;--b:initial", "width:inherit", "margin:inherit;border-left:inherit", "text-decoration:inherit", "text-decoration:underline", "font-size:12px", "min-width:50px", "max-height:12px", "transform:rotate(9deg)", "opacity:.3", "flex-grow:2", "border-left:5px solid", "z-index:3",
     "background:red", "letter-spacing:1px", "vertical-align:top", "text-indent:12px", "display:inline-flex", "display:none", "position:relative", "position:absolute;left:0", "overflow:hidden",
     "contain:size", "contain:content", "contain:strict;contain-intrinsic-size:auto 20px 9px", "content-visibility:auto", "content-visibility:hidden", "container-type:size;height:30px", "perspective:90px", "transform-style:preserve-3d", "scale:1", "rotate:x 60deg", "will-change:transform,opacity", "will-change:position", "mask:none",
     "clip:rect(1px,20px,auto,2px)", "position:absolute;clip:rect(1px,20px,auto,2px)", "list-style:'- '", "list-style:lower-greek inside", "display:table;height:9px", "display:table-cell;float:left", "font-variant:small-caps", "font-kerning:none",
-    "quotes:'<' '>'", "text-transform:uppercase", "text-transform:capitalize", "height:80%",
+    "quotes:'<' '>'", "text-transform:uppercase", "text-transform:capitalize", "height:80%", "grid-column:2/3;position:absolute;right:0", "grid-row:auto/2;position:absolute", "place-self:center",
 ];
 /// Style sheets that come and go.
 const SHEETS: &[&str] = &[

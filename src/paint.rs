@@ -661,7 +661,8 @@ impl<'a> Painter<'a> {
             if !self.c.visible(&c.ink.shift(kx, ky)) || l.away(k) {
                 continue;
             }
-            if c.style.float != Float::None {
+            // Items are painted one after the other, each with all that is in it.
+            if c.style.float != Float::None || matches!(e.kind, Kind::Flex | Kind::Grid) {
                 if !back {
                     self.box_content(k, kx, ky);
                 }

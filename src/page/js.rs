@@ -876,7 +876,9 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
         while d.d.el(up).is_some() && d.st.style_of(&d.d, up).display == Display::Contents {
             up = d.d.flat_parent(up);
         }
-        if d.d.el(up).is_some() && matches!(d.st.style_of(&d.d, up).display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid) {
+        // Nor does it where nothing is shown.
+        let gone = std::iter::successors(Some(up), |&n| Some(d.d.flat_parent(n))).take_while(|&n| d.d.el(n).is_some()).any(|n| d.st.style_of(&d.d, n).display == Display::None);
+        if !gone && d.d.el(up).is_some() && matches!(d.st.style_of(&d.d, up).display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid) {
             return "auto".into();
         }
     }
@@ -887,7 +889,11 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
             (0., 0., d.vw, d.vh)
         } else {
             let c = &d.l.b[e.cp as usize];
-            (c.bw[3], c.bw[0], c.w - c.bw[1] - c.bw[3], c.h - c.bw[0] - c.bw[2])
+            // In a grid, it is the area that counts.
+            match d.l.area(b) {
+                Some([x, y, w, h]) => (c.bw[3] + x, c.bw[0] + y, w, h),
+                None => (c.bw[3], c.bw[0], c.w - c.bw[1] - c.bw[3], c.h - c.bw[0] - c.bw[2]),
+            }
         };
         let inset = if matches!(own.position, Position::Absolute | Position::Fixed) {
             [e.y - e.m[0] - py, px + pw - e.x - e.w - e.m[1], py + ph - e.y - e.h - e.m[2], e.x - e.m[3] - px]
@@ -896,8 +902,8 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
             let (t, r, bo, l) = (v(0, ph), v(1, pw), v(2, ph), v(3, pw));
             [t.or(bo.map(|x| -x)).unwrap_or(0.), r.or(l.map(|x| -x)).unwrap_or(0.), bo.or(t.map(|x| -x)).unwrap_or(0.), l.or(r.map(|x| -x)).unwrap_or(0.)]
         };
-        let tracks = d.l.grids.get(&b).filter(|_| matches!(own.display, Display::Grid | Display::InlineGrid)).cloned().unwrap_or_default();
-        computed::Used { w: e.w, h: e.h, pad: e.pad, bw: e.bw, m: d.l.margins(b), inset, tracks }
+        let grid = d.l.grids.get(&b).filter(|_| matches!(own.display, Display::Grid | Display::InlineGrid)).cloned();
+        computed::Used { w: e.w, h: e.h, pad: e.pad, bw: e.bw, m: d.l.margins(b), inset, grid }
     });
     computed::value(&own, p, used.as_ref())
 }
@@ -1952,7 +1958,7 @@ fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
             }
             d.d.touch(n);
         };
-        fontsBusy | | h.doc.borrow().fonts_busy();
+        fontsBusy |look: bool| { let mut d = h.doc.borrow_mut(); if look { d.flush(); } d.fonts_busy() };
         fontFaces |f: S, t: S, ask: bool| h.doc.borrow_mut().font_faces(&f.0, &t.0, ask);
         isFont |b: Buf| crate::gfx::woff::to_sfnt(&b.0).is_some();
         giveFont |u: S, b: Buf| h.doc.borrow_mut().give_font(&u.0, &b.0);

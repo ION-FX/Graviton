@@ -191,7 +191,8 @@ impl Layout {
         for &k in e.kids.iter().rev() {
             let Some((x, y)) = at(k) else { continue };
             let c = &self.b[k as usize];
-            let h = if c.style.float != Float::None {
+            // Items are painted one after the other, each with all that is in it.
+            let h = if c.style.float != Float::None || matches!(e.kind, Kind::Flex | Kind::Grid) {
                 if back { 0 } else { self.hit_box(d, k, x, y) }
             } else {
                 let inside = !c.style.clips() || Rect::new(0., 0., c.w, c.h).inset(c.bw).contains(x, y);
