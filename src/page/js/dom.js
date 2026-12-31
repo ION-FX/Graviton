@@ -1722,7 +1722,29 @@ class SVGGraphicsElement extends SVGElement {
   getCTM() { const s = this.ownerSVGElement, m = this.getScreenCTM(); if (!s) return new DOMMatrix(); const r = s.getBoundingClientRect(); return new DOMMatrix([m.a, m.b, m.c, m.d, m.e - r.x, m.f - r.y]); }
 }
 class SVGGeometryElement extends SVGGraphicsElement { getTotalLength() { return N.pathLen(this.getAttribute('d') || '', -1)[0]; } getPointAtLength(l) { const p = N.pathLen(this.getAttribute('d') || '', +l); return new DOMPoint(p[1], p[2]); } }
-class SVGTextContentElement extends SVGGraphicsElement { getComputedTextLength() { return this.getBBox().width; } getNumberOfChars() { return this.textContent.length; } }
+class SVGTextContentElement extends SVGGraphicsElement {
+  get textLength() { return made1(SVGAnimatedLength, [this, 'textLength', 'x', String(N.svgCount(this[I])[1])]); }
+  get lengthAdjust() {
+    const e = this, l = ['spacing', 'spacingAndGlyphs'];
+    return brand('SVGAnimatedEnumeration', { get baseVal() { return l.indexOf(N.attr(e[I], 'lengthAdjust') || 'spacing') + 1; }, set baseVal(v) { v &= 65535; if (!l[v - 1]) throw new TypeError(`The enumeration value provided (${v}) is not one of its values.`); setAttr(e, 'lengthAdjust', l[v - 1]); }, get animVal() { return this.baseVal; } });
+  }
+  getNumberOfChars() { return N.svgCount(this[I])[0]; } getComputedTextLength() { return N.svgCount(this[I])[1]; }
+  getSubStringLength(i, n) { const w = N.svgPart(this[I], i >>> 0, n >>> 0); if (w < 0) svgNoChar(i); return w; }
+  getStartPositionOfChar(i) { const l = svgChar(this, i); return new DOMPoint(l[4], l[5]); } getEndPositionOfChar(i) { const l = svgChar(this, i); return new DOMPoint(l[6], l[7]); }
+  getExtentOfChar(i) { const l = svgChar(this, i); return new DOMRect(l[0], l[1], l[2], l[3]); } getRotationOfChar(i) { return svgChar(this, i)[8]; }
+  getCharNumAtPosition(p) { return N.svgAt(this[I], +p.x || 0, +p.y || 0); }
+  selectSubString(i, n) {
+    i >>>= 0; n >>>= 0; if (i >= N.svgCount(this[I])[0]) svgNoChar(i);
+    // Where each letter is in the text of the page: spaces next to each other are one, and there are none at the ends.
+    const at = [], w = document.createTreeWalker(this, 4); let space = null;
+    for (let t = w.nextNode(); t; t = w.nextNode()) for (let k = 0; k < t.data.length; k++) if (/[ \t\n\r]/.test(t.data[k])) { if (at.length) space ??= [t, k]; } else { if (space) at.push(space); space = null; at.push([t, k]); }
+    if (!at[i]) return;
+    const z = at[Math.min(i + n, at.length) - 1]; if (n) selection.setBaseAndExtent(at[i][0], at[i][1], z[0], z[1] + 1); else selection.collapse(at[i][0], at[i][1]);
+  }
+}
+const svgNoChar = i => { throw new DOMException(`The charnum provided (${i >>> 0}) is greater than or equal to the maximum bound.`, 'IndexSizeError'); };
+const svgChar = (e, i) => { const l = N.svgLetter(e[I], i >>> 0); if (!l.length) svgNoChar(i); return l; };
+['UNKNOWN', 'SPACING', 'SPACINGANDGLYPHS'].forEach((k, i) => { for (const o of [SVGTextContentElement, SVGTextContentElement.prototype]) defineProperty(o, 'LENGTHADJUST_' + k, { value: i, enumerable: true }); });
 class SVGTextPositioningElement extends SVGTextContentElement { }
 class SVGSVGElement extends SVGGraphicsElement { createSVGPoint() { return new DOMPoint(); } createSVGMatrix() { return new DOMMatrix(); } createSVGTransform() { return turn(2, [0, 0], [...UNIT]); } createSVGTransformFromMatrix(m) { const t = this.createSVGTransform(); t.setMatrix(m); return t; } createSVGRect() { return new DOMRect(); } getElementById(id) { return this.querySelector('#' + CSS.escape(id)); } get viewBox() { const v = (this.getAttribute('viewBox') || '0 0 0 0').split(/[ ,]+/).map(Number); const b = new DOMRect(...v); return brand('SVGAnimatedRect', { baseVal: b, animVal: b }); } }
 class SVGPathElement extends SVGGeometryElement {}
@@ -3639,7 +3661,7 @@ for (const k in stm) hide(Storage.prototype, k, stm[k]);
 
 const singles = [['Performance', performance, EventTarget], ['PerformanceTiming', performance.timing], ['PerformanceNavigation', performance.navigation], ['ScreenOrientation', screen.orientation, EventTarget], ['Clipboard', navigator.clipboard, EventTarget], ['Permissions', navigator.permissions], ['StorageManager', navigator.storage], ['LockManager', navigator.locks], ['MediaDevices', navigator.mediaDevices, EventTarget], ['Geolocation', navigator.geolocation], ['UserActivation', navigator.userActivation], ['MediaCapabilities', mediaCapabilities]];
 for (const [n, o, base] of singles) brand(n, o, base);
-for (const [n, b] of [['ElementInternals'], ['IdleDeadline'], ['PermissionStatus', EventTarget], ['SVGLength'], ['SVGAnimatedLength'], ['SVGAnimatedString'], ['Plugin'], ['MimeType'], ['BarProp'], ['VisualViewport', EventTarget]]) if (!named[n]) iface(n, b);
+for (const [n, b] of [['ElementInternals'], ['IdleDeadline'], ['PermissionStatus', EventTarget], ['SVGLength'], ['SVGAnimatedLength'], ['SVGAnimatedString'], ['SVGAnimatedEnumeration'], ['Plugin'], ['MimeType'], ['BarProp'], ['VisualViewport', EventTarget]]) if (!named[n]) iface(n, b);
 kept(named.BarProp, 'visible'); kept(named.MimeType, 'type suffixes description enabledPlugin'); kept(named.Plugin, 'name filename description length');
 for (const [k, n] of [['plugins', 'PluginArray'], ['mimeTypes', 'MimeTypeArray']]) { const C = listType(n); def(C.prototype, { namedItem() { return null; }, refresh() { } }); def(Navigator.prototype, { [k]: listOf(C, []) }); }
 Object.setPrototypeOf(Window.prototype, EventTarget.prototype);

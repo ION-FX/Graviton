@@ -1671,6 +1671,17 @@ impl Doc {
 
     /// The box around an element inside an `<svg>` in its own coordinates, and the way to the viewport.
     pub fn svg_box(&mut self, n: NodeId) -> Option<(Rect, Mat)> {
+        let (root, b, area) = self.svg_root(n)?;
+        let (r, m) = crate::svg::Ruler { d: &self.d, st: &mut self.st, fonts: &mut self.fonts }.measure(root, n, &area);
+        Some((r, self.l.to_view(&self.d, b).mul(&m)))
+    }
+    /// The letters of a text in an `<svg>`.
+    pub fn svg_letters(&mut self, n: NodeId) -> Vec<crate::svg::Letter> {
+        let Some((root, _, area)) = self.svg_root(n) else { return vec![] };
+        crate::svg::Ruler { d: &self.d, st: &mut self.st, fonts: &mut self.fonts }.letters(root, n, &area)
+    }
+    /// The outermost `<svg>` around something in one, its box, and the area for what it holds.
+    fn svg_root(&self, n: NodeId) -> Option<(NodeId, BoxId, Rect)> {
         if self.d.el(n)?.ns != Ns::Svg {
             return None;
         }
@@ -1684,8 +1695,7 @@ impl Doc {
         }
         let q = &self.l.b[b as usize];
         let area = Rect::new(0., 0., q.w, q.h).inset(std::array::from_fn(|k| q.bw[k] + q.pad[k]));
-        let (r, m) = crate::svg::Ruler { d: &self.d, st: &mut self.st, fonts: &mut self.fonts }.measure(root, n, &area);
-        Some((r, self.l.to_view(&self.d, b).mul(&m)))
+        Some((root, b, area))
     }
 
     /// Viewport rectangles of a rendered-text range within one text node, as high as its lines.

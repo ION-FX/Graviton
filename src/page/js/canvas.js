@@ -70,6 +70,7 @@ const cvOk = {
 };
 class CanvasRenderingContext2D {
   constructor(el, at) { if (!(el instanceof HTMLCanvasElement)) throw new TypeError('Illegal constructor'); hide(this, '_e', el); hide(this, '_at', at); hide(this, '_s', { ...cvProps, dash: [] }); hide(this, '_k', []); }
+  isContextLost() { return false; }
   get canvas() { return this._e; } get _i() { return this._e[I]; }
   _reset() { this._s = { ...cvProps, dash: [] }; this._k = []; }
   save() { this._k.push({ ...this._s }); N.cvOp(this._i, 40, []); }
@@ -169,7 +170,7 @@ const HTMLCanvasElement = html('HTMLCanvasElement', 'canvas', null, {
   },
   toDataURL() { if (!this.width || !this.height) return 'data:,'; if (this._cx && this._cx._copy && !this._cx._copy()) return cvNothing(this).toDataURL(); const b = this._cx ? N.cvPng(this[I]) : N.blankPng(this.width, this.height); if (!b) throw new DOMException('Tainted canvases may not be exported.', 'SecurityError'); return 'data:image/png;base64,' + N.b64(b); }, toBlob(f) { const u = this.toDataURL(); setTimeout(() => f(u === 'data:,' ? null : new Blob([new Uint8Array(N.unb64(u.slice(22)))], { type: 'image/png' })), 0); }, captureStream() { throw new DOMException('Not supported', 'NotSupportedError'); }, transferControlToOffscreen() { throw new DOMException('Not supported', 'NotSupportedError'); },
 });
-class OffscreenCanvas extends EventTarget { constructor(w, h) { super(); const c = document.createElement('canvas'); c.width = w; c.height = h; hide(this, '_c', c); } get width() { return this._c.width; } set width(v) { this._c.width = v; } get height() { return this._c.height; } set height(v) { this._c.height = v; } getContext(t, o) { const x = this._c.getContext(t, o); if (x) hide(x, 'canvas', this); return x; } transferToImageBitmap() { const c = this._c, b = new ImageBitmap(cvCopy(c, 0, 0, c.width, c.height, c.width, c.height)); c._sz(); return b; }  convertToBlob() { return new Promise(r => this._c.toBlob(r)); } }
+class OffscreenCanvas extends EventTarget { constructor(w, h) { super(); const c = document.createElement('canvas'); c.width = w; c.height = h; hide(this, '_c', c); } get width() { return this._c.width; } set width(v) { this._c.width = v; } get height() { return this._c.height; } set height(v) { this._c.height = v; } getContext(t, o) { const x = this._c.getContext(t, o); if (x && x.canvas !== this) { hide(x, 'canvas', this); if (x instanceof CanvasRenderingContext2D) Object.setPrototypeOf(x, OffscreenCanvasRenderingContext2D.prototype); } return x; } transferToImageBitmap() { const c = this._c, b = new ImageBitmap(cvCopy(c, 0, 0, c.width, c.height, c.width, c.height)); c._sz(); return b; }  convertToBlob() { return new Promise(r => this._c.toBlob(r)); } }
 class ImageBitmap { constructor(c) { if (!(c instanceof HTMLCanvasElement)) throw new TypeError('Illegal constructor'); hide(this, '_c', c); hide(this, '_own', null); } get width() { return this._c.width; } get height() { return this._c.height; } close() { emptied(this); } }
 const emptied = b => { b._own = null; b._c.width = b._c.height = 0; };
 // The pixels of a canvas for another thread, or nothing if they are from another site; and a picture of them there.
@@ -203,5 +204,8 @@ async function createImageBitmap(s, ...a) {
   if (own && own.byteLength === cw * ch * 4) r._own = turn ? N.wTexels(new Uint8Array(own), [cw, ch, 0, 0, cw, ch, 0x1908, 0x1401, 1, 0]) : own;
   return r;
 }
-for (const c of [CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, TextMetrics, Path2D, OffscreenCanvas, ImageBitmap]) Object.defineProperty(c.prototype, Symbol.toStringTag, { value: c.name, configurable: true });
-def(G, { ImageBitmap, createImageBitmap, CanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, TextMetrics, Path2D, OffscreenCanvas });
+// A canvas that is not in a page draws just the same, but has a class of its own. It has nothing that could be focused.
+class OffscreenCanvasRenderingContext2D { constructor(...of) { throw new TypeError('Illegal constructor'); } }
+for (const k of [...Object.getOwnPropertyNames(CanvasRenderingContext2D.prototype), '_draw', '_i', '_paint', '_play', '_reset', '_st', '_text', '_with']) if (k !== 'constructor' && k !== 'drawFocusIfNeeded') Object.defineProperty(OffscreenCanvasRenderingContext2D.prototype, k, Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, k));
+for (const c of [CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, TextMetrics, Path2D, OffscreenCanvas, ImageBitmap]) Object.defineProperty(c.prototype, Symbol.toStringTag, { value: c.name, configurable: true });
+def(G, { ImageBitmap, createImageBitmap, CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D, CanvasGradient, CanvasPattern, ImageData, TextMetrics, Path2D, OffscreenCanvas });

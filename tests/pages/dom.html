@@ -1789,6 +1789,13 @@ test('webgl keeps and reads pictures', async () => {
     const v = new Uint8Array(4), k = g2.createBuffer(); g2.bindBuffer(g2.COPY_READ_BUFFER, k); g2.bufferData(g2.COPY_READ_BUFFER, new Uint8Array([5, 6, 7, 8]), g2.STATIC_READ); g2.getBufferSubData(g2.COPY_READ_BUFFER, 1, v, 2, 2); ok('a buffer read back', [v.join(), g2.getError()], ['0,0,6,7', 0]);
   }
 });
+test('small drawings made larger', () => {
+  const c = document.createElement('canvas'), g = c.getContext('2d'), s = document.createElement('canvas'); s.width = s.height = 3; const q = s.getContext('2d'); q.fillStyle = '#4080bf'; q.fillRect(0, 0, 3, 3); c.width = c.height = 20;
+  g.drawImage(s, 0, 0, 20, 20); const all = [...new Uint32Array(g.getImageData(0, 0, 20, 20).data.buffer)]; ok('one colour stays that colour', [...new Set(all.map(v => (v >>> 0).toString(16)))], ['ffbf8040']);
+  const o = new OffscreenCanvas(2, 2), x = o.getContext('2d'); x.fillStyle = '#123456'; x.fillRect(0, 0, 2, 2);
+  ok('a canvas outside of the page', [Object.prototype.toString.call(x), x instanceof CanvasRenderingContext2D, x.canvas === o, 'drawFocusIfNeeded' in x, [...x.getImageData(1, 1, 1, 1).data].join(), o.getContext('2d') === x], ['[object OffscreenCanvasRenderingContext2D]', false, true, false, '18,52,86,255', true]);
+  ok('the screen can change', [screen.onchange, 'onchange' in Screen.prototype], [null, true]);
+});
 test('webgl extensions', () => {
   const [, gl] = wgCanvas(8, 8), [, other] = wgCanvas(8, 8), err = f => { f(); return gl.getError(); }, T = gl.TEXTURE_2D;
   if (!gl || !other) return;
@@ -2435,6 +2442,17 @@ test('languages', () => {
   ok('lists', [new Intl.ListFormat('sv').format(['a', 'b', 'c']), new Intl.ListFormat('en').formatToParts(['x']), new Intl.ListFormat('en', { type: 'disjunction' }).formatToParts(['a', 'b']).map(p => p.type).join()], ['a, b och c', [{ type: 'element', value: 'x' }], 'element,literal,element']);
   ok('sorted as in Swedish', [['zebra', 'Åsa', 'ärta', 'apa', 'öl', 'Adam', '10', '9'].sort(new Intl.Collator('sv').compare).join(), ['zebra', 'Åsa', 'ärta', 'apa'].sort((a, b) => a.localeCompare(b, 'en')).join(), ['a10', 'a9'].sort(new Intl.Collator('en', { numeric: true }).compare).join(), 'a'.localeCompare('Á', 'en', { sensitivity: 'base' })], ['10,9,Adam,apa,zebra,Åsa,ärta,öl', 'apa,ärta,Åsa,zebra', 'a9,a10', 0]);
   ok('names of places', [new Intl.DisplayNames('sv', { type: 'region' }).of('US'), new Intl.DisplayNames('en', { type: 'language' }).of('sv'), new Intl.Locale('sv').maximize().toString(), new Intl.PluralRules('pl').select(3)], ['USA', 'Swedish', 'sv-Latn-SE', 'few']);
+});
+test('letters of drawings', () => {
+  const d = put('<svg width=300 height=100><text id=ta x=10 y=30 font-size=20>  ab  <tspan>c</tspan> </text><text id=tb x="50" y=60 rotate="90 0">xy</text><text id=tc x=10 y=90>e\u0301\u{1F600}</text><text id=te></text></svg>');
+  const [a, b, c, e] = ['ta', 'tb', 'tc', 'te'].map(i => d.querySelector('#' + i)), near = (x, y) => Math.abs(x - y) < 0.02, bad = f => { try { f(); } catch (x) { return x.name; } };
+  ok('how many', [a, b, c, e, a.querySelector('tspan')].map(t => t.getNumberOfChars()), [4, 2, 4, 0, 1]);
+  const w = a.getComputedTextLength(), l = [0, 1, 2, 3].map(i => a.getExtentOfChar(i)); ok('all of them together', [near(l.reduce((s, r) => s + r.width, 0), w), near(a.getSubStringLength(0, 99), w), near(a.getSubStringLength(1, 1), l[1].width), a.getSubStringLength(0, 0), a.textLength.baseVal.value > 0], [true, true, true, 0, true]);
+  ok('one after the other', [a.getStartPositionOfChar(0).x, a.getStartPositionOfChar(0).y, near(a.getEndPositionOfChar(0).x, a.getStartPositionOfChar(1).x), a.getRotationOfChar(1), a.getCharNumAtPosition({ x: l[1].x + 1, y: 28 }), a.getCharNumAtPosition({ x: 5, y: 28 })], [10, 30, true, 0, 1, -1]);
+  const end = b.getEndPositionOfChar(0); ok('turned', [b.getRotationOfChar(0), b.getRotationOfChar(1), near(end.x, 50), end.y > 61], [90, 0, true, true]);
+  ok('one picture', [near(c.getExtentOfChar(1).width, c.getExtentOfChar(0).width), near(c.getExtentOfChar(2).x, c.getExtentOfChar(3).x)], [true, true]);
+  ok('not there', [bad(() => a.getExtentOfChar(4)), bad(() => a.getStartPositionOfChar(-1)), bad(() => e.getSubStringLength(0, 1)), bad(() => a.getExtentOfChar())], ['IndexSizeError', 'IndexSizeError', 'IndexSizeError', 'TypeError']);
+  a.lengthAdjust.baseVal = 2; ok('how it is stretched', [a.getAttribute('lengthAdjust'), a.lengthAdjust.baseVal, SVGTextContentElement.LENGTHADJUST_SPACINGANDGLYPHS], ['spacingAndGlyphs', 2, 2]); d.remove();
 });
 test('pictures from a worker', async () => {
   const w = new Worker(URL.createObjectURL(new Blob([`onmessage = e => { const c = new OffscreenCanvas(3, 2), g = c.getContext('2d'); g.fillStyle = '#0a0'; g.fillRect(0, 0, 3, 2); g.drawImage(e.data, 0, 0); const b = c.transferToImageBitmap(); postMessage({ b }, [b]); postMessage(b.width); }`])));

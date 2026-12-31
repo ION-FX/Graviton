@@ -19,7 +19,7 @@ const only = (name, base) => {
 lift(Navigator.prototype, Navigator.prototype, navigator); lift(Screen.prototype, Screen.prototype, screen);
 for (const [n, o, base] of singles) lift(o, only(n, base).prototype);
 Object.setPrototypeOf(Screen, EventTarget); Object.setPrototypeOf(Screen.prototype, EventTarget.prototype);
-addHandlers(named.ScreenOrientation.prototype, ['change']); addHandlers(named.MediaDevices.prototype, ['devicechange']); addHandlers(named.VisualViewport.prototype, ['resize', 'scroll', 'scrollend']); addHandlers(named.PermissionStatus.prototype, ['change']); addHandlers(named.Performance.prototype, ['resourcetimingbufferfull']);
+addHandlers(Screen.prototype, ['change']); addHandlers(named.ScreenOrientation.prototype, ['change']); addHandlers(named.MediaDevices.prototype, ['devicechange']); addHandlers(named.VisualViewport.prototype, ['resize', 'scroll', 'scrollend']); addHandlers(named.PermissionStatus.prototype, ['change']); addHandlers(named.Performance.prototype, ['resourcetimingbufferfull']);
 {
   const C = named.PerformanceNavigation; ['NAVIGATE', 'RELOAD', 'BACK_FORWARD'].forEach((k, i) => { hide(C, 'TYPE_' + k, i); hide(C.prototype, 'TYPE_' + k, i); }); hide(C, 'TYPE_RESERVED', 255); hide(C.prototype, 'TYPE_RESERVED', 255);
   for (const n of ['PerformanceTiming', 'PerformanceNavigation']) { const P = named[n].prototype, l = Object.getOwnPropertyNames(P).filter(k => Object.getOwnPropertyDescriptor(P, k).get); hide(P, 'toJSON', function toJSON() { return Object.fromEntries(l.map(k => [k, this[k]])); }); }

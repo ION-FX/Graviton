@@ -8,6 +8,13 @@ pub fn scale_px(c: u32, a: u32) -> u32 {
     let ag = ((c >> 8 & 0xff00ff) * a) & 0xff00ff00;
     rb | ag
 }
+/// `t` of 256 parts of `b` and the rest of `a`, rounded: two that are the same stay as they are, and what is opaque stays
+/// opaque.
+#[inline(always)]
+pub fn mix_px(a: u32, b: u32, t: u32) -> u32 {
+    let two = |a: u32, b: u32| (a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t + 0x80_0080;
+    (two(a, b) >> 8 & 0xff00ff) | (two(a >> 8, b >> 8) & 0xff00_ff00)
+}
 #[inline(always)]
 pub fn over(d: u32, s: u32) -> u32 {
     // Rounds so that opaque pixels stay opaque.
@@ -76,7 +83,7 @@ rows! {
             }
             let mut r = [0; 8];
             for i in 0..8 {
-                r[i] = scale_px(a[i], 256 - t[i]).wrapping_add(scale_px(b[i], t[i]));
+                r[i] = mix_px(a[i], b[i], t[i]);
             }
             o.copy_from_slice(&r[..o.len()]);
         }
@@ -183,7 +190,7 @@ rows! {
     /// Mixes two rows; `t` of 256 parts come from the second one.
     fn mix(out: &mut [u32], a: &[u32], b: &[u32], t: u32) {
         for ((o, a), b) in out.iter_mut().zip(a).zip(b) {
-            *o = scale_px(*a, 256 - t).wrapping_add(scale_px(*b, t));
+            *o = mix_px(*a, *b, t);
         }
     }
 }
@@ -197,6 +204,17 @@ mod tests {
             let v = i as f32 / 16.;
             assert_eq!((floor(v), ceil(v)), (v.floor() as i32, v.ceil() as i32));
         }
+    }
+    #[test]
+    fn mixing_keeps_what_is_the_same() {
+        for c in [0xffff_ffff, 0xff40_80c0, 0x8001_7f80, 0] {
+            assert!((0..=256).all(|t| mix_px(c, c, t) == c));
+        }
+        assert_eq!(mix_px(0xff00_0000, 0xffff_ffff, 128), 0xff80_8080);
+        assert_eq!((mix_px(1, 2, 0), mix_px(1, 2, 256)), (1, 2));
+        let mut o = [0; 9];
+        stretch(&mut o, &[0xff40_80c0; 11], 1234, 65000);
+        assert_eq!(o, [0xff40_80c0; 9]);
     }
     #[test]
     fn blending_keeps_and_replaces() {

@@ -1735,10 +1735,35 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
     Ok(())
 }
 
+/// How wide letters are together. What is one picture counts once.
+fn breadth(l: &[crate::svg::Letter]) -> f64 {
+    l.iter().enumerate().filter(|(i, q)| *i == 0 || l[i - 1].of != q.of).map(|(_, q)| q.w as f64).sum()
+}
 fn geometry<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {
     prims! { o, cx, h;
         rect |n: u32| { let mut d = h.doc.borrow_mut(); d.flush(); let r = d.svg_box(n).map(|(r, m)| m.map_rect(&r)); rect_vec(r.unwrap_or_else(|| d.bounding(n))) };
         svgBox |n: u32| { let mut d = h.doc.borrow_mut(); d.flush(); d.svg_box(n).map_or(vec![], |(r, m)| rect_vec(r).into_iter().chain(m.0.map(|v| v as f64)).collect()) };
+        // How many letters a text in a drawing has and how wide they are; one of them; the width of `z` from `a` on.
+        svgCount |n: u32| { let mut d = h.doc.borrow_mut(); d.flush(); let l = d.svg_letters(n); vec![l.len() as f64, breadth(&l)] };
+        svgLetter |n: u32, i: u32| {
+            let mut d = h.doc.borrow_mut();
+            d.flush();
+            d.svg_letters(n).get(i as usize).map_or(vec![], |l| {
+                let (a, z) = (l.end(false), l.end(true));
+                rect_vec(l.extent()).into_iter().chain([a.0, a.1, z.0, z.1, l.turn].map(|v| v as f64)).collect()
+            })
+        };
+        svgPart |n: u32, a: u32, z: u32| {
+            let mut d = h.doc.borrow_mut();
+            d.flush();
+            let l = d.svg_letters(n);
+            l.get(a as usize..).filter(|l| !l.is_empty()).map_or(-1., |l| breadth(&l[..l.len().min(z as usize)]))
+        };
+        svgAt |n: u32, x: f64, y: f64| {
+            let mut d = h.doc.borrow_mut();
+            d.flush();
+            d.svg_letters(n).iter().position(|l| l.has(x as f32, y as f32)).map_or(-1, |i| i as i32)
+        };
         rects |n: u32| { let mut d = h.doc.borrow_mut(); d.flush(); d.rects(n).into_iter().map(rect_vec).collect::<Vec<_>>() };
         // Which of the elements are to be seen in `r` otherwise than they were: the number of
         // the threshold they are past, 0 if not at all. Eleven numbers for each.
