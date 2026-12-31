@@ -28,7 +28,7 @@ const blobFrom = (b, w) => blobFill(b, Array.isArray(w) ? w.map(p => Array.isArr
 class Blob {
   constructor(parts = [], o) {
     if (typeof parts !== 'object' || typeof parts[Symbol.iterator] !== 'function') throw new TypeError("Failed to construct 'Blob': The provided value cannot be converted to a sequence."); const t = o && o.type !== undefined ? String(o.type) : '';
-    blobFill(this, [...parts].flatMap(p => p instanceof Blob ? p._b ? [p._b] : p._p : [typeof p === 'object' && p !== null && (p instanceof ArrayBuffer || ArrayBuffer.isView(p)) ? bytes(p) : enc(p)]));
+    blobFill(this, [...parts].map(nearBlob).flatMap(p => p instanceof Blob ? p._b ? [p._b] : p._p : [typeof p === 'object' && p !== null && (p instanceof ArrayBuffer || ArrayBuffer.isView(p)) ? bytes(p) : enc(p)]));
     hide(this, '_ty', /[^ -~]/.test(t) ? '' : t.toLowerCase());
   }
   get size() { return this._b ? this._b.length : this._n; } get type() { return this._ty; }
@@ -53,6 +53,7 @@ const filesGiven = l => { const r = []; for (let i = 0; i < l.length; i += 6) r.
 class FileReader extends EventTarget {
   constructor() { super(); this._readyState = 0; this._result = this._error = null; hide(this, '_n', 0); }
   _r(b, f) {
+    b = nearBlob(b);
     if (!(b instanceof Blob)) throw new TypeError("parameter 1 is not of type 'Blob'."); if (this._readyState === 1) throw new DOMException('The object is already busy reading Blobs.', 'InvalidStateError');
     const n = ++this._n, total = b.size, on = () => n === this._n, ev = (t, loaded = total) => { if (on()) deliver(this, new ProgressEvent(t, { lengthComputable: true, loaded, total })); }; this._readyState = 1; this._result = this._error = null;
     const end = u => { if (!on()) return; this._readyState = 2; this._result = f(u); ev('load'); ev('loadend'); };

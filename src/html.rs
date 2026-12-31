@@ -611,6 +611,10 @@ impl Parser {
         self.open = true;
         self
     }
+    /// Whether the end of this element has not come yet.
+    pub fn holds(&self, n: NodeId) -> bool {
+        self.stack.contains(&n)
+    }
     pub fn is_open(&self) -> bool {
         self.open
     }

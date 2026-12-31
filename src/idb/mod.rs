@@ -67,17 +67,19 @@ pub struct Group {
     files: Mutex<HashMap<PathBuf, u64>>,
 }
 impl Group {
-    fn new(dir: Option<PathBuf>) -> Group {
+    /// `site`: where the files are that pages make for themselves.
+    pub fn new(dir: Option<PathBuf>, site: Option<PathBuf>) -> Group {
         let mut files = HashMap::new();
+        let own: u64 = site.iter().flat_map(|d| list(d)).flat_map(|d| list(&d)).filter_map(|f| Some(std::fs::metadata(f).ok()?.len())).sum();
         for d in dir.iter().flat_map(|d| list(d)) {
             files.extend(list(&d).into_iter().filter_map(|f| Some((f.clone(), system::room(&std::fs::File::open(&f).ok()?)))));
         }
-        let g = Group { dir, used: files.values().sum::<u64>().into(), most: 0.into(), files: files.into() };
+        let g = Group { dir, used: (files.values().sum::<u64>() + own).into(), most: 0.into(), files: files.into() };
         g.measure();
         g
     }
     /// How much there may be, as things are now.
-    fn measure(&self) {
+    pub fn measure(&self) {
         let most = match &self.dir {
             None => MOST_IN_MEMORY,
             Some(d) => {
@@ -86,6 +88,18 @@ impl Group {
             }
         };
         self.most.store(most, Relaxed);
+    }
+    /// Room for files that pages make. False if there is not enough.
+    pub fn take(&self, n: u64) -> bool {
+        // Nobody needs more room for nothing, even if there is too much already.
+        if n > 0 && self.used.fetch_add(n, Relaxed).saturating_add(n) > self.most.load(Relaxed) {
+            self.used.fetch_sub(n, Relaxed);
+            return false;
+        }
+        true
+    }
+    pub fn give(&self, n: u64) {
+        self.used.fetch_sub(n, Relaxed);
     }
     fn delete(&self, path: Option<&Path>, open: Option<u64>) {
         let n = open.or_else(|| self.files.lock().unwrap().remove(path?));
@@ -126,8 +140,30 @@ pub fn set_dir(d: PathBuf) {
     all().dir = Some(d);
 }
 /// Origins as names of files, each with its own.
-fn file_name(s: &str) -> String {
+pub fn file_name(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-.".contains(&b) { (b as char).to_string() } else { format!("_{b:02x}") }).collect::<String>().replace("..", ".._")
+}
+
+/// What a site has stored, and where the files are that its pages make for themselves.
+pub fn group(name: &str) -> (Arc<Group>, Option<PathBuf>) {
+    let (mut a, name) = (all(), file_name(name));
+    let site = a.site_files().map(|d| d.join(&name));
+    (a.group(&name), site)
+}
+/// Where all those files are.
+pub fn site_files() -> Option<PathBuf> {
+    all().site_files()
+}
+impl All {
+    fn site_files(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.with_file_name("site-files"))
+    }
+    fn group(&mut self, name: &str) -> Arc<Group> {
+        let g = self.groups.get(name).and_then(Weak::upgrade).unwrap_or_else(|| Arc::new(Group::new(self.dir.as_ref().map(|d| d.join(name)), self.site_files().map(|d| d.join(name)))));
+        self.groups.retain(|_, g| g.strong_count() > 0);
+        self.groups.insert(name.into(), Arc::downgrade(&g));
+        g
+    }
 }
 
 /// A page or a worker that uses databases. When it goes, its transactions and connections go.
@@ -151,9 +187,7 @@ pub fn connect(group: &str, origin: &str, queued: Arc<AtomicU64>, hear: Hear) ->
         }
     }
     let dir = a.dir.as_ref().map(|d| d.join(&name.0));
-    let g = a.groups.get(&name.0).and_then(Weak::upgrade).unwrap_or_else(|| Arc::new(Group::new(dir.clone())));
-    a.groups.retain(|_, g| g.strong_count() > 0);
-    a.groups.insert(name.0.clone(), Arc::downgrade(&g));
+    let g = a.group(&name.0);
     let (to, rx) = channel();
     let _ = to.send(m);
     a.engines.insert(name.clone(), to.clone());
@@ -504,14 +538,15 @@ impl Engine {
             Op::Open { n, name, version } => return !p.conns.contains_key(&n) && self.ask(id, n, name, Some(version)),
             Op::Delete { n, name } => return self.ask(id, n, name, None),
             Op::List(n) => {
-                let all = self.bases.values().filter(|e| e.version > 0).map(|e| (e.name.clone(), e.version)).collect();
+                let all = self.bases.values().filter(|e| e.version > 0 && key::name(&e.name)).map(|e| (e.name.clone(), e.version)).collect();
                 self.say(id, Event::Listed { n, all });
             }
             Op::Usage(n) => {
                 self.group.measure();
                 // Only what is its own. How much there may be depends on what others have, so it is not exact.
                 let files = self.group.files.lock().unwrap();
-                let used = self.bases.values().map(|e| e.base.as_ref().map_or_else(|| e.path.as_ref().and_then(|p| files.get(p).copied()).unwrap_or(0), |b| b.told())).sum();
+                // How large the hidden ones are would tell how much other sites have answered.
+                let used = self.bases.values().filter(|e| key::name(&e.name)).map(|e| e.base.as_ref().map_or_else(|| e.path.as_ref().and_then(|p| files.get(p).copied()).unwrap_or(0), |b| b.told())).sum();
                 drop(files);
                 let most = self.group.most.load(Relaxed);
                 self.say(id, Event::Usage { n, used, most: if most == 0 { 0 } else { 1 << most.ilog2() } });
@@ -582,7 +617,7 @@ impl Engine {
         true
     }
     fn ask(&mut self, page: u32, n: u32, name: Vec<u8>, version: Option<Option<u64>>) -> bool {
-        if !key::name(&name) || version == Some(Some(0)) {
+        if !key::name(&name) && !key::is_hidden(&name) || version == Some(Some(0)) {
             return false;
         }
         // It waits here until it is answered, and a connection that comes of it stays.
@@ -1191,6 +1226,29 @@ mod tests {
         a.say(&[count(2), Op::Commit { tx: 2, sure: true }]);
         assert!(matches!(a.hear(), Event::Count { n: 0, .. }));
         assert!(matches!(a.hear(), Event::Done(2)));
+    }
+
+    #[test]
+    fn hidden_ones_are_told_to_nobody() {
+        let a = Tab::new("hidden", "o");
+        let (before, _) = a.usage();
+        a.say(&[Op::Open { n: 1, name: key::hidden("db"), version: Some(1) }]);
+        assert!(matches!(a.hear(), Event::Upgrade { n: 1, old: 0, .. }));
+        a.say(&[Op::AddStore(1, Store { id: 1, name: text("s"), path: value::Path::None, auto: false, indexes: vec![] }), Op::Commit { tx: 1, sure: true }]);
+        assert!(matches!(a.hear(), Event::Done(1)));
+        a.say(&[begin(2, true), put(2, "k", 100_000), Op::Commit { tx: 2, sure: true }]);
+        assert!(matches!(a.hear(), Event::Key { .. }));
+        assert!(matches!(a.hear(), Event::Done(2)));
+        // One with the name that a page can give is another one.
+        a.open(3, None);
+        a.say(&[Op::List(4)]);
+        assert!(matches!(a.hear(), Event::Listed { all, .. } if all.len() == 1 && all[0].0 == text("db")));
+        assert!(a.usage().0 < before + 100_000);
+        // Other things than these are no names.
+        let mut n = vec![];
+        key::number(&mut n, key::NUMBER, 1.);
+        a.say(&[Op::Open { n: 5, name: n, version: None }]);
+        assert!(matches!(a.hear(), Event::Closed(_)));
     }
 
     #[test]

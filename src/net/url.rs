@@ -520,6 +520,10 @@ impl Url {
     pub fn is_http(&self) -> bool {
         self.scheme == "http" || self.scheme == "https"
     }
+    /// Whether nobody on the way can read along or change it. What stays on this computer counts as such.
+    pub fn is_secure(&self) -> bool {
+        !matches!(self.scheme.as_str(), "http" | "ws") || matches!(self.host.as_str(), "localhost" | "127.0.0.1" | "[::1]") || self.host.ends_with(".localhost")
+    }
     /// A file of an extension.
     pub fn is_ext(&self) -> bool {
         self.scheme == crate::ext::store::SCHEME
@@ -698,6 +702,12 @@ mod tests {
         assert_eq!(percent_decode("%"), b"%");
         let odd = "/tmp/50% #1 what?.html";
         assert_eq!(percent_decode(&Url::parse(&of_file(odd)).unwrap().path), odd.as_bytes());
+    }
+    #[test]
+    fn who_can_be_trusted_on_the_way() {
+        let is = |u| Url::parse(u).unwrap().is_secure();
+        assert!(["https://a.example/", "wss://a.example/", "http://localhost:80/", "http://127.0.0.1/", "http://[::1]/", "http://a.localhost/", "file:///a", "data:,a"].into_iter().all(is));
+        assert!(!["http://a.example/", "ws://a.example/", "http://localhost.example/", "http://127.0.0.1.example/", "http://notlocalhost/", "http://192.168.0.1/"].into_iter().any(is));
     }
     #[test]
     fn windows_files() {

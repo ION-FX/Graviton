@@ -19,7 +19,7 @@ const only = (name, base) => {
 lift(Navigator.prototype, Navigator.prototype, navigator); lift(Screen.prototype, Screen.prototype, screen);
 for (const [n, o, base] of singles) lift(o, only(n, base).prototype);
 Object.setPrototypeOf(Screen, EventTarget); Object.setPrototypeOf(Screen.prototype, EventTarget.prototype);
-addHandlers(named.ScreenOrientation.prototype, ['change']); addHandlers(named.MediaDevices.prototype, ['devicechange']); addHandlers(named.VisualViewport.prototype, ['resize', 'scroll', 'scrollend']); addHandlers(named.PermissionStatus.prototype, ['change']); addHandlers(named.Performance.prototype, ['resourcetimingbufferfull']);
+addHandlers(Screen.prototype, ['change']); addHandlers(named.ScreenOrientation.prototype, ['change']); addHandlers(named.MediaDevices.prototype, ['devicechange']); addHandlers(named.VisualViewport.prototype, ['resize', 'scroll', 'scrollend']); addHandlers(named.Performance.prototype, ['resourcetimingbufferfull']);
 {
   const C = named.PerformanceNavigation; ['NAVIGATE', 'RELOAD', 'BACK_FORWARD'].forEach((k, i) => { hide(C, 'TYPE_' + k, i); hide(C.prototype, 'TYPE_' + k, i); }); hide(C, 'TYPE_RESERVED', 255); hide(C.prototype, 'TYPE_RESERVED', 255);
   for (const n of ['PerformanceTiming', 'PerformanceNavigation']) { const P = named[n].prototype, l = Object.getOwnPropertyNames(P).filter(k => Object.getOwnPropertyDescriptor(P, k).get); hide(P, 'toJSON', function toJSON() { return Object.fromEntries(l.map(k => [k, this[k]])); }); }
@@ -31,12 +31,21 @@ Object.setPrototypeOf(CSSStyleSheet, StyleSheet); Object.setPrototypeOf(CSSStyle
 // (1) goes away when it does; what must not change (2) cannot be replaced at all, except by a worker, which has no page.
 const replaced = k => Object.getOwnPropertyDescriptor({ set [k](v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); } }, k).set;
 const ofGlobal = (k, how, get, set) => Object.defineProperty(G, k, { get: getter(k, get), set: set || (how === 1 ? replaced(k) : undefined), enumerable: true, configurable: how !== 2 || !!bare });
-for (const [how, l] of [[0, 'customElements history navigator crypto localStorage sessionStorage caches frameElement closed crossOriginIsolated isSecureContext'], [1, 'self frames parent external screen clientInformation scheduler performance origin locationbar menubar personalbar scrollbars statusbar toolbar'], [2, 'window top']])
+for (const [how, l] of [[0, 'customElements history navigator crypto localStorage sessionStorage caches trustedTypes frameElement closed crossOriginIsolated isSecureContext'], [1, 'self frames parent external screen clientInformation scheduler performance origin locationbar menubar personalbar scrollbars statusbar toolbar'], [2, 'window top']])
   for (const k of l.split(' ')) { const d = Object.getOwnPropertyDescriptor(G, k); if (d && !d.get) ofGlobal(k, how, () => d.value); }
 for (const k of ['name', 'status']) { let v = G[k]; ofGlobal(k, 0, () => v, Object.getOwnPropertyDescriptor({ set [k](x) { v = String(x); } }, k).set); }
 ofGlobal('event', 1, () => current);
+// Whoever looks for it may only listen for the voices.
+if (!bare) ofGlobal('speechSynthesis', 0, () => { spkAsk(); return speechSynthesis; });
 { const { subtle } = crypto; prop(Crypto.prototype, 'subtle', getter('subtle', () => subtle, crypto)); }
 // All that is not the language's own, which the engine brings some parts of along. Nodes are known by their numbers, and
 // attributes, which have none, by their names.
 F.brands(I, AN, TO, farCall);
 F.listed(G, atFirst.filter(k => k !== 'queueMicrotask' && k !== 'atob' && k !== 'btoa' && k !== 'DOMException'), Node, EventTarget);
+// What pages only have if nobody on the way can have changed them.
+if (!N.secure()) {
+  const gone = (o, l) => { for (const k of l.split(' ')) delete o[k]; };
+  gone(G, 'Cache CacheStorage caches Clipboard SubtleCrypto CryptoKey Lock LockManager MediaDevices StorageManager FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle Credential CredentialsContainer PublicKeyCredential AuthenticatorResponse AuthenticatorAttestationResponse AuthenticatorAssertionResponse');
+  gone(Crypto.prototype, 'randomUUID subtle');
+  gone(Object.getPrototypeOf(navigator), 'clipboard credentials deviceMemory getUserMedia locks login mediaDevices registerProtocolHandler unregisterProtocolHandler share canShare storage');
+}

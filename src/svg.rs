@@ -4,8 +4,8 @@ use crate::css::parse::{parse_sheet, tokenize};
 use crate::css::style::*;
 use crate::css::values::*;
 use crate::dom::*;
-use crate::gfx::font::{Fonts, Glyph, GlyphBm};
-use crate::gfx::shape::{cursive, places, MOVE};
+use crate::gfx::font::{Fonts, Glyph, GlyphBm, Metrics};
+use crate::gfx::shape::{cursive, is_mark, places, plain, MOVE};
 use crate::gfx::*;
 use crate::layout::{ops_matrix, own_matrix};
 use crate::paint::{clip_outline, Pics};
@@ -156,7 +156,7 @@ pub fn clip_path(d: &Dom, st: &mut Stylist, fonts: &mut Fonts, n: NodeId, b: &Re
         let s = st.style_of(d, t);
         if d.tag(t) == "text" {
             for q in runs(d, fonts, t, &s, &mut |k, _| st.style_of(d, k), vw, vh) {
-                out.extend(&outline(fonts, &q).transform(&m));
+                out.extend(&outline(fonts, &q).transform(&m.mul(&q.place())));
             }
         } else if let Some(p) = shape(d, t, &s, vw, vh) {
             odd |= s.ink.clip_evenodd;
@@ -252,8 +252,82 @@ struct Run {
     /// What `textLength` adds after each letter, and how much wider it makes them.
     gap: f32,
     wide: f32,
+    text: Rc<str>,
+    /// How far it is turned around where it begins, in degrees.
+    turn: f32,
+}
+/// A letter as a script sees it, in the coordinates of its element.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Letter {
+    /// The left end of its line, how wide it is, and how far it reaches up and down.
+    at: (f32, f32),
+    pub w: f32,
+    asc: f32,
+    desc: f32,
+    /// Whether it is read from its right end to its left one.
+    back: bool,
+    pub turn: f32,
+    /// Around what it is turned.
+    hub: (f32, f32),
+    /// Those with the same number are one picture.
+    pub of: u32,
+}
+impl Letter {
+    fn place(&self) -> Mat {
+        turned(self.turn, self.hub)
+    }
+    /// Where it begins or ends.
+    pub fn end(&self, last: bool) -> (f32, f32) {
+        let x = if last != self.back { self.at.0 + self.w } else { self.at.0 };
+        self.place().apply(x, self.at.1)
+    }
+    pub fn has(&self, x: f32, y: f32) -> bool {
+        let p = turned(-self.turn, self.hub).apply(x, y);
+        Rect::new(self.at.0, self.at.1 - self.asc, self.w, self.asc + self.desc).contains(p.0, p.1)
+    }
+    pub fn extent(&self) -> Rect {
+        self.place().map_rect(&Rect::new(self.at.0, self.at.1 - self.asc, self.w, self.asc + self.desc))
+    }
+}
+fn turned(deg: f32, hub: (f32, f32)) -> Mat {
+    if deg == 0. {
+        return Mat::ID;
+    }
+    Mat::translate(hub.0, hub.1).mul(&Mat::rotate(deg)).mul(&Mat::translate(-hub.0, -hub.1))
 }
 impl Run {
+    fn place(&self) -> Mat {
+        turned(self.turn, (self.x, self.y))
+    }
+    /// One for each half of a surrogate pair and each other character. `of` counts the pictures.
+    fn letters(&self, m: &Metrics, of: &mut u32, out: &mut Vec<Letter>) {
+        // Where each group of glyphs that belong together begins, and how wide it is, from left to right.
+        let (mut at, mut x): (Vec<(u32, f32, f32)>, f32) = (vec![], 0.);
+        for g in self.g.iter() {
+            let (own, gap) = if g.id == MOVE { (g.adv, 0.) } else { (g.adv + self.s.letter_spacing, self.gap / self.wide) };
+            match at.last_mut().filter(|l| l.0 == g.cl) {
+                Some(l) => l.2 = x + own - l.1,
+                None => at.push((g.cl, x, own)),
+            }
+            x += own + gap;
+        }
+        at.sort_by_key(|l| l.0);
+        let mut ways = if self.s.rtl || !plain(&self.text) { shape::runs(&self.text, self.s.rtl) } else { vec![] };
+        ways.sort_by_key(|w| w.0.start);
+        let mut ways = ways.into_iter().peekable();
+        let mut last = usize::MAX;
+        for (i, c) in self.text.char_indices() {
+            // What sits on a letter is a part of it, also where the font has it as a picture of its own.
+            let k = if last != usize::MAX && is_mark(c) { last } else { at.partition_point(|l| l.0 as usize <= i).saturating_sub(1) };
+            let Some(&(_, x, w)) = at.get(k) else { break };
+            *of += (k != last) as u32;
+            last = k;
+            while ways.next_if(|w| w.0.end <= i).is_some() {}
+            let back = ways.peek().is_some_and(|w| w.1);
+            let l = Letter { at: (self.x + x * self.wide, self.y), w: w * self.wide, asc: m.asc, desc: m.desc, back, turn: self.turn, hub: (self.x, self.y), of: *of };
+            out.extend(std::iter::repeat_n(l, c.len_utf16()));
+        }
+    }
     fn count(&self) -> usize {
         self.g.iter().filter(|g| g.id != MOVE).count()
     }
@@ -279,8 +353,9 @@ struct Pen<'a> {
     out: Vec<Run>,
     /// What follows a given position is anchored as a whole.
     from: usize,
-    /// A space that is only written if something follows.
-    space: bool,
+    /// A space that is only written if something follows, and what it is in.
+    space: Option<(NodeId, Rc<Style>)>,
+    turn: f32,
     fresh: bool,
     /// How many pieces the one that is written is inside of.
     deep: u32,
@@ -309,7 +384,7 @@ impl Pen<'_> {
         let m = self.fonts.metrics(&set, s.font_size);
         let down = [0., m.x_height / 2., (m.asc - m.desc) / 2., m.asc * 0.8, m.asc, -m.desc][s.ink.baseline.min(5) as usize];
         let w = places(&g, |_| s.letter_spacing, |_, _, _| {});
-        self.out.push(Run { of, g, x: self.x, y: self.y + down, w, s: s.clone(), gap: 0., wide: 1. });
+        self.out.push(Run { of, g, x: self.x, y: self.y + down, w, s: s.clone(), gap: 0., wide: 1., text: t, turn: self.turn });
         self.x += w;
     }
     fn walk(&mut self, n: NodeId, s: &Rc<Style>, keep: bool, style: Styler) {
@@ -328,25 +403,34 @@ impl Pen<'_> {
         let go = |p: &mut Self, i: usize| {
             if i < at[0].len().max(at[1].len()) {
                 p.anchor();
-                p.space = false;
+                p.space = None;
             }
             p.x = at[0].get(i).copied().unwrap_or(p.x) + at[2].get(i).unwrap_or(&0.);
             p.y = at[1].get(i).copied().unwrap_or(p.y) + at[3].get(i).unwrap_or(&0.);
         };
         go(self, 0);
         let (first, x0, own) = (self.out.len(), self.x, at.iter().map(|v| v.len()).max().unwrap_or(0));
+        // How far each letter is turned. The last number is for all that follow.
+        let turns: Vec<f32> = d.attr(n, "rotate").unwrap_or("").split([' ', ',', '\n', '\t']).filter(|v| !v.is_empty()).map_while(|v| v.parse().ok().filter(|v: &f32| v.is_finite())).collect();
+        let turn0 = self.turn;
         let mut i = 0;
         for k in d.children(n) {
             if let Some(t) = d.text_of(k) {
                 let mut piece = String::new();
                 for c in t.chars() {
                     if c.is_ascii_whitespace() && !keep {
-                        self.space = !self.fresh;
+                        if self.space.is_none() && !self.fresh {
+                            self.space = Some((n, s.clone()));
+                        }
                         continue;
                     }
-                    if std::mem::take(&mut self.space) {
-                        piece.push(' ');
-                        i += 1;
+                    if let Some((of, s)) = self.space.take() {
+                        if of == n {
+                            piece.push(' ');
+                            i += 1;
+                        } else {
+                            self.write(of, &s, " ");
+                        }
                     }
                     if i > 0 && i < own {
                         if !piece.is_empty() {
@@ -354,6 +438,11 @@ impl Pen<'_> {
                         }
                         go(self, i);
                     }
+                    let turn = turns.get(i).or(turns.last()).copied().unwrap_or(turn0);
+                    if (turn != self.turn || turn != 0. && !is_mark(c)) && !piece.is_empty() {
+                        self.write(n, s, &std::mem::take(&mut piece));
+                    }
+                    self.turn = turn;
                     piece.push(if c.is_ascii_whitespace() { ' ' } else { c });
                     (self.fresh, i) = (false, i + 1);
                 }
@@ -370,6 +459,7 @@ impl Pen<'_> {
                 }
             }
         }
+        self.turn = turn0;
         // A given length is reached by moving the letters apart, or by widening them.
         let (w, c) = (self.x - x0, self.out[first..].iter().map(Run::count).sum::<usize>());
         if let Some(l) = number(d, n, "textLength", self.vw).filter(|l| *l > 0. && w > 0. && self.from <= first && own < 2) {
@@ -393,7 +483,7 @@ impl Pen<'_> {
     }
 }
 fn runs(d: &Dom, fonts: &mut Fonts, n: NodeId, s: &Rc<Style>, style: Styler, vw: f32, vh: f32) -> Vec<Run> {
-    let mut p = Pen { d, fonts, vw, vh, x: 0., y: 0., out: vec![], from: 0, space: false, fresh: true, deep: 0 };
+    let mut p = Pen { d, fonts, vw, vh, x: 0., y: 0., out: vec![], from: 0, space: None, turn: 0., fresh: true, deep: 0 };
     p.walk(n, s, false, style);
     p.anchor();
     p.out
@@ -435,6 +525,43 @@ impl Ruler<'_> {
         }
         (self.around(n, vw, vh, 0, &mut left).unwrap_or_default(), m)
     }
+    /// The pieces of a text that are in `n`, which is one or a part of one.
+    fn runs_in(&mut self, n: NodeId, tag: &str, vw: f32, vh: f32) -> Vec<(Run, Metrics)> {
+        let (d, mut of) = (self.d, n);
+        while tag != "text" && of != 0 && d.tag(of) != "text" {
+            of = d.n(of).parent;
+        }
+        let s = self.st.style_of(d, of);
+        let st = &mut *self.st;
+        let v = runs(d, self.fonts, of, &s, &mut |k, _| st.style_of(d, k), vw, vh);
+        v.into_iter().filter(|q| d.contains(n, q.of)).map(|q| {
+            let set = self.fonts.set(&q.s.font_family, q.s.font_weight, q.s.italic, &q.s.ink.forms, q.s.letter_spacing != 0.);
+            let m = self.fonts.metrics(&set, q.s.font_size);
+            (q, m)
+        }).collect()
+    }
+    /// The letters of a text or a part of one, if it is to be seen at all.
+    pub fn letters(&mut self, root: NodeId, n: NodeId, area: &Rect) -> Vec<Letter> {
+        let (d, mut way, mut p) = (self.d, vec![], n);
+        while p != root && p != 0 {
+            way.push(p);
+            p = d.n(p).parent;
+        }
+        let (mut vw, mut vh) = view_box(d, root).map_or((area.w, area.h), |v| (v[2], v[3]));
+        for k in way.into_iter().rev() {
+            if self.st.style_of(d, k).display == Display::None {
+                return vec![];
+            }
+            if d.tag(k) == "svg" {
+                (vw, vh) = self.port(k, vw, vh).1;
+            }
+        }
+        let (mut out, mut of) = (vec![], 0);
+        if matches!(d.tag(n), "text" | "tspan") {
+            self.runs_in(n, d.tag(n), vw, vh).iter().for_each(|(q, m)| q.letters(m, &mut of, &mut out));
+        }
+        out
+    }
     /// The area and the user units of a nested `<svg>`.
     fn port(&self, n: NodeId, vw: f32, vh: f32) -> (Rect, (f32, f32)) {
         let f = |a: &str, b: f32| number(self.d, n, a, b);
@@ -472,18 +599,7 @@ impl Ruler<'_> {
         }
         match self.d.tag(n) {
             t @ ("text" | "tspan") => {
-                let (d, mut of) = (self.d, n);
-                while t != "text" && of != 0 && d.tag(of) != "text" {
-                    of = d.n(of).parent;
-                }
-                let s = self.st.style_of(d, of);
-                let st = &mut *self.st;
-                let v = runs(d, self.fonts, of, &s, &mut |k, _| st.style_of(d, k), vw, vh);
-                v.iter().filter(|q| d.contains(n, q.of)).map(|q| {
-                    let set = self.fonts.set(&q.s.font_family, q.s.font_weight, q.s.italic, &q.s.ink.forms, q.s.letter_spacing != 0.);
-                    let m = self.fonts.metrics(&set, q.s.font_size);
-                    Rect::new(q.x, q.y - m.asc, q.w, m.asc + m.desc)
-                }).reduce(join)
+                self.runs_in(n, t, vw, vh).iter().map(|(q, m)| q.place().map_rect(&Rect::new(q.x, q.y - m.asc, q.w, m.asc + m.desc))).reduce(join)
             }
             "image" | "foreignObject" => Some(self.port(n, vw, vh).0),
             "use" => {
@@ -749,7 +865,7 @@ impl Ctx<'_, '_> {
 
     fn image(&mut self, n: NodeId, s: &Style) {
         let Some(u) = self.d.attr(n, "href").or(self.d.attr(n, "xlink:href")).map(str::to_string) else { return };
-        let Some((nw, nh)) = self.pics.url_size(&u) else {
+        let Some((nw, nh)) = self.pics.image_size(&u) else {
             self.pics.url(&u, 1, 1);
             return;
         };
@@ -1031,10 +1147,14 @@ impl Ctx<'_, '_> {
                     }
                 }
             }
+            if q.turn != 0. {
+                p = p.transform(&q.place());
+            }
             let key = p.key();
             self.shape(&Figure::new(p, key), &q.s, 1., 1.);
             // Emoji are pictures.
-            let (size, k) = (q.s.font_size, self.c.m.mean_scale());
+            let (size, k, m) = (q.s.font_size, self.c.m.mean_scale(), self.c.m);
+            self.c.m = m.mul(&q.place());
             q.each(|g, x, y| {
                 if !self.fonts.insts.get(g.face as usize).is_some_and(|i| i.picture(g.id)) {
                     // Drawn above.
@@ -1043,6 +1163,7 @@ impl Ctx<'_, '_> {
                     self.c.draw_bitmap(b, &Rect::new(x + *l as f32 * k, y + *t as f32 * k, b.w as f32 * k, b.h as f32 * k), true);
                 }
             });
+            self.c.m = m;
         }
     }
 }

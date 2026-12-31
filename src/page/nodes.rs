@@ -157,25 +157,36 @@ impl Home {
         }
     }
     fn set(&self, this: Raw, n: NodeId, k: Raw, v: Raw) -> Result<()> {
-        let (k, v) = (string(&self.cx, k)?, string(&self.cx, v)?);
+        let k = string(&self.cx, k)?;
         let k = key(&self.h.doc.borrow().d, n, k.0);
+        // Not every text may get into an attribute that is code, and an object that is trusted has to get there as such.
+        if self.world == 0 && self.h.doc.borrow().csp.strict() != 0 {
+            return self.set_by(this, &k, v);
+        }
+        let v = string(&self.cx, v)?;
         self.set_as(this, n, &k, v.0)
     }
+    /// The same by way of the script.
+    fn set_by(&self, this: Raw, k: &str, v: Raw) -> Result<()> {
+        let (w, k) = (self.web()?, k.ret(&self.cx)?);
+        // SAFETY: the name is ours, and the others belong to the caller.
+        unsafe {
+            let r = self.call(w.set, &mut [this, k, v]);
+            qjs::JS_FreeValue(self.c(), k);
+            r.map(|v| qjs::JS_FreeValue(self.c(), v))
+        }
+    }
     fn set_as(&self, this: Raw, n: NodeId, k: &str, v: &str) -> Result<()> {
-        let w = self.web()?;
         let custom = || {
             let d = &self.h.doc.borrow().d;
             !d.defined.is_empty() && d.el(n).is_some_and(|e| d.is_custom(e))
         };
         if self.world != 0 || self.h.worlds.ask(ATTRS) || self.h.askers(n, ATTRS).is_some() || k.starts_with("on") || matches!(k, "open" | "nonce") || !named_well(k) || custom() || matches!(k, "width" | "height") && self.h.s.borrow().canvases.contains_key(&n) {
-            let (k, v) = (k.ret(&self.cx)?, v.ret(&self.cx)?);
-            // SAFETY: the texts are ours, and `this` belongs to the caller.
-            unsafe {
-                let r = self.call(w.set, &mut [this, k, v]);
-                qjs::JS_FreeValue(self.c(), k);
-                qjs::JS_FreeValue(self.c(), v);
-                return r.map(|v| qjs::JS_FreeValue(self.c(), v));
-            }
+            let v = v.ret(&self.cx)?;
+            let r = self.set_by(this, k, v);
+            // SAFETY: the text is ours.
+            unsafe { qjs::JS_FreeValue(self.c(), v) }
+            return r;
         }
         if set_attr(&self.h, n, k, v) {
             self.h.run_inserted(&self.cx);
@@ -476,9 +487,9 @@ unsafe extern "C" fn prop(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw
 const ARGS: &str = include_str!("js/args.txt");
 /// Gives functions the `length` that `ARGS` has for them. After it is `!` for a class that only the browser makes
 /// something of, and `~` for a function that gives a promise even if it is called in the wrong way.
-unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw) -> bool {
+unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw, late: Option<Raw>) -> bool {
     use qjs::*;
-    let own = |o: Raw, name: &str| {
+    let own = |o: Raw, name: &str, asked: bool| {
         let k = JS_NewAtomLen(cx, name.as_ptr().cast(), name.len() as _);
         let mut d: JSPropertyDescriptor = std::mem::zeroed();
         let r = JS_GetOwnProperty(cx, &mut d, o, k);
@@ -486,17 +497,27 @@ unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw) -> bool {
         if r <= 0 {
             return JS_UNDEFINED;
         }
-        JS_FreeValue(cx, d.getter);
         JS_FreeValue(cx, d.setter);
+        // For a property that is asked for, what does that.
+        if asked && JS_IsFunction(cx, d.getter) {
+            JS_FreeValue(cx, d.value);
+            return d.getter;
+        }
+        JS_FreeValue(cx, d.getter);
         d.value
     };
     let mut ok = true;
+    // For a class that comes later only its own line.
+    let of = late.map(|c| { let k = JS_GetPropertyStr(cx, c, c"name".as_ptr()); let t = JS_ToCString(cx, k); JS_FreeValue(cx, k); let r = if t.is_null() { String::new() } else { std::ffi::CStr::from_ptr(t).to_string_lossy().into_owned() }; JS_FreeCString(cx, t); r });
     for l in ARGS.lines() {
         let mut w = l.split(' ').map(|w| w.split_once(':').unwrap_or((w, "")));
         let number = |n: &str| n.trim_end_matches(['!', '~']).parse::<c_int>().ok();
         let Some((name, n)) = w.next() else { continue };
-        let c = own(g, name);
-        if JS_IsFunction(cx, c) {
+        if of.as_deref().is_some_and(|o| o != name) {
+            continue;
+        }
+        let c = late.map_or_else(|| own(g, name, false), |c| JS_DupValue(cx, c));
+        if JS_IsObject(c) {
             if let Some(n) = number(n) {
                 ok &= JS_SetFunctionLength(cx, c, n) >= 0;
             }
@@ -507,10 +528,10 @@ unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw) -> bool {
             for (k, n) in w {
                 let of_class = k.strip_prefix('.');
                 let k = of_class.unwrap_or(k);
-                let mut f = if JS_IsObject(proto) && of_class.is_none() { own(proto, k) } else { JS_UNDEFINED };
+                let mut f = if JS_IsObject(proto) && of_class.is_none() { own(proto, k, true) } else { JS_UNDEFINED };
                 if !JS_IsFunction(cx, f) {
                     JS_FreeValue(cx, f);
-                    f = own(c, k);
+                    f = own(c, k, true);
                 }
                 if JS_IsFunction(cx, f) {
                     if let Some(n) = number(n) {
@@ -567,7 +588,7 @@ unsafe extern "C" fn listed(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut R
         first.insert(JS_ValueToAtom(cx, k));
         JS_FreeValue(cx, k);
     }
-    let (mut tab, mut len, mut ok) = (std::ptr::null_mut(), 0, lengths(cx, g));
+    let (mut tab, mut len, mut ok) = (std::ptr::null_mut(), 0, lengths(cx, g, None));
     if JS_GetOwnPropertyNames(cx, &mut tab, &mut len, g, JS_GPN_STRING_MASK as c_int) < 0 {
         (len, ok) = (0, false);
     }
@@ -592,6 +613,13 @@ unsafe extern "C" fn listed(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut R
             } else {
                 ok &= JS_DefineProperty(cx, g, k, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, (JS_PROP_HAS_ENUMERABLE | JS_PROP_ENUMERABLE) as c_int) >= 0;
             }
+        } else if JS_IsObject(d.value) {
+            // What only holds functions.
+            let name = JS_AtomToCStringLen(cx, std::ptr::null_mut(), k);
+            if !name.is_null() && matches!(std::ffi::CStr::from_ptr(name).to_bytes(), b"CSS" | b"WebAssembly") {
+                ok &= JS_GuardProperties(cx, d.value, JS_GUARD_ARGS) == 0;
+            }
+            JS_FreeCString(cx, name);
         }
         [d.value, d.getter, d.setter].into_iter().for_each(|v| JS_FreeValue(cx, v));
     }
@@ -605,7 +633,7 @@ unsafe extern "C" fn shaped(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut R
     use qjs::*;
     if n > 0 {
         let proto = JS_GetPropertyStr(cx, *v, c"prototype".as_ptr());
-        if JS_ListProperties(cx, *v, true) != 0 || JS_ListProperties(cx, proto, false) != 0 || JS_GuardProperties(cx, proto, JS_GUARD_THIS) != 0 {
+        if !lengths(cx, *v, Some(*v)) || JS_ListProperties(cx, *v, true) != 0 || JS_ListProperties(cx, proto, false) != 0 || JS_GuardProperties(cx, proto, JS_GUARD_THIS) != 0 {
             JS_FreeValue(cx, proto);
             return JS_ThrowOutOfMemory(cx);
         }
@@ -621,7 +649,7 @@ unsafe extern "C" fn brands(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut R
     }
     qjs::JS_UNDEFINED
 }
-pub const HIDE: &[Entry] = &[bind::fun("brands\0", 0, brands), bind::fun("listed\0", 0, listed), bind::fun("shaped\0", 0, shaped), bind::fun("hide\0", 0, hide), bind::fun("def\0", 0, def), bind::fun("shape\0", 0, shape), bind::fun("part\0", 0, part), bind::fun("quiet\0", 0, quiet), bind::fun("prop\0", 0, prop), bind::fun("kept\0", 0, kept), bind::fun("inner\0", 0, inner)];
+pub const HIDE: &[Entry] = &[bind::fun("brands\0", 0, brands), bind::fun("listed\0", 0, listed), bind::fun("shaped\0", 0, shaped), bind::fun("hide\0", 0, hide), bind::fun("def\0", 0, def), bind::fun("shape\0", 0, shape), bind::fun("part\0", 0, part), bind::fun("quiet\0", 0, quiet), bind::fun("prop\0", 0, prop), bind::fun("apply\0", 0, qjs::JS_ApplyForPage), bind::fun("construct\0", 0, qjs::JS_ConstructForPage), bind::fun("kept\0", 0, kept), bind::fun("inner\0", 0, inner)];
 
 /// What is wrong with `n` as a child of `p`, before `b` or in the place of `old` if they are not 0: 0 for nothing, 1 if
 /// it cannot be there, 2 if `b` or `old` is no child of `p`. No node can be in itself, not even by way of a shadow tree.

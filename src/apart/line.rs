@@ -109,6 +109,8 @@ mod imp {
     const MOST: usize = 256 << 20;
     /// The other end may leave so much unread, or it is given up.
     const UNREAD: usize = 768 << 20;
+    /// What a file counts for among it, as there can only be so many that are open.
+    const FILE: usize = 64 << 10;
 
     struct Packet {
         /// With `HEAD` bytes in front.
@@ -125,7 +127,7 @@ mod imp {
         }
         /// What it counts for among those that wait. The long ones are there anyway.
         fn weight(&self) -> usize {
-            (self.len() - self.sent).min(MOST)
+            (self.len() - self.sent).min(MOST) + if self.fd.is_some() { FILE } else { 0 }
         }
         /// Sends as much as goes. True when that was all.
         fn go(&mut self, fd: RawFd, wait: bool) -> Result<bool> {
@@ -250,6 +252,10 @@ mod imp {
         /// Whether this end has given up the other one, as that does not read.
         pub fn full(&self) -> bool {
             self.q.lock().unwrap().full
+        }
+        /// So much waits that whatever may get lost should.
+        pub fn behind(&self) -> bool {
+            self.q.lock().unwrap().size > 16 << 20
         }
         pub fn reader(self: &Arc<Self>) -> Reader {
             Reader { line: self.clone(), b: vec![0; 32 << 10].into(), at: 0, end: 0, fds: VecDeque::new() }
@@ -480,6 +486,10 @@ mod imp {
         }
         pub fn close(&self) {}
         pub fn full(&self) -> bool {
+            false
+        }
+        /// So much waits that whatever may get lost should.
+        pub fn behind(&self) -> bool {
             false
         }
         pub fn reader(self: &Arc<Self>) -> Reader {

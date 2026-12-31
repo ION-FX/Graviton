@@ -534,7 +534,8 @@ pub mod tests {
                     let o = Object::new(cx.clone()).unwrap();
                     o.set("key", k).unwrap();
                     o.set("ctrlKey", false).unwrap();
-                    js::fire(&cx, &js.host, js.host.doc.borrow().d.by_id("i") as i64, "KeyboardEvent", "keydown", true, true, Some(o));
+                    let i = js.host.doc.borrow().d.by_id("i") as i64;
+                    js::fire(&cx, &js.host, i, "KeyboardEvent", "keydown", true, true, Some(o));
                 });
             };
             all(js, &[("a", "var log = []; addEventListener('keydown', e => log.push(e.isTrusted + e.key + e.ctrlKey), true)", "")]);

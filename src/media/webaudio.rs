@@ -1,1575 +1,793 @@
-//! Web Audio API: an in-process mixing graph whose PCM goes to the sound device through the
-//! same click-free `Speaker` as `<audio>` (so device fade-in/out envelopes are shared with it).
+//! The Web Audio API: sound that a page puts together out of nodes, as the standard says.
 //!
-//! Graph topology, automation timelines and mixing live on a dedicated thread per context and
-//! never call JavaScript. Script sends short mutex commands from its own thread and polls for
-//! `ended` notifications and background decode results on its main thread.
+//! What is to be heard is worked out on a thread of its own for each context, somewhat ahead of the speaker.
+//! What is only wanted as numbers (`OfflineAudioContext`) is worked out as fast as it goes, by a few threads
+//! for all of them. Neither ever runs script: that changes the graph under a lock, and hears of news by a
+//! message to its page, after which it asks what there is.
+mod bus;
+mod convolve;
+mod decode;
+mod fft;
+mod graph;
+mod nodes;
+mod param;
+mod squeeze;
+mod wave;
 
-use super::av::{self, Decoder, Step};
-use super::buffer::Buffer;
-use super::file::{File, Into as FileInto, Next};
+use super::player::live::{Feed, Tap};
 use super::sound::Speaker;
+use bus::{Bus, Q};
+use convolve::{Convolve, Room};
+pub use decode::{decode_poll, decode_start};
+use graph::{Graph, Mode, To};
+use nodes::*;
+use param::{Ev, Param, What};
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::f64::consts::{FRAC_PI_2, PI};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
+use wave::Wave;
 
-/// Frames mixed per block on the audio thread.
-const BLOCK: usize = 256;
-pub const DEFAULT_RATE: u32 = 48_000;
-const F32_MIN: f64 = -3.4028234663852886e38;
-const F32_MAX: f64 = 3.4028234663852886e38;
-
-// ---------------------------------------------------------------- WAV decoding
-
-struct Decoded {
-    rate: u32,
-    chans: Vec<Vec<f32>>,
+/// Sound as it is in a buffer. All channels are as long as the first.
+pub struct Pcm {
+    pub ch: Vec<Vec<f32>>,
+    pub rate: f64,
 }
-
-fn clean(v: f32) -> f32 {
-    if v.is_finite() { v } else { 0.0 }
-}
-
-/// RIFF/WAVE little-endian PCM 8/16/24/32 bit and IEEE float 32/64 bit (also WAVE_FORMAT_EXTENSIBLE).
-fn parse_wav(b: &[u8]) -> Option<Decoded> {
-    if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
-        return None;
-    }
-    let u32le = |o: usize| b.get(o..o + 4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
-    let mut fmt: Option<(u16, u16, u32, u16)> = None;
-    let mut data: Option<&[u8]> = None;
-    let mut i = 12usize;
-    while i + 8 <= b.len() {
-        let id = &b[i..i + 4];
-        let sz = u32le(i + 4)? as usize;
-        let body = i + 8;
-        let end = body.saturating_add(sz).min(b.len());
-        if id == b"fmt " && fmt.is_none() {
-            if sz < 16 || end - body < 16 {
-                return None;
-            }
-            let mut kind = u16::from_le_bytes([b[body], b[body + 1]]);
-            let ch = u16::from_le_bytes([b[body + 2], b[body + 3]]);
-            let rate = u32::from_le_bytes([b[body + 4], b[body + 5], b[body + 6], b[body + 7]]);
-            let bits = u16::from_le_bytes([b[body + 14], b[body + 15]]);
-            if kind == 0xfffe {
-                // WAVE_FORMAT_EXTENSIBLE: first two bytes of SubFormat GUID.
-                if sz < 40 || end - body < 40 {
-                    return None;
-                }
-                kind = u16::from_le_bytes([b[body + 24], b[body + 25]]);
-            }
-            fmt = Some((kind, ch, rate, bits));
-        } else if id == b"data" && data.is_none() {
-            data = Some(&b[body..end]);
-        }
-        i = body.saturating_add(sz).saturating_add(sz & 1);
-    }
-    let (kind, ch, rate, bits) = fmt?;
-    let data = data?;
-    if !(1..=32).contains(&ch) || !(1000..=384_000).contains(&rate) {
-        return None;
-    }
-    let bps = (bits as usize) / 8;
-    let frame = ch as usize * bps;
-    if bps == 0 || frame == 0 {
-        return None;
-    }
-    let ok = match (kind, bits) {
-        (1, 8 | 16 | 24 | 32) => true,
-        (3, 32 | 64) => true,
-        _ => false,
-    };
-    if !ok {
-        return None;
-    }
-    let n = data.len() / frame;
-    if n == 0 || n > (1 << 27) / ch as usize {
-        return None;
-    }
-    let chn = ch as usize;
-    let mut chans = vec![Vec::with_capacity(n); chn];
-    for f in data[..n * frame].chunks_exact(frame) {
-        for (c, out) in chans.iter_mut().enumerate() {
-            let s = &f[c * bps..(c + 1) * bps];
-            let v = match (kind, bits) {
-                (1, 8) => (s[0] as f32 - 128.) / 128.,
-                (1, 16) => i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.,
-                (1, 24) => ((s[2] as i8 as i32) << 16 | (s[1] as i32) << 8 | s[0] as i32) as f32 / 8388608.,
-                (1, 32) => i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f32 / 2147483648.,
-                (3, 32) => f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                (3, 64) => f64::from_le_bytes(s.try_into().unwrap()) as f32,
-                _ => 0.,
-            };
-            out.push(clean(v));
-        }
-    }
-    Some(Decoded { rate, chans })
-}
-
-/// Linear resampling of planar channels from `rate` to `out_rate`.
-fn resample(d: Decoded, out_rate: u32) -> Decoded {
-    if d.rate == out_rate || out_rate == 0 {
-        return d;
-    }
-    let n = d.chans.first().map_or(0, |c| c.len());
-    if n == 0 {
-        return Decoded { rate: out_rate, chans: d.chans };
-    }
-    let out_len = ((n as u64 * out_rate as u64 + d.rate as u64 / 2) / d.rate as u64).max(1) as usize;
-    let ratio = d.rate as f64 / out_rate as f64;
-    let chans = d.chans.iter().map(|src| {
-        let mut dst = Vec::with_capacity(out_len);
-        for j in 0..out_len {
-            let p = j as f64 * ratio;
-            let i0 = (p.floor() as usize).min(n - 1);
-            let i1 = (i0 + 1).min(n - 1);
-            let f = (p - p.floor()).clamp(0.0, 1.0) as f32;
-            dst.push(src[i0] * (1. - f) + src[i1] * f);
-        }
-        dst
-    }).collect();
-    Decoded { rate: out_rate, chans }
-}
-
-/// Decoding through Graviton's existing demuxers and FFmpeg decoders (MP3, MP4/AAC, WebM, ...).
-/// Returns planar channels at their natural decoded sample rate.
-fn via_decoder(b: &[u8]) -> Result<Decoded, ()> {
-    if b.is_empty() || !av::any() {
-        return Err(());
-    }
-    let (mut file, mut video, mut audio, mut tracks, mut dur) = (File::default(), Buffer::default(), Buffer::default(), vec![], None);
-    file.total = Some(b.len() as u64);
-    for _ in 0..40_000 {
-        match file.next() {
-            Next::Done => {
-                let mut to = FileInto { video: &mut video, audio: &mut audio, tracks: &mut tracks, dur: &mut dur };
-                file.finish(&mut to);
-                break;
-            }
-            Next::Get(a, c) => {
-                if a >= b.len() as u64 || c <= a {
-                    let mut to = FileInto { video: &mut video, audio: &mut audio, tracks: &mut tracks, dur: &mut dur };
-                    file.finish(&mut to);
-                    break;
-                }
-                let part = b[a as usize..c.min(b.len() as u64) as usize].to_vec();
-                let mut to = FileInto { video: &mut video, audio: &mut audio, tracks: &mut tracks, dur: &mut dur };
-                file.got(a, Arc::new(part), 0, &mut to).map_err(|_| ())?;
-            }
-        }
-    }
-    let Some(track) = tracks.iter().find(|t| !t.codec.video() && av::plays(t.codec)).cloned() else { return Err(()) };
-    let mut packets = Vec::new();
-    if let Some((mut k, _)) = audio.first() {
-        for _ in 0..1_000_000 {
-            if let Some(p) = audio.get(&k) {
-                if p.track.id == track.id && av::plays(p.track.codec) {
-                    packets.push(p);
-                }
-            }
-            match audio.after(&k) {
-                Some((nk, _)) => k = nk,
-                None => break,
-            }
-        }
-    }
-    if packets.is_empty() {
-        return Err(());
-    }
-    let mut dec = Decoder::new(&track, 1).map_err(|_| ())?;
-    let mut raw: Vec<[f32; 2]> = Vec::new();
-    let mut rate = track.rate.max(1000);
-    let mut broken = 0u32;
-    let mut drain = |dec: &mut Decoder, raw: &mut Vec<[f32; 2]>| -> bool {
-        for _ in 0..8192 {
-            match dec.take() {
-                Step::Frame(f) => {
-                    if let Some(r) = dec.samples(&f, raw) {
-                        rate = r.clamp(1000, 384_000);
-                    }
-                    if raw.len() > 384_000 * 600 {
-                        return false;
-                    }
-                }
-                Step::More | Step::End => break,
-                Step::Failed => {
-                    broken += 1;
-                    break;
-                }
-            }
-        }
-        broken < 200
-    };
-    for p in &packets {
-        dec.send(Some(p));
-        if !drain(&mut dec, &mut raw) {
-            break;
-        }
-    }
-    dec.send(None);
-    drain(&mut dec, &mut raw);
-    if raw.len() < 8 {
-        return Err(());
-    }
-    let mono = raw.iter().all(|p| p[0] == p[1]);
-    let chans = if mono {
-        vec![raw.iter().map(|p| clean(p[0])).collect()]
-    } else {
-        vec![raw.iter().map(|p| clean(p[0])).collect(), raw.iter().map(|p| clean(p[1])).collect()]
-    };
-    Ok(Decoded { rate, chans })
-}
-
-fn decode_to_rate(b: &[u8], want_rate: u32) -> Result<Decoded, ()> {
-    let want = if (8000..=192_000).contains(&want_rate) { want_rate } else { DEFAULT_RATE };
-    if b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WAVE") {
-        return Ok(resample(parse_wav(b).ok_or(())?, want));
-    }
-    Ok(resample(via_decoder(b)?, want))
-}
-
-/// Packs decode output as `[status, channels, length, rate]` (u32 LE) + planar f32 samples.
-fn pack_decoded(r: Result<Decoded, ()>) -> Vec<u8> {
-    match r {
-        Ok(d) if !d.chans.is_empty() && !d.chans[0].is_empty() => {
-            let (channels, len, rate) = (d.chans.len() as u32, d.chans[0].len() as u32, d.rate);
-            let mut v = Vec::with_capacity(16 + 4 * len as usize * channels as usize);
-            for x in [1u32, channels, len, rate] { v.extend_from_slice(&x.to_le_bytes()); }
-            for c in &d.chans {
-                for &s in c { v.extend_from_slice(&s.to_le_bytes()); }
-            }
-            v
-        }
-        _ => vec![0; 16],
+impl Pcm {
+    pub fn len(&self) -> usize {
+        self.ch.first().map_or(0, Vec::len)
     }
 }
 
-/// What has been decoded, by who asked for it: the thread, its host there and the number that the page
-/// chose, since every page counts from one. With it the time, the number of the request, and the
-/// result once it is there.
-type DecodedFor = HashMap<(std::thread::ThreadId, usize, u32), (Instant, u64, Option<Vec<u8>>)>;
-fn dec_results() -> &'static Mutex<DecodedFor> {
-    static M: OnceLock<Mutex<DecodedFor>> = OnceLock::new();
-    M.get_or_init(|| Mutex::new(HashMap::new()))
+/// What is worked out for a page to have, not to hear.
+struct Work {
+    out: Vec<Vec<f32>>,
+    len: u64,
+    /// The page wants to change something at these frames.
+    stops: BTreeSet<u64>,
+    state: State,
 }
-static DEC_NO: AtomicU64 = AtomicU64::new(1);
-
-// ---------------------------------------------------------------- AudioParam timelines
-
-#[derive(Clone, Copy, Debug)]
-enum PEv {
-    Set { t: f64, v: f64 },
-    Lin { t: f64, v: f64 },
-    Exp { t: f64, v: f64 },
-    Target { t: f64, v: f64, tau: f64 },
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    New,
+    Runs,
+    Waits,
+    Done,
 }
-impl PEv {
-    fn t(&self) -> f64 {
-        match *self {
-            PEv::Set { t, .. } | PEv::Lin { t, .. } | PEv::Exp { t, .. } | PEv::Target { t, .. } => t,
-        }
-    }
-}
-
-struct Param {
-    base: f64,
-    base_t: f64,
-    min: f64,
-    max: f64,
-    events: Vec<PEv>,
-}
-
-fn after_event(e: &PEv, t: f64, prev: &[PEv], base: f64, base_t: f64) -> f64 {
-    match *e {
-        PEv::Set { v, .. } | PEv::Lin { v, .. } | PEv::Exp { v, .. } => v,
-        PEv::Target { t: ts, v: target, tau } => {
-            let v_start = eval_events(prev, base, base_t, ts);
-            if tau <= 0.0 { target } else { target + (v_start - target) * (-(t - ts).max(0.0) / tau).exp() }
-        }
-    }
-}
-
-/// Value of an automation timeline `ev` (sorted by time) at time `t`.
-fn eval_events(ev: &[PEv], base: f64, base_t: f64, t: f64) -> f64 {
-    let k = ev.partition_point(|e| e.t() <= t);
-    if k == ev.len() {
-        if k == 0 { return base; }
-        return after_event(&ev[k - 1], t, &ev[..k - 1], base, base_t);
-    }
-    match ev[k] {
-        PEv::Lin { t: te, v: ve } | PEv::Exp { t: te, v: ve } => {
-            let (t0, v0) = if k == 0 {
-                (base_t, base)
-            } else {
-                (ev[k - 1].t(), after_event(&ev[k - 1], ev[k - 1].t(), &ev[..k - 1], base, base_t))
-            };
-            let frac = if te > t0 { ((t - t0) / (te - t0)).clamp(0.0, 1.0) } else { 1.0 };
-            if matches!(ev[k], PEv::Lin { .. }) {
-                v0 + (ve - v0) * frac
-            } else {
-                let a = v0.abs().max(1e-12) * if v0 < 0.0 { -1.0 } else { 1.0 };
-                a * (ve / a).powf(frac)
-            }
-        }
-        _ => {
-            if k == 0 { base } else { after_event(&ev[k - 1], t, &ev[..k - 1], base, base_t) }
-        }
-    }
-}
-
-impl Param {
-    fn new(default: f64, min: f64, max: f64) -> Param {
-        Param { base: default, base_t: 0.0, min, max, events: Vec::new() }
-    }
-    fn value_at(&self, t: f64) -> f64 {
-        let v = eval_events(&self.events, self.base, self.base_t, t.max(0.0));
-        if v.is_finite() { v.clamp(self.min, self.max) } else { self.base.clamp(self.min, self.max) }
-    }
-    fn set_base(&mut self, v: f64, now_t: f64) {
-        self.base = v;
-        self.base_t = now_t.max(0.0);
-        if !self.events.is_empty() {
-            self.events.retain(|e| e.t() > self.base_t);
-            self.events.insert(0, PEv::Set { t: self.base_t, v });
-        }
-    }
-    fn sched(&mut self, kind: u32, v: f64, t: f64, x: f64) {
-        match kind {
-            0 => self.events.push(PEv::Set { t, v }),
-            1 => self.events.push(PEv::Lin { t, v }),
-            2 => self.events.push(PEv::Exp { t, v }),
-            3 => self.events.push(PEv::Target { t, v, tau: x }),
-            4 => {
-                self.events.retain(|e| e.t() < t);
-                return;
-            }
-            5 => {
-                let held = self.value_at(t);
-                self.events.retain(|e| e.t() < t);
-                self.events.push(PEv::Set { t, v: held });
-                return;
-            }
-            _ => return,
-        }
-        self.events.sort_by(|a, b| a.t().partial_cmp(&b.t()).unwrap_or(std::cmp::Ordering::Equal));
-    }
-}
-
-/// Micro-smoothing (linear ramp over ~2 ms) for direct parameter jumps so `gain.value = 0`
-/// never clicks. Pure automation curves are evaluated per sample on top of this.
-struct Glide {
-    cur: f32,
-    from: f32,
-    to: f32,
-    done: u32,
-    len: u32,
-}
-impl Glide {
-    fn new(v: f32) -> Glide {
-        Glide { cur: v, from: v, to: v, done: 1, len: 1 }
-    }
-    fn tick(&mut self, target: f32, n: u32) -> f32 {
-        if (target - self.to).abs() > 1e-5 {
-            self.from = self.cur;
-            self.to = target;
-            self.done = 0;
-            self.len = n.max(1);
-        }
-        if self.done < self.len {
-            self.done += 1;
-            self.cur = self.from + (self.to - self.from) * (self.done as f32 / self.len as f32);
-        } else {
-            self.cur = self.to;
-        }
-        self.cur
-    }
-}
-
-/// Equal-power stereo pan gains for `(pan in [-1, 1], input channels)`.
-fn pan_gains(pan: f32, in_ch: u8) -> (f32, f32) {
-    let pan = pan.clamp(-1.0, 1.0);
-    if in_ch <= 1 {
-        let a = (pan as f64 + 1.0) * PI / 4.0;
-        (a.cos() as f32, a.sin() as f32)
-    } else if pan < 0.0 {
-        (1.0, (pan as f64 * -FRAC_PI_2).cos() as f32)
-    } else {
-        ((pan as f64 * FRAC_PI_2).cos() as f32, 1.0)
-    }
-}
-
-/// Continuous linear read of buffer at fractional sample position `x`.
-fn buf_at(ch: &[f32], x: f64) -> f32 {
-    let len = ch.len();
-    if len == 0 { return 0.0; }
-    let x = x.clamp(0.0, (len - 1) as f64);
-    let i0 = x.floor() as usize;
-    let i1 = (i0 + 1).min(len - 1);
-    let f = (x - i0 as f64) as f32;
-    ch[i0] * (1. - f) + ch[i1] * f
-}
-
-/// Linearly interpolated sample on loop-phase lattice with exact continuity at wrap, even for
-/// fractional `ls` and fractional loop span.
-fn sample_linear(ch: &[f32], pos: f64, ls: f64, le: f64, loop_on: bool) -> f32 {
-    if ch.is_empty() { return 0.0; }
-    if !loop_on || le <= ls + 1e-6 { return buf_at(ch, pos); }
-    let span = le - ls;
-    let u = (pos - ls).rem_euclid(span); // loop-phase position in [0, span)
-    let k = u.floor();
-    let next_u = k + 1.0;
-    if next_u < span {
-        let a = buf_at(ch, ls + k);
-        let b = buf_at(ch, ls + next_u);
-        a + (b - a) * (u - k) as f32
-    } else {
-        let a = buf_at(ch, ls + k);
-        let b = buf_at(ch, ls);
-        let frac = ((u - k) / (span - k)).clamp(0.0, 1.0) as f32;
-        a + (b - a) * frac
-    }
-}
-
-// ---------------------------------------------------------------- Biquad filter
-
-#[derive(Clone, Copy, Default)]
-struct BqMem { s1: f32, s2: f32 }
-
-fn biquad_coeffs(kind: u32, f: f32, q: f32, gain_db: f32, hz: f64) -> [f32; 5] {
-    let w = 2.0 * PI * (f as f64).clamp(5.0, hz * 0.48) / hz;
-    let (cw, sw) = (w.cos(), w.sin());
-    let alpha = sw / (2.0 * (q as f64).max(1e-4));
-    let a = 10f64.powf(gain_db as f64 / 40.0);
-    let (b0, b1, b2, a0, a1, a2) = match kind {
-        0 => ((1.0 - cw) * 0.5, 1.0 - cw, (1.0 - cw) * 0.5, 1.0 + alpha, -2.0 * cw, 1.0 - alpha), // lowpass
-        1 => ((1.0 + cw) * 0.5, -(1.0 + cw), (1.0 + cw) * 0.5, 1.0 + alpha, -2.0 * cw, 1.0 - alpha), // highpass
-        2 => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cw, 1.0 - alpha), // bandpass
-        3 => (1.0, -2.0 * cw, 1.0, 1.0 + alpha, -2.0 * cw, 1.0 - alpha), // notch
-        4 => (1.0 - alpha, -2.0 * cw, 1.0 + alpha, 1.0 + alpha, -2.0 * cw, 1.0 - alpha), // allpass
-        5 => {
-            // peaking
-            let al = sw / (2.0 * (q as f64).max(1e-4));
-            (1.0 + al * a, -2.0 * cw, 1.0 - al * a, 1.0 + al / a, -2.0 * cw, 1.0 - al / a)
-        }
-        6 => {
-            // low shelf
-            let s = 2.0 * a.sqrt() * alpha;
-            (a * ((a + 1.0) - (a - 1.0) * cw + s), 2.0 * a * ((a - 1.0) - (a + 1.0) * cw), a * ((a + 1.0) - (a - 1.0) * cw - s), (a + 1.0) + (a - 1.0) * cw + s, -2.0 * ((a - 1.0) + (a + 1.0) * cw), (a + 1.0) + (a - 1.0) * cw - s)
-        }
-        _ => {
-            // high shelf
-            let s = 2.0 * a.sqrt() * alpha;
-            (a * ((a + 1.0) + (a - 1.0) * cw + s), -2.0 * a * ((a - 1.0) + (a + 1.0) * cw), a * ((a + 1.0) + (a - 1.0) * cw - s), (a + 1.0) - (a - 1.0) * cw + s, 2.0 * ((a - 1.0) - (a + 1.0) * cw), (a + 1.0) - (a - 1.0) * cw - s)
-        }
-    };
-    [(b0 / a0) as f32, (b1 / a0) as f32, (b2 / a0) as f32, (a1 / a0) as f32, (a2 / a0) as f32]
-}
-
-fn biquad_run(c: &[f32; 5], m: &mut BqMem, x: f32) -> f32 {
-    let y = c[0] * x + m.s1;
-    m.s1 = c[1] * x - c[3] * y + m.s2;
-    m.s2 = c[2] * x - c[4] * y;
-    if y.is_finite() { y.clamp(-16.0, 16.0) } else { 0.0 }
-}
-
-// ---------------------------------------------------------------- Graph nodes
-
-struct BufData {
-    chans: Vec<Vec<f32>>,
-    rate: u32,
-}
-impl BufData {
-    fn len(&self) -> usize { self.chans.first().map_or(0, |c| c.len()) }
-}
-
-struct Src {
-    buf: Option<Arc<BufData>>,
-    loop_on: bool,
-    loop_start: f64,
-    loop_end: f64,
-    rate: Param,
-    rgl: Glide,
-    started: bool,
-    done: bool,
-    start_frame: u64,
-    offset_sec: f64,
-    stop_frame: Option<u64>,
-    dur_frames: Option<u64>,
-    pos: f64,
-    inited: bool,
-}
-
-enum NodeKind {
-    Dest,
-    Gain { p: Param, gl: Glide },
-    Pan { p: Param, gl: Glide },
-    Biquad { kind: u32, freq: Param, q: Param, gain: Param, gf: Glide, gq: Glide, gg: Glide, mem: [BqMem; 2] },
-    Source(Src),
-}
-
-struct Node {
-    id: u32,
-    inputs: u32,
-    outputs: u32,
-    kind: NodeKind,
-    out: Vec<[f32; 2]>,
-    ch: u8,
-    incoming: Vec<usize>,
-}
-
-struct Graph {
-    hz: u32,
-    frames: u64,
-    nodes: Vec<Node>,
-    by_id: HashMap<u32, usize>,
-    next_id: u32,
-    edges: Vec<(u32, u32, u32, u32)>,
-    topo_dirty: bool,
-    order: Vec<usize>,
-    extra_sources: Vec<usize>,
-    finished: Vec<u32>,
-    in_tmp: Vec<[f32; 2]>,
-}
-
-impl Graph {
-    fn new(hz: u32) -> Graph {
-        let mut by_id = HashMap::new();
-        by_id.insert(1, 0);
-        Graph {
-            hz,
-            frames: 0,
-            nodes: vec![Node { id: 1, inputs: 1, outputs: 0, kind: NodeKind::Dest, out: vec![[0.0; 2]; BLOCK], ch: 2, incoming: Vec::new() }],
-            by_id,
-            next_id: 2,
-            edges: Vec::new(),
-            topo_dirty: true,
-            order: Vec::new(),
-            extra_sources: Vec::new(),
-            finished: Vec::new(),
-            in_tmp: vec![[0.0; 2]; BLOCK],
-        }
-    }
-    fn param_mut(&mut self, node: u32, slot: u32) -> Option<&mut Param> {
-        let &idx = self.by_id.get(&node)?;
-        match &mut self.nodes[idx].kind {
-            NodeKind::Gain { p, .. } if slot == 0 => Some(p),
-            NodeKind::Pan { p, .. } if slot == 0 => Some(p),
-            NodeKind::Biquad { freq, q, gain, .. } => match slot {
-                0 => Some(freq),
-                1 => Some(q),
-                2 => Some(gain),
-                _ => None,
-            },
-            NodeKind::Source(s) if slot == 0 => Some(&mut s.rate),
-            _ => None,
-        }
-    }
-    fn rebuild_links(&mut self) {
-        for n in &mut self.nodes { n.incoming.clear(); }
-        let mut pairs = Vec::with_capacity(self.edges.len());
-        for &(s, d, _, _) in &self.edges {
-            if let (Some(&si), Some(&di)) = (self.by_id.get(&s), self.by_id.get(&d)) {
-                pairs.push((di, si));
-            }
-        }
-        for (di, si) in pairs { self.nodes[di].incoming.push(si); }
-        self.topo_dirty = true;
-    }
-    fn topo(&mut self) {
-        if !self.topo_dirty { return; }
-        let mut order = Vec::with_capacity(self.nodes.len());
-        let mut seen = vec![false; self.nodes.len()];
-        fn visit(g: &Graph, n: usize, seen: &mut [bool], order: &mut Vec<usize>) {
-            if seen[n] { return; }
-            seen[n] = true;
-            for &s in &g.nodes[n].incoming { visit(g, s, seen, order); }
-            order.push(n);
-        }
-        visit(self, 0, &mut seen, &mut order);
-        self.extra_sources = self.nodes.iter().enumerate()
-            .filter(|(i, n)| !seen[*i] && matches!(n.kind, NodeKind::Source(_)))
-            .map(|(i, _)| i)
-            .collect();
-        self.order = order;
-        self.topo_dirty = false;
-    }
-}
-
-fn render_source(src: &mut Src, out: &mut [[f32; 2]], ch_out: &mut u8, frame0: u64, hz: u32, id: u32, finished: &mut Vec<u32>) {
-    let n = out.len();
-    if src.done {
-        out.fill([0.0; 2]);
-        return;
-    }
-    if !src.started {
-        out.fill([0.0; 2]);
-        return;
-    }
-    let mut end_at = n;
-    let finish = |src: &mut Src, out: &mut [[f32; 2]], at: usize, finished: &mut Vec<u32>| {
-        for s in out[at..].iter_mut() { *s = [0.0; 2]; }
-        src.done = true;
-        finished.push(id);
-    };
-    let Some(buf) = &src.buf else {
-        // A source without a buffer plays zero seconds and ends at once.
-        finish(src, out, 0, finished);
-        return;
-    };
-    let len = buf.len();
-    if len == 0 || frame0 + n as u64 <= src.start_frame {
-        if len == 0 { finish(src, out, 0, finished); } else { out.fill([0.0; 2]); }
-        return;
-    }
-    if !src.inited {
-        src.pos = src.offset_sec.max(0.0) * buf.rate as f64;
-        src.inited = true;
-    }
-    let nch = buf.chans.len();
-    *ch_out = if nch <= 1 { 1 } else { 2 };
-    let len_f = len as f64;
-    let ratio = buf.rate as f64 / hz as f64;
-    let ls = (src.loop_start.max(0.0) * buf.rate as f64).clamp(0.0, len_f);
-    let mut le = if src.loop_end > 0.0 { (src.loop_end * buf.rate as f64).min(len_f) } else { len_f };
-    let mut loop_on = src.loop_on;
-    if le - ls < 2.0 {
-        le = len_f;
-    }
-    if le - ls < 2.0 {
-        loop_on = false;
-    }
-    let span = le - ls;
-    let end_f: Option<u64> = match (src.stop_frame, src.dur_frames) {
-        (Some(a), Some(b)) => Some(a.min(src.start_frame.saturating_add(b))),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(src.start_frame.saturating_add(b)),
-        (None, None) => None,
-    };
-    let atk_frames = ((0.003 * hz as f64).round() as u64).max(1) as f32;
-    let rel_frames = ((0.005 * hz as f64).round() as u64).max(1) as f32;
-    let smooth_n = ((0.002 * hz as f64).round() as u32).max(1);
-    let ch0 = &buf.chans[0];
-    let ch1 = &buf.chans[if nch > 1 { 1 } else { 0 }];
-
-    for i in 0..n {
-        let f = frame0 + i as u64;
-        if f < src.start_frame {
-            out[i] = [0.0; 2];
-            continue;
-        }
-        if let Some(ef) = end_f {
-            if f >= ef {
-                end_at = i;
-                break;
-            }
-        }
-        if !loop_on {
-            // Bounds check before reading; fractional pos only interpolates valid indices.
-            if src.pos >= len_f || src.pos < 0.0 {
-                end_at = i;
-                break;
-            }
-        } else if span > 0.0 && (src.pos < ls || src.pos >= le) {
-            src.pos = ls + (src.pos - ls).rem_euclid(span);
-        }
-        let r = src.rgl.tick(src.rate.value_at(f as f64 / hz as f64) as f32, smooth_n).clamp(-32.0, 32.0) as f64;
-        let step = r * ratio;
-        let s0 = sample_linear(ch0, src.pos, ls, le, loop_on);
-        let s1 = if nch > 1 { sample_linear(ch1, src.pos, ls, le, loop_on) } else { s0 };
-        let atk = (((f - src.start_frame) as f32) / atk_frames).clamp(0.0, 1.0);
-        let mut rel = 1.0f32;
-        if let Some(ef) = end_f {
-            let fspan = (ef - src.start_frame).min(rel_frames as u64).max(1) as f32;
-            rel = ((ef - f) as f32 / fspan).clamp(0.0, 1.0);
-        }
-        if !loop_on && step.abs() > 1e-9 {
-            let rem_ctx = if step > 0.0 { (len_f - src.pos) / step } else { src.pos / (-step) };
-            rel = rel.min((rem_ctx / rel_frames as f64).clamp(0.0, 1.0) as f32);
-        }
-        let env = atk * rel;
-        out[i] = [s0 * env, s1 * env];
-        src.pos += step;
-    }
-    if end_at < n {
-        finish(src, out, end_at, finished);
-    }
-}
-
-fn mix_block(g: &mut Graph, out: &mut Vec<[f32; 2]>) {
-    g.topo();
-    let order = g.order.clone();
-    let frame0 = g.frames;
-    let hz = g.hz;
-    let t_sec = |i: usize| (frame0 + i as u64) as f64 / hz as f64;
-    let smooth_n = ((0.002 * hz as f64).round() as u32).max(1);
-    for ni in order {
-        let inc = g.nodes[ni].incoming.clone();
-        g.in_tmp.fill([0.0; 2]);
-        let mut in_ch = 1u8;
-        for &sidx in &inc {
-            let src = &g.nodes[sidx];
-            in_ch = in_ch.max(src.ch);
-            for i in 0..BLOCK {
-                let s = src.out[i];
-                g.in_tmp[i][0] += s[0];
-                g.in_tmp[i][1] += s[1];
-            }
-        }
-        let mix_in = std::mem::take(&mut g.in_tmp);
-        let node = &mut g.nodes[ni];
-        match &mut node.kind {
-            NodeKind::Dest => {
-                for i in 0..BLOCK {
-                    node.out[i] = [mix_in[i][0].clamp(-1.0, 1.0), mix_in[i][1].clamp(-1.0, 1.0)];
-                }
-                node.ch = 2;
-            }
-            NodeKind::Gain { p, gl } => {
-                node.ch = in_ch;
-                for i in 0..BLOCK {
-                    let target = if p.events.is_empty() { p.base as f32 } else { p.value_at(t_sec(i)) as f32 };
-                    let k = gl.tick(target, smooth_n);
-                    node.out[i] = [mix_in[i][0] * k, mix_in[i][1] * k];
-                }
-            }
-            NodeKind::Pan { p, gl } => {
-                node.ch = 2;
-                for i in 0..BLOCK {
-                    let target = if p.events.is_empty() { p.base as f32 } else { p.value_at(t_sec(i)) as f32 };
-                    let pv = gl.tick(target, smooth_n);
-                    let (lg, rg) = pan_gains(pv, in_ch);
-                    node.out[i] = [mix_in[i][0] * lg, mix_in[i][1] * rg];
-                }
-            }
-            NodeKind::Biquad { kind, freq, q, gain, gf, gq, gg, mem } => {
-                node.ch = in_ch;
-                for i in 0..BLOCK {
-                    let t = t_sec(i);
-                    let fv = gf.tick(freq.value_at(t) as f32, smooth_n);
-                    let qv = gq.tick(q.value_at(t) as f32, smooth_n);
-                    let gv = gg.tick(gain.value_at(t) as f32, smooth_n);
-                    let c = biquad_coeffs(*kind, fv, qv, gv, hz as f64);
-                    let l = biquad_run(&c, &mut mem[0], mix_in[i][0]);
-                    let r = biquad_run(&c, &mut mem[1], mix_in[i][1]);
-                    node.out[i] = [l, r];
-                }
-            }
-            NodeKind::Source(s) => {
-                let id = node.id;
-                render_source(s, &mut node.out, &mut node.ch, frame0, hz, id, &mut g.finished);
-            }
-        }
-        g.in_tmp = mix_in;
-    }
-    // Started sources that are not connected to destination still advance and fire `ended`.
-    for ni in g.extra_sources.clone() {
-        let node = &mut g.nodes[ni];
-        if let NodeKind::Source(s) = &mut node.kind {
-            let id = node.id;
-            render_source(s, &mut node.out, &mut node.ch, frame0, hz, id, &mut g.finished);
-        }
-    }
-    out.extend_from_slice(&g.nodes[0].out);
-    g.frames += BLOCK as u64;
-}
-
-// ---------------------------------------------------------------- Context engine & threads
-
-struct Inner {
-    hz: u32,
+struct Shared {
     g: Mutex<Graph>,
+    work: Option<Mutex<Work>>,
     cv: Condvar,
     closed: AtomicBool,
     running: AtomicBool,
-    state: AtomicI32, // 0 suspended, 1 running, 2 closed
-    frames: AtomicU64,
+    /// There is a thread that plays it.
+    played: AtomicBool,
+    frame: AtomicU64,
+    late: AtomicUsize,
+    /// Tells the page that there is something new, once until it asks.
+    tell: Box<dyn Fn() + Send + Sync>,
+    told: AtomicBool,
 }
-
+impl Shared {
+    fn graph(&self) -> MutexGuard<'_, Graph> {
+        self.g.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn news(&self) {
+        if !self.told.swap(true, SeqCst) {
+            (self.tell)();
+        }
+    }
+}
 struct Engine {
-    inner: Arc<Inner>,
+    on: Arc<Shared>,
     host: usize,
 }
-
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.inner.closed.store(true, Relaxed);
-        self.inner.state.store(2, Relaxed);
-        self.inner.running.store(false, Relaxed);
-        self.inner.cv.notify_all();
+        self.on.closed.store(true, SeqCst);
+        self.on.cv.notify_all();
     }
 }
 
 thread_local! {
-    static CTXS: RefCell<HashMap<u32, Rc<Engine>>> = RefCell::new(HashMap::new());
+    static ALL: RefCell<HashMap<u32, Engine>> = RefCell::new(HashMap::new());
+    /// The buffers that nodes have, by who has them and the number that script has given them.
+    static HELD: RefCell<HashMap<(usize, u32), Weak<Pcm>>> = RefCell::new(HashMap::new());
 }
-static CTX_NO: AtomicU32 = AtomicU32::new(1);
 
+/// This document is gone, and all that it plays with it.
 pub fn close_host_key(host: usize) {
-    CTXS.with(|c| {
-        let mut m = c.borrow_mut();
-        let keys: Vec<u32> = m.iter().filter(|(_, e)| e.host == host).map(|(&k, _)| k).collect();
-        for k in keys { m.remove(&k); }
-    });
-    // What is being decoded for it is for nobody now.
-    dec_results().lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.1 != host);
+    ALL.with(|c| c.borrow_mut().retain(|_, e| e.host != host));
+    HELD.with(|c| c.borrow_mut().retain(|k, _| k.0 != host));
+    decode::forget(host);
 }
 
-fn with_engine<T>(id: u32, f: impl FnOnce(&Engine) -> T) -> Option<T> {
-    CTXS.with(|c| c.borrow().get(&id).map(|e| f(e)))
+// ---------------------------------------------------------------- the threads
+
+/// So many threads play at the most, in a process.
+const PLAYERS: usize = 64;
+static PLAYING: AtomicUsize = AtomicUsize::new(0);
+
+/// What a speaker plays at a rate that it takes: each pair becomes so many, or of so many one is made.
+struct Fit {
+    more: usize,
+    fewer: usize,
+    last: [f32; 2],
+}
+impl Fit {
+    fn new(hz: u32) -> Fit {
+        Fit { more: 8000usize.div_ceil(hz as usize), fewer: if hz > 192_000 { 4 } else { 1 }, last: [0.; 2] }
+    }
+    /// So many of the speaker's pairs are so many of ours.
+    fn ours(&self, n: usize) -> usize {
+        n * self.fewer / self.more
+    }
+    fn run(&mut self, l: &mut Vec<[f32; 2]>) {
+        if self.fewer > 1 {
+            let mean = |c: &[[f32; 2]]| [0, 1].map(|k| c.iter().map(|p| p[k]).sum::<f32>() / c.len() as f32);
+            *l = l.chunks(self.fewer).map(mean).collect();
+        } else if self.more > 1 {
+            let n = self.more;
+            *l = l.iter().flat_map(|p| {
+                let was = std::mem::replace(&mut self.last, *p);
+                (1..=n).map(move |i| [0, 1].map(|k| was[k] + (p[k] - was[k]) * i as f32 / n as f32))
+            }).collect();
+        }
+    }
 }
 
-fn wa_thread(inner: Arc<Inner>) {
-    let hz = inner.hz;
-    let mut speaker = Speaker::new(hz);
-    let mut playing_spk = false;
-    let mut rendered: Vec<[f32; 2]> = Vec::with_capacity(8192);
+fn play(s: Arc<Shared>, hz: u32) {
+    let mut fit = Fit::new(hz);
+    let mut speaker = Speaker::new((hz as usize * fit.more / fit.fewer) as u32);
+    let mut playing = false;
+    let mut pairs: Vec<[f32; 2]> = Vec::with_capacity(8192);
     let target = (hz as usize * 180 / 1000).max(2048);
-    let mut last_heard: Option<u64> = None;
-    let mut last_change = Instant::now();
-    let mut was_running = false;
-    let mut fb_clock: Option<(Instant, u64)> = None;
-
-    loop {
-        if inner.closed.load(Relaxed) {
-            if let Some(o) = speaker.take() {
-                if playing_spk { o.pause(); }
-            }
-            return;
-        }
-        let mut produced = false;
-        let mut want_pause = false;
+    let mut heard: Option<u64> = None;
+    let mut change = Instant::now();
+    let mut was = false;
+    let mut clock: Option<(Instant, u64)> = None;
+    let turn = |g: &mut Graph, to: &mut Vec<[f32; 2]>| {
+        g.turn();
+        let b = g.out();
+        let r = b.ch(b.n.min(2) - 1);
+        let fit = |v: f32| if v.is_nan() { 0. } else { v.clamp(-1., 1.) };
+        to.extend(b.ch(0).iter().zip(r).map(|(l, r)| [fit(*l), fit(*r)]));
+    };
+    while !s.closed.load(SeqCst) {
+        let mut pause = false;
+        let news;
         {
-            let mut g = inner.g.lock().unwrap_or_else(|e| e.into_inner());
-            let run = inner.running.load(Relaxed) && !inner.closed.load(Relaxed);
+            let mut g = s.graph();
+            let run = s.running.load(SeqCst);
             if run {
-                if !was_running {
-                    last_change = Instant::now();
-                    last_heard = speaker.as_ref().and_then(|o| o.heard());
+                if !was {
+                    change = Instant::now();
+                    heard = speaker.as_ref().and_then(|o| o.heard());
                 }
-                let stalled = match speaker.as_ref() {
-                    None => true,
-                    Some(o) if o.gone() => true,
-                    Some(o) => {
-                        let h = o.heard();
-                        if h != last_heard {
-                            last_heard = h;
-                            last_change = Instant::now();
-                        }
-                        let limit = if last_heard.is_some() { 120 } else { 70 };
-                        last_change.elapsed() > Duration::from_millis(limit)
+                let stalled = speaker.as_ref().is_none_or(|o| {
+                    let h = o.heard();
+                    if h != heard {
+                        (heard, change) = (h, Instant::now());
                     }
-                };
+                    o.gone() || change.elapsed() > Duration::from_millis(if heard.is_some() { 120 } else { 70 })
+                });
                 if stalled {
-                    if speaker.is_some() { speaker = None; playing_spk = false; }
-                    let (start, base) = *fb_clock.get_or_insert_with(|| (Instant::now(), g.frames));
-                    let due = (start.elapsed().as_secs_f64() * hz as f64) as u64;
-                    let have = g.frames.saturating_sub(base);
-                    let mut nblocks = 0;
-                    while have + (nblocks as u64 + 1) * BLOCK as u64 <= due && nblocks < 32 {
-                        mix_block(&mut g, &mut rendered);
-                        nblocks += 1;
-                    }
-                    produced = nblocks > 0;
-                } else {
-                    fb_clock = None;
-                    if let Some(o) = speaker.as_ref() {
-                        let waits = o.waits();
-                        if waits < target {
-                            let want = (target - waits).min(8192).max(BLOCK);
-                            let mut added = 0usize;
-                            while added < want {
-                                mix_block(&mut g, &mut rendered);
-                                added += BLOCK;
-                            }
-                            produced = true;
+                    // Without a speaker the time goes on all the same.
+                    (speaker, playing) = (None, false);
+                    let (start, base) = *clock.get_or_insert_with(|| (Instant::now(), g.frame));
+                    let due = base + (start.elapsed().as_secs_f64() * hz as f64) as u64;
+                    for _ in 0..64 {
+                        if g.frame + Q as u64 <= due {
+                            turn(&mut g, &mut pairs);
                         }
                     }
+                } else if let Some(waits) = speaker.as_ref().map(|o| fit.ours(o.waits())).filter(|w| *w < target) {
+                    clock = None;
+                    while pairs.len() < (target - waits).min(8192) {
+                        turn(&mut g, &mut pairs);
+                    }
                 }
-            } else if playing_spk {
-                want_pause = true;
-                playing_spk = false;
+            } else {
+                (pause, playing, clock) = (playing, false, None);
             }
-            was_running = run;
-            inner.frames.store(g.frames, Relaxed);
+            was = run;
+            s.frame.store(g.frame, SeqCst);
+            news = !g.ended.is_empty();
         }
-        if inner.closed.load(Relaxed) { continue; }
-        if let Some(o) = speaker.as_ref() {
-            if produced && !rendered.is_empty() {
-                o.add(rendered.drain(..));
+        if news {
+            s.news();
+        }
+        if let Some(o) = &speaker {
+            if !pairs.is_empty() {
+                fit.run(&mut pairs);
+                o.add(pairs.drain(..));
             }
-            if inner.running.load(Relaxed) && !playing_spk {
+            if was && !playing {
                 o.play(1.0);
-                playing_spk = true;
-            } else if want_pause {
+                playing = true;
+            } else if pause {
                 o.pause();
             }
         }
-        rendered.clear();
-        let ms = if inner.running.load(Relaxed) { if speaker.is_some() { 2 } else { 4 } } else { 40 };
-        let g = inner.g.lock().unwrap_or_else(|e| e.into_inner());
-        drop(inner.cv.wait_timeout(g, Duration::from_millis(ms)));
+        s.late.store(speaker.as_ref().map_or(0, |o| fit.ours(o.waits())), SeqCst);
+        pairs.clear();
+        let ms = if !was { 40 } else if speaker.is_some() { 2 } else { 4 };
+        let g = s.graph();
+        if !s.closed.load(SeqCst) {
+            drop(s.cv.wait_timeout(g, Duration::from_millis(ms)));
+        }
+    }
+    if let Some(o) = speaker.filter(|_| playing) {
+        o.pause();
     }
 }
 
-// ---------------------------------------------------------------- Script-facing API
+/// What is to be worked out, and how many threads do it.
+static JOBS: Mutex<(VecDeque<Arc<Shared>>, usize)> = Mutex::new((VecDeque::new(), 0));
 
-pub fn open(host: usize, hz: u32, run: bool) -> u32 {
-    let hz = if (8000..=192_000).contains(&hz) { hz } else { DEFAULT_RATE };
-    let mut g = Graph::new(hz);
-    g.topo();
-    let inner = Arc::new(Inner {
-        hz,
-        g: Mutex::new(g),
-        cv: Condvar::new(),
-        closed: AtomicBool::new(false),
-        running: AtomicBool::new(run),
-        state: AtomicI32::new(if run { 1 } else { 0 }),
-        frames: AtomicU64::new(0),
-    });
-    if std::thread::Builder::new().name("webaudio".into()).stack_size(512 << 10).spawn({
-        let inner = inner.clone();
-        move || wa_thread(inner)
-    }).is_err() {
-        return 0;
+fn render(s: Arc<Shared>) {
+    let mut j = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+    j.0.push_back(s);
+    let most = std::thread::available_parallelism().map_or(1, |n| n.get() - 1).clamp(1, 3);
+    if j.1 < most && std::thread::Builder::new().name("sound".into()).stack_size(1 << 20).spawn(work).is_ok() {
+        j.1 += 1;
     }
-    let id = CTX_NO.fetch_add(1, Relaxed).max(1);
-    let engine = Rc::new(Engine { inner, host });
-    CTXS.with(|c| c.borrow_mut().insert(id, engine));
-    id
 }
-
-pub fn close(id: u32) {
-    if let Some(e) = CTXS.with(|c| c.borrow().get(&id).cloned()) {
-        e.inner.closed.store(true, Relaxed);
-        e.inner.state.store(2, Relaxed);
-        e.inner.running.store(false, Relaxed);
-        e.inner.cv.notify_all();
-    }
-    CTXS.with(|c| c.borrow_mut().remove(&id));
-}
-
-pub fn state(id: u32) -> i32 {
-    CTXS.with(|c| c.borrow().get(&id).map_or(2, |e| e.inner.state.load(Relaxed)))
-}
-
-pub fn time_frames(id: u32) -> f64 {
-    CTXS.with(|c| c.borrow().get(&id).map_or(0.0, |e| e.inner.frames.load(Relaxed) as f64))
-}
-
-pub fn resume(id: u32) {
-    with_engine(id, |e| {
-        let g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        if e.inner.closed.load(Relaxed) { return; }
-        e.inner.running.store(true, Relaxed);
-        e.inner.state.store(1, Relaxed);
-        drop(g);
-        e.inner.cv.notify_all();
-    });
-}
-
-pub fn suspend(id: u32) {
-    with_engine(id, |e| {
-        let _g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        if e.inner.closed.load(Relaxed) { return; }
-        e.inner.running.store(false, Relaxed);
-        e.inner.state.store(0, Relaxed);
-        e.inner.frames.store(_g.frames, Relaxed);
-        drop(_g);
-        e.inner.cv.notify_all();
-    });
-}
-
-/// Node kinds: 2 Gain, 3 StereoPanner, 4 Biquad, 5 Source. Destination is id 1.
-pub fn node(ctx: u32, kind: u32, name: &str, a: f64, b: f64) -> u32 {
-    CTXS.with(|c| {
-        let m = c.borrow();
-        let Some(e) = m.get(&ctx) else { return 0 };
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        let id = g.next_id;
-        g.next_id += 1;
-        let (inputs, outputs, nk, ch) = match kind {
-            2 => (1, 1, NodeKind::Gain { p: Param::new(if a.is_finite() { a } else { 1.0 }, F32_MIN, F32_MAX), gl: Glide::new(a as f32) }, 2),
-            3 => (1, 1, NodeKind::Pan { p: Param::new(if a.is_finite() { a } else { 0.0 }, -1.0, 1.0), gl: Glide::new(a as f32) }, 2),
-            4 => {
-                let kt = match name {
-                    "highpass" => 1,
-                    "bandpass" => 2,
-                    "notch" => 3,
-                    "allpass" => 4,
-                    "peaking" => 5,
-                    "lowshelf" => 6,
-                    "highshelf" => 7,
-                    _ => 0,
-                };
-                (1, 1, NodeKind::Biquad { kind: kt, freq: Param::new(if a.is_finite() { a } else { 350.0 }, 0.0, (g.hz / 2) as f64), q: Param::new(if b.is_finite() { b } else { 1.0 }, 0.00001, 1000.0), gain: Param::new(0.0, F32_MIN, F32_MAX), gf: Glide::new(a as f32), gq: Glide::new(b as f32), gg: Glide::new(0.0), mem: [BqMem::default(); 2] }, 2)
+fn work() {
+    loop {
+        let s = {
+            let mut j = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            match j.0.pop_front() {
+                Some(s) => s,
+                None => {
+                    j.1 -= 1;
+                    return;
+                }
             }
-            5 => (0, 1, NodeKind::Source(Src { buf: None, loop_on: false, loop_start: 0.0, loop_end: 0.0, rate: Param::new(1.0, F32_MIN, F32_MAX), rgl: Glide::new(1.0), started: false, done: false, start_frame: 0, offset_sec: 0.0, stop_frame: None, dur_frames: None, pos: 0.0, inited: false }), 2),
-            _ => return 0,
         };
-        g.nodes.push(Node { id, inputs, outputs, kind: nk, out: vec![[0.0; 2]; BLOCK], ch, incoming: Vec::new() });
-        let idx = g.nodes.len() - 1;
-        g.by_id.insert(id, idx);
-        g.topo_dirty = true;
-        id
-    })
+        // None of them keeps the others waiting for long.
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&s, Duration::from_millis(50)))).unwrap_or(true);
+        if !done {
+            JOBS.lock().unwrap_or_else(|e| e.into_inner()).0.push_back(s);
+        }
+    }
 }
-
-fn path_exists(edges: &[(u32, u32, u32, u32)], from: u32, to: u32) -> bool {
-    let mut stack = vec![from];
-    let mut seen: Vec<u32> = Vec::new();
-    while let Some(n) = stack.pop() {
-        if n == to { return true; }
-        if seen.contains(&n) { continue; }
-        seen.push(n);
-        for &(s, d, _, _) in edges {
-            if s == n { stack.push(d); }
+/// Works for so long. Says whether that was all for now.
+fn step(s: &Shared, time: Duration) -> bool {
+    let (Some(w), start) = (&s.work, Instant::now()) else { return true };
+    while start.elapsed() < time {
+        if s.closed.load(SeqCst) {
+            return true;
+        }
+        let mut g = s.graph();
+        let mut w = w.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..32 {
+            let at = g.frame;
+            let ends = at >= w.len;
+            if ends || w.stops.remove(&at) {
+                w.state = if ends { State::Done } else { State::Waits };
+                s.frame.store(at, SeqCst);
+                drop((g, w));
+                s.news();
+                return true;
+            }
+            g.turn();
+            let (b, n) = (g.out(), (w.len - at).min(Q as u64) as usize);
+            for (i, o) in w.out.iter_mut().enumerate() {
+                // One channel is silence, which is there already.
+                if !b.quiet && i < b.n {
+                    o[at as usize..][..n].copy_from_slice(&b.ch(i)[..n]);
+                }
+            }
+        }
+        s.frame.store(g.frame, SeqCst);
+        if !g.ended.is_empty() {
+            drop((g, w));
+            s.news();
         }
     }
     false
 }
 
-/// Returns 1 connected, 0 cycle (`NotSupportedError`), 2 bad index (`IndexSizeError`), 3 bad node.
-pub fn connect(ctx: u32, src: u32, dst: u32, out: u32, inp: u32) -> u32 {
-    CTXS.with(|c| {
-        let m = c.borrow();
-        let Some(e) = m.get(&ctx) else { return 3 };
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        let (Some(&si), Some(&di)) = (g.by_id.get(&src), g.by_id.get(&dst)) else { return 3 };
-        if out >= g.nodes[si].outputs || inp >= g.nodes[di].inputs { return 2; }
-        if src == dst || path_exists(&g.edges, dst, src) { return 0; }
-        g.edges.push((src, dst, out, inp));
-        g.rebuild_links();
-        e.inner.cv.notify_all();
-        1
+// ---------------------------------------------------------------- what script does
+
+fn with<T: Default>(id: u32, f: impl FnOnce(&Shared, &mut Graph) -> T) -> T {
+    let s = ALL.with(|c| c.borrow().get(&id).map(|e| e.on.clone()));
+    s.map(|s| f(&s, &mut s.graph())).unwrap_or_default()
+}
+fn within<T: Default>(id: u32, node: u32, f: impl FnOnce(&mut graph::Node, f64, f64) -> T) -> T {
+    with(id, |_, g| {
+        let (now, hz) = (g.now(), g.hz);
+        g.node(node).map(|n| f(n, now, hz)).unwrap_or_default()
     })
 }
 
-/// Wildcards are `u32::MAX` (dst, out, inp).
-pub fn disconnect(ctx: u32, src: u32, dst: u32, out: u32, inp: u32) {
-    CTXS.with(|c| {
-        let m = c.borrow();
-        let Some(e) = m.get(&ctx) else { return };
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        let before = g.edges.len();
-        g.edges.retain(|&(s, d, o, i)| {
-            !(s == src && (dst == u32::MAX || dst == d) && (out == u32::MAX || out == o) && (inp == u32::MAX || inp == i))
-        });
-        if g.edges.len() != before {
-            g.rebuild_links();
-            e.inner.cv.notify_all();
+/// A new context. With a length it is one whose sound the page gets, and nobody hears.
+pub fn open(host: usize, hz: f64, channels: usize, len: u64, tell: impl Fn() + Send + Sync + 'static) -> u32 {
+    static NO: AtomicU32 = AtomicU32::new(1);
+    let channels = channels.clamp(1, bus::MOST);
+    let work = (len > 0).then(|| Mutex::new(Work { out: vec![], len, stops: BTreeSet::new(), state: State::New }));
+    let on = Arc::new(Shared {
+        g: Mutex::new(Graph::new(if hz >= 1. { hz } else { 48_000. }, channels)),
+        work,
+        cv: Condvar::new(),
+        closed: AtomicBool::new(false),
+        running: AtomicBool::new(false),
+        played: AtomicBool::new(false),
+        frame: AtomicU64::new(0),
+        late: AtomicUsize::new(0),
+        tell: Box::new(tell),
+        told: AtomicBool::new(false),
+    });
+    let id = NO.fetch_add(1, Relaxed);
+    ALL.with(|c| c.borrow_mut().insert(id, Engine { on, host }));
+    id
+}
+pub fn close(id: u32) {
+    let e = ALL.with(|c| c.borrow_mut().remove(&id));
+    drop(e);
+}
+/// Nobody hears it any more, but script can still look at what is there.
+pub fn end(id: u32) {
+    ALL.with(|c| {
+        if let Some(e) = c.borrow().get(&id) {
+            e.on.closed.store(true, SeqCst);
+            e.on.cv.notify_all();
         }
     });
 }
-
-pub fn set_loop(ctx: u32, node: u32, on: bool, ls: f64, le: f64) {
-    with_engine(ctx, |e| {
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        if let Some(&i) = g.by_id.get(&node) {
-            if let NodeKind::Source(s) = &mut g.nodes[i].kind {
-                s.loop_on = on;
-                if ls.is_finite() { s.loop_start = ls.max(0.0); }
-                if le.is_finite() { s.loop_end = le.max(0.0); }
-            }
-        }
-    });
+/// How many frames have been worked out that are still to be heard.
+pub fn late(id: u32) -> f64 {
+    ALL.with(|c| c.borrow().get(&id).map_or(0., |e| e.on.late.load(SeqCst) as f64))
 }
-
-pub fn set_buffer(ctx: u32, node: u32, rate: u32, chans: Vec<Vec<u8>>) -> bool {
-    with_engine(ctx, |e| {
-        if chans.is_empty() {
-            let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-            if let Some(&i) = g.by_id.get(&node) {
-                if let NodeKind::Source(s) = &mut g.nodes[i].kind { s.buf = None; }
-                return true;
-            }
+/// How many frames there have been.
+pub fn time(id: u32) -> f64 {
+    ALL.with(|c| c.borrow().get(&id).map_or(0., |e| e.on.frame.load(SeqCst) as f64))
+}
+/// Goes on or waits. Says no if that cannot be.
+pub fn run(id: u32, on: bool) -> bool {
+    let Some(s) = ALL.with(|c| c.borrow().get(&id).map(|e| e.on.clone())) else { return false };
+    if let Some(w) = &s.work {
+        let channels = s.graph().node(graph::DEST).map_or(1, |n| n.count);
+        let mut w = w.lock().unwrap_or_else(|e| e.into_inner());
+        if !on || matches!(w.state, State::Runs | State::Done) {
             return false;
         }
-        let chans_f: Vec<Vec<f32>> = chans.into_iter().map(|bytes| {
-            bytes.chunks_exact(4).map(|b| clean(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))).collect()
-        }).collect();
-        if chans_f.is_empty() { return false; }
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        let Some(&i) = g.by_id.get(&node) else { return false };
-        if let NodeKind::Source(s) = &mut g.nodes[i].kind {
-            let buf = Arc::new(BufData { chans: chans_f, rate: rate.max(1000) });
-            s.buf = Some(buf);
-            e.inner.cv.notify_all();
-            true
-        } else { false }
-    }).unwrap_or(false)
-}
-
-pub fn set_biquad_type(ctx: u32, node: u32, code: u32) {
-    with_engine(ctx, |e| {
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        if let Some(&i) = g.by_id.get(&node) {
-            if let NodeKind::Biquad { kind, .. } = &mut g.nodes[i].kind { *kind = code.min(7); }
-        }
-    });
-}
-
-pub fn start(ctx: u32, node: u32, when: f64, offset: f64, dur: f64) -> bool {
-    with_engine(ctx, |e| {
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        let now_frames = g.frames;
-        let hz = g.hz;
-        let Some(&i) = g.by_id.get(&node) else { return false };
-        if let NodeKind::Source(s) = &mut g.nodes[i].kind {
-            if s.started || s.done { return false; }
-            s.started = true;
-            let req = if when.is_finite() && when > 0.0 { (when * hz as f64).round().max(0.0) as u64 } else { 0 };
-            s.start_frame = req.max(now_frames);
-            s.offset_sec = if offset.is_finite() { offset.max(0.0) } else { 0.0 };
-            if dur.is_finite() && dur >= 0.0 {
-                s.dur_frames = Some((dur * hz as f64).round() as u64);
+        if w.state == State::New {
+            // There may not be so much room.
+            for _ in 0..channels {
+                let mut v: Vec<f32> = vec![];
+                if v.try_reserve_exact(w.len as usize).is_err() {
+                    w.out.clear();
+                    return false;
+                }
+                v.resize(w.len as usize, 0.);
+                w.out.push(v);
             }
-            e.inner.cv.notify_all();
-            true
-        } else { false }
-    }).unwrap_or(false)
+        }
+        w.state = State::Runs;
+        drop(w);
+        render(s);
+        return true;
+    }
+    let g = s.graph();
+    s.running.store(on, SeqCst);
+    s.frame.store(g.frame, SeqCst);
+    let hz = g.hz as u32;
+    drop(g);
+    s.cv.notify_all();
+    if on && !s.played.swap(true, SeqCst) {
+        let t = s.clone();
+        let ok = PLAYING.fetch_add(1, SeqCst) < PLAYERS
+            && std::thread::Builder::new().name("webaudio".into()).stack_size(1 << 20).spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play(t, hz)));
+                PLAYING.fetch_sub(1, SeqCst);
+            }).is_ok();
+        if !ok {
+            PLAYING.fetch_sub(1, SeqCst);
+            s.played.store(false, SeqCst);
+            s.running.store(false, SeqCst);
+        }
+        return ok;
+    }
+    true
+}
+/// It is to wait before this frame. Says no if that is over or has been said before.
+pub fn stop_at(id: u32, frame: u64) -> bool {
+    let Some(s) = ALL.with(|c| c.borrow().get(&id).map(|e| e.on.clone())) else { return false };
+    let g = s.graph();
+    let Some(w) = &s.work else { return false };
+    let mut w = w.lock().unwrap_or_else(|e| e.into_inner());
+    // It has begun this one already, unless it waits before it.
+    let over = if w.state == State::Runs { frame <= g.frame && g.frame > 0 } else { frame < g.frame };
+    !over && frame < w.len && w.stops.insert(frame)
+}
+/// What script has not been told yet, two numbers each: 0 and a node that has ended, 1 and the frame at which it waits, or 2
+/// once all is there.
+pub fn news(id: u32) -> Vec<f64> {
+    let Some(s) = ALL.with(|c| c.borrow().get(&id).map(|e| e.on.clone())) else { return vec![] };
+    if !s.told.swap(false, SeqCst) {
+        return vec![];
+    }
+    let mut g = s.graph();
+    let mut all: Vec<f64> = std::mem::take(&mut g.ended).into_iter().flat_map(|n| [0., n as f64]).collect();
+    match s.work.as_ref().map(|w| w.lock().unwrap_or_else(|e| e.into_inner()).state) {
+        Some(State::Waits) => all.extend([1., g.frame as f64]),
+        Some(State::Done) => all.extend([2., 0.]),
+        _ => {}
+    }
+    all
+}
+/// All channels of what has been worked out.
+pub fn take(id: u32) -> Vec<Vec<u8>> {
+    let Some(s) = ALL.with(|c| c.borrow().get(&id).map(|e| e.on.clone())) else { return vec![] };
+    let Some(w) = &s.work else { return vec![] };
+    let mut w = w.lock().unwrap_or_else(|e| e.into_inner());
+    if w.state != State::Done {
+        return vec![];
+    }
+    std::mem::take(&mut w.out).into_iter().map(|c| c.iter().flat_map(|v| v.to_ne_bytes()).collect()).collect()
 }
 
-pub fn stop(ctx: u32, node: u32, when: f64) -> bool {
-    with_engine(ctx, |e| {
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        let now_frames = g.frames;
-        let hz = g.hz;
-        let Some(&i) = g.by_id.get(&node) else { return false };
-        if let NodeKind::Source(s) = &mut g.nodes[i].kind {
-            if !s.started { return false; }
-            if s.done { return true; }
-            let rel = ((0.005 * hz as f64).round() as u64).max(1);
-            let req = if when.is_finite() && when > 0.0 { (when * hz as f64).round().max(0.0) as u64 } else { 0 };
-            s.stop_frame = Some(req.max(now_frames.saturating_add(rel)));
-            e.inner.cv.notify_all();
-            true
-        } else { false }
-    }).unwrap_or(false)
+/// The kinds of nodes, by the numbers that `media.js` has for them. `params` has five numbers for each parameter: what it
+/// is, what it is by itself, the least, the most, and whether one value counts for a piece.
+pub fn node(ctx: u32, kind: u32, a: f64, b: f64, params: &[f64]) -> u32 {
+    let l = params.chunks_exact(5).map(|p| {
+        let (lo, hi) = if p[2] <= p[3] { (p[2], p[3]) } else { (f32::MIN as f64, f32::MAX as f64) };
+        Param::new(p[0], p[1], lo, hi, p[4] != 0.)
+    }).collect::<Vec<_>>();
+    with(ctx, |_, g| {
+        let n = l.len();
+        let (kind, need, ins, outs) = match kind {
+            1 => (Kind::Gain, 1, 1, 1),
+            2 => (Kind::Pan, 1, 1, 1),
+            3 => (Kind::Space(Box::new(Space { model: 1, set: [1., 10_000., 1., 360., 360., 0.] })), 6, 1, 1),
+            4 => (Kind::Biquad(Biquad::default()), 4, 1, 1),
+            5 => (Kind::Sound(Box::default()), 2, 0, 1),
+            6 => (Kind::Tone(Box::default()), 2, 0, 1),
+            7 => (Kind::Steady(When::default()), 1, 0, 1),
+            8 => (Kind::Squeeze(Box::new(squeeze::Squeeze::new(g.hz))), 5, 1, 1),
+            9 => (Kind::Look(Box::default()), 0, 1, 1),
+            10 => {
+                let most = a * g.hz;
+                if !(0. ..=(1u64 << 26) as f64).contains(&most) || !g.room(most as usize) {
+                    return 0;
+                }
+                (Kind::Late(Box::new(Late::new(most))), 1, 1, 1)
+            }
+            11 => (Kind::Convolve(None), 0, 1, 1),
+            12 => (Kind::Bend(Box::default()), 0, 1, 1),
+            13 => (Kind::Split, 0, 1, b as usize),
+            14 => (Kind::Merge, 0, a as usize, 1),
+            _ => return 0,
+        };
+        if n != need { 0 } else { g.add(kind, l, ins, outs) }
+    })
 }
-
-pub fn param_get(ctx: u32, node: u32, slot: u32) -> f64 {
-    with_engine(ctx, |e| {
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        let now_t = g.frames as f64 / g.hz as f64;
-        g.param_mut(node, slot).map_or(0.0, |p| {
-            if p.events.is_empty() { p.base } else { p.value_at(now_t) }
-        })
-    }).unwrap_or(0.0)
+/// A filter that is given by its numbers.
+pub fn iir(ctx: u32, forward: Vec<f64>, back: Vec<f64>) -> u32 {
+    if forward.is_empty() || back.first().is_none_or(|v| *v == 0. || !v.is_finite()) {
+        return 0;
+    }
+    with(ctx, |_, g| g.add(Kind::Iir(Box::new(Iir::new(forward, back))), vec![], 1, 1))
 }
-
-pub fn param_set(ctx: u32, node: u32, slot: u32, v: f64) {
-    with_engine(ctx, |e| {
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        let now_t = g.frames as f64 / g.hz as f64;
-        if let Some(p) = g.param_mut(node, slot) { p.set_base(v, now_t); }
-        e.inner.cv.notify_all();
+/// A node that has the sound of a track, and one that makes a track.
+pub fn hear(ctx: u32, tap: &Arc<Tap>) -> u32 {
+    with(ctx, |_, g| g.add(Kind::Hear(Box::new(Hear::new(tap))), vec![], 0, 1))
+}
+pub fn tell(ctx: u32, feed: Arc<Feed>) -> u32 {
+    with(ctx, |_, g| g.add(Kind::Tell(Box::new(Tell::new(feed))), vec![], 1, 0))
+}
+pub fn leave(ctx: u32, node: u32) {
+    with(ctx, |_, g| g.leave(node))
+}
+fn to(at: u32, param: bool) -> To {
+    if param { To::Param(at) } else { To::In(at) }
+}
+pub fn connect(ctx: u32, src: u32, out: u32, dst: u32, at: u32, param: bool) -> bool {
+    with(ctx, |_, g| g.tie(src, out, dst, to(at, param)))
+}
+/// What is less than 0 can be any.
+pub fn disconnect(ctx: u32, src: u32, out: i32, dst: i32, at: i32, param: bool) -> bool {
+    let some = |v: i32| u32::try_from(v).ok();
+    with(ctx, |_, g| g.untie(src, some(out), some(dst), some(at).map(|v| to(v, param))))
+}
+/// Changes one thing about a node that is no parameter.
+pub fn put(ctx: u32, node: u32, what: u32, v: f64) {
+    within(ctx, node, |n, _, _| match (what, &mut n.kind) {
+        (0, _) => n.count = (v as usize).clamp(1, bus::MOST),
+        (1, _) => n.mode = [Mode::Max, Mode::Clamped, Mode::Explicit][(v as usize).min(2)],
+        (2, _) => n.speakers = v == 0.,
+        (3, Kind::Biquad(b)) => b.kind = v as u32,
+        (3, Kind::Tone(t)) => t.wave = known(v as u32),
+        (3, Kind::Space(s)) => s.model = v as u32,
+        (3, Kind::Bend(b)) => b.times = v as u32,
+        (4, Kind::Sound(s)) => s.looped = v != 0.,
+        (5, Kind::Sound(s)) => s.from = v,
+        (6, Kind::Sound(s)) => s.to = v,
+        (7, Kind::Look(l)) => l.forget(),
+        (10..=15, Kind::Space(s)) => s.set[what as usize - 10] = v,
+        _ => {}
+    })
+}
+fn floats(b: &[u8]) -> Vec<f32> {
+    b.chunks_exact(4).map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+/// Gives a node numbers to work with: a buffer, a curve, or the parts of a wave. `key` is the number that script has given
+/// to a buffer. `flag` says whether it is made as loud as others.
+pub fn data(host: usize, ctx: u32, node: u32, key: u32, rate: f64, flag: bool, l: &[&[u8]]) -> bool {
+    let sound = || {
+        let len = l.iter().map(|b| b.len() / 4).max().unwrap_or(0);
+        let mut ch: Vec<Vec<f32>> = l.iter().map(|b| floats(b)).collect();
+        ch.iter_mut().for_each(|c| c.resize(len, 0.));
+        Pcm { ch, rate }
+    };
+    enum For {
+        Sound,
+        Room(f64),
+        Curve,
+        Wave,
+    }
+    let kind = within(ctx, node, |n, _, hz| match &n.kind {
+        Kind::Sound(_) => Some(For::Sound),
+        Kind::Convolve(_) => Some(For::Room(hz)),
+        Kind::Bend(_) => Some(For::Curve),
+        Kind::Tone(_) => Some(For::Wave),
+        _ => None,
     });
-}
-
-pub fn param_sched(ctx: u32, node: u32, slot: u32, kind: u32, v: f64, t: f64, x: f64) -> bool {
-    with_engine(ctx, |e| {
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        let Some(p) = g.param_mut(node, slot) else { return false };
-        if kind != 4 && kind != 5 && !v.is_finite() { return false; }
-        p.sched(kind, v, t, x);
-        e.inner.cv.notify_all();
+    // It is made before the graph is held, as it can take a while.
+    let kind = match kind {
+        Some(For::Sound) if l.is_empty() => Made::Sound(None),
+        Some(For::Sound) => Made::Sound(Some(HELD.with(|c| {
+            let mut c = c.borrow_mut();
+            // The same buffer is often played many times. If nothing in it has changed, one is enough for all.
+            let same = |p: &Arc<Pcm>| p.rate == rate && p.ch.len() == l.len() && p.ch.iter().zip(l).all(|(a, b)| a.len() == b.len() / 4 && a.iter().zip(b.chunks_exact(4)).all(|(a, b)| a.to_ne_bytes() == b));
+            if let Some(p) = c.get(&(host, key)).and_then(Weak::upgrade).filter(same) {
+                return p;
+            }
+            let p = Arc::new(sound());
+            if c.len() > 64 && c.len().is_power_of_two() {
+                c.retain(|_, w| w.strong_count() > 0);
+            }
+            c.insert((host, key), Arc::downgrade(&p));
+            p
+        }))),
+        Some(For::Room(_)) if l.is_empty() || l[0].len() < 4 => Made::Room(None),
+        Some(For::Room(hz)) if matches!(l.len(), 1 | 2 | 4) => Made::Room(Some(Box::new(Convolve::new(Arc::new(Room::new(&sound().ch, hz, flag)))))),
+        Some(For::Curve) => Made::Curve(l.first().map(|b| floats(b).into()).filter(|c: &Arc<[f32]>| c.len() > 1)),
+        Some(For::Wave) if l.len() == 2 => Made::Wave(Arc::new(Wave::new(floats(l[0]).into_iter().zip(floats(l[1])).skip(1).collect(), flag))),
+        _ => return false,
+    };
+    enum Made {
+        Sound(Option<Arc<Pcm>>),
+        Room(Option<Box<Convolve>>),
+        Curve(Option<Arc<[f32]>>),
+        Wave(Arc<Wave>),
+    }
+    within(ctx, node, |n, _, _| {
+        match (kind, &mut n.kind) {
+            (Made::Sound(p), Kind::Sound(s)) => s.pcm = p,
+            (Made::Room(c), Kind::Convolve(o)) => *o = c,
+            (Made::Curve(c), Kind::Bend(b)) => b.curve = c,
+            (Made::Wave(w), Kind::Tone(t)) => t.wave = Some(w),
+            _ => return false,
+        }
         true
-    }).unwrap_or(false)
+    })
+}
+/// `len` is how much of a buffer is played at most, if it is not less than 0.
+pub fn start(ctx: u32, node: u32, when: f64, offset: f64, len: f64) {
+    within(ctx, node, |n, now, _| {
+        let w = match &mut n.kind {
+            Kind::Sound(s) => {
+                (s.offset, s.length) = (offset.max(0.), (len >= 0.).then_some(len));
+                &mut s.when
+            }
+            Kind::Tone(t) => &mut t.when,
+            Kind::Steady(w) => w,
+            _ => return,
+        };
+        w.start = Some(when.max(now));
+    })
+}
+pub fn stop(ctx: u32, node: u32, when: f64) {
+    within(ctx, node, |n, now, _| {
+        let w = match &mut n.kind {
+            Kind::Sound(s) => &mut s.when,
+            Kind::Tone(t) => &mut t.when,
+            Kind::Steady(w) => w,
+            _ => return,
+        };
+        w.stop = when.max(now);
+    })
 }
 
-pub fn ended(ctx: u32) -> Vec<u32> {
-    with_engine(ctx, |e| {
-        let mut g = e.inner.g.lock().unwrap_or_else(|x| x.into_inner());
-        std::mem::take(&mut g.finished)
-    }).unwrap_or_default()
+fn param<T: Default>(ctx: u32, node: u32, slot: u32, f: impl FnOnce(&mut Param, f64) -> T) -> T {
+    within(ctx, node, |n, now, _| n.params.get_mut(slot as usize).map(|p| f(p, now)).unwrap_or_default())
+}
+pub fn param_get(ctx: u32, node: u32, slot: u32) -> Option<f64> {
+    param(ctx, node, slot, |p, _| Some(p.get() as f64))
+}
+pub fn param_set(ctx: u32, node: u32, slot: u32, v: f64) -> bool {
+    param(ctx, node, slot, |p, now| p.set(v, now))
+}
+pub fn param_slow(ctx: u32, node: u32, slot: u32, slow: bool) {
+    param(ctx, node, slot, |p, _| p.slow = slow)
+}
+/// 0 set, 1 straight, 2 by the same factor, 3 closer and closer with the time constant `x`, 4 nothing from then on, 5 as it is
+/// then. Says no if a curve is in the way.
+pub fn param_plan(ctx: u32, node: u32, slot: u32, kind: u32, v: f64, t: f64, x: f64) -> bool {
+    param(ctx, node, slot, |p, now| {
+        let what = match kind {
+            0 => What::Set,
+            1 => What::Lin,
+            2 => What::Exp,
+            3 => What::Target(x),
+            4 => {
+                p.cancel(t, now);
+                return true;
+            }
+            _ => {
+                p.hold(t, now);
+                return true;
+            }
+        };
+        p.add(Ev { t, v, what }, now)
+    })
+}
+pub fn param_curve(ctx: u32, node: u32, slot: u32, t: f64, time: f64, curve: &[u8]) -> bool {
+    let l = floats(curve);
+    l.len() > 1 && time > 0. && param(ctx, node, slot, |p, now| p.add(Ev { t, v: 0., what: What::Curve(time, l.into()) }, now))
 }
 
-/// Decodes for one host. Only that host gets the result, on the thread that asked, and only while it
-/// still waits for it: another page must not get it by asking under the same number.
-pub fn decode_start_for(host: usize, id: u32, data: Vec<u8>, out_rate: u32) {
-    let key = (std::thread::current().id(), host, id);
-    let no = DEC_NO.fetch_add(1, Relaxed);
-    dec_results().lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), no, None));
-    crate::pool::run(move || {
-        let work = std::panic::catch_unwind(|| decode_to_rate(&data, out_rate)).unwrap_or(Err(()));
-        let packed = pack_decoded(work);
-        let mut m = dec_results().lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        m.retain(|_, (t, _, r)| r.is_none() || now.duration_since(*t) < Duration::from_secs(120));
-        // Nobody waits if the host has gone, or has asked anew under this number.
-        if let Some(e) = m.get_mut(&key).filter(|e| e.1 == no) {
-            *e = (now, no, Some(packed));
+/// What script wants to know of a node: the last `a` values (0), how loud `a / 2` frequencies are (1), what a filter does with
+/// the tones in `tones` (2: how loud, then how turned), or by how much sound is being made less loud (3).
+pub fn ask(ctx: u32, node: u32, what: u32, a: f64, b: f64, tones: &[u8]) -> Vec<u8> {
+    let l: Vec<f32> = with(ctx, |_, g| {
+        let (frame, hz) = (g.frame, g.hz);
+        let Some(n) = g.node(node) else { return vec![] };
+        let set: Vec<f64> = n.params.iter().map(|p| p.get() as f64).collect();
+        let two = |(mut x, y): (Vec<f32>, Vec<f32>)| {
+            x.extend(y);
+            x
+        };
+        match (what, &mut n.kind) {
+            (0, Kind::Look(l)) => l.time(a as usize),
+            (1, Kind::Look(l)) => l.tones(a as usize, b, frame),
+            (2, Kind::Biquad(f)) => two(f.answer(hz, [set[0], set[1], set[2], set[3]], &floats(tones))),
+            (2, Kind::Iir(f)) => two(f.answer(hz, &floats(tones))),
+            (3, Kind::Squeeze(s)) => vec![s.meter],
+            _ => vec![],
         }
     });
-}
-
-pub fn decode_poll_for(host: usize, id: u32) -> Option<Vec<u8>> {
-    let key = (std::thread::current().id(), host, id);
-    let mut m = dec_results().lock().unwrap_or_else(|e| e.into_inner());
-    if m.get(&key)?.2.is_none() {
-        return None;
-    }
-    m.remove(&key)?.2
-}
-
-/// The same for callers that do not say which host they are: those of one thread share the numbers.
-pub fn decode_start(id: u32, data: Vec<u8>, out_rate: u32) {
-    decode_start_for(0, id, data, out_rate)
-}
-
-pub fn decode_poll(id: u32) -> Option<Vec<u8>> {
-    decode_poll_for(0, id)
+    l.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn wav16(ch: u16, rate: u32, frames: usize, sample: impl Fn(usize, usize) -> i16) -> Vec<u8> {
-        let data_len = (frames * ch as usize * 2) as u32;
-        let mut b = Vec::new();
-        b.extend_from_slice(b"RIFF");
-        b.extend_from_slice(&(36 + data_len).to_le_bytes());
-        b.extend_from_slice(b"WAVEfmt ");
-        b.extend_from_slice(&16u32.to_le_bytes());
-        b.extend_from_slice(&1u16.to_le_bytes());
-        b.extend_from_slice(&ch.to_le_bytes());
-        b.extend_from_slice(&rate.to_le_bytes());
-        b.extend_from_slice(&(rate * ch as u32 * 2).to_le_bytes());
-        b.extend_from_slice(&(ch * 2).to_le_bytes());
-        b.extend_from_slice(&16u16.to_le_bytes());
-        b.extend_from_slice(b"data");
-        b.extend_from_slice(&data_len.to_le_bytes());
-        for f in 0..frames {
-            for c in 0..ch as usize { b.extend_from_slice(&sample(f, c).to_le_bytes()); }
-        }
-        b
+    const ANY: [f64; 3] = [f32::MIN as f64, f32::MAX as f64, 0.];
+    fn bytes(l: &[f32]) -> Vec<u8> {
+        l.iter().flat_map(|v| v.to_ne_bytes()).collect()
     }
-
-    #[test]
-    fn wav_parses_formats_and_chunks() {
-        let b = wav16(2, 48_000, 4, |f, c| if c == 0 { (f as i16 - 2) * 10_000 } else { 0 });
-        let d = parse_wav(&b).unwrap();
-        assert_eq!((d.rate, d.chans.len(), d.chans[0].len()), (48_000, 2, 4));
-        assert!((d.chans[0][0] + 20000.0 / 32768.0).abs() < 1e-6 && d.chans[1][0] == 0.0);
-
-        // Extra odd-sized chunk before data plus 24-bit and extensible headers.
-        let mut extra = b[..12].to_vec();
-        extra.extend_from_slice(b"LIST\x05\0\0\0abcde\0");
-        extra.extend_from_slice(&b[12..]);
-        assert!(parse_wav(&extra).is_some(), "odd chunk padding skipped");
-        assert!(parse_wav(b"not a wave file at all").is_none());
-        assert!(parse_wav(&b[..30]).is_none());
-    }
-
-    #[test]
-    fn wav_24_float_and_extensible() {
-        // 24-bit mono with WAVE_FORMAT_EXTENSIBLE header (SubFormat = PCM GUID).
-        let samples: [i32; 2] = [-8_388_608, 4_194_304];
-        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()[..3].to_vec()).collect();
-        let mut c = Vec::new(); // 40-byte fmt body
-        c.extend_from_slice(&0xfffeu16.to_le_bytes()); // format tag = EXTENSIBLE
-        c.extend_from_slice(&1u16.to_le_bytes()); // channels
-        c.extend_from_slice(&22050u32.to_le_bytes()); // sample rate
-        c.extend_from_slice(&66150u32.to_le_bytes()); // byte rate
-        c.extend_from_slice(&3u16.to_le_bytes()); // block align
-        c.extend_from_slice(&24u16.to_le_bytes()); // bits per sample
-        c.extend_from_slice(&22u16.to_le_bytes()); // cbSize
-        c.extend_from_slice(&24u16.to_le_bytes()); // valid bits
-        c.extend_from_slice(&0u32.to_le_bytes()); // channel mask
-        c.extend_from_slice(&[1, 0, 0, 0]); // SubFormat = PCM (1) GUID first 4 bytes
-        c.extend_from_slice(&[0; 12]); // rest of GUID
-        assert_eq!(c.len(), 40);
-        let mut full = Vec::new();
-        full.extend_from_slice(b"RIFF");
-        full.extend_from_slice(&(4 + 8 + c.len() as u32 + 8 + data.len() as u32).to_le_bytes());
-        full.extend_from_slice(b"WAVEfmt ");
-        full.extend_from_slice(&(c.len() as u32).to_le_bytes());
-        full.extend_from_slice(&c);
-        full.extend_from_slice(b"data");
-        full.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        full.extend_from_slice(&data);
-        let d = parse_wav(&full).unwrap();
-        assert_eq!((d.rate, d.chans.len(), d.chans[0].len()), (22050, 1, 2));
-        assert!((d.chans[0][0] + 1.0).abs() < 1e-6 && (d.chans[0][1] - 0.5).abs() < 1e-6);
-
-        // Float32 mono
-        let mut fdata = Vec::new();
-        for v in [0.25f32, -0.5, 0.75] { fdata.extend_from_slice(&v.to_le_bytes()); }
-        let mut fb = Vec::new();
-        fb.extend_from_slice(b"RIFF"); fb.extend_from_slice(&(36 + fdata.len() as u32).to_le_bytes()); fb.extend_from_slice(b"WAVEfmt ");
-        fb.extend_from_slice(&16u32.to_le_bytes()); fb.extend_from_slice(&3u16.to_le_bytes()); fb.extend_from_slice(&1u16.to_le_bytes());
-        fb.extend_from_slice(&48000u32.to_le_bytes()); fb.extend_from_slice(&(48000 * 4u32).to_le_bytes()); fb.extend_from_slice(&4u16.to_le_bytes()); fb.extend_from_slice(&32u16.to_le_bytes());
-        fb.extend_from_slice(b"data"); fb.extend_from_slice(&(fdata.len() as u32).to_le_bytes()); fb.extend_from_slice(&fdata);
-        let fd = parse_wav(&fb).unwrap();
-        assert!((fd.chans[0][0] - 0.25).abs() < 1e-6 && (fd.chans[0][1] + 0.5).abs() < 1e-6);
-
-        // Resampling 2x rate
-        let r = resample(Decoded { rate: 24000, chans: vec![vec![0.0, 1.0, 0.0, 1.0]] }, 48000);
-        assert_eq!(r.chans[0].len(), 8);
-    }
-
-    #[test]
-    fn param_ramps_exact_and_monotonic() {
-        let mut p = Param::new(1.0, -10.0, 10.0);
-        assert_eq!(p.value_at(0.0), 1.0);
-        p.sched(1, 0.0, 2.0, 0.0); // linear 1 -> 0 at t=2
-        assert_eq!(p.value_at(0.0), 1.0);
-        assert!((p.value_at(0.5) - 0.75).abs() < 1e-12);
-        assert!((p.value_at(2.0) - 0.0).abs() < 1e-12);
-        assert_eq!(p.value_at(5.0), 0.0);
-        for k in 0..200 {
-            let a = p.value_at(k as f64 * 0.01);
-            let b = p.value_at((k + 1) as f64 * 0.01);
-            assert!(a + 1e-12 >= b);
-        }
-
-        let mut e = Param::new(1.0, 0.0, 10.0);
-        e.sched(0, 0.25, 0.5, 0.0); // setValueAtTime 0.25 @ 0.5
-        e.sched(2, 4.0, 2.5, 0.0); // exp -> 4 at 2.5
-        assert_eq!(e.value_at(0.1), 1.0);
-        assert_eq!(e.value_at(0.5), 0.25);
-        assert!((e.value_at(1.5) - 1.0).abs() < 1e-12);
-        assert!((e.value_at(2.5) - 4.0).abs() < 1e-12);
-        assert_eq!(e.value_at(9.0), 4.0);
-
-        // setTargetAtTime: starts at current value, approaches target asymptotically.
-        let mut t = Param::new(0.0, 0.0, 2.0);
-        t.sched(3, 1.0, 1.0, 0.5); // target 1 from t=1, tau=0.5
-        assert!((t.value_at(0.5) - 0.0).abs() < 1e-12);
-        assert!((t.value_at(1.0) - 0.0).abs() < 1e-12);
-        assert!((t.value_at(1.5) - (1.0 - (-1.0f64).exp())).abs() < 1e-12);
-        assert!((t.value_at(20.0) - 1.0).abs() < 1e-6);
-
-        t.sched(4, 0.0, 2.0, 0.0); // cancel >= 2.0 keeps events < 2.0 (the target at 1.0 remains)
-        assert!(t.events.len() == 1);
-        t.sched(5, 0.0, 2.0, 0.0); // cancelAndHold at 2.0 freezes curve
-        assert!(t.events.iter().any(|e| matches!(e, PEv::Set { t, v } if (*t - 2.0).abs() < 1e-12 && (*v - (1.0 - (-2.0f64).exp())).abs() < 1e-9)));
-        let held = t.value_at(2.0);
-        assert_eq!(t.value_at(4.0), held);
-
-        t.set_base(0.75, 4.0);
-        assert_eq!(t.value_at(4.1), 0.75);
-    }
-
-    #[test]
-    fn glide_and_pan_and_loop_math() {
-        let mut g = Glide::new(1.0);
-        let mut prev = g.cur;
-        for i in 0..200 {
-            let v = g.tick(if i < 5 { 1.0 } else { 0.0 }, 96);
-            let d = (v - prev).abs();
-            assert!(d <= 1.0 / 96.0 + 1e-6, "step too large: {d}");
-            prev = v;
-        }
-        assert_eq!(prev, 0.0);
-
-        let (l, r) = pan_gains(0.0, 1);
-        assert!((l - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6 && (r - l).abs() < 1e-6);
-        assert_eq!(pan_gains(-1.0, 1), (1.0, 0.0));
-        let (l1, r1) = pan_gains(1.0, 1);
-        assert!(l1.abs() < 1e-6 && (r1 - 1.0).abs() < 1e-6);
-
-        let ch: Vec<f32> = (0..10).map(|i| i as f32).collect();
-        assert_eq!(sample_linear(&ch, 2.5, 0.0, 10.0, false), 2.5);
-        // pos = 9.5 in loop 0..10 interpolates sample 9 and wrapped sample 0 -> 4.5.
-        assert!((sample_linear(&ch, 9.5, 0.0, 10.0, true) - 4.5).abs() < 1e-6);
-        // Fractional loop span and start: wrap is continuous with tiny second-difference residual.
-        let ls = 177.6;
-        let span = 70.0 * 48000.0 / 440.0;
-        let sine: Vec<f32> = (0..20000).map(|i| (i as f64 * 440.0 * 2.0 * PI / 48000.0).sin() as f32).collect();
-        let mut prev_p = ls;
-        let mut max_step_jump = 0.0f32;
-        for j in 0..(3 * span as usize) {
-            let p = ls + ((j as f64 * 1.0) % span);
-            let s = sample_linear(&sine, p, ls, ls + span, true);
-            if p >= ls + span - 1.5 || prev_p >= ls + span - 1.5 {
-                max_step_jump = max_step_jump.max((s - sample_linear(&sine, prev_p, ls, ls + span, true)).abs());
+    fn wait(id: u32) -> Vec<f64> {
+        for _ in 0..2000 {
+            let n = news(id);
+            if !n.is_empty() {
+                return n;
             }
-            prev_p = p;
+            std::thread::sleep(Duration::from_millis(2));
         }
-        // Sine max adjacent slope is ~0.058; wrap must never jump by more than that.
-        assert!(max_step_jump < 0.065, "fractional loop wrap step too large: {max_step_jump}");
+        panic!("nothing has happened");
+    }
+    fn done(id: u32) -> Vec<Vec<f32>> {
+        take(id).iter().map(|c| floats(c)).collect()
+    }
+
+    /// From the beginning to the end, as a page does it, with a stop on the way.
+    #[test]
+    fn sound_that_nobody_hears() {
+        let c = open(77, 48_000., 2, 1000, || {});
+        let s = node(c, 5, 0., 0., &[[1., 1.], [0., 0.]].map(|v| [v[0], v[1], ANY[0], ANY[1], 1.]).concat());
+        let g = node(c, 1, 0., 0., &[0.5, 1., ANY[0], ANY[1], 0.]);
+        assert!(s > 0 && g > s && node(c, 1, 0., 0., &[]) == 0 && node(c, 99, 0., 0., &[]) == 0 && node(999_999, 1, 0., 0., &[0.; 5]) == 0);
+        let (l, r) = (bytes(&[1.; 600]), bytes(&[-1.; 600]));
+        assert!(data(77, c, s, 1, 48_000., false, &[&l, &r]) && connect(c, s, 0, g, 0, false) && connect(c, g, 0, 1, 0, false));
+        start(c, s, 100. / 48_000., 0., -1.);
+        assert!(stop_at(c, 512) && !stop_at(c, 512) && !stop_at(c, 1024) && news(c).is_empty());
+        assert!(run(c, true) && !run(c, true));
+        assert_eq!(wait(c), [1., 512.]);
+        assert!(time(c) == 512. && take(c).is_empty() && !stop_at(c, 384));
+        assert!(param_set(c, g, 0, 0.25) && param_get(c, g, 0) == Some(0.25));
+        assert!(run(c, true));
+        let mut l = wait(c);
+        if l == [0., s as f64] {
+            l.extend(wait(c));
+        }
+        assert_eq!(l, [0., s as f64, 2., 0.]);
+        let o = done(c);
+        assert_eq!((o.len(), o[0].len(), o[1].len(), time(c)), (2, 1000, 1000, 1024.));
+        for i in 0..1000 {
+            let v = if !(100..700).contains(&i) { 0. } else if i < 512 { 0.5 } else { 0.25 };
+            assert_eq!((o[0][i], o[1][i]), (v, -v), "{i}");
+        }
+        close(c);
+        assert!(!run(c, true) && param_get(c, g, 0).is_none() && !stop_at(c, 0));
+    }
+
+    /// Many at a time, some of which never end, do not hold up each other.
+    #[test]
+    fn all_of_them_get_their_turn() {
+        let long: Vec<u32> = (0..4).map(|_| open(78, 8000., 1, 1 << 27, || {})).collect();
+        long.iter().for_each(|c| assert!(run(*c, true)));
+        let c = open(79, 8000., 1, 100, || {});
+        assert!(run(c, true));
+        assert_eq!(wait(c), [2., 0.]);
+        assert_eq!(done(c), [vec![0.; 100]]);
+        close_host_key(78);
+        close_host_key(79);
+        assert!(long.iter().all(|c| !run(*c, true)));
+        for _ in 0..500 {
+            if JOBS.lock().unwrap().0.is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("what nobody wants any more is still worked at");
     }
 
     #[test]
-    fn mix_sum_loop_and_click_free_source_lifecycle() {
-        let mut g = Graph::new(48_000);
-        // Source 1 -> Gain -> Dest; loop of a 440 Hz tone.
-        let hz = 48_000;
-        let n = 4800; // 100 ms
-        let tone: Vec<f32> = (0..n).map(|i| (i as f32 * 440.0 * 2.0 * PI as f32 / hz as f32).sin() * 0.4).collect();
-        // Create source & gain nodes via internal node builder logic.
-        let mk_node = |g: &mut Graph, kind: u32| -> u32 {
-            let id = g.next_id; g.next_id += 1;
-            match kind {
-                2 => g.nodes.push(Node { id, inputs: 1, outputs: 1, kind: NodeKind::Gain { p: Param::new(1.0, F32_MIN, F32_MAX), gl: Glide::new(1.0) }, out: vec![[0.0; 2]; BLOCK], ch: 2, incoming: Vec::new() }),
-                _ => g.nodes.push(Node { id, inputs: 0, outputs: 1, kind: NodeKind::Source(Src { buf: None, loop_on: false, loop_start: 0.0, loop_end: 0.0, rate: Param::new(1.0, F32_MIN, F32_MAX), rgl: Glide::new(1.0), started: false, done: false, start_frame: 0, offset_sec: 0.0, stop_frame: None, dur_frames: None, pos: 0.0, inited: false }), out: vec![[0.0; 2]; BLOCK], ch: 2, incoming: Vec::new() }),
-            }
-            let len = g.nodes.len() - 1;
-            g.by_id.insert(id, len);
-            g.topo_dirty = true;
-            id
+    fn rates_that_no_speaker_has() {
+        let run = |hz: u32, l: &[f32]| {
+            let (mut f, mut v) = (Fit::new(hz), l.iter().map(|v| [*v, -v]).collect::<Vec<_>>());
+            f.run(&mut v);
+            assert!(v.iter().all(|p| p[0] == -p[1]) && f.ours(v.len()) == l.len() && (8000..=192_000).contains(&(hz as usize * f.more / f.fewer)));
+            v.iter().map(|p| p[0]).collect::<Vec<_>>()
         };
-        let s1 = mk_node(&mut g, 5);
-        let gn = mk_node(&mut g, 2);
-        let bytes: Vec<u8> = tone.iter().flat_map(|v| v.to_le_bytes()).collect();
-        for (id, _) in [(s1, 0)] {
-            let chans = vec![bytes.clone()];
-            let chans_f: Vec<Vec<f32>> = chans.into_iter().map(|b| b.chunks_exact(4).map(|x| f32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect()).collect();
-            let idx = g.by_id[&id];
-            if let NodeKind::Source(s) = &mut g.nodes[idx].kind { s.buf = Some(Arc::new(BufData { chans: chans_f, rate: 48_000 })); }
-        }
-        g.edges.push((s1, gn, 0, 0));
-        g.edges.push((gn, 1, 0, 0));
-        g.rebuild_links();
-        assert_eq!(g.edges[0], (s1, gn, 0, 0));
-        // Start source at frame 0, loop on
-        if let NodeKind::Source(s) = &mut g.nodes[g.by_id[&s1]].kind {
-            s.loop_on = true;
-            s.started = true;
-            s.start_frame = 0;
-        }
-        let mut out = Vec::new();
-        mix_block(&mut g, &mut out);
-        assert!(out.iter().any(|p| p[0].abs() > 0.05), "tone reaches destination");
-        // Mid-tone gain jump to 0 through smoothing + stop must not click.
-        let gf_now = g.frames as f64 / hz as f64;
-        g.param_mut(gn, 0).unwrap().set_base(0.0, gf_now);
-        if let NodeKind::Source(s) = &mut g.nodes[g.by_id[&s1]].kind {
-            s.stop_frame = Some(g.frames + 2400);
-        }
-        for _ in 0..20 { mix_block(&mut g, &mut out); }
-        // Past stop_frame output is completely silent.
-        assert_eq!(out[out.len() - BLOCK], [0.0, 0.0]);
-        assert_eq!(g.finished, vec![s1]);
-        assert!(ended_count_once(&g));
-
-        // Mid-stop envelope residual on pure tone must stay tiny (click-free).
-        let mut g2 = Graph::new(48_000);
-        let sid = mk_node(&mut g2, 5);
-        let f32s: Vec<f32> = (0..48_000).map(|i| (i as f32 * 440.0 * 2.0 * PI as f32 / 48000.0).sin() * 0.5).collect();
-        if let NodeKind::Source(s) = &mut g2.nodes[g2.by_id[&sid]].kind { s.buf = Some(Arc::new(BufData { chans: vec![f32s], rate: 48000 })); }
-        g2.edges.push((sid, 1, 0, 0));
-        g2.rebuild_links();
-        if let NodeKind::Source(s) = &mut g2.nodes[g2.by_id[&sid]].kind { s.started = true; s.start_frame = 0; }
-        let mut o2 = Vec::new();
-        for _ in 0..40 { mix_block(&mut g2, &mut o2); }
-        let stop_now = g2.frames;
-        g2.nodes[g2.by_id[&sid]].kind.stop_for_test(stop_now + 240);
-        for _ in 0..20 { mix_block(&mut g2, &mut o2); }
-        let l: Vec<f32> = o2.iter().map(|p| p[0]).collect();
-        let k: f32 = 2.0 * (2.0 * PI * 440.0 / 48000.0).cos() as f32;
-        let mut maxr = 0.0f32;
-        for i in 2..l.len() {
-            if i as u64 >= stop_now.saturating_sub(BLOCK as u64) {
-                let r = (l[i] - k * l[i - 1] + l[i - 2]).abs();
-                maxr = maxr.max(r);
-            }
-        }
-        assert!(maxr < 0.004, "residual too high on stop fade: {maxr}");
-        assert!(l[l.len() - 1].abs() < 1e-4, "stopped to zero");
+        assert_eq!(run(48_000, &[1., 2., 3.]), [1., 2., 3.]);
+        assert_eq!(run(4000, &[1., 2., 0.]), [0.5, 1., 1.5, 2., 1., 0.]);
+        assert_eq!(run(768_000, &[1., 2., 3., 4., 5., 5., 5., 5.]), [2.5, 5.]);
+        run(3000, &[1.; 9]);
+        run(192_001, &[1.; 8]);
+        run(7999, &[1.; 8]);
     }
 
-    fn ended_count_once(g: &Graph) -> bool {
-        g.finished.len() == 1 && g.nodes[g.by_id[&g.finished[0]]].kind.kind_src_done()
-    }
-
-    trait SrcDone {
-        fn kind_src_done(&self) -> bool;
-    }
-    impl SrcDone for NodeKind {
-        fn kind_src_done(&self) -> bool { matches!(self, NodeKind::Source(s) if s.done) }
-    }
-
-    trait StopTest {
-        fn stop_for_test(&mut self, f: u64);
-    }
-    impl StopTest for NodeKind {
-        fn stop_for_test(&mut self, f: u64) {
-            if let NodeKind::Source(s) = self { s.stop_frame = Some(f); }
-        }
-    }
-
+    /// The time goes on whether there is a speaker or not, and stands still when the page says so.
     #[test]
-    fn stop_and_natural_end_fade_reach_destination() {
-        for use_stop in [true, false] {
-            let mut g = Graph::new(48_000);
-            let tone: Vec<f32> = (0..48_000).map(|i| (i as f32 * 440.0 * 2.0 * PI as f32 / 48_000.0).sin() * 0.45).collect();
-            g.nodes.push(Node { id: 2, inputs: 0, outputs: 1, kind: NodeKind::Source(Src { buf: Some(Arc::new(BufData { chans: vec![tone], rate: 48_000 })), loop_on: use_stop, loop_start: 0.0, loop_end: 0.0, rate: Param::new(1.0, F32_MIN, F32_MAX), rgl: Glide::new(1.0), started: false, done: false, start_frame: 0, offset_sec: 0.0, stop_frame: None, dur_frames: None, pos: 0.0, inited: false }), out: vec![[0.0; 2]; BLOCK], ch: 2, incoming: Vec::new() });
-            g.by_id.insert(2, 1);
-            g.edges.push((2, 1, 0, 0));
-            g.rebuild_links();
-            let mut out = Vec::new();
-            for _ in 0..19 { mix_block(&mut g, &mut out); }
-            let start_frame = g.frames;
-            if let NodeKind::Source(s) = &mut g.nodes[1].kind { s.started = true; s.start_frame = start_frame; }
-            let end_frame = if use_stop {
-                for _ in 0..40 { mix_block(&mut g, &mut out); }
-                let ef = g.frames + 240;
-                if let NodeKind::Source(s) = &mut g.nodes[1].kind { s.stop_frame = Some(ef); }
-                ef
-            } else {
-                start_frame + 48_000
-            };
-            for _ in 0..(if use_stop { 10 } else { 220 }) { mix_block(&mut g, &mut out); }
-            let l: Vec<i32> = out.iter().map(|p| (p[0] * 32767.0).round() as i32).collect();
-            let k = 2.0 * (2.0 * PI * 440.0 / 48000.0).cos();
-            let lo = (end_frame as usize).saturating_sub(2000);
-            let hi = (end_frame as usize + 200).min(l.len());
-            let mut maxr = 0i32;
-            for i in lo.max(2)..hi { maxr = maxr.max(((l[i] as f64 - k * l[i - 1] as f64 + l[i - 2] as f64).abs()) as i32); }
-            assert!(maxr < 150, "click residual {maxr} around end_frame {end_frame} (stop={use_stop})");
-            assert_eq!(l[hi - 1], 0, "silent after end (stop={use_stop})");
-        }
+    fn what_is_heard_goes_on() {
+        let c = open(80, 48_000., 2, 0, || {});
+        let s = node(c, 7, 0., 0., &[0., 0., ANY[0], ANY[1], 0.]);
+        start(c, s, 0., 0., -1.);
+        stop(c, s, 0.01);
+        assert!(connect(c, s, 0, 1, 0, false) && time(c) == 0. && run(c, true));
+        assert_eq!(wait(c), [0., s as f64]);
+        assert!(time(c) >= 480. && run(c, false));
+        let t = time(c);
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(time(c) == t && take(c).is_empty());
+        close(c);
+        assert_eq!(time(c), 0.);
     }
 
+    /// The same buffer is there once, until something in it changes.
     #[test]
-    fn decode_wav_resample_pack_and_biquad() {
-        let b = wav16(2, 24_000, 100, |_, c| if c == 0 { 1000 } else { -1000 });
-        let d = decode_to_rate(&b, 48_000).unwrap();
-        assert_eq!((d.rate, d.chans.len(), d.chans[0].len()), (48_000, 2, 200));
-        assert!((d.chans[0][50] - 1000.0 / 32768.0).abs() < 1e-5 && (d.chans[1][50] + 1000.0 / 32768.0).abs() < 1e-5);
-        let packed = pack_decoded(Ok(d));
-        assert_eq!(u32::from_le_bytes([packed[0], packed[1], packed[2], packed[3]]), 1);
-        assert_eq!(u32::from_le_bytes([packed[4], packed[5], packed[6], packed[7]]), 2);
-        assert_eq!(u32::from_le_bytes([packed[8], packed[9], packed[10], packed[11]]), 200);
-        assert_eq!(pack_decoded(Err(())).len(), 16);
-
-        let c = biquad_coeffs(0, 2000.0, 0.707, 0.0, 48000.0);
-        let mut m = BqMem::default();
-        let mut last = 0.0;
-        for _ in 0..2000 { last = biquad_run(&c, &mut m, 1.0); }
-        assert!((last - 1.0).abs() < 0.02, "lowpass passes DC: {last}");
-        let ch = biquad_coeffs(1, 2000.0, 0.707, 0.0, 48000.0);
-        let mut mh = BqMem::default();
-        for _ in 0..2000 { last = biquad_run(&ch, &mut mh, 1.0); }
-        assert!(last.abs() < 0.01, "highpass blocks DC: {last}");
-    }
-
-    /// Hosts that ask under the same number each get their own sound, and nobody gets that of another.
-    #[test]
-    fn decoded_for_the_host_that_asked() {
-        let (a, b, c) = (usize::MAX - 1, usize::MAX - 2, usize::MAX - 3);
-        let me = std::thread::current().id();
-        for (host, frames) in [(a, 8), (b, 4), (c, 2)] {
-            decode_start_for(host, 1, wav16(1, 48_000, frames, |_, _| 1000), 48_000);
+    fn buffers_are_shared() {
+        let c = open(81, 48_000., 1, 10, || {});
+        let one = || node(c, 5, 0., 0., &[1., 1., ANY[0], ANY[1], 1., 0., 0., ANY[0], ANY[1], 1.]);
+        let (a, b, d) = (one(), one(), one());
+        let x = bytes(&[1., 2., 3.]);
+        let y = bytes(&[1., 2., 4.]);
+        for (n, l) in [(a, &x), (b, &x), (d, &y)] {
+            assert!(data(81, c, n, 5, 48_000., false, &[l]));
         }
-        // This one goes away while it waits.
-        close_host_key(c);
-        let there = |host: usize| dec_results().lock().unwrap().get(&(me, host, 1)).is_some_and(|e| e.2.is_some());
-        for _ in 0..4000 {
-            if there(a) && there(b) { break; }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(std::thread::spawn(move || decode_poll_for(a, 1)).join().unwrap().is_none());
-        let frames = |host: usize| decode_poll_for(host, 1).map(|v| v[8]);
-        assert_eq!((frames(a), frames(b), frames(c), decode_poll(1).is_some()), (Some(8), Some(4), None, false));
-        assert_eq!(frames(a), None);
+        let of = |n| within(c, n, |n, _, _| if let Kind::Sound(s) = &n.kind { s.pcm.clone() } else { None }).unwrap();
+        assert!(Arc::ptr_eq(&of(a), &of(b)) && !Arc::ptr_eq(&of(a), &of(d)) && of(d).ch[0][2] == 4. && of(a).ch[0][2] == 3.);
+        // One whose bytes a page has taken away is silent, and does not stand in the way.
+        assert!(data(81, c, a, 6, 48_000., false, &[&x, &[]]) && of(a).ch[1] == [0.; 3]);
+        assert!(data(81, c, a, 0, 0., false, &[]));
+        close_host_key(81);
+        assert!(HELD.with(|h| h.borrow().is_empty()));
     }
 }

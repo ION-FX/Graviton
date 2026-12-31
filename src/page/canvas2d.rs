@@ -100,6 +100,8 @@ pub struct Line {
     pub desc: f32,
     /// How far the letters stand below the given position.
     pub down: f32,
+    /// How much of the size is above and below the line that they stand on.
+    pub em: (f32, f32),
 }
 impl Line {
     pub fn new(fonts: &mut Fonts, font: &str, letters: &str, words: &str, baseline: &str, text: &str, rtl: bool) -> Line {
@@ -121,7 +123,7 @@ impl Line {
             "ideographic" => -m.desc,
             _ => 0.,
         };
-        Line { s, g, w, asc: m.asc, desc: m.desc, down }
+        Line { g, w, asc: m.asc, desc: m.desc, down, em: (up * s.font_size, below * s.font_size), s }
     }
     /// The letters as an outline, and those that are pictures.
     fn shapes(&self, fonts: &mut Fonts, px: f32) -> (Path, Vec<(Arc<Bitmap>, Rect)>) {

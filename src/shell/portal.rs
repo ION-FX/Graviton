@@ -1,5 +1,5 @@
-//! The desktop's own dialog for choosing files, through `org.freedesktop.portal.FileChooser`: a client for
-//! D-Bus that knows just enough for that. Only the helper uses it.
+//! The desktop's own dialog for choosing files, through `org.freedesktop.portal.FileChooser`, and its notices, through
+//! `org.freedesktop.Notifications`: a client for D-Bus that knows just enough for that. Only the helper uses it.
 use crate::apart::line;
 use crate::net::url::percent_decode;
 use std::ffi::OsString;
@@ -220,7 +220,7 @@ impl Bus {
     fn open(boss: RawFd) -> Result<Bus> {
         let own = std::env::var("XDG_RUNTIME_DIR").map(|d| format!("unix:path={d}/bus"));
         let l = std::env::var("DBUS_SESSION_BUS_ADDRESS").or(own).map_err(|_| bad("no session bus"))?;
-        let mut s = l.split(';').filter_map(|a| a.strip_prefix("unix:")).flat_map(|a| a.split(',')).filter_map(|kv| {
+        let s = l.split(';').filter_map(|a| a.strip_prefix("unix:")).flat_map(|a| a.split(',')).filter_map(|kv| {
             let (k, v) = kv.split_once('=')?;
             let v = percent_decode(v);
             match k {
@@ -229,6 +229,9 @@ impl Bus {
                 _ => None,
             }
         }).next().ok_or_else(|| bad("no session bus"))?;
+        Bus::over(s, boss)
+    }
+    fn over(mut s: UnixStream, boss: RawFd) -> Result<Bus> {
         // SAFETY: only returns a number.
         let who: String = unsafe { getuid() }.to_string().bytes().map(|b| format!("{b:02x}")).collect();
         s.set_read_timeout(Some(PATIENCE))?;
@@ -330,6 +333,106 @@ impl Bus {
     }
 }
 
+/// Shows what the browser wants shown, and tells it what the user does with that, until the line to it closes.
+pub fn notices(s: UnixStream) -> Result<()> {
+    s.set_read_timeout(Some(PATIENCE))?;
+    let bus = Bus::open(s.as_raw_fd())?;
+    notices_over(bus, s)
+}
+fn notices_over(mut bus: Bus, mut s: UnixStream) -> Result<()> {
+    const TO: &str = "org.freedesktop.Notifications";
+    const PATH: &str = "/org/freedesktop/Notifications";
+    let me = ("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus");
+    let until = || Instant::now() + PATIENCE;
+    let no = bus.send((me.0, me.1, me.2, "Hello"), "", Out::default())?;
+    // What the browser says in the meantime waits for its turn.
+    bus.boss = -1;
+    bus.answer(no, until(), |_| {})?;
+    let mut o = Out::default();
+    o.str(&format!("type='signal',sender='{TO}',interface='{TO}'"));
+    bus.send((me.0, me.1, me.2, "AddMatch"), "s", o)?;
+    let no = bus.send((TO, PATH, TO, "GetCapabilities"), "", Out::default())?;
+    let can = bus.answer(no, until(), |_| {})?;
+    let marks = can.first().is_some_and(|l| l.all().iter().any(|v| v.str() == "body-markup"));
+    // What the service calls them, and what the browser does.
+    let mut there: Vec<(u64, u16)> = vec![];
+    let mut early: Vec<Msg> = vec![];
+    let mut tell = { let mut s = s.try_clone()?; move |no: u16, what: u8| s.write_all(&[no as u8, (no >> 8) as u8, what]) };
+    loop {
+        for m in early.drain(..) {
+            let id = m.body.first().and_then(|v| if let Val::Num(n) = v { Some(*n) } else { None });
+            let Some(i) = there.iter().position(|t| Some(t.0) == id) else { continue };
+            match m.field(3).map_or("", |v| v.str()) {
+                "ActionInvoked" => tell(there[i].1, 1)?,
+                "NotificationClosed" => tell(there.swap_remove(i).1, 2)?,
+                _ => {}
+            }
+        }
+        bus.boss = s.as_raw_fd();
+        match bus.next(None) {
+            Ok(m) => {
+                early.extend((m.kind == 4).then_some(m));
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => bus.boss = -1,
+            Err(e) => return Err(e),
+        }
+        // The browser says something, or is not there any more.
+        let next = super::notice::desk::next(&mut s);
+        let (no, card) = match next {
+            Ok(n) => n,
+            Err(_) => {
+                for (id, _) in there {
+                    let mut o = Out::default();
+                    o.u32(id as u32);
+                    bus.send((TO, PATH, TO, "CloseNotification"), "u", o)?;
+                }
+                return Ok(());
+            }
+        };
+        let Some((from, n)) = card else {
+            if let Some(i) = there.iter().position(|t| t.1 == no) {
+                let mut o = Out::default();
+                o.u32(there.swap_remove(i).0 as u32);
+                bus.send((TO, PATH, TO, "CloseNotification"), "u", o)?;
+            }
+            continue;
+        };
+        let body = format!("{from}{}{}", if n.body.is_empty() { "" } else { "\n" }, n.body);
+        let body = if marks { body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") } else { body };
+        let mut o = Out::default();
+        o.str("Graviton");
+        o.u32(0);
+        o.str("graviton");
+        o.str(&n.title);
+        o.str(&body);
+        o.arr(4, |o| ["default", "Open"].into_iter().for_each(|t| o.str(t)));
+        o.arr(8, |o| {
+            o.entry("desktop-entry", "s", |o| o.str("graviton"));
+            if n.silent {
+                o.entry("suppress-sound", "b", |o| o.u32(1));
+            }
+            let side = crate::page::wish::SIDE as u32;
+            if n.icon.len() as u32 == side * side * 4 {
+                o.entry("image-data", "(iiibiiay)", |o| {
+                    o.pad(8);
+                    [side, side, side * 4, 1, 8, 4].into_iter().for_each(|v| o.u32(v));
+                    o.arr(1, |o| o.0.extend(&n.icon));
+                });
+            }
+        });
+        o.u32(if n.stays { 0 } else { u32::MAX });
+        let q = bus.send((TO, PATH, TO, "Notify"), "susssasa{sv}i", o)?;
+        match bus.answer(q, until(), |m| early.push(m)).ok().and_then(|b| if let Some(Val::Num(id)) = b.first() { Some(*id) } else { None }) {
+            Some(id) => {
+                there.push((id, no));
+                tell(no, 0)?;
+            }
+            None => tell(no, 3)?,
+        }
+    }
+}
+
 /// Shows the dialog and waits for the user: `Ok(None)` if they do not want to. An error means that this
 /// desktop has no such dialog, or, with `Interrupted`, that nobody wants to know any more: `boss` is the
 /// line to whoever asked, which closes then.
@@ -400,6 +503,127 @@ pub fn choose(a: &Ask, boss: RawFd) -> Result<Option<Vec<PathBuf>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The browser on one side and the service on the other, with everything that the helper says to it.
+    #[test]
+    fn notices_reach_the_desktop() {
+        use super::super::notice::Deed;
+        use crate::apart::wire::Wire;
+        use crate::page::wish::{Notice, SIDE};
+        let ((mut desk, bus), (mut browser, helper)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
+        desk.set_read_timeout(Some(PATIENCE)).unwrap();
+        browser.set_read_timeout(Some(PATIENCE)).unwrap();
+        let t = std::thread::spawn(move || notices_over(Bus::over(bus, helper.as_raw_fd()).unwrap(), helper));
+        // The words before the first message.
+        let mut words = vec![];
+        while !words.ends_with(b"\r\n") {
+            let mut b = [0];
+            desk.read_exact(&mut b).unwrap();
+            words.push(b[0]);
+        }
+        assert!(words.starts_with(b"\0AUTH EXTERNAL "));
+        desk.write_all(b"OK 1234\r\n").unwrap();
+        let mut b = [0; 7];
+        desk.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"BEGIN\r\n");
+        let mut d = Bus { s: desk, serial: 0, b: vec![], boss: -1 };
+        // The next call with this name, and its number, which is behind the length of the body.
+        let call = |d: &mut Bus, name: &str| loop {
+            while d.b.len() < 16 {
+                let mut b = [0; 4096];
+                let n = d.s.read(&mut b).unwrap();
+                d.b.extend(&b[..n]);
+            }
+            let no = u32::from_le_bytes(d.b[8..12].try_into().unwrap());
+            let m = d.next(Some(Instant::now() + PATIENCE)).unwrap();
+            if m.field(3).unwrap().str() == name {
+                break (no, m);
+            }
+        };
+        // An answer to it, or a signal.
+        let say = |d: &mut Bus, to: Option<u32>, name: &str, sig: &str, body: Out| {
+            d.serial += 1;
+            let mut o = Out(vec![b'l', if to.is_some() { 2 } else { 4 }, 0, 1]);
+            o.u32(body.0.len() as u32);
+            o.u32(d.serial);
+            o.arr(8, |o| {
+                o.pad(8);
+                if let Some(n) = to {
+                    o.0.push(5);
+                    o.sig("u");
+                    o.u32(n);
+                } else {
+                    o.0.push(3);
+                    o.sig("s");
+                    o.str(name);
+                }
+                o.pad(8);
+                o.0.push(8);
+                o.sig("g");
+                o.sig(sig);
+            });
+            o.pad(8);
+            o.0.extend(body.0);
+            d.s.write_all(&o.0).unwrap();
+        };
+        let text = |t: &str| { let mut o = Out::default(); o.str(t); o };
+        let (no, _) = call(&mut d, "Hello");
+        say(&mut d, Some(no), "", "s", text(":1.1"));
+        let (no, _) = call(&mut d, "GetCapabilities");
+        let mut o = Out::default();
+        o.arr(4, |o| o.str("body-markup"));
+        say(&mut d, Some(no), "", "as", o);
+        let mut show = |no: u16, n: Option<Notice>| {
+            let mut b = vec![];
+            if let Some(n) = n {
+                "a.example".to_string().put(&mut b);
+                n.put(&mut b);
+            }
+            browser.write_all(&(b.len() as u32).to_le_bytes()).unwrap();
+            browser.write_all(&no.to_le_bytes()).unwrap();
+            browser.write_all(&b).unwrap();
+        };
+        show(300, Some(Notice { title: "<b>Hi".into(), body: "1 < 2".into(), icon: vec![9; SIDE * SIDE * 4], silent: true, ..Default::default() }));
+        let (no, m) = call(&mut d, "Notify");
+        let b = &m.body;
+        assert_eq!([b[0].str(), b[3].str(), b[4].str()], ["Graviton", "<b>Hi", "a.example\n1 &lt; 2"]);
+        assert_eq!((b[6].get("suppress-sound"), &b[6].get("image-data").unwrap().all()[..6]), (Some(&Val::Num(1)), &[96, 96, 384, 1, 8, 4].map(Val::Num)[..]));
+        // Somebody clicks before the answer is there.
+        let id = |n: u32| { let mut o = Out::default(); o.u32(n); o };
+        let mut o = id(77);
+        o.str("default");
+        say(&mut d, None, "ActionInvoked", "us", o);
+        say(&mut d, Some(no), "", "u", id(77));
+        let mut said = [0; 6];
+        let mut r = browser.try_clone().unwrap();
+        r.read_exact(&mut said).unwrap();
+        assert_eq!(said, [44, 1, Deed::Shown as u8, 44, 1, Deed::Clicked as u8]);
+        // The service or the user takes it away, or the page.
+        let mut o = id(77);
+        o.u32(2);
+        say(&mut d, None, "NotificationClosed", "uu", o);
+        r.read_exact(&mut said[..3]).unwrap();
+        assert_eq!(said[..3], [44, 1, Deed::Closed as u8]);
+        let mut show = |no: u16, n: Option<Notice>| {
+            let mut b = vec![];
+            if let Some(n) = n {
+                String::new().put(&mut b);
+                n.put(&mut b);
+            }
+            r.write_all(&[&(b.len() as u32).to_le_bytes()[..], &no.to_le_bytes(), &b].concat()).unwrap();
+        };
+        show(2, Some(Notice::default()));
+        let (no, _) = call(&mut d, "Notify");
+        say(&mut d, Some(no), "", "u", id(78));
+        show(2, None);
+        assert_eq!(call(&mut d, "CloseNotification").1.body, [Val::Num(78)]);
+        show(3, Some(Notice::default()));
+        let (no, _) = call(&mut d, "Notify");
+        say(&mut d, Some(no), "", "u", id(79));
+        drop((r, browser));
+        assert_eq!(call(&mut d, "CloseNotification").1.body, [Val::Num(79)]);
+        t.join().unwrap().unwrap();
+    }
 
     #[test]
     fn values() {

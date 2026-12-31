@@ -1,5 +1,6 @@
 // `crypto`: random numbers, and the rules around the keys of `crypto.subtle`. The arithmetic is in src/crypto.
-const { Crypto, SubtleCrypto, CryptoKey, crypto, cryptoKeyOf, newCryptoKey, cryptoAnswer } = (() => {
+const { Crypto, SubtleCrypto, CryptoKey, crypto, uuid, cryptoKeyOf, newCryptoKey, cryptoAnswer } = (() => {
+const uuid = () => { const b = new Uint8Array(N.random(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; let s = ''; for (let i = 0; i < 16; i++) s += (i === 4 || i === 6 || i === 8 || i === 10 ? '-' : '') + (b[i] < 16 ? '0' : '') + b[i].toString(16); return s; };
 class Crypto { constructor() { throw new TypeError('Illegal constructor'); } } class SubtleCrypto { constructor() { throw new TypeError('Illegal constructor'); } }
 const crypto = Object.create(Crypto.prototype), CryptoKey = iface('CryptoKey');
 const intArrays = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, BigInt64Array, BigUint64Array];
@@ -9,7 +10,7 @@ def(Crypto.prototype, {
     if (v.byteLength > 65536) throw new DOMException(`The ArrayBufferView's byte length (${v.byteLength}) exceeds the number of bytes of entropy available via this API (65536)`, 'QuotaExceededError');
     bytes(v).set(new Uint8Array(N.random(v.byteLength))); return v;
   },
-  randomUUID() { const b = new Uint8Array(N.random(16)); b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; },
+  randomUUID() { return uuid(); },
   subtle: Object.create(SubtleCrypto.prototype),
 });
 
@@ -202,5 +203,5 @@ def(SubtleCrypto.prototype, {
     return readKey(f, d, to, !!ext, uses);
   },
 });
-return { Crypto, SubtleCrypto, CryptoKey, crypto, cryptoKeyOf: keyOf, newCryptoKey: newKey, cryptoAnswer: answered };
+return { Crypto, SubtleCrypto, CryptoKey, crypto, uuid, cryptoKeyOf: keyOf, newCryptoKey: newKey, cryptoAnswer: answered };
 })();

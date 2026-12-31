@@ -160,6 +160,18 @@ fn wide_items_leave_flexible_columns_alone() {
     assert_eq!((r(&p, "a"), r(&p, "b"), r(&p, "c")), ([0, 0, 260, 10], [260, 0, 40, 10], [0, 10, 300, 10]));
 }
 #[test]
+fn grid_items_in_one_line() {
+    // The pictures of a slide show: all in the first row, so each gets a column of its own.
+    let p = page("#g{display:grid;grid-template-rows:20px;grid-auto-columns:100%;width:200px}#g>*{grid-row:1}", "<div id=g><i id=a></i><i id=b></i><i id=c></i></div>");
+    assert_eq!((r(&p, "a"), r(&p, "b"), r(&p, "c")), ([0, 0, 200, 20], [200, 0, 200, 20], [400, 0, 200, 20]));
+    // Those that say more come first, and the others go around them. One that says nothing sees all these columns.
+    let p = page("#g{display:grid;grid-auto-columns:50px;grid-auto-rows:10px}#g>*{grid-row:1}#b{grid-column:2}#c{grid-column:span 2}#g>#d{grid-row:auto;grid-column:span 3}", "<div id=g><i id=a></i><i id=c></i><i id=b></i><i id=d></i></div>");
+    assert_eq!((r(&p, "a"), r(&p, "b"), r(&p, "c")), ([0, 0, 50, 10], [50, 0, 50, 10], [100, 0, 100, 10]));
+    assert_eq!(r(&p, "d"), [0, 10, 150, 10]);
+    let p = page("#g{display:grid;grid-auto-flow:column;grid-template-columns:30px 30px;grid-auto-rows:10px}#g>*{grid-column:2}", "<div id=g><i id=a></i><i id=b></i></div>");
+    assert_eq!((r(&p, "a"), r(&p, "b")), ([30, 0, 30, 10], [30, 10, 30, 10]));
+}
+#[test]
 fn narrowest_grids() {
     // Long lines that are cut off beside a picture, and the columns of Tailwind.
     let p = page("#o,#q{display:flex;width:300px}#o>i,#q>i{flex:none;width:50px}#g{display:grid;width:100%;grid-template-columns:minmax(80px,60%) minmax(40px,40%)}#t{grid-column:1/-1;overflow:hidden}b{display:block;width:900px;height:10px}#h{display:grid;flex:1;grid-template-columns:repeat(2,minmax(0,1fr))}#h>*{height:10px}", "<div id=o><i></i><div id=g><div id=t><b></b></div></div></div><div id=q><i></i><div id=h><p id=u><b></b></p><p></p></div></div>");

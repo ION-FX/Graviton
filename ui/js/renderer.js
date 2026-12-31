@@ -76,6 +76,9 @@
     if (window.NTSETTINGS && window.NTSETTINGS.isOpen()) window.NTSETTINGS.render();
   }
 
+  // The browser has changed something in there by itself.
+  window.graviton.on('ui:settings', v => { S.settings = v; if (window.NTSETTINGS && window.NTSETTINGS.isOpen()) window.NTSETTINGS.render(); });
+
   let dragId = null; // the tab that is being dragged
   let drawn = { cats: new Map(), tabs: new Map() }; // what the tab strip shows
 

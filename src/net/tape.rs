@@ -118,7 +118,7 @@ impl Tape {
         let mut l = head.split('\n').skip(1);
         let (status, text) = l.next()?.split_once(' ')?;
         let headers = l.filter_map(|l| l.split_once(": ")).map(|(k, v)| (k.into(), v.into())).collect();
-        Some(Raw { status: status.parse().ok()?, text: text.into(), headers, body: b[at + 2..].to_vec() })
+        Some(Raw { status: status.parse().ok()?, text: text.into(), headers, body: b[at + 2..].to_vec(), ..Raw::default() })
     }
 
     /// Answers a request from the tape after a while.
@@ -182,7 +182,7 @@ impl Tape {
                 let (from, req) = (f.here, &f.job.req);
                 f.here = f.here.saturating_add(part).min(f.raw.body.len());
                 if let Some(p) = req.pieces.clone().filter(|_| f.here > from) {
-                    let head = (from == 0).then(|| (req.clone(), f.raw.status, f.raw.text.clone(), f.raw.headers.clone()));
+                    let head = (from == 0).then(|| (req.clone(), f.raw.status, f.raw.text.clone(), f.raw.headers.clone(), f.job.clock.with(&f.raw)));
                     pieces.push((p, head, f.raw.body[from..f.here].to_vec()));
                 }
                 if f.here == f.raw.body.len() {
@@ -191,8 +191,8 @@ impl Tape {
             }
             drop(l);
             for (p, head, b) in pieces {
-                if let Some((req, status, text, headers)) = head {
-                    p.head(net, &req, status, &text, &headers);
+                if let Some((req, status, text, headers, clock)) = head {
+                    p.head(net, &req, status, &text, &headers, clock);
                 }
                 p.body(&b);
             }

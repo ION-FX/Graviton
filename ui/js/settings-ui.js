@@ -548,6 +548,9 @@
     const ab = st.adblock;
     blk.appendChild(switchRow('Built-in ad & tracker blocker', ab.enabled, v => NT.saveSettings({ adblock: { enabled: v } }), 'Block ads and tracking requests before pages load. The shield in the address bar turns it off for one site'));
     for (const h of ab.spared || []) blk.appendChild(siteRow('Not on ' + h, 'Block again', () => NT.blockSite(h, true)));
+    const other = (k, o) => NT.saveSettings({ [k]: (st[k] || []).filter(x => x !== o) });
+    for (const o of st.noticesOn || []) blk.appendChild(siteRow(o.replace('https://', '') + ' may show notifications', 'Stop that', () => NT.saveSettings({ noticesOn: st.noticesOn.filter(x => x !== o), noticesOff: [...st.noticesOff || [], o] })));
+    for (const o of st.noticesOff || []) blk.appendChild(siteRow(o.replace('https://', '') + ' must not show notifications', 'Let it ask again', () => other('noticesOff', o)));
     blk.appendChild(switchRow('Cosmetic filtering (hide ad slots)', ab.cosmetic, v => NT.saveSettings({ adblock: { cosmetic: v } }), 'Hide leftover empty ad boxes on pages'));
     blk.appendChild(switchRow('Strict tracking protection', ab.strictTracking, v => NT.saveSettings({ adblock: { strictTracking: v } }), 'Blocks third-party cookies and known trackers'));
 

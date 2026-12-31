@@ -306,7 +306,7 @@ fn link(net: &'static Net, url: &Url, page: Option<&Url>, protocols: &[String], 
         return Err("blocked".into());
     }
     // No page of a tab: nobody could be asked about a wrong certificate.
-    let (s, tls) = net.connect(url, true, false)?;
+    let (s, tls, _) = net.connect(url, true, false)?;
     let mut l = Link { s, tls: tls.map(Box::new), out: vec![] };
     let key = crate::page::js::base64(&random::<16>());
     // As for a request: a page that came without `https` is a stranger to what its own site has with it.

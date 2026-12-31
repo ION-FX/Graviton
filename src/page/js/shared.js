@@ -518,14 +518,21 @@ function brThrown(e, calls, own = false) {
   const l = brKeys(e); if (l.length > 0 && l.length < 20) { out.more = []; for (let i = 0; i < l.length; i++) out.more[i] = [l[i], brPack(brOwnValue(e, l[i]), true)]; }
   return out;
 }
-// The other half: what to throw here. `st`: the window whose function has been called.
+// The other half: what to throw here. `st`: the window whose function has been called, or null for one of this window.
 function brFail(r, st) {
   if (r.x !== undefined) return brUnpack(r.x[0]);
   const mine = r.e !== undefined && r.e[0] === N.win && r.e[1] === brInst ? brFaults.get(r.e[2]) : undefined; if (mine !== undefined) return mine;
   const e = brError(r.own ? 'Error' : r.name, r.message, r.calls); if (r.own) hide(e, 'name', r.name); if (r.e !== undefined) brSource.set(e, r.e);
   if (r.more !== undefined) for (let i = 0; i < r.more.length; i++) brPut(e, r.more[i][0], brUsual(brUnpack(r.more[i][1])));
-  // It is of the class of that window.
-  if (st && e instanceof DOMException) try { if (!st.fails) { const C = windowOf(st.win).DOMException; if (typeof C === 'function') st.fails = Object.create(DOMException.prototype, { constructor: { value: C, writable: true, configurable: true } }); } if (st.fails) brSetProto(e, st.fails); } catch { }
+  return st === null ? e : brClassed(e, r.e !== undefined ? r.e[0] : st && st.win);
+}
+// An error is of the class of the window that has made it.
+function brClassed(e, win) {
+  if (win !== undefined && win !== N.win) try {
+    const st = brState(win), all = st.fails ??= { __proto__: null }, name = e instanceof DOMException ? 'DOMException' : brKeys(brErrors).find(k => brProto(e) === brErrors[k].prototype); if (name === undefined) return e;
+    if (!all[name]) { const C = windowOf(win)[name]; if (typeof C !== 'function') return e; all[name] = Object.create(brProto(e), { constructor: { value: C, writable: true, configurable: true } }); }
+    brSetProto(e, all[name]);
+  } catch { }
   return e;
 }
 // The browser has called `f`, and nobody is there to catch `e`: the window that `f` is of hears about it.

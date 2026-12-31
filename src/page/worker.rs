@@ -4,10 +4,13 @@ use super::doc::{env_for, Blobs, Doc, Want};
 use super::host::{Due, Host};
 use super::js::{self, call, Js};
 use super::compile::Loaded;
+use super::serve::Seat;
 use super::{fetch, Cmd, Msg, Out};
+use crate::serve::talk::{By, Run};
 use crate::net::csp::{self, Csp, Dir, Guard, Live, Trust};
+use crate::net::times::Note;
 use crate::net::url::Url;
-use crate::net::{Kind, Request, Response};
+use crate::net::{Kind, Request, Response, Use};
 use rquickjs::function::Rest;
 use rquickjs::{qjs, Ctx, Error, Value};
 use std::cell::Cell;
@@ -31,21 +34,46 @@ pub enum Ev {
     Closed,
 }
 
+/// Who a worker belongs to.
+enum To {
+    /// A page or worker that calls it `id`.
+    Page { tx: Sender<Msg>, gen: u32, id: u32 },
+    /// The browser, for which it has this number: it is a service worker.
+    Browser(u32),
+}
 /// The place of a worker, seen from within.
 pub struct Inside {
-    tx: Sender<Msg>,
-    gen: u32,
-    id: u32,
+    to: To,
     /// The page that all of this belongs to.
     pub site: Url,
     pub name: String,
     /// The script has run, so messages find somebody to listen.
     pub ready: Cell<bool>,
     pub module: bool,
+    /// What a service worker knows of itself when it begins, as JSON.
+    pub about: String,
 }
 impl Inside {
     pub fn say(&self, ev: Ev) {
-        let _ = self.tx.send(Msg::Worker { gen: self.gen, id: self.id, ev });
+        match (&self.to, ev) {
+            (To::Page { tx, gen, id }, ev) => drop(tx.send(Msg::Worker { gen: *gen, id: *id, ev })),
+            (To::Browser(no), Ev::Missing(e)) => super::serve::up(*no, Some(&e)),
+            // Only the first run through its script says whether it is any good.
+            (To::Browser(no), Ev::Error(e, file, line, _)) if !self.ready.get() => super::serve::up(*no, Some(&format!("{e} ({file}:{line})"))),
+            (To::Browser(_), Ev::Error(_, _, _, all)) => log("error", &format!("Uncaught {all}")),
+            (To::Browser(_), Ev::Log(level, text)) => log(&level, &text),
+            (To::Browser(_), Ev::Post(_) | Ev::Closed) => {}
+        }
+    }
+    /// The number of a service worker.
+    pub fn run(&self) -> Option<u32> {
+        if let To::Browser(no) = &self.to { Some(*no) } else { None }
+    }
+}
+/// No page shows what a service worker says.
+fn log(level: &str, text: &str) {
+    if crate::util::logs("worker") {
+        eprintln!("[service worker] {level}: {text:.2000}");
     }
 }
 
@@ -108,6 +136,10 @@ struct Start {
     /// The policies of the page, for a script that no server has given any, and what they say about others.
     rules: Csp,
     guard: Option<Arc<Guard>>,
+    /// The page hears of the script.
+    note: Option<Note>,
+    /// Its number for service workers, and that of the page.
+    seat: Option<(Arc<Seat>, u32)>,
 }
 
 /// `new Worker()`. An error here means that the page is not allowed to use the address.
@@ -120,7 +152,7 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
     }
     let mut d = h.doc.borrow_mut();
     let url = if d.csp.get().upgrades() { csp::safer(&url) } else { url };
-    let inside = Inside { tx: d.tx.clone(), gen: d.gen, id, site: site.clone(), name, ready: Cell::new(false), module };
+    let inside = Inside { to: To::Page { tx: d.tx.clone(), gen: d.gen, id }, site: site.clone(), name, ready: Cell::new(false), module, about: String::new() };
     let mut l = h.workers.borrow_mut();
     if l.len() >= MAX {
         inside.say(Ev::Missing("The page has too many workers".into()));
@@ -138,7 +170,7 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
     }
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
-    let s = Start { url, module, body, blobs: d.blobs.clone(), headless: h.headless, visible: d.visible, inside, up: h.out.clone(), rules: if t.free { Csp::default() } else { d.csp.get() }, guard: d.guard(Dir::Worker, t) };
+    let s = Start { url, module, body, blobs: d.blobs.clone(), headless: h.headless, visible: d.visible, inside, up: h.out.clone(), rules: if t.free { Csp::default() } else { d.csp.get() }, guard: d.guard(Dir::Worker, t), note: Some(Note { to: d.tally.clone(), by: "other", held: false }), seat: d.seat.as_ref().map(|s| (Seat::new(s.bare), s.no)) };
     let (t, halt) = (tx.clone(), stop.clone());
     let made = std::thread::Builder::new().name("worker".into()).stack_size(8 << 20).spawn(move || {
         run(s, t, rx, halt);
@@ -150,12 +182,27 @@ pub fn start(h: &Host, id: u32, url: &str, name: String, module: bool) -> Result
     Ok(())
 }
 
-fn load(u: &Url, site: &Url, guard: Option<Arc<Guard>>, stop: &Arc<AtomicBool>) -> Result<Response, String> {
+/// A service worker. What it says goes to the browser.
+pub fn serve(r: Run, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
+    let site = Url { fragment: None, ..r.url.clone() };
+    let inside = Inside { to: To::Browser(r.no), site, name: String::new(), ready: Cell::new(false), module: r.module, about: r.about };
+    let s = Start { url: r.url, module: r.module, body: None, blobs: Default::default(), headless: false, visible: false, inside, up: Arc::new(|_| {}), rules: Csp::default(), guard: None, note: None, seat: None };
+    let made = std::thread::Builder::new().name("service-worker".into()).stack_size(8 << 20).spawn(move || {
+        run(s, tx, rx, stop);
+        super::trim_heap();
+    });
+    if let Err(e) = made {
+        super::serve::up(r.no, Some(&e.to_string()));
+    }
+}
+
+fn load(u: &Url, site: &Url, guard: Option<Arc<Guard>>, stop: &Arc<AtomicBool>, note: Option<Note>, by: impl Fn(&Request) -> Option<Box<By>>) -> Result<Response, String> {
     let r = if u.scheme == "file" {
         super::local(u)?
     } else {
         let mut q = Request::get(u.clone(), Kind::Script, Some(site.clone()));
-        (q.cancel, q.guard) = (Some(stop.clone()), guard);
+        (q.cancel, q.guard, q.note, q.role) = (Some(stop.clone()), guard, note, Use::Worker);
+        q.by = by(&q).map(|b| Box::new(By { dest: "worker".into(), mode: "same-origin".into(), credentials: "same-origin".into(), ..*b }));
         // Not over an open line for a secure page.
         fetch::wait(q, site)?
     };
@@ -173,8 +220,15 @@ fn load(u: &Url, site: &Url, guard: Option<Arc<Guard>>, stop: &Arc<AtomicBool>) 
 }
 
 fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
-    let Start { url, module, body, blobs, headless, visible, inside, up, rules, guard } = s;
-    let r = match body.map_or_else(|| load(&url, &inside.site, guard, &stop), Ok) {
+    let Start { url, module, body, blobs, headless, visible, inside, up, rules, guard, note, seat } = s;
+    let by = |q: &Request| match (inside.run(), &seat) {
+        (Some(client), _) => Some(Box::new(By { client, part: true, ..By::default() })),
+        (_, Some((s, from))) => s.first(q, *from),
+        _ => None,
+    };
+    // It has the address that its page has given what it has made itself.
+    let named = url.scheme == "blob";
+    let r = match body.map_or_else(|| load(&url, &inside.site, guard, &stop, note, by), Ok) {
         Ok(r) => r,
         Err(e) => {
             inside.say(Ev::Missing(format!("{:.200}: {e}", url.to_string())));
@@ -187,10 +241,15 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
     let own = if matches!(r.url.scheme.as_str(), "blob" | "data") { rules.clone() } else { Csp::of(&r) };
     (d.csp, d.status) = (Live::new(own.within(&rules)), r.status);
     d.outside = Some(rules).filter(|c| module && !c.is_empty());
-    let (to, gen, id) = (inside.tx.clone(), inside.gen, inside.id);
-    let out = Arc::new(move |o| match o {
-        Out::Console(level, text) => drop(to.send(Msg::Worker { gen, id, ev: Ev::Log(level, text) })),
-        Out::Ext(_) => up(o),
+    if let Some((s, from)) = seat {
+        s.open(d.tx.clone(), 1, if named { &url } else { &r.url }, crate::serve::talk::Kind::Worker, from);
+        d.seat = Some(s);
+    }
+    let to = if let To::Page { tx, gen, id } = &inside.to { Some((tx.clone(), *gen, *id)) } else { None };
+    let out = Arc::new(move |o| match (o, &to) {
+        (Out::Console(level, text), Some((to, gen, id))) => drop(to.send(Msg::Worker { gen: *gen, id: *id, ev: Ev::Log(level, text) })),
+        (Out::Console(level, text), None) => log(&level, &text),
+        (o @ (Out::Ext(_) | Out::Wish { .. }), _) => up(o),
         _ => {}
     });
     let mut h = Host::new(d, None, out, Default::default(), false, headless, (0., 0.), stop.clone());
@@ -209,11 +268,12 @@ fn run(s: Start, tx: Sender<Msg>, rx: Receiver<Msg>, stop: Arc<AtomicBool>) {
         let name = r.url.to_string();
         super::ext::own_worker(&cx, &h);
         if module {
-            h.src_done(name.clone(), Loaded::new(Ok(r), &name, true, &h.origin()).map(Box::new));
+            h.src_done(name.clone(), Loaded::new(Ok(r), &name, true, None, "", &h.origin()).map(Box::new));
             call::<_, ()>(&cx, &h, "workerModule", (name,));
         } else {
             let text = r.into_text();
             js::eval(&cx, &h, &text, &name);
+            call::<_, ()>(&cx, &h, "workerRan", ());
             h.worker.as_ref().unwrap().ready.set(true);
             js::checkpoint(&cx, &h);
             super::ext::started(&cx, &h);
@@ -294,13 +354,13 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
     match m {
         Msg::Net { id, res, .. } => {
             let w = h.doc.borrow_mut().wants.remove(&id);
-            let res = h.doc.borrow_mut().answered(id, res, |r| r.redirected.then(|| r.url.clone()));
+            let res = h.doc.borrow_mut().answered(id, res, super::serve::led);
             match w {
                 Some((Want::Js(id), _)) => {
                     let d = fetch::finish(h, id, res);
                     let cx = &h.worlds.whose(cx, id);
                     h.arm();
-                    if let Ok(v) = d.into_values(cx) {
+                    if let Ok(v) = d.into_values(h, cx) {
                         call::<_, ()>(cx, h, "fetched", (id, Rest(v)));
                     }
                 }
@@ -320,7 +380,23 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
             h.arm();
             fetch::socket(cx, h, id, ev);
         }
+        Msg::Rtc { id, ev, .. } => {
+            h.arm();
+            super::rtc::news(cx, h, id, ev);
+        }
         Msg::Port { id, .. } => super::ports::came(cx, h, id),
+        Msg::Sound { .. } => {
+            h.arm();
+            for no in std::iter::once(0).chain(h.worlds.list().iter().map(|w| w.no)) {
+                call::<_, ()>(&h.worlds.at(cx, no), h, "sound", ());
+            }
+        }
+        Msg::Timed { .. } => {
+            h.arm();
+            for no in std::iter::once(0).chain(h.worlds.list().iter().map(|w| w.no)) {
+                call::<_, ()>(&h.worlds.at(cx, no), h, "timed", ());
+            }
+        }
         Msg::Ext { end, text, .. } => super::ext::came(cx, h, end, text),
         Msg::Crypto { id, res, .. } => {
             h.arm();
@@ -333,6 +409,9 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
         }
         Msg::Cast { name, data, by, .. } => super::ports::said(cx, h, &name, &data, by),
         Msg::Idb { data, .. } => super::idb::came(cx, h, data),
+        Msg::Own { id, data, file, .. } => super::opfs::came(cx, h, id, data, file),
+        Msg::Wished { id, got, .. } => super::wish::came(cx, h, id, got),
+        Msg::Served { what, data, .. } => super::serve::came(cx, h, what, data),
         Msg::Worker { id, ev, .. } => {
             h.arm();
             news(cx, h, id, ev);
@@ -383,19 +462,21 @@ pub fn import(cx: &Ctx, h: &Host, url: &str) -> rquickjs::Result<Option<String>>
         (_, "http" | "https" | "data" | crate::ext::store::SCHEME) => {
             let mut q = Request::get(u, Kind::Script, Some(site.clone()));
             (q.cancel, q.guard) = (Some(h.stop.clone()), guard);
+            q.by = h.script_by(&q);
+            q.note = Some(Note { to: h.doc.borrow().tally.clone(), by: "other", held: true });
             // Not over an open line for a secure page, also not in the end.
             fetch::wait(q, &site)
         }
         _ => Err("The address does not exist".into()),
     };
     let r = match wants {
-        Some(g) => h.doc.borrow_mut().judged(&g, &asked, r, |r| r.redirected.then(|| r.url.clone())),
+        Some(g) => h.doc.borrow_mut().judged(&g, &asked, r, super::serve::led),
         None => r,
     };
-    far |= r.as_ref().is_ok_and(|r| away(&r.url));
+    far = r.as_ref().ok().and_then(super::serve::open).map_or_else(|| far || r.as_ref().is_ok_and(|r| away(&r.url)), |open| !open);
     match r {
-        // From another origin only what is called a script, as in other browsers: anything else there is not meant for this.
-        Ok(r) if r.status < 400 && (!r.url.is_http() || super::compile::is_script(&r, far, false).is_ok()) => {
+        // Only what is called a script, as in other browsers.
+        Ok(r) if r.status < 400 && super::compile::is_script(&r, true, false).is_ok() => {
             let mut o = rquickjs::context::EvalOptions::default();
             o.strict = false;
             o.filename = Some(if far { url.to_string() } else { r.url.to_string() });

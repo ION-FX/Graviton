@@ -8,9 +8,9 @@
   const SOON = 250;
   // What an extension may do is worth more than a key that somebody was about to press anyway: an extension can
   // choose the moment. Nothing but a click on the button says yes, or going there with Tab.
-  const grave = () => ['extension', 'grant'].includes(now?.kind);
+  const grave = () => ['extension', 'grant', 'notices'].includes(now?.kind);
   // A click may be the second of two that were meant for the page, and these do something outside of it.
-  const SURE = { external: 500, save: 500, login: 500, extension: 500, grant: 500 };
+  const SURE = { external: 500, save: 500, login: 500, extension: 500, grant: 500, notices: 500 };
   // The element that saw the space bar go down, since the question is there.
   let now = null, since = 0, down = null;
   /** Whether the question has been there long enough to be meant. */
@@ -24,6 +24,7 @@
     switch (a.kind) {
       case 'leave': return ['Leave this page?', 'Changes you made may not be saved.', '', 'Stay', 'Leave'];
       case 'save': return ['Save more files?', `${a.who || 'This page'} wants to save one file after the other.`, '', 'Don’t save', 'Save'];
+      case 'notices': return ['Show notifications?', `${site} wants to show notifications outside of the browser window. You can change this in the settings, under “Blocking & privacy”.`, '', 'Don’t allow', 'Allow'];
       // Who asked is not known for certain: it may be a frame of another site.
       case 'external': return ['Open this link in another app?', a.text, `${a.who || 'This page'}, or something embedded in it, wants to open another program on this computer. Only open it if you expected this link.`, 'Cancel', 'Open'];
       case 'extension': return [a.known ? `Turn on “${site}” again?` : `Add “${site}”?`,

@@ -6,6 +6,7 @@ use super::{Response, Url};
 use crate::apart::wire::Wire;
 use crate::page::js::base64;
 use ring::digest;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// The beginning of the error of a request that the rules have stopped. After it are the numbers of those rules.
@@ -31,6 +32,12 @@ pub enum Dir {
     Object,
     Base,
     Form,
+    /// Text that becomes markup or code without being one of the objects that the page trusts.
+    Trusted,
+    /// Who may make such objects.
+    Trusting,
+    /// Connections to other pages.
+    Peers,
 }
 impl Dir {
     /// The directives that speak about it. The first that is there counts, and the first of all is what it is called.
@@ -50,6 +57,9 @@ impl Dir {
             Dir::Object => &["object-src", "default-src"],
             Dir::Base => &["base-uri"],
             Dir::Form => &["form-action"],
+            Dir::Trusted => &["require-trusted-types-for"],
+            Dir::Trusting => &["trusted-types"],
+            Dir::Peers => &["webrtc"],
         }
     }
     pub fn name(self) -> &'static str {
@@ -61,7 +71,12 @@ impl Dir {
     }
 }
 
-/// Why a file may be trusted, apart from where it is.
+/// What the text of `crossorigin` says about cookies.
+pub fn cookies(how: &str) -> bool {
+    how.eq_ignore_ascii_case("use-credentials")
+}
+
+/// Why a file may be trusted, apart from where it is, and how it is asked for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Trust {
     pub nonce: String,
@@ -71,6 +86,8 @@ pub struct Trust {
     pub sums: String,
     /// An extension wants it, for which the rules of the page do not go.
     pub free: bool,
+    /// What `crossorigin` says, if it is there: whether other origins get cookies.
+    pub cross: Option<bool>,
 }
 
 /// One policy, as a server or a `<meta>` has given it.
@@ -106,17 +123,23 @@ pub struct Csp {
 #[derive(Debug, Default)]
 pub struct Live {
     rules: Mutex<Csp>,
+    /// See `Csp::strict`. Every text that becomes markup asks for it.
+    strict: AtomicU8,
     /// What frames have broken, with the policies of that moment and the address.
     news: Mutex<Vec<(Csp, Vec<Broken>, String)>>,
 }
 impl Live {
     pub fn new(c: Csp) -> Arc<Live> {
-        Arc::new(Live { rules: Mutex::new(c), news: Default::default() })
+        Arc::new(Live { strict: c.strict().into(), rules: Mutex::new(c), news: Default::default() })
     }
     pub fn get(&self) -> Csp {
         self.rules.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+    pub fn strict(&self) -> u8 {
+        self.strict.load(Relaxed)
+    }
     pub fn set(&self, c: Csp) {
+        self.strict.store(c.strict(), Relaxed);
         *self.rules.lock().unwrap_or_else(|e| e.into_inner()) = c;
     }
     /// A frame says what it was sent to that the page around it does not want.
@@ -189,6 +212,14 @@ impl Policy {
     }
     fn lets_eval(&self, wasm: bool) -> bool {
         self.list(Dir::Script).is_none_or(|l| Policy::has(l, "'unsafe-eval'") || wasm && Policy::has(l, "'wasm-unsafe-eval'"))
+    }
+    /// Whether text has to be trusted before it becomes markup or code.
+    fn wants_trust(&self) -> bool {
+        self.list(Dir::Trusted).is_some_and(|l| Policy::has(l, "'script'"))
+    }
+    /// Whether there may be a policy with this name. `had`: there has been one already.
+    fn lets_policy(&self, name: &str, had: bool) -> bool {
+        self.list(Dir::Trusting).is_none_or(|l| (!had || Policy::has(l, "'allow-duplicates'")) && l.iter().any(|s| s == "*" || s == name))
     }
 }
 
@@ -281,7 +312,29 @@ impl Csp {
     }
     /// The same for text that a script makes into code.
     pub fn eval(&self, wasm: bool) -> Vec<Broken> {
-        self.all(Dir::Script, |p| p.lets_eval(wasm))
+        // What the page trusts may become code if it says so, as nothing else gets this far then.
+        let trusts = !wasm && self.l.iter().any(|p| !p.quiet && p.wants_trust());
+        self.all(Dir::Script, |p| p.lets_eval(wasm) || trusts && p.list(Dir::Script).is_some_and(|l| Policy::has(l, "'trusted-types-eval'")))
+    }
+    /// Whether text has to be trusted before it becomes markup or code: 2, or 1 if the page only wants to be told.
+    fn strict(&self) -> u8 {
+        self.l.iter().filter(|p| p.wants_trust()).map(|p| if p.quiet { 1 } else { 2 }).max().unwrap_or(0)
+    }
+    /// The rules that text breaks which is not.
+    pub fn untrusted(&self) -> Vec<Broken> {
+        self.told(Dir::Trusted, |p| !p.wants_trust())
+    }
+    /// The same for a policy that makes such text, by its name.
+    pub fn policy(&self, name: &str, had: bool) -> Vec<Broken> {
+        self.told(Dir::Trusting, |p| p.lets_policy(name, had))
+    }
+    /// The same for connections to other pages. Anything but the one word means that there are none.
+    pub fn peers(&self) -> Vec<Broken> {
+        self.all(Dir::Peers, |p| p.list(Dir::Peers).is_none_or(|l| l.len() == 1 && Policy::has(l, "'allow'")))
+    }
+    /// Those of which the beginning of the text is always told.
+    fn told(&self, dir: Dir, ok: impl Fn(&Policy) -> bool) -> Vec<Broken> {
+        self.all(dir, ok).into_iter().map(|b| Broken { sample: true, ..b }).collect()
     }
 }
 
@@ -405,6 +458,14 @@ fn same_sum(a: &str, b: &str) -> bool {
 fn summed(l: &[String], sums: &str) -> bool {
     let mut own = sums.split_ascii_whitespace().filter_map(|s| sum(s.split('?').next()?)).peekable();
     own.peek().is_some() && own.all(|(a, v)| l.iter().filter_map(|s| sum_of(s)).any(|(b, w)| a == b && same_sum(v, w)))
+}
+/// The same for an answer. `open`: the page may read it. If not, it would learn from this what is in there.
+pub fn sound(sums: &str, open: bool, body: &[u8]) -> Result<(), String> {
+    let any = || sums.split_ascii_whitespace().filter_map(|s| sum(s.split('?').next()?)).next().is_some();
+    if sums.is_empty() || (open || !any()) && holds(sums, body) {
+        return Ok(());
+    }
+    Err(if open { "the file is not the one that `integrity` stands for" } else { "`integrity` needs `crossorigin` for a file of another origin" }.into())
 }
 /// Whether a file is what `integrity` says. Only the strongest kind that is given counts.
 pub fn holds(sums: &str, body: &[u8]) -> bool {
@@ -540,6 +601,31 @@ mod tests {
     }
 
     #[test]
+    fn peers() {
+        let ok = |p: &str| csp(&[p]).peers().is_empty();
+        assert!(ok("default-src 'none'; connect-src 'none'") && ok("webrtc 'allow'") && ok("WebRTC 'ALLOW'") && ok("webrtc 'allow'; webrtc 'block'"));
+        assert!(!ok("webrtc 'block'") && !ok("webrtc") && !ok("webrtc 'other'") && !ok("webrtc allow") && !ok("webrtc 'allow' 'block'") && !ok("webrtc 'allow' 'allow'"));
+        // The strictest one counts.
+        let c = csp(&["webrtc 'allow'", "webrtc 'block'"]);
+        assert!(c.stops(&c.peers()) && c.peers().len() == 1 && c.peers()[0].dir.name() == "webrtc");
+    }
+    /// What wants text to be trusted, and who may do that.
+    #[test]
+    fn trusted_types() {
+        let c = |p: &str| csp(&[p]);
+        assert_eq!(["img-src x", "require-trusted-types-for 'script'", "require-trusted-types-for", "require-trusted-types-for 'style'", "require-trusted-types-for 'SCRIPT'"].map(|p| c(p).strict()), [0, 2, 0, 0, 2]);
+        let b = c("require-trusted-types-for 'script'");
+        assert!(b.stops(&b.untrusted()) && b.untrusted()[0].sample && c("trusted-types a").untrusted().is_empty());
+        let ok = |p: &str, name: &str, had: bool| c(p).policy(name, had).is_empty();
+        assert!(ok("trusted-types a b", "a", false) && ok("trusted-types a b", "b", false) && !ok("trusted-types a b", "c", false) && !ok("trusted-types a b", "A", false));
+        assert!(!ok("trusted-types a", "a", true) && ok("trusted-types a 'allow-duplicates'", "a", true) && !ok("trusted-types a 'allow-duplicates'", "b", false));
+        assert!(ok("trusted-types *", "x", false) && !ok("trusted-types *", "x", true) && !ok("trusted-types 'none'", "x", false) && !ok("trusted-types", "x", false) && ok("script-src 'none'", "x", true));
+        // Text that has been trusted may become code if a policy says so, but only if text has to be.
+        let e = |p: &str| c(p).eval(false).is_empty();
+        assert!(!e("script-src 'self' 'trusted-types-eval'") && e("script-src 'self' 'trusted-types-eval'; require-trusted-types-for 'script'") && !e("script-src 'self'; require-trusted-types-for 'script'"));
+    }
+
+    #[test]
     fn trusted_scripts() {
         let b = u("https://b.example/x.js");
         let ok = |p: &str, d: Dir, nonce: &str, parsed: bool| {
@@ -559,6 +645,10 @@ mod tests {
         let lets = |sums: &str| c.request(Dir::ScriptElem, &b, false, &Trust { sums: sums.into(), parsed: true, ..Default::default() }).is_empty();
         assert!(lets(&sum) && !lets("") && !lets(&format!("{sum} sha256-other")) && !lets("nonsense"));
         assert!(holds(&sum, text) && !holds(&sum, b"alert(2)") && holds("", b"x") && !holds(&format!("{sum} sha512-xx"), text));
+        // A page that may not read a file does not hear whether it has guessed what is in there.
+        assert!(sound(&sum, true, text).is_ok() && sound(&sum, true, b"alert(2)").is_err());
+        assert_eq!(sound(&sum, false, text), sound(&sum, false, b"alert(2)"));
+        assert!(sound(&sum, false, text).is_err() && sound("", false, text).is_ok() && sound("nonsense", false, text).is_ok());
     }
 
     #[test]
@@ -592,7 +682,7 @@ mod tests {
 
     #[test]
     fn headers_and_elements() {
-        let r = |h: &[(&str, &str)]| Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: h.iter().map(|h| (h.0.into(), h.1.into())).collect(), body: Default::default(), redirected: false };
+        let r = |h: &[(&str, &str)]| Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: h.iter().map(|h| (h.0.into(), h.1.into())).collect(), body: Default::default(), redirected: false, times: Default::default() };
         let c = Csp::of(&r(&[("Content-Security-Policy", "img-src 'self', , font-src x ;; "), ("content-security-policy-report-only", "default-src 'none'"), ("x", "img-src y")]));
         let l = c.policies().iter().map(|p| (&*p.text, p.quiet)).collect::<Vec<_>>();
         assert_eq!(l, [("img-src 'self'", false), ("font-src x ;;", false), ("default-src 'none'", true)]);

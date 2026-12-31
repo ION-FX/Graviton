@@ -380,7 +380,7 @@ mod tests {
     #[test]
     fn policies_are_read() {
         let of = |url: &str, h: &[(&str, &str)]| {
-            let r = Response { url: Url::parse(url).unwrap(), status: 200, status_text: String::new(), headers: h.iter().map(|h| (h.0.to_string(), h.1.to_string())).collect(), body: Default::default(), redirected: false };
+            let r = Response { url: Url::parse(url).unwrap(), status: 200, status_text: String::new(), headers: h.iter().map(|h| (h.0.to_string(), h.1.to_string())).collect(), body: Default::default(), redirected: false, times: Default::default() };
             Policy::of(&r, String::new()).coop
         };
         let same = ("Cross-Origin-Opener-Policy", "same-origin; report-to=\"x\"");

@@ -11,6 +11,9 @@ mod unpacked;
 pub mod filters;
 mod give;
 pub mod helper;
+pub mod notice;
+pub mod speech;
+pub mod passkey;
 mod instead;
 #[cfg(target_os = "linux")]
 mod icon;
@@ -81,6 +84,8 @@ pub enum WinEv {
     Paste(String),
     /// The clipboard has more than text: files, by their addresses, or a picture.
     Clip { text: String, uris: Vec<String>, png: Option<Vec<u8>> },
+    /// Something has happened to a notice.
+    Notice(u16, notice::Deed),
     /// Files from another program are dragged across the window.
     Drag(give::Guest),
     Expose,
@@ -128,6 +133,11 @@ pub trait Window {
     fn dragged(&mut self, _ok: bool) {}
     /// They have been taken, or not.
     fn dropped(&mut self, _ok: bool) {}
+    /// Shows a notice of a page outside of the window; `WinEv::Notice` tells what becomes of it. False if that does not work.
+    fn notice(&mut self, _: &notice::Card) -> bool {
+        false
+    }
+    fn hide_notice(&mut self, _no: u16) {}
 }
 
 pub enum Ev {
@@ -151,6 +161,12 @@ pub enum Ev {
     Exts(exts::Note),
     /// Whether `xdg-open` could open a confirmed link for another program, and its scheme for a failure hint.
     ExtOpened(bool, String),
+    /// From the one who reads aloud.
+    Said(speech::Said),
+    /// What the system says about the passkey with this number.
+    Key(u32, String),
+    /// What a service worker wants.
+    Serve(crate::serve::Want),
 }
 
 /// What runs the page of a tab: a process of its own, or a thread if Graviton is not locked in.
@@ -504,6 +520,9 @@ pub struct Browser {
     /// How long the last picture of a page that wakes up in front may stay.
     veil: Option<Instant>,
     asks: ask::Asks,
+    notices: notice::Notices,
+    talk: speech::Talk,
+    keys: passkey::Keys,
     loads: downloads::Loads,
     exts: exts::Exts,
 }
@@ -537,10 +556,13 @@ impl Browser {
         let t = std::fs::read_to_string(o.dir.join("cookies.tsv")).unwrap_or_default();
         let cookies = filters::hash(t.as_bytes());
         *net().jar.lock().unwrap() = crate::net::cookies::Jar::deserialize(&t);
-        let _ = crate::gfx::font::LIST.set(o.dir.join("fonts.tsv"));
-        let _ = crate::page::compile::OWN.set(o.dir.join("code"));
+        crate::page::kept_in(&o.dir);
         crate::page::storage::set_dir(o.dir.join("storage"));
         crate::idb::set_dir(o.dir.join("databases"));
+        crate::serve::set_dir(o.dir.join("workers"));
+        crate::serve::APART.store(o.apart, std::sync::atomic::Ordering::Relaxed);
+        let t = tx.clone();
+        crate::serve::set_shell(Box::new(move |w| drop(t.send(Ev::Serve(w)))));
         net().cache.open(o.dir.join("cache"));
         let (w, h) = (o.size.0 as f32 / o.scale, o.size.1 as f32 / o.scale);
         let t = tx.clone();
@@ -612,6 +634,9 @@ impl Browser {
             report: None,
             veil: None,
             asks: Default::default(),
+            notices: Default::default(),
+            talk: Default::default(),
+            keys: Default::default(),
             loads: Default::default(),
             exts: Default::default(),
             films: crate::util::logs("film").then(Vec::new),
@@ -726,7 +751,7 @@ impl Browser {
             .map(|t| {
                 let mut v = obj! {
                     "id": t.id.to_string(), "url": t.url.as_str(), "title": t.title.as_str(), "category": t.category.as_str(),
-                    "live": t.live.is_some(), "loading": t.loading, "crashed": t.crashed, "audible": t.media & rest::HEARD != 0, "parked": t.parked, "asks": asks.contains(&t.id),
+                    "live": t.live.is_some(), "loading": t.loading, "crashed": t.crashed, "audible": t.media & rest::HEARD != 0 || self.talk.heard(t.id), "parked": t.parked, "asks": asks.contains(&t.id),
                 };
                 // The interface keeps the icons that it knows.
                 let k = Some(filters::hash(t.icon.as_bytes()));
@@ -944,6 +969,7 @@ impl Browser {
     }
 
     fn apply_settings(&mut self) {
+        self.set_rights();
         let s = &self.set;
         let (blocks, hides) = (s.group("adblock", "enabled"), s.group("adblock", "cosmetic"));
         let spared: Vec<String> = s.v.get("adblock").and_then(|a| a.get("spared")).map_or(&[][..], Json::as_arr).iter().filter_map(|h| h.as_str().map(str::to_string)).collect();
@@ -1140,7 +1166,7 @@ impl Browser {
         let asks: Vec<u32> = self.tabs.iter().map(|t| t.id).filter(|id| self.asking(*id)).collect();
         let awake: Vec<u32> = self.tabs.iter().filter(|t| t.live.is_some()).map(|t| t.id).collect();
         for t in self.tabs.iter_mut().filter(|t| t.live.is_some()) {
-            if t.media & rest::HEARD != 0 {
+            if t.media & rest::HEARD != 0 || self.talk.heard(t.id) {
                 // Somebody listens.
                 t.seen = Instant::now();
             }
@@ -1555,7 +1581,7 @@ impl Browser {
                 Cmd::Restore(r)
             }
             None => match t.from.take() {
-                Some(from) => Cmd::Open(Box::new(Open { nav: Nav { url: t.url.clone(), post: post.map(|(t, b)| (t, b.into())), rules, form, ..Default::default() }, from, text: None })),
+                Some(from) => Cmd::Open(Box::new(Open { nav: Nav { url: t.url.clone(), post: post.map(|(t, b)| (t, b.into())), rules, form, ..Default::default() }, from, text: None, note: None })),
                 None => Cmd::Navigate(t.url.clone()),
             },
         });
@@ -1700,7 +1726,7 @@ impl Browser {
             }
             Out::Beyond(_) | Out::Download { .. } | Out::Load(_) | Out::Notify(_) | Out::Advise(_) => self.page_out(id, o),
             // A script that asks before the page is there gets no.
-            Out::Ask { .. } | Out::Login(_) | Out::Object(_) => self.page_out(id, o),
+            Out::Ask { .. } | Out::Wish { .. } | Out::Login(_) | Out::Object(_) => self.page_out(id, o),
             _ => {}
         }
     }
@@ -1751,6 +1777,7 @@ impl Browser {
 
     fn close(&mut self, id: u32) {
         self.unask(id);
+        self.end_wishes(id);
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         // From a window that a page has opened people get back to that page.
         let opener = self.links.opener(id).filter(|o| self.get(*o).is_some());
@@ -1839,7 +1866,7 @@ impl Browser {
         let Some(u) = Url::parse(&nav.url).filter(|u| u.is_http() || own(u) || nav.url == "about:blank") else { return };
         let Some(t) = self.get_mut(id) else { return };
         let (url, from) = (nav.url.clone(), from.or_else(|| Url::parse("about:blank")));
-        let (way, c) = (if nav.replace { Way::Replace } else { Way::Push }, |nav| Cmd::Open(Box::new(Open { nav, from: from.clone().unwrap(), text: None })));
+        let (way, c) = (if nav.replace { Way::Replace } else { Way::Push }, |nav| Cmd::Open(Box::new(Open { nav, from: from.clone().unwrap(), text: None, note: None })));
         match &t.live {
             Some(Page::Process(p)) if p.site().is_some_and(|s| *s != *outside::site(&u)) => {
                 self.swap_as(id, &url, way, c(nav), false);
@@ -2069,11 +2096,14 @@ impl Browser {
             Ev::Update(r) => self.updated(r),
             Ev::Login(l) => self.some_server_asks(l),
             Ev::Load => self.loads.news(),
+            Ev::Serve(w) => self.serve_wants(w),
             Ev::Give(no, n) => self.give_note(no, n),
             Ev::Exts(n) => self.exts_note(n),
             Ev::ExtOpened(false, scheme) if scheme.starts_with("roblox") => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links. For Roblox on Linux, install Sober or Vinegar and associate x-scheme-handler/{scheme}")),
             Ev::ExtOpened(false, scheme) => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links on this computer")),
             Ev::ExtOpened(true, _) => {}
+            Ev::Said(s) => self.heard_voice(s),
+            Ev::Key(no, got) => self.had_key(no, &got),
         }
     }
 
@@ -2240,7 +2270,7 @@ impl Browser {
                 // The new-tab page is the browser's own, and goes where the user has said there.
                 let own = matches!(&t.live, Some(Page::Process(p)) if p.site() == Some("graviton:"));
                 let c = match from {
-                    Some(from) => Cmd::Open(Box::new(Open { nav, from, text: None })),
+                    Some(from) => Cmd::Open(Box::new(Open { nav, from, text: None, note: None })),
                     None => Cmd::Navigate(url.clone()),
                 };
                 self.swap_as(id, &url, way, c, own);
@@ -2385,6 +2415,7 @@ impl Browser {
                 hand_on(&t.sessions, &t.coming.as_ref().unwrap().page);
             }
             o @ Out::Ask { .. } => self.page_asks(id, o),
+            Out::Wish { ticket, origin, what } => self.wish(id, ticket, origin, what),
             Out::Object(yes) => self.objects(id, yes),
             Out::Login(l) => self.server_asks(id, *l),
             Out::Crashed(e) => {
@@ -2544,6 +2575,7 @@ impl Browser {
         }
         match e {
             WinEv::Close => self.want_quit(),
+            WinEv::Notice(no, what) => self.noticed(no, what),
             WinEv::Expose => self.damage_all(),
             WinEv::Size(w, h) => {
                 if (w, h) != self.size {
@@ -2844,9 +2876,13 @@ impl Browser {
         if b {
             // The same for what pages have stored, as closely as it can be done from here.
             crate::page::storage::clear();
+            crate::serve::clear();
         }
+        crate::serve::end();
+        self.end_notices();
         crate::page::storage::save();
         crate::idb::quit();
+        crate::opfs::quit();
     }
 }
 
@@ -2965,7 +3001,7 @@ pub fn run(s: Start) -> Result<(), String> {
     }
     let guests = exts::guests(&s.exts);
     close_in(&s, false, vec![], || Ok(()))?;
-    let apart = s.locked && outside::works();
+    let apart = s.locked && outside::works(&s.dir);
     let (tx, rx) = channel();
     let (win, size, scale, screen) = win32::open(&s.dir, tx.clone())?;
     let mut b = Browser::new(Box::new(win), tx, rx, Options { dir: s.dir, size, scale, screen, urls: s.urls, headless: false, apart, guests });

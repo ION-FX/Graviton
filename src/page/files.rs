@@ -39,7 +39,7 @@ pub fn body<'js>(h: &Host, cx: &Ctx<'js>, v: Value<'js>) -> rquickjs::Result<Bod
 }
 
 /// Script has got a file, and will say when it does not need it any more.
-fn keep(h: &Host, g: Arc<Given>) -> u32 {
+pub fn keep(h: &Host, g: Arc<Given>) -> u32 {
     let no = g.no;
     h.given.borrow_mut().entry(no).or_insert((g, 0)).1 += 1;
     no

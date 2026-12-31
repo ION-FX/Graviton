@@ -256,6 +256,7 @@ impl Browser {
             }
             Out::Copy(t) if self.exts.hub.copies(inst) => self.win.copy(&t),
             Out::Loading(false) => self.exts(|h, b| h.loaded(inst, b)),
+            Out::Wish { ticket, .. } => self.page_of(inst).into_iter().for_each(|p| p.send(Cmd::Wished { ticket, got: "no".into() })),
             // Nobody sees who asks.
             Out::Ask { ticket, .. } => self.page_of(inst).into_iter().for_each(|p| p.send(Cmd::Answer { ticket, ok: false, text: String::new(), hush: false })),
             Out::Login(l) => l.answer(None),

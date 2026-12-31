@@ -47,6 +47,15 @@ const WINDOWS_JS: &str = include_str!("js/windows.js");
 const GEOMETRY_JS: &str = include_str!("js/geometry.js");
 const SHAPE_JS: &str = include_str!("js/shape.js");
 const MOVES_JS: &str = include_str!("js/moves.js");
+const TRUSTED_JS: &str = include_str!("js/trusted.js");
+const OPFS_JS: &str = include_str!("js/opfs.js");
+const CACHE_JS: &str = include_str!("js/cache.js");
+const NOTICE_JS: &str = include_str!("js/notice.js");
+const SPEECH_JS: &str = include_str!("js/speech.js");
+const RTC_JS: &str = include_str!("js/rtc.js");
+const STREAM_JS: &str = include_str!("js/stream.js");
+const PASSKEY_JS: &str = include_str!("js/passkey.js");
+const SERVE_JS: &str = include_str!("js/sw.js");
 const SHARED_JS: &str = include_str!("js/shared.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 const HIDE_JS: &str = include_str!("js/hide.js");
@@ -56,7 +65,16 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 /// The parts of the browser's own script, where `dom.js` has lines with their names.
-const PARTS: [(&str, &str); 14] = [
+const PARTS: [(&str, &str); 23] = [
+    ("__SERVE__", SERVE_JS),
+    ("__CACHE__", CACHE_JS),
+    ("__PASSKEY__", PASSKEY_JS),
+    ("__SPEECH__", SPEECH_JS),
+    ("__RTC__", RTC_JS),
+    ("__STREAM__", STREAM_JS),
+    ("__NOTICE__", NOTICE_JS),
+    ("__OPFS__", OPFS_JS),
+    ("__TRUSTED__", TRUSTED_JS),
     ("__MEDIA__", MEDIA_JS),
     ("__CANVAS__", CANVAS_JS),
     ("__WEBGL__", WEBGL_JS),
@@ -205,6 +223,13 @@ pub fn fire<'js>(cx: &Ctx<'js>, h: &Host, id: i64, class: &str, ty: &str, bubble
 
 /// Runs microtasks, then reports rejections nobody handled.
 pub fn checkpoint(cx: &Ctx, h: &Host) {
+    run_promises(cx, h);
+    if !super::frame_doc::busy(h) {
+        h.owed.borrow_mut().clear();
+    }
+}
+fn run_promises(cx: &Ctx, h: &Host) {
+    let mut rounds = 0;
     loop {
         for _ in 0..100_000 {
             if h.worlds.any() {
@@ -228,6 +253,14 @@ pub fn checkpoint(cx: &Ctx, h: &Host) {
         }
         let l = std::mem::take(&mut *h.rejections.borrow_mut());
         if l.is_empty() {
+            if let Some(mut d) = h.doc.try_borrow_mut().ok().filter(|d| !d.soon.is_empty()) {
+                d.ask_images();
+            }
+            h.get_ahead();
+            rounds += 1;
+            if rounds < 1000 && super::frame_doc::rest(cx, h) {
+                continue;
+            }
             return super::idb::rest(cx, h);
         }
         for (w, p, r) in l {
@@ -341,6 +374,7 @@ impl Drop for Js {
         self.host.rejections.borrow_mut().clear();
         self.host.wasm.clear();
         self.host.idb.close();
+        self.host.own.close();
         self.rt.set_host_promise_rejection_tracker(None);
         self.rt.set_interrupt_handler(None);
     }
@@ -961,7 +995,7 @@ pub fn set_attr(h: &Host, n: NodeId, k: &str, v: &str) -> bool {
         "style" => d.judge_style(n, true),
         _ => {}
     }
-    let script = k == "src" && d.d.tag(n) == "script" && d.d.connected(n);
+    let script = matches!(k, "src" | "href" | "xlink:href") && d.d.tag(n) == "script" && d.script_src(n).is_some() && d.d.connected(n);
     d.attr_changed(n, k);
     drop(d);
     let mut s = h.s.borrow_mut();
@@ -987,7 +1021,7 @@ pub fn after_insert(h: &Host, l: &[NodeId]) -> u32 {
         let p = d.d.n(r).parent;
         d.style_text(p);
         // A script that was empty until now.
-        if d.d.tag(p) == "script" && !s.started.contains(&p) {
+        if d.d.tag(p) == "script" && !s.started.contains(&p) && !s.parser.as_ref().is_some_and(|x| x.holds(p)) {
             s.inserted.push((p, bind::world()));
             flags |= 1;
         }
@@ -1206,6 +1240,12 @@ fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>) -> rquickjs::Result<Object<'js>> {
     webaudio(cx, h, &o)?;
     web_assembly(cx, h, &o)?;
     super::idb::install(cx, h, &o)?;
+    super::serve::install(cx, h, &o)?;
+    super::opfs::install(cx, h, &o)?;
+    super::secret::install(cx, h, &o)?;
+    super::wish::install(cx, h, &o)?;
+    super::rtc::install(cx, h, &o)?;
+    super::stream::install(cx, h, &o)?;
     Ok(o)
 }
 
@@ -1370,8 +1410,15 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         // A script has put something else in the place of what an attribute such as `onclick` says.
         mute |n: u32, k: T| h.doc.borrow_mut().mute(n, k.0, Some(Mute::Replaced));
         // Whether a text may become code. The browser's own scripts have asked in another way before `passEval`.
-        mayEval |c: Ctx<'js>, v: Value<'js>| h.passes.replace(false) || h.doc.borrow().csp.get().is_empty() || h.doc.borrow_mut().may_eval(false, &String::from_js(&c, v).unwrap_or_default());
+        mayEval |c: Ctx<'js>, v: Value<'js>| h.doc.borrow().csp.get().is_empty() || h.doc.borrow_mut().may_eval(false, &String::from_js(&c, v).unwrap_or_default());
         passEval |on: bool| h.passes.set(on);
+        passed | | h.passes.replace(false);
+        // Whether the page wants something trusted where text becomes markup or code: 2, or 1 if it only wants to be told.
+        ttMode | | if bind::world() != 0 { 0 } else { h.doc.borrow().csp.strict() as u32 };
+        // Something is not, at a place with a name. Whether that stops it.
+        ttSink |k: T, v: T, at: Vec<String>| h.doc.borrow_mut().untrusted(k.0, v.0, at);
+        // The same for the name of a policy, which there has been before if `had`.
+        ttPolicy |k: T, had: bool, at: Vec<String>| h.doc.borrow_mut().bad_policy(k.0, had, at);
         // For which world the next call does something, see `bind::next_for`.
         actFor |w: u32| bind::next_for(w);
         // What the `style` attribute says, if the policy of the page lets it say something.
@@ -1741,10 +1788,35 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
     Ok(())
 }
 
+/// How wide letters are together. What is one picture counts once.
+fn breadth(l: &[crate::svg::Letter]) -> f64 {
+    l.iter().enumerate().filter(|(i, q)| *i == 0 || l[i - 1].of != q.of).map(|(_, q)| q.w as f64).sum()
+}
 fn geometry<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {
     prims! { o, cx, h;
         rect |n: u32| { let mut d = h.doc.borrow_mut(); d.flush(); let r = d.svg_box(n).map(|(r, m)| m.map_rect(&r)); rect_vec(r.unwrap_or_else(|| d.bounding(n))) };
         svgBox |n: u32| { let mut d = h.doc.borrow_mut(); d.flush(); d.svg_box(n).map_or(vec![], |(r, m)| rect_vec(r).into_iter().chain(m.0.map(|v| v as f64)).collect()) };
+        // How many letters a text in a drawing has and how wide they are; one of them; the width of `z` from `a` on.
+        svgCount |n: u32| { let mut d = h.doc.borrow_mut(); d.flush(); let l = d.svg_letters(n); vec![l.len() as f64, breadth(&l)] };
+        svgLetter |n: u32, i: u32| {
+            let mut d = h.doc.borrow_mut();
+            d.flush();
+            d.svg_letters(n).get(i as usize).map_or(vec![], |l| {
+                let (a, z) = (l.end(false), l.end(true));
+                rect_vec(l.extent()).into_iter().chain([a.0, a.1, z.0, z.1, l.turn].map(|v| v as f64)).collect()
+            })
+        };
+        svgPart |n: u32, a: u32, z: u32| {
+            let mut d = h.doc.borrow_mut();
+            d.flush();
+            let l = d.svg_letters(n);
+            l.get(a as usize..).filter(|l| !l.is_empty()).map_or(-1., |l| breadth(&l[..l.len().min(z as usize)]))
+        };
+        svgAt |n: u32, x: f64, y: f64| {
+            let mut d = h.doc.borrow_mut();
+            d.flush();
+            d.svg_letters(n).iter().position(|l| l.has(x as f32, y as f32)).map_or(-1, |i| i as i32)
+        };
         rects |n: u32| { let mut d = h.doc.borrow_mut(); d.flush(); d.rects(n).into_iter().map(rect_vec).collect::<Vec<_>>() };
         // Which of the elements are to be seen in `r` otherwise than they were: the number of
         // the threshold they are past, 0 if not at all. Eleven numbers for each.
@@ -1898,7 +1970,15 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
     prims! { o, cx, h;
         now | | h.now();
         // When that was 0, by the clock.
-        born | | std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0., |t| t.as_micros() as f64 / 1000.) - h.now();
+        born | | h.clock.wall();
+        timings |c: Ctx<'js>, from: u32| super::timing::list(&c, &h, from);
+        timed |n: u32| super::timing::wake(&h, n);
+        visited |c: Ctx<'js>| super::timing::page(&c, &h).map(Nul);
+        nextPaint | | super::timing::next_paint(&h);
+        lastPaint | | super::timing::last_paint(&h);
+        // When there was something to see, and something to read or a picture; 0 is not yet.
+        firstPaint |k: u32| h.clock.first.get()[(k == 1) as usize];
+        begun | | h.clock.begun.get();
         inModule | | h.worker.as_ref().is_some_and(|w| w.module);
         timer |c: Ctx<'js>, ms: f64, rep: bool| h.add_timer(ms, rep, worlds::number(&c));
         clearTimer |id: f64| h.clear_timer(id as u32);
@@ -1961,7 +2041,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         frameBridge |c: Ctx<'js>, id: u32, v: Value<'js>| if worlds::number(&c) == 0 { super::frame_doc::ask(&c, &h, id, v).map(Nul) } else { Ok(Nul(None)) };
         frameTell |c: Ctx<'js>, id: u32, v: Value<'js>| if worlds::number(&c) == 0 { super::frame_doc::tell(&c, &h, id, v) } else { Ok(false) };
         // Deals with what other windows have sent.
-        frameHear |c: Ctx<'js>| if worlds::number(&c) == 0 { super::frame_doc::pump(&c, &h); };
+        frameHear |c: Ctx<'js>| if worlds::number(&c) == 0 { super::frame_doc::pump_within(&c, &h); };
         frameFn |c: Ctx<'js>, win: u32, id: u32, name: S, len: u32, ctor: bool, inst: S| super::frame_doc::make_win_fn(&c, &h, win, id, &name.0, len, ctor, &inst.0);
         // Channels between documents of the same origin.
         tune |c: Ctx<'js>, name: S, on: bool| if h.origin() != "null" {
@@ -2010,14 +2090,14 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             let c = a.0[0].ctx().clone();
             let g = |i: usize| a.0.get(i).cloned().unwrap_or_else(|| Value::new_null(c.clone()));
             let s = |i: usize| S::from_js(&c, g(i)).map(|s| s.0);
-            fetch::start(&h, fetch::Call { id: u32::from_js(&c, g(0))?, method: s(1)?, url: s(2)?, headers: Vec::<String>::from_js(&c, g(3))?, body: files::body(&h, &c, g(4))?, credentials: s(5)?, redirect: s(6)?, cache: s(7)?, mode: s(8)?, flows: bool::from_js(&c, g(9))?, tells: bool::from_js(&c, g(10))? });
+            fetch::start(&h, fetch::Call { id: u32::from_js(&c, g(0))?, method: s(1)?, url: s(2)?, headers: Vec::<String>::from_js(&c, g(3))?, body: files::body(&h, &c, g(4))?, credentials: s(5)?, redirect: s(6)?, cache: s(7)?, mode: s(8)?, flows: bool::from_js(&c, g(9))?, tells: bool::from_js(&c, g(10))?, by: u32::from_js(&c, g(11))?, sums: s(12)? });
             Ok(())
         })();
         fetchSync |c: Ctx<'js>, m: S, u: S, hd: Vec<String>, b: Value<'js>, cr: S| (|| -> rquickjs::Result<Vec<Value<'js>>> {
-            fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: files::body(&h, &c, b)?, credentials: cr.0, flows: false, tells: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into() }).into_values(&c)
+            fetch::sync(&h, fetch::Call { id: 0, method: m.0, url: u.0, headers: hd, body: files::body(&h, &c, b)?, credentials: cr.0, flows: false, tells: false, redirect: "follow".into(), cache: "default".into(), mode: "cors".into(), by: 1, sums: String::new() }).into_values(&h, &c)
         })();
         abort |id: u32| h.doc.borrow_mut().abort(id);
-        wsOpen |id: u32, u: S, protocols: Vec<String>| fetch::open_socket(&h, id, &u.0, protocols);
+        wsOpen |id: u32, u: S, protocols: Vec<String>, unsafe_line: bool| fetch::open_socket(&h, id, &u.0, protocols, unsafe_line);
         wsText |id: u32, t: S| if let Some(w) = h.sockets.borrow().get(&id) { w.send(true, t.0.into_bytes()); };
         wsData |id: u32, b: Buf| if let Some(w) = h.sockets.borrow().get(&id) { w.send(false, b.0); };
         wsClose |id: u32, code: u32, why: S| if let Some(w) = h.sockets.borrow().get(&id) { w.close((code != 0).then_some(code as u16), why.0); };
@@ -2168,7 +2248,7 @@ fn canvas<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         cvFilter |f: S| !canvas2d::filter_ops(&f.0).is_empty();
         cvMeasure |f: S, l: S, w: S, b: S, t: S| {
             let x = Line::new(&mut h.doc.borrow_mut().fonts, &f.0, &l.0, &w.0, &b.0, &t.0, false);
-            [x.w, x.asc, x.desc, x.down].map(|v| v as f64).to_vec()
+            [x.w, x.asc, x.desc, x.down, x.em.0, x.em.1].map(|v| v as f64).to_vec()
         };
         cvInk |f: S, l: S, w: S, b: S, _a: S, d: S, t: S| {
             let fonts = &mut h.doc.borrow_mut().fonts;
@@ -2177,6 +2257,9 @@ fn canvas<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         cvGet |n: u32, x: i32, y: i32, w: i32, k: i32| Nul(h.s.borrow().canvases.get(&n).filter(|c| !c.tainted && (w as i64 * k as i64) < 64 << 20).map(|c| Buf(c.get(x, y, w, k))));
         cvPut |n: u32, b: Buf, w: i32, r: Vec<f64>| if let (Some(c), Ok(r)) = (h.s.borrow_mut().canvases.get_mut(&n), <[f64; 6]>::try_from(r)) { c.put(&b.0, w, r.map(|v| v as i32)) };
         cvLook |b: Buf| Nul(image::dimensions(&b.0).map(|(w, k)| vec![w, k]));
+        // Pictures as RGBA with the colours that they have in the file: of an element, and of a file.
+        cvPlain |n: u32, w: i32, k: i32| Nul(h.doc.borrow_mut().imgs.plain(n, w, k).map(|b| Buf(b.to_vec())));
+        cvPlainOf |b: Buf| Nul(super::images::plain_bytes(&b.0).map(Buf));
         cvLoad |n: u32, b: Buf| {
             // A picture that is broken in a new way must not end the worker.
             let bm = std::panic::catch_unwind(|| image::decode(&b.0)).ok().flatten();
@@ -2235,53 +2318,59 @@ fn media<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
 }
 
 
-thread_local! {
-    /// What `decodeAudioData` waits for in the documents of this thread: whose it is, its number there, and the
-    /// number that `webaudio.rs` keeps the result under. That one is for the whole process, where every document
-    /// counts from one: by its own number, one could take what another has asked for.
-    static DECODING: std::cell::RefCell<Vec<(std::rc::Weak<Host>, u32, u32)>> = const { std::cell::RefCell::new(vec![]) };
-}
+/// What is being decoded has numbers that nobody else has had.
 static DECODED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Has a document ask what there is of new sound.
+fn sound(h: &Rc<Host>) -> impl Fn() + Send + Sync + 'static {
+    let d = h.doc.borrow();
+    let (tx, gen) = (std::sync::Mutex::new(d.tx.clone()), d.gen);
+    move || drop(tx.lock().map(|tx| tx.send(Msg::Sound { gen })))
+}
+fn doubles(b: &[u8]) -> Vec<f64> {
+    b.chunks_exact(8).map(|b| f64::from_ne_bytes(b.try_into().unwrap())).collect()
+}
 
 /// Web Audio API contexts, graph nodes, parameters and decoding (`media/webaudio.rs`).
 fn webaudio<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {
     use crate::media::webaudio as wa;
     prims! { o, cx, h;
-        waOpen |hz: u32, run: bool| wa::open(Rc::as_ptr(&h) as usize, hz, run);
+        waOpen |hz: f64, channels: u32, len: f64| wa::open(Rc::as_ptr(h) as usize, hz, channels as usize, len as u64, sound(h));
         waClose |id: u32| wa::close(id);
-        waState |id: u32| wa::state(id);
-        waTime |id: u32| wa::time_frames(id);
-        waResume |id: u32| wa::resume(id);
-        waSuspend |id: u32| wa::suspend(id);
-        waNode |ctx: u32, kind: u32, name: T, a: f64, b: f64| wa::node(ctx, kind, name.0, a, b);
-        waConnect |ctx: u32, src: u32, dst: u32, out: u32, inp: u32| wa::connect(ctx, src, dst, out, inp);
-        waDisconnect |ctx: u32, src: u32, dst: u32, out: u32, inp: u32| wa::disconnect(ctx, src, dst, out, inp);
-        waLoop |ctx: u32, node: u32, on: bool, ls: f64, le: f64| wa::set_loop(ctx, node, on, ls, le);
-        waBqType |ctx: u32, node: u32, code: u32| wa::set_biquad_type(ctx, node, code);
-        waBuffer |ctx: u32, node: u32, rate: u32, chs: Rest<Buf>| wa::set_buffer(ctx, node, rate, chs.0.into_iter().map(|b| b.0).collect());
-        waStart |ctx: u32, node: u32, when: f64, offset: f64, dur: f64| wa::start(ctx, node, when, offset, dur);
+        waEnd |id: u32| wa::end(id);
+        waRun |id: u32, on: bool| wa::run(id, on);
+        waTime |id: u32| wa::time(id);
+        waLate |id: u32| wa::late(id);
+        waStopAt |id: u32, frame: f64| wa::stop_at(id, frame as u64);
+        waNews |id: u32| wa::news(id);
+        waTake |id: u32| wa::take(id).into_iter().map(Buf).collect::<Vec<_>>();
+        waNode |ctx: u32, kind: u32, a: f64, b: f64, l: Rest<f64>| wa::node(ctx, kind, a, b, &l.0);
+        waIir |ctx: u32, forward: Buf, back: Buf| wa::iir(ctx, doubles(&forward.0), doubles(&back.0));
+        waHear |ctx: u32, tap: u32| h.streams.tap(tap).map_or(0, |t| wa::hear(ctx, &t));
+        waTell |ctx: u32, feed: u32| h.streams.feed(feed).map_or(0, |f| wa::tell(ctx, f));
+        waLeave |ctx: u32, node: u32| wa::leave(ctx, node);
+        waConnect |ctx: u32, src: u32, out: u32, dst: u32, at: u32, param: bool| wa::connect(ctx, src, out, dst, at, param);
+        waDisconnect |ctx: u32, src: u32, out: i32, dst: i32, at: i32, param: bool| wa::disconnect(ctx, src, out, dst, at, param);
+        waPut |ctx: u32, node: u32, what: u32, v: f64| wa::put(ctx, node, what, v);
+        waData |ctx: u32, node: u32, key: u32, rate: f64, flag: bool, l: Rest<ArrayBuffer>| {
+            // SAFETY: no script runs before all of it has been copied.
+            let l: Vec<&[u8]> = l.0.iter().map(|b| b.as_raw().map_or(&[][..], |p| unsafe { p.as_ref() })).collect();
+            wa::data(Rc::as_ptr(h) as usize, ctx, node, key, rate, flag, &l)
+        };
+        waStart |ctx: u32, node: u32, when: f64, offset: f64, len: f64| wa::start(ctx, node, when, offset, len);
         waStop |ctx: u32, node: u32, when: f64| wa::stop(ctx, node, when);
-        waParamGet |ctx: u32, node: u32, slot: u32| wa::param_get(ctx, node, slot);
+        waAsk |ctx: u32, node: u32, what: u32, a: f64, b: f64, tones: Buf| Buf(wa::ask(ctx, node, what, a, b, &tones.0));
+        waParamGet |ctx: u32, node: u32, slot: u32| Nul(wa::param_get(ctx, node, slot));
         waParamSet |ctx: u32, node: u32, slot: u32, v: f64| wa::param_set(ctx, node, slot, v);
-        waParamSched |ctx: u32, node: u32, slot: u32, kind: u32, v: f64, t: f64, x: f64| wa::param_sched(ctx, node, slot, kind, v, t, x);
-        waEnded |ctx: u32| wa::ended(ctx);
-        waDecStart |id: u32, data: Buf, rate: u32| {
+        waParamSlow |ctx: u32, node: u32, slot: u32, slow: bool| wa::param_slow(ctx, node, slot, slow);
+        waParamPlan |ctx: u32, node: u32, slot: u32, kind: u32, v: f64, t: f64, x: f64| wa::param_plan(ctx, node, slot, kind, v, t, x);
+        waParamCurve |ctx: u32, node: u32, slot: u32, t: f64, time: f64, l: Buf| wa::param_curve(ctx, node, slot, t, time, &l.0);
+        waDecStart |data: Buf, rate: f64| {
             let k = DECODED.fetch_add(1, Ordering::Relaxed);
-            DECODING.with(|l| {
-                let mut l = l.borrow_mut();
-                l.retain(|w| w.0.strong_count() > 0 && (w.0.as_ptr() != Rc::as_ptr(h) || w.1 != id));
-                l.push((Rc::downgrade(h), id, k));
-            });
-            wa::decode_start(k, data.0, rate)
+            wa::decode_start(Rc::as_ptr(h) as usize, k, data.0, rate as u32, sound(h));
+            k
         };
-        waDecPoll |id: u32| {
-            let k = DECODING.with(|l| l.borrow().iter().find(|w| w.0.as_ptr() == Rc::as_ptr(h) && w.1 == id).map(|w| w.2));
-            let r = k.and_then(wa::decode_poll);
-            if r.is_some() {
-                DECODING.with(|l| l.borrow_mut().retain(|w| Some(w.2) != k));
-            }
-            Nul(r.map(Buf))
-        };
+        waDecPoll |id: u32| Nul(wa::decode_poll(Rc::as_ptr(h) as usize, id).map(Buf));
     }
     Ok(())
 }

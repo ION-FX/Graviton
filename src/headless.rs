@@ -5,12 +5,16 @@ use crate::net::url::Url;
 use crate::page::frames::Open;
 use crate::page::tab::{spawn, Config, Handle};
 use crate::given::{Given, Picked};
+use crate::page::wish::Wish;
 use crate::page::{ask, Cmd, Look, Out};
+use crate::serve::Want;
 use crate::shell::links::{Act, Links};
+use crate::shell::notice::Deed;
+use crate::shell::{passkey, speech};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::mpsc::channel;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The page, with number 0, and the windows that it has opened. Those cannot be seen, but the pages can
@@ -58,7 +62,7 @@ impl Windows {
                 Act::Go(id, nav, from) => {
                     if Url::parse(&nav.url).is_some_and(|u| u.is_http()) || nav.url == "about:blank" {
                         let from = from.or_else(|| Url::parse("about:blank")).unwrap();
-                        self.send(id, Cmd::Open(Box::new(Open { nav: *nav, from, text: None })));
+                        self.send(id, Cmd::Open(Box::new(Open { nav: *nav, from, text: None, note: None })));
                     }
                 }
                 Act::Reload(id) => self.send(id, Cmd::Reload(false)),
@@ -88,6 +92,10 @@ pub const HELP: &str = "  --headless URL           load a page without a window
   --scale N                device pixels per CSS pixel
   --wait MS                extra time after the load event (1500)
   --timeout MS             give up waiting for the load event (25000)
+  --notices yes|no         whether pages may show notices, which are printed; otherwise they have to ask
+  --touched                pages count as touched from the beginning, so they may begin with sound
+  --voices                 pages find two voices that print what they say; otherwise there are none
+  --keys                   pages find a security key that agrees to everything; otherwise there is none
   --dark                   prefer dark colours; --force-dark also darkens pages without a dark design
   --do ACTION              repeatable, runs in order after loading:
                            click:X,Y  move:X,Y  scroll:X,Y,DY  type:TEXT  key:NAME
@@ -122,12 +130,72 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
     }
     let (tx, rx) = channel();
     let quiet = a.iter().any(|x| x == "--quiet");
-    let t0 = Instant::now();
+    // Whether pages may show notices, as nobody can be asked.
+    if let Some(s) = val("--notices") {
+        crate::shell::notice::ALL.store(if s == "yes" { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    }
+    // Whether pages may begin with sound and the like without anybody having touched them.
+    crate::page::input::AT_ONCE.store(a.iter().any(|x| x == "--touched"), std::sync::atomic::Ordering::Relaxed);
+    let (new, t0) = (tx.clone(), Instant::now());
+    crate::serve::set_shell(Box::new(move |w| match w {
+        Want::Notice(no, _, n) => {
+            println!("lasting notice: {} | {} | {}", n.title, n.body.replace('\n', " "), if n.icon.is_empty() { "no icon" } else { "icon" });
+            // Whoever has said this still holds on to all of that.
+            std::thread::spawn(move || [Deed::Shown, Deed::Clicked].into_iter().for_each(|d| crate::serve::noticed(no, d)));
+        }
+        Want::Hide(_) => println!("lasting notice: away"),
+        Want::Tab(url, from) => {
+            let nav = Box::new(crate::page::host::Nav { url: url.to_string(), ..Default::default() });
+            let _ = new.send((0, Out::OpenWin { no: 0, win: 0, name: String::new(), nav, from: Some(from), policy: Default::default() }));
+        }
+    }));
     let choice = std::cell::Cell::new((0u32, 0u32));
+    // Nothing can be heard here, but the voices of the tests print what they say.
+    let aloud = a.iter().any(|x| x == "--voices").then(|| Arc::new(Mutex::new(speech::Talk::default())));
+    let keys = a.iter().any(|x| x == "--keys").then(|| Mutex::new(passkey::Soft::default()));
+    let tell = |l: Vec<speech::Word>| {
+        for (_, ticket, got) in l {
+            crate::page::wish::hear(&Cmd::Wished { ticket, got });
+        }
+    };
     let sink = move |id: u32, o: Out| {
         // Nobody is there to answer.
         if let Out::Ask { ticket, kind, .. } = &o {
             ask::answer(*ticket, *kind == ask::Kind::Leave, String::new(), false);
+        }
+        if let Out::Wish { ticket, what, origin } = &o {
+            let say = |got: &str| {
+                crate::page::wish::hear(&Cmd::Wished { ticket: *ticket, got: got.into() });
+            };
+            match what {
+                Wish::Right => say("ask"),
+                Wish::Front => println!("front"),
+                // Whoever wants to see what a page does then has clicked on it by now, and put it away.
+                Wish::Notice(n) => {
+                    println!("notice: {} | {} | {}", n.title, n.body.replace('\n', " "), if n.icon.is_empty() { "no icon" } else { "icon" });
+                    ["shown", "clicked"].into_iter().for_each(say);
+                }
+                Wish::End if aloud.is_none() => say("closed"),
+                Wish::Voices if aloud.is_none() => say("voices"),
+                Wish::Say(_) if aloud.is_none() => say("failed"),
+                Wish::Keys => say(if keys.is_some() { "keys 1 9" } else { "keys 0 0" }),
+                Wish::Key(k) => match &keys {
+                    Some(s) => {
+                        println!("passkey: {} one of {} for {origin}", if k.make { "make" } else { "use" }, k.rp);
+                        say(&s.lock().unwrap().answer(k, origin));
+                    }
+                    None => say("error NotAllowedError"),
+                },
+                what => {
+                    let Some(a) = &aloud else { return };
+                    let b = a.clone();
+                    let l = a.lock().unwrap().wish((id, *ticket), what.clone(), true, || speech::start(true, move |s| tell(b.lock().unwrap().said(s))));
+                    if l.is_empty() && matches!(what, Wish::End) {
+                        say("closed");
+                    }
+                    tell(l);
+                }
+            }
         }
         let _ = tx.send((id, o));
     };
@@ -408,7 +476,8 @@ mod tests {
     /// What a page says in the end that was loaded with this policy, and what the server was asked for. Every script
     /// of the page with `nonce=ok` can `say`; `{port}` is that of the server, which `localhost` is another site of.
     /// `/to?x` leads to `x`, and what is asked for with `csp=` in its address comes with that policy. `/late?x` is a page with
-    /// `x` in it, and `/later?x` leads to `x`, but both only answer once somebody has asked for `/go`.
+    /// `x` in it, and `/later?x` leads to `x`, but both only answer once somebody has asked for `/go`. Every page may see when
+    /// what has `timed` in its address was there.
     fn under(policy: &str, page: &str) -> (Vec<String>, Vec<String>) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (port, said, asked) = (l.local_addr().unwrap().port(), Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
@@ -431,6 +500,9 @@ mod tests {
                 let (what, rest) = path.split_once('?').unwrap_or((&path, ""));
                 let rest = String::from_utf8_lossy(&crate::net::url::percent_decode(rest)).into_owned();
                 let mut head = rest.split_once("csp=").map_or(String::new(), |c| format!("Content-Security-Policy: {}\r\n", c.1));
+                if rest.contains("timed") {
+                    head += "Timing-Allow-Origin: *\r\nServer-Timing: db;dur=2.5;desc=\"a, b\", c\r\n";
+                }
                 let (mut code, mut mime, mut body) = ("200 OK", "text/html", String::new());
                 let start = Instant::now();
                 while what.starts_with("/late") && !go.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(30) {
@@ -440,6 +512,7 @@ mod tests {
                     "/go" => go.store(true, Ordering::SeqCst),
                     "/late" => body = format!("<!DOCTYPE html><title>late</title><body>{}", rest.split("csp=").next().unwrap()),
                     "/later" => (code, head) = ("302 Found", format!("Location: {rest}\r\n")),
+                    "/sends" => (code, head) = ("302 Found", head + &format!("Location: {}\r\n", rest.split("timed ").last().unwrap())),
                     "/page" => (head, body) = (policy, page),
                     "/said" => s.lock().unwrap().push(rest.clone()),
                     "/to" => (code, head) = ("302 Found", format!("Location: {rest}\r\n")),
@@ -649,6 +722,36 @@ mod tests {
             </script>");
         assert_eq!(l, ["frame-src  report #document, frame-src  report #document, frame-src /frame?mine report #document"]);
         assert!(asked.iter().any(|a| a == "/leaves?code=1"), "{asked:?}");
+    }
+    /// A page learns when its files were there, and how large they are. Of those of others it only learns how long it took,
+    /// unless they allow more, also if a server of its own sends it on to them.
+    #[test]
+    fn a_page_learns_how_long_its_files_take() {
+        let (l, _) = under("", "<link rel=stylesheet href='/style?own'><script src='/script?own'></script>
+            <body><img src='http://localhost:{port}/img?far'><img src='http://localhost:{port}/img?timed'><img src='/to?http://localhost:{port}/img?led'><img src='/to?/img?back'>
+            <img src='/to?http://localhost:{port}/to?http://127.0.0.1:{port}/img?round'><iframe src='/frame?own'></iframe><p>x<script nonce=ok type=module>
+                const heard = []; new PerformanceObserver(l => heard.push(...l.getEntries().filter(e => e.initiatorType === 'fetch').map(e => e.name.split('?').pop()))).observe({ type: 'resource' });
+                await until(() => document.readyState === 'complete'); const far = 'http://localhost:{port}';
+                await fetch('/style?mine').then(r => r.text()); await fetch(far + '/style?cors').then(r => r.text()); await fetch(far + '/style?blind', { mode: 'no-cors' }); await fetch(far + '/style?timed').then(r => r.text());
+                await fetch('/to?' + far + '/style?hop').then(r => r.text()); await fetch('/sends?' + far + '/style?timed-hop').then(r => r.text()); await fetch('http://127.0.0.1:1/none').catch(() => 0); await fetch('data:,x');
+                await wait(50); const all = performance.getEntriesByType('resource').filter(e => !e.name.includes('/said'));
+                for (const [k, by] of [['own'], ['far'], ['img?timed'], ['led'], ['back'], ['round'], ['mine'], ['cors'], ['blind'], ['style?timed'], ['?hop'], ['timed-hop'], ['none'], ['data:']])
+                    await say(k + ': ' + all.filter(e => e.name.endsWith(k) || k === 'data:' && e.name.startsWith(k)).map(e => [e.initiatorType, e.requestStart > 0 && e.requestStart <= e.responseStart && e.responseStart <= e.responseEnd, e.redirectStart > 0, e.transferSize, e.encodedBodySize, e.nextHopProtocol, e.responseStatus, e.contentType, e.serverTiming.map(t => t.name + t.duration + t.description)].join(' ')).join('; '));
+                await say(heard.filter(n => /^(mine|cors|blind|hop|timed|timed-hop)$/.test(n)).join() + ' ' + all.every(e => e.startTime > 0 && e.fetchStart >= e.startTime && e.duration === e.responseEnd - e.startTime));
+                const [n] = performance.getEntriesByType('navigation'), t = performance.timing; await until(() => n.loadEventEnd > 0);
+                await say([n.nextHopProtocol, n.responseStatus, n.fetchStart > 0, n.requestStart >= n.fetchStart, n.responseStart > n.requestStart, n.domInteractive >= n.responseStart, n.duration === n.loadEventEnd, n.transferSize - n.encodedBodySize, n.encodedBodySize === n.decodedBodySize && n.decodedBodySize > 1000].join());
+                await say([t.navigationStart === Math.round(performance.timeOrigin), t.requestStart >= t.fetchStart && t.fetchStart >= t.navigationStart, t.responseEnd >= t.responseStart, t.redirectStart, t.secureConnectionStart].join());
+                await until(() => performance.getEntriesByType('paint').length > 1); await say(performance.getEntriesByType('paint').map(e => e.name + (e.startTime > n.responseStart)).join() + ' ' + performance.getEntriesByType('visibility-state').map(e => e.name + e.startTime).join());
+                say('end');
+            </script>");
+        let (none, whole) = ("false false 0 0", "http/1.1 200 text/html");
+        assert_eq!(l, [
+            format!("own: link true false 325 25 http/1.1 200 text/css ; script true false 330 30 http/1.1 200 text/javascript ; iframe true false 358 58 {whole} "),
+            format!("far: img {none}  0  "), "img?timed: img true false 300 0 http/1.1 0  db2.5a, b,c0".into(), format!("led: img {none}  0  "), format!("back: img true true 300 0 {whole} "), format!("round: img {none}  0  "),
+            "mine: fetch true false 325 25 http/1.1 200 text/css ".into(), format!("cors: fetch {none}  200 text/css "), format!("blind: fetch {none}  0  "), "style?timed: fetch true false 325 25 http/1.1 200 text/css db2.5a, b,c0".into(),
+            format!("?hop: fetch {none}  200 text/css "), "timed-hop: fetch true true 325 25 http/1.1 200 text/css db2.5a, b,c0".into(), format!("none: fetch {none}  0  "), "data:: ".into(),
+            "mine,cors,blind,timed,hop,timed-hop true".into(), "http/1.1,200,true,true,true,true,true,300,true".into(), "true,true,true,0,0".into(), "first-painttrue,first-contentful-painttrue visible0".into(),
+        ]);
     }
     /// A policy that only wants to be told stops nothing.
     #[test]

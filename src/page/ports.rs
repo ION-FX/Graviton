@@ -1,7 +1,12 @@
 //! The two ends of a `MessageChannel`, once they are in different pages, frames or workers.
+//!
+//! Only service workers and their pages can be in different processes and still give each other an end. Then either
+//! process has both: the one that is there, and one that stands for the end in the other process, by a key that the
+//! browser has given to the way between them. What is said to that one goes there.
 use super::host::Host;
 use super::js::{self, call};
-use super::{worker, worlds, Msg};
+use super::{serve, worker, worlds, Msg};
+use crate::serve::talk::Say;
 use rquickjs::{Ctx, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -17,15 +22,89 @@ struct End {
     /// The thread that has it, and the document there.
     home: Option<(Sender<Msg>, u32)>,
     /// What has not been read yet. It stays here until then, and goes along if the end moves on.
-    waiting: VecDeque<Vec<u8>>,
+    waiting: VecDeque<Mail>,
     /// What it is taken by while it is on its way, see `give`. 0 if it is not.
     ticket: f64,
+    /// The end is in another process, and this is the key of the way there. It never is 0.
+    far: u32,
 }
-static ENDS: Mutex<Option<HashMap<u32, End>>> = Mutex::new(None);
+/// A message, and the tickets of the ends that come with it.
+type Mail = (Arc<Vec<u8>>, Vec<f64>);
+#[derive(Default)]
+struct Ends {
+    all: HashMap<u32, End>,
+    /// Those that are in other processes, by their keys.
+    far: HashMap<u32, u32>,
+}
+static ENDS: Mutex<Option<Ends>> = Mutex::new(None);
 static NEXT: AtomicU32 = AtomicU32::new(2);
 
-fn ends<R>(f: impl FnOnce(&mut HashMap<u32, End>) -> R) -> R {
+fn ends<R>(f: impl FnOnce(&mut Ends) -> R) -> R {
     f(ENDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
+}
+impl Ends {
+    /// An end goes, and with it what stood for the other one.
+    fn end(&mut self, id: u32) {
+        self.all.remove(&id);
+        if self.all.get(&(id ^ 1)).is_some_and(|p| p.far != 0) {
+            let far = self.all.remove(&(id ^ 1)).map_or(0, |p| p.far);
+            self.far.remove(&far);
+            serve::say(Say::PortEnd(far), None);
+        }
+    }
+    /// Something is said to an end.
+    fn put(&mut self, id: u32, m: Mail, back: bool) {
+        let Some(p) = self.all.get_mut(&id) else { return };
+        if p.far != 0 {
+            serve::say(Say::Port { key: p.far, ports: m.1 }, Some(m.0));
+        } else if back {
+            p.waiting.push_front(m);
+        } else if p.home.is_some() || p.waiting.len() < MAX {
+            p.waiting.push_back(m);
+            p.home.iter().for_each(|(tx, gen)| drop(tx.send(Msg::Port { gen: *gen, id })));
+        }
+    }
+}
+
+/// Another process has got the end with this ticket.
+pub fn moved(ticket: f64, key: u32) {
+    ends(|e| {
+        let Some((&id, p)) = e.all.iter_mut().find(|(_, p)| p.ticket != 0. && p.ticket == ticket) else { return serve::say(Say::PortEnd(key), None) };
+        (p.ticket, p.far) = (0., key);
+        let wait = std::mem::take(&mut p.waiting);
+        e.far.insert(key, id);
+        wait.into_iter().for_each(|m| e.put(id, m, false));
+        match e.all.get(&(id ^ 1)) {
+            // This process only stood in between: from now on the two others know each other.
+            Some(p) if p.far != 0 => serve::say(Say::PortJoin(p.far, key), None),
+            Some(_) => {}
+            // Nobody has anything to say any more.
+            None => e.end(id ^ 1),
+        }
+    });
+}
+/// An end that comes from another process, for whoever gets its ticket with a message.
+pub fn arrived(ticket: f64, key: u32) {
+    if ticket > 0. && key != 0 {
+        ends(|e| {
+            let n = free(e);
+            e.all.insert(n, End { ticket, ..End::default() });
+            e.all.insert(n + 1, End { far: key, ..End::default() });
+            e.far.insert(key, n + 1);
+        });
+    }
+}
+/// Something was said to the end that this process has, by the one with the key.
+pub fn told(key: u32, m: Mail) {
+    ends(|e| if let Some(id) = e.far.get(&key) { e.put(id ^ 1, m, false) })
+}
+/// The end with this key has gone.
+pub fn ended(key: u32) {
+    ends(|e| {
+        if let Some(id) = e.far.remove(&key) {
+            e.all.remove(&id);
+        }
+    })
 }
 
 /// The ends that a document has, and in which of its worlds.
@@ -33,7 +112,7 @@ fn ends<R>(f: impl FnOnce(&mut HashMap<u32, End>) -> R) -> R {
 pub struct Mine(RefCell<HashMap<u32, u32>>);
 impl Drop for Mine {
     fn drop(&mut self) {
-        ends(|e| self.0.borrow().keys().for_each(|i| drop(e.remove(i))));
+        ends(|e| self.0.borrow().keys().for_each(|i| e.end(*i)));
     }
 }
 
@@ -51,18 +130,23 @@ fn has(cx: &Ctx, h: &Host, id: u32) -> bool {
 
 /// Numbers for the two ends of a channel: this one and the next. Whoever asks has both.
 pub fn pair(cx: &Ctx, h: &Host) -> u32 {
-    let n = ends(|e| loop {
-        let n = NEXT.fetch_add(2, Ordering::Relaxed);
-        // After very many of them the numbers come again: then none that an end still has, which would be lost to
-        // whoever asks now, and not 0, which is no end for script.
-        if n != 0 && !e.contains_key(&n) && !e.contains_key(&(n + 1)) {
-            e.insert(n, End::default());
-            e.insert(n + 1, End::default());
-            break n;
-        }
+    let n = ends(|e| {
+        let n = free(e);
+        e.all.extend([n, n + 1].map(|n| (n, End::default())));
+        n
     });
     h.ports.0.borrow_mut().extend([n, n + 1].map(|i| (i, worlds::number(cx))));
     n
+}
+fn free(e: &Ends) -> u32 {
+    loop {
+        let n = NEXT.fetch_add(2, Ordering::Relaxed);
+        // After very many of them the numbers come again: then none that an end still has, which would be lost to
+        // whoever asks now, and not 0, which is no end for script.
+        if n != 0 && !e.all.contains_key(&n) && !e.all.contains_key(&(n + 1)) {
+            return n;
+        }
+    }
 }
 /// From now on this document gets what arrives at an end.
 fn home(h: &Host, id: u32, p: &mut End) {
@@ -75,13 +159,13 @@ fn home(h: &Host, id: u32, p: &mut End) {
 /// That for an end which this world of the document has made.
 pub fn take(cx: &Ctx, h: &Host, id: u32) {
     if has(cx, h, id) {
-        ends(|e| e.get_mut(&id).map(|p| home(h, id, p)));
+        ends(|e| e.all.get_mut(&id).map(|p| home(h, id, p)));
     }
 }
 /// That for an end which came with a message, by the ticket in it. Returns the number of the end, or 0.
 pub fn claim(cx: &Ctx, h: &Host, t: f64) -> u32 {
     ends(|e| {
-        let Some((&id, p)) = e.iter_mut().find(|(_, p)| p.ticket != 0. && p.ticket == t) else { return 0 };
+        let Some((&id, p)) = e.all.iter_mut().find(|(_, p)| p.ticket != 0. && p.ticket == t) else { return 0 };
         p.ticket = 0.;
         home(h, id, p);
         h.ports.0.borrow_mut().insert(id, worlds::number(cx));
@@ -95,7 +179,7 @@ pub fn give(cx: &Ctx, h: &Host, id: u32) -> f64 {
     }
     h.ports.0.borrow_mut().remove(&id);
     let t = ticket();
-    ends(|e| e.get_mut(&id).map_or(0., |p| {
+    ends(|e| e.all.get_mut(&id).map_or(0., |p| {
         p.home = None;
         p.ticket = t;
         t
@@ -104,7 +188,7 @@ pub fn give(cx: &Ctx, h: &Host, id: u32) -> f64 {
 pub fn close(cx: &Ctx, h: &Host, id: u32) {
     if has(cx, h, id) {
         h.ports.0.borrow_mut().remove(&id);
-        ends(|e| e.remove(&id));
+        ends(|e| e.end(id));
     }
 }
 /// Sends something to an end, from whoever has the other one. `back`: it had been read at this end,
@@ -113,23 +197,19 @@ pub fn post(h: &Host, id: u32, v: &Value, back: bool) -> rquickjs::Result<()> {
     if !has(v.ctx(), h, if back { id } else { id ^ 1 }) {
         return Ok(());
     }
-    let data = worker::pack(v)?;
-    ends(|e| {
-        let Some(p) = e.get_mut(&id) else { return };
-        if back {
-            p.waiting.push_front(data);
-        } else if p.home.is_some() || p.waiting.len() < MAX {
-            p.waiting.push_back(data);
-            p.home.iter().for_each(|(tx, gen)| drop(tx.send(Msg::Port { gen: *gen, id })));
-        }
-    });
+    let m = (Arc::new(worker::pack(v)?), tickets(v));
+    ends(|e| e.put(id, m, back));
     Ok(())
+}
+/// Those of the ends that come with a message, see `packed` in `dom.js`.
+pub fn tickets(v: &Value) -> Vec<f64> {
+    v.as_array().and_then(|a| a.get(2).ok()).unwrap_or_default()
 }
 /// Something waits at an end, unless that has moved on.
 pub fn came(cx: &Ctx, h: &Host, id: u32) {
     let Some(w) = h.ports.0.borrow().get(&id).copied() else { return };
     let cx = &h.worlds.at(cx, w);
-    let Some(data) = ends(|e| e.get_mut(&id)?.waiting.pop_front()) else { return };
+    let Some((data, _)) = ends(|e| e.all.get_mut(&id)?.waiting.pop_front()) else { return };
     h.arm();
     if let Ok(v) = worker::unpack(cx, &data) {
         call::<_, ()>(cx, h, "port", (id, v));

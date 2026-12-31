@@ -23,10 +23,11 @@ use std::sync::Mutex;
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
-/// One call to another thread's document (or into a script callback in that thread), and where to reply.
+/// One call to another thread's document (or into a script callback in that thread), and where to reply. If it is empty, that
+/// window has to run its promises. The answer tells besides whether there are any left to run.
 pub struct BridgeMsg {
     req: Vec<u8>,
-    reply: Option<SyncSender<Vec<u8>>>,
+    reply: Option<SyncSender<(Vec<u8>, bool)>>,
     asker: Thread,
 }
 impl Drop for BridgeMsg {
@@ -136,26 +137,74 @@ fn serve(cx: &Ctx, h: &Host, bytes: &[u8]) -> Option<Vec<u8>> {
 /// script runs, since handling one request can re-enter `pump` on the same thread. Says whether
 /// there were any.
 pub fn pump(cx: &Ctx, h: &Host) -> bool {
-    let jobs: Vec<BridgeMsg> = h.bridge_rx.borrow().try_iter().collect();
+    // Promises wait until no script is running here any more.
+    let idle = h.resting.get() || !busy(h);
+    // Two windows that wait for each other's would do so for ever if that were only looked at when they are asked.
+    let mut jobs = if idle { std::mem::take(&mut *h.owed.borrow_mut()) } else { vec![] };
+    jobs.extend(h.bridge_rx.borrow().try_iter());
     let any = !jobs.is_empty();
     for job in jobs {
-        if let (Some(b), Some(to)) = (serve(cx, h, &job.req), &job.reply) {
+        let b = if job.req.is_empty() {
+            if !idle {
+                // That is over when `checkpoint` is.
+                h.owed.borrow_mut().push(job);
+                continue;
+            }
+            super::js::checkpoint(cx, h);
+            Some(vec![])
+        } else {
+            let was = (h.resting.replace(false), h.serving.replace(h.serving.get() + 1));
+            let b = serve(cx, h, &job.req);
+            h.resting.set(was.0);
+            h.serving.set(was.1);
+            b
+        };
+        if let (Some(b), Some(to)) = (b, &job.reply) {
+            // SAFETY: this only looks whether there are any.
+            let left = unsafe { qjs::JS_IsJobPending(qjs::JS_GetRuntime(cx.as_raw().as_ptr())) } || !h.left.borrow().is_empty();
             // One reply at most, into a queue with room for one: never blocks here.
-            let _ = to.send(b);
+            let _ = to.send((b, left));
         }
     }
     any
+}
+/// The same while a script is running here.
+pub fn pump_within(cx: &Ctx, h: &Host) -> bool {
+    h.asking.set(h.asking.get() + 1);
+    let any = pump(cx, h);
+    h.asking.set(h.asking.get() - 1);
+    any
+}
+/// In a browser with one thread for all windows, what promises of other windows wait for has happened as soon as a script is
+/// through that has called something there. So has those windows run them before anything else happens here. False if there is
+/// nothing to do.
+pub fn rest(cx: &Ctx, h: &Host) -> bool {
+    if busy(h) || h.left.borrow().is_empty() {
+        return false;
+    }
+    h.resting.set(true);
+    let (l, own) = (std::mem::take(&mut *h.left.borrow_mut()), h.origin());
+    for win in l {
+        if !foreign(win, &own) {
+            let _ = send(cx, h, win, &own, vec![]);
+        }
+    }
+    h.resting.set(false);
+    true
+}
+/// Whether something waits for an answer here, or for one from here.
+pub fn busy(h: &Host) -> bool {
+    h.asking.get() + h.serving.get() > 0
 }
 
 /// Sends a request to a related window and waits for its answer, serving incoming requests of
 /// our own meanwhile. Returns `None` if the window is not reachable, foreign or gone, and an error if
 /// something went wrong here, as when the page has nested its calls too deeply: that is not a refusal.
 pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquickjs::Result<Option<Value<'js>>> {
-    // Direct kid or ancestor, or a descendant deeper down once its engine has registered.
-    let kin = |target: u32| is_kid(h, target) || h.within.as_ref().is_some_and(|w| w.above.iter().any(|a| a.0 == target)) || peers(|p| p.get(&target).is_some_and(|peer| peer.above.contains(&h.win)));
-    if target == 0 || target == h.win || !kin(target) {
+    if target == 0 || target == h.win || !kin_windows(h, target) {
         return Ok(None);
     }
+    super::frames::settle(h, target);
     let own = h.origin();
     if foreign(target, &own) {
         return refusal(cx).map(Some);
@@ -164,12 +213,29 @@ pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquick
     env.set("req", req)?;
     env.set("fromOrigin", own.as_str())?;
     env.set("fromWin", h.win)?;
-    let bytes = worker::pack(&env.into_value())?;
+    match send(cx, h, target, &own, worker::pack(&env.into_value())?) {
+        Got::Answer(b) => worker::unpack(cx, &b).map(Some),
+        Got::Nothing => Ok(None),
+        Got::Foreign => refusal(cx).map(Some),
+    }
+}
+enum Got {
+    Answer(Vec<u8>),
+    Nothing,
+    Foreign,
+}
+fn send(cx: &Ctx, h: &Host, target: u32, own: &str, bytes: Vec<u8>) -> Got {
+    h.asking.set(h.asking.get() + 1);
+    let got = send_and_wait(cx, h, target, own, bytes);
+    h.asking.set(h.asking.get() - 1);
+    got
+}
+fn send_and_wait(cx: &Ctx, h: &Host, target: u32, own: &str, bytes: Vec<u8>) -> Got {
     let (tx, rx) = sync_channel(1);
     let start = Instant::now();
     let mut sent = false;
     // A frame just made may still be starting its engine. Give its inbox a moment to appear.
-    while start.elapsed() < Duration::from_secs(4) && !h.stop.load(Ordering::Relaxed) && kin(target) {
+    while start.elapsed() < Duration::from_secs(4) && !h.stop.load(Ordering::Relaxed) && kin_windows(h, target) {
         let peer = peers(|p| p.get(&target).cloned());
         if let Some((inbox, wake, thread)) = peer.and_then(|p| p.door) {
             if inbox.send(BridgeMsg { req: bytes.clone(), reply: Some(tx.clone()), asker: thread::current() }).is_ok() {
@@ -185,18 +251,24 @@ pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquick
     // Only the request has a way back from here on, so it shows if that goes away without an answer.
     drop(tx);
     if !sent {
-        return Ok(None);
+        return Got::Nothing;
     }
     let end = Instant::now() + Duration::from_secs(15);
     let mut spins = 0;
     loop {
         match rx.try_recv() {
-            Ok(b) => return worker::unpack(cx, &b).map(Some),
-            Err(TryRecvError::Disconnected) => return Ok(None),
+            Ok((b, left)) => {
+                let mut l = h.left.borrow_mut();
+                if left && !l.contains(&target) {
+                    l.push(target);
+                }
+                return Got::Answer(b);
+            }
+            Err(TryRecvError::Disconnected) => return Got::Nothing,
             Err(TryRecvError::Empty) => {}
         }
         if Instant::now() > end || h.stop.load(Ordering::Relaxed) {
-            return Ok(None);
+            return Got::Nothing;
         }
         if pump(cx, h) {
             // What ran there may have waited as well, and used up the call that was meant for this.
@@ -209,8 +281,8 @@ pub fn ask<'js>(cx: &Ctx<'js>, h: &Host, target: u32, req: Value<'js>) -> rquick
         } else {
             thread::park_timeout(Duration::from_millis(20));
             // One that has just been made may only know by now where it goes.
-            if foreign(target, &own) {
-                return refusal(cx).map(Some);
+            if foreign(target, own) {
+                return Got::Foreign;
             }
         }
     }

@@ -49,6 +49,8 @@ extern "C" {
     pub fn JS_SetEvalFunction(ctx: *mut JSContext, func: JSValue);
     pub fn JS_ListProperties(ctx: *mut JSContext, obj: JSValue, ctor: bool) -> c_int;
     pub fn JS_GuardProperties(ctx: *mut JSContext, obj: JSValue, guard: c_int) -> c_int;
+    pub fn JS_ApplyForPage(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_ConstructForPage(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
     pub fn JS_SetFunctionCalls(func: JSValue, how: c_int);
     pub fn JS_IsOwnProxy(ctx: *mut JSContext, val: JSValue) -> bool;
     pub fn JS_PropertyKinds(ctx: *mut JSContext, obj: JSValue) -> c_int;

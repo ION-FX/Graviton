@@ -11,7 +11,7 @@ use std::net::Shutdown;
 use std::sync::{Arc, Condvar, Mutex};
 use crate::given::PIECE;
 use crate::util::Moment;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DATA: u8 = 0;
 const HEADERS: u8 = 1;
@@ -146,7 +146,7 @@ impl H2 {
         st.next += 2;
         let packed = st.enc.encode(head);
         let send = st.initial;
-        st.streams.insert(id, Stream { job, raw: Raw::default(), send, owed: 0, seen: Moment::now(), begun: Moment::now(), open: !body.is_empty() });
+        st.streams.insert(id, Stream { job, raw: Raw { http: 2, asked: Some(Instant::now()), ..Raw::default() }, send, owed: 0, seen: Moment::now(), begun: Moment::now(), open: !body.is_empty() });
         {
             // Still under the lock: requests have to go out in order.
             let mut o = self.out.lock().unwrap();
@@ -420,12 +420,14 @@ impl H2 {
         if s.raw.status == 0 {
             let code = list.iter().find(|f| f.0 == ":status").and_then(|f| f.1.parse().ok()).unwrap_or(0);
             if code >= 200 {
+                s.raw.heard = Some(Instant::now());
                 list.retain(|f| !f.0.starts_with(':'));
                 if let Some(p) = s.job.req.pieces.clone() {
                     let req = s.job.req.clone();
+                    let clock = s.job.clock.with(&s.raw);
                     (s.raw.status, s.raw.headers) = (code, list.clone());
                     drop(st);
-                    p.head(net, &req, code, "", &list);
+                    p.head(net, &req, code, "", &list, clock);
                     return if last { self.done(net, id) };
                 }
                 if let Some(n) = list.iter().find(|f| f.0 == "content-length").and_then(|f| f.1.parse::<usize>().ok()) {

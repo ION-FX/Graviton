@@ -1,7 +1,9 @@
 //! One loaded document: DOM, styles, layout, pictures and interaction state.
 //! Script bindings and the event loop both work on this; nothing here calls into JS.
 use super::early::Early;
+use super::host::script_request;
 use super::images::{self, Images};
+use super::serve::{self, Seat};
 use super::stage::{Drawn, Stage};
 use super::{Msg, Open, Part};
 use crate::css::cascade::{media_matches, Env, Sheet, Stylist};
@@ -17,8 +19,10 @@ use crate::given::Body;
 use crate::layout::{BoxId, LBox, Layout, Res};
 use super::bind;
 use crate::net::csp::{self, Broken, Csp, Dir, Guard, Live, Trust};
+use crate::net::times::{Note, Tally};
 use crate::net::url::Url;
 use crate::net::{self, Kind, Request, Response};
+use crate::serve::talk;
 use crate::paint::{Icons, Mark, Painter, Tiles};
 
 /// What dark pages show where they paint nothing.
@@ -34,8 +38,8 @@ use std::time::Instant;
 /// What a finished request is for.
 #[derive(Clone, Debug)]
 pub enum Want {
-    /// With what `crossorigin` said when it was asked for. The page may have changed that since.
-    Sheet(NodeId, Option<Arc<str>>),
+    /// With what `crossorigin` and `integrity` said when it was asked for. The page may have changed that since.
+    Sheet(NodeId, Option<Arc<str>>, Arc<str>),
     /// Address and cascade layer of an `@import`.
     Import(String, Option<u32>),
     Image(Rc<str>),
@@ -43,6 +47,22 @@ pub enum Want {
     Module(String),
     Js(u32),
     Icon,
+    /// What a `<link rel=preload>` names, where it waits in `Doc::ahead`, and what `integrity` says.
+    Ahead(NodeId, String, String),
+}
+
+/// Something that has been asked for before anybody needs it.
+pub enum Ahead {
+    Coming,
+    Here(Result<Response, String>),
+    /// Somebody waits for it by now.
+    Wanted(Box<dyn FnOnce(Result<Response, String>) + Send>),
+}
+/// What a link wants to have in advance that others get for it: a script and whether it is a module, or something for `fetch`
+/// and what `crossorigin` says.
+pub enum Pre {
+    Script(NodeId, String, bool, Trust),
+    Fetch(NodeId, String, Option<bool>),
 }
 
 /// Something that the page's own policy does not allow, for `securitypolicyviolation`.
@@ -58,9 +78,18 @@ pub struct Breach {
     pub policy: Arc<str>,
     /// It was only noted, and has not been stopped.
     pub quiet: bool,
+    /// Where a script has done it: the address, the line and the column.
+    pub at: (String, u32, u32),
+}
+/// The beginning of a text that breaks a policy, as much as the page is told of it.
+fn begins(s: &str) -> String {
+    let mut n = 0;
+    s.chars().take_while(|c| (n += c.len_utf16(), n <= SAMPLE).1).collect()
 }
 /// So many of them wait for the page at most: a loop may break a rule in each turn.
 const MAX_BREACHES: usize = 1000;
+/// How much of a text that breaks a policy is told.
+const SAMPLE: usize = 40;
 
 /// What a request is for, in the words of a policy.
 pub fn dir_of(k: Kind) -> Dir {
@@ -81,10 +110,22 @@ fn hash(t: &(impl Hash + ?Sized)) -> u64 {
     h.finish()
 }
 
+/// The request for a picture. `how`: `a` or `c` for one that scripts may look into, the latter with cookies.
+fn image_request(u: Url, how: &str, site: Url) -> Request {
+    Request { cors: !how.is_empty(), credentials: how != "a" || super::fetch::same(&site, &u), always: how == "c", ..Request::get(u, Kind::Image, Some(site)) }
+}
+/// What has to be the same for the answer to one request to do for another one as well.
+pub fn key(r: &Request) -> String {
+    format!("{} {:?} {} {} {} {}", r.always, r.kind, r.cors, r.credentials, r.sums, Url { fragment: None, ..r.url.clone() })
+}
+/// The request for a font. Other origins have to allow it, and get no cookies.
+pub fn font_request(u: Url, site: Url) -> Request {
+    Request { cors: true, credentials: super::fetch::same(&site, &u), ..Request::get(u, Kind::Font, Some(site)) }
+}
 /// The request for a style sheet. `how`: what `crossorigin` says, if it is there.
 pub fn style_request(u: Url, how: Option<&str>, site: Url) -> Request {
-    let credentials = how.is_none_or(|h| h.eq_ignore_ascii_case("use-credentials")) || super::fetch::same(&site, &u);
-    Request { cors: how.is_some(), credentials, ..Request::get(u, Kind::Style, Some(site)) }
+    let credentials = how.is_none_or(csp::cookies) || super::fetch::same(&site, &u);
+    Request { cors: how.is_some(), credentials, always: how.is_some_and(csp::cookies), ..Request::get(u, Kind::Style, Some(site)) }
 }
 
 #[derive(Default)]
@@ -167,6 +208,8 @@ pub struct Doc {
     pub stage: Arc<Stage>,
     /// Something has been painted since the page can be seen.
     pub painted: bool,
+    /// Whether anything of the page has ever been painted, and whether text or a picture was among it.
+    pub first: (bool, bool),
     /// What times of animations count from.
     pub t0: Instant,
     /// When the last frame knew what had to be drawn.
@@ -205,10 +248,23 @@ pub struct Doc {
     sent: HashMap<u32, (Arc<Guard>, Url)>,
     /// What scripts have not been told about yet.
     pub breaches: Vec<Breach>,
+    /// Scripts whose text has been changed by others, if the policy of the page wants to know that.
+    pub touched: HashSet<NodeId>,
     pub blobs: Blobs,
     pub lent: Lent,
     /// What has been asked for before the parser got there.
     pub early: Option<Arc<Early>>,
+    /// What links have asked for in advance, what else has been asked for, what each link wanted last, and what is to be done.
+    pub ahead: HashMap<String, Ahead>,
+    asked_for: HashSet<String>,
+    links: HashMap<NodeId, String>,
+    pub pre: Vec<Pre>,
+    /// Scripts that nothing but links has asked for so far. The page does not wait for them.
+    pub idle: HashSet<String>,
+    /// Its place among those that can have a service worker.
+    pub seat: Option<Arc<Seat>>,
+    /// What has been asked for, and when all of it was there.
+    pub tally: Arc<Tally>,
     /// Stops the page itself from arriving.
     pub stop: Arc<AtomicBool>,
     /// `loading=lazy` images waiting to come near the viewport.
@@ -231,6 +287,8 @@ pub struct Doc {
     pub stays: bool,
     /// Image elements with a finished load: (node, ok).
     pub img_events: Vec<(NodeId, bool)>,
+    /// Pictures that a script has named, and by what element, see `ask_images`.
+    pub soon: Vec<(Rc<str>, &'static str)>,
     pub sheet_events: Vec<(NodeId, bool)>,
     pub scroll_events: Vec<NodeId>,
     /// Running smooth scrolls: node → (from, to, start time).
@@ -287,7 +345,7 @@ impl Drop for Lent {
 
 fn unblob(u: &Url, (body, mime): (Body, String)) -> Option<Response> {
     let body = body.whole().ok()?;
-    Some(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-length".into(), body.len().to_string()), ("content-type".into(), mime)], body, redirected: false })
+    Some(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-length".into(), body.len().to_string()), ("content-type".into(), mime)], body, redirected: false, times: Default::default() })
 }
 
 pub fn env_for(w: f32, h: f32, dpr: f32, dark: bool) -> Env {
@@ -327,6 +385,7 @@ impl Doc {
             media: vec![],
             stage: Arc::default(),
             painted: false,
+            first: (false, false),
             recorded: Instant::now(),
             tiles: Tiles::default(),
             icons: Icons::default(),
@@ -350,9 +409,17 @@ impl Doc {
             status: 200,
             sent: HashMap::default(),
             breaches: vec![],
+            touched: HashSet::default(),
             blobs: Default::default(),
             lent: Default::default(),
             early: None,
+            ahead: Default::default(),
+            asked_for: Default::default(),
+            links: Default::default(),
+            pre: vec![],
+            idle: Default::default(),
+            seat: None,
+            tally: Arc::default(),
             stop: Arc::default(),
             lazy: vec![],
             caret_on: true,
@@ -366,6 +433,7 @@ impl Doc {
             refresh: None,
             stays: false,
             img_events: vec![],
+            soon: vec![],
             sheet_events: vec![],
             scroll_events: vec![],
             glides: HashMap::default(),
@@ -435,6 +503,9 @@ impl Doc {
         }
         if !icon {
             self.remember(id, &req);
+            if req.note.is_none() {
+                req.note = self.wants.get(&id).and_then(|w| self.note(&w.0, req.late));
+            }
         }
         match req.url.scheme.as_str() {
             "blob" => {
@@ -459,9 +530,65 @@ impl Doc {
                     return;
                 }
                 req.cancel = Some(stop);
-                net::net().fetch(req, move |res| done(super::fetch::unmixed(res, &page, kind)));
+                if req.by.is_none() && !icon {
+                    req.by = self.by(&req);
+                }
+                let own = !matches!(self.wants.get(&id), Some((Want::Ahead(..), _)));
+                let ask = move |req| net::net().fetch(req, move |res| done(super::fetch::unmixed(res, &page, kind)));
+                if own && matches!(kind, Kind::Style | Kind::Font | Kind::Image) && !icon {
+                    let k = key(&req);
+                    if self.asked_for.len() < 10_000 {
+                        self.asked_for.insert(k.clone());
+                    }
+                    if self.ahead.contains_key(&k) {
+                        let (tx, gen) = (self.tx.clone(), self.gen);
+                        return self.claim(&k, Box::new(move |r| match r {
+                            // Whoever has asked in advance may have wanted something else of it.
+                            Err(_) => ask(req),
+                            r => drop(tx.send(Msg::Net { gen, id, res: r })),
+                        }));
+                    }
+                }
+                ask(req);
             }
         }
+    }
+    /// Gives `then` what has been asked for in advance, once it is there.
+    pub fn claim(&mut self, k: &str, then: Box<dyn FnOnce(Result<Response, String>) + Send>) {
+        match self.ahead.remove(k) {
+            Some(Ahead::Here(r)) => then(r),
+            _ => drop(self.ahead.insert(k.into(), Ahead::Wanted(then))),
+        }
+    }
+    pub fn ahead_done(&mut self, n: NodeId, k: String, sums: &str, r: Result<Response, String>) {
+        let page = self.site();
+        let open = |r: &Response| serve::open(r).unwrap_or_else(|| super::fetch::same(&page, &r.url) || super::fetch::allowed(r, &page.origin(), k.starts_with("true")));
+        let r = r.and_then(|r| csp::sound(sums, open(&r), &r.body).map(|_| r));
+        // What nobody can use is an error as well, but `fetch` can.
+        let good = |r: &Response| r.status < 400 || k.is_empty() || k.starts_with("fetch ");
+        self.sheet_events.push((n, r.as_ref().is_ok_and(good)));
+        match self.ahead.remove(&k) {
+            Some(Ahead::Wanted(then)) => then(r),
+            Some(_) if r.is_ok() => drop(self.ahead.insert(k, Ahead::Here(r))),
+            _ => {}
+        }
+    }
+    /// What a service worker has to know about a request of this page. Those of extensions go past it.
+    pub fn by(&self, r: &Request) -> Option<Box<talk::By>> {
+        self.seat.as_ref().filter(|_| bind::world() == 0)?.by(r)
+    }
+    fn note(&self, w: &Want, late: bool) -> Option<Note> {
+        let (by, held) = match w {
+            Want::Sheet(..) => ("link", !late),
+            Want::Ahead(..) => ("link", false),
+            Want::Import(..) => ("css", true),
+            Want::Font(_) => ("css", false),
+            Want::Image(_) => ("css", false),
+            Want::Module(_) => ("script", false),
+            // Those know themselves what they are.
+            Want::Js(_) | Want::Icon => return None,
+        };
+        Some(Note { to: self.tally.clone(), by, held })
     }
     /// The answer to a request by the same rules, for somebody who waits for it.
     pub fn request_now(&mut self, mut req: Request) -> Result<Response, String> {
@@ -471,7 +598,7 @@ impl Doc {
         let (guard, url) = (req.guard.clone(), req.url.clone());
         let r = self.request_here(req);
         match guard {
-            Some(g) => self.judged(&g, &url, r, |r| r.redirected.then(|| r.url.clone())),
+            Some(g) => self.judged(&g, &url, r, super::serve::led),
             None => r,
         }
     }
@@ -482,7 +609,8 @@ impl Doc {
             "file" | "graviton" => super::local(&req.url),
             _ => {
                 let page = req.initiator.clone().unwrap_or_else(|| self.site());
-                super::fetch::wait(req, &page)
+                let by = req.by.clone().or_else(|| self.by(&req));
+                super::fetch::wait(Request { by, ..req }, &page)
             }
         }
     }
@@ -507,7 +635,14 @@ impl Doc {
     }
     /// Why an element may be trusted with what it wants to load. `parsed`: it stands in the text of the page.
     pub fn trust(&self, n: NodeId, parsed: bool) -> Trust {
-        Trust { nonce: self.key(n).unwrap_or("").into(), parsed, sums: self.d.attr(n, "integrity").unwrap_or("").into(), free: bind::world() != 0 }
+        Trust { nonce: self.key(n).unwrap_or("").into(), parsed, sums: self.d.attr(n, "integrity").unwrap_or("").into(), free: bind::world() != 0, cross: self.d.attr(n, "crossorigin").map(csp::cookies) }
+    }
+    /// The address of a script. An SVG has another attribute for it.
+    pub fn script_src(&self, n: NodeId) -> Option<&str> {
+        match self.d.el(n)?.ns {
+            Ns::Svg => self.d.attr(n, "href").or_else(|| self.d.attr(n, "xlink:href")),
+            _ => self.d.attr(n, "src"),
+        }
     }
     /// The nonce of an element, unless it looks as if something before it had swallowed the beginning of its tag.
     fn key(&self, n: NodeId) -> Option<&str> {
@@ -560,13 +695,48 @@ impl Doc {
         let l = csp.eval(wasm);
         !self.broken(&csp, &l, 0, if wasm { "wasm-eval" } else { "eval" }, text)
     }
+    /// Whether it may have connections to other pages.
+    pub fn may_peer(&mut self) -> bool {
+        let csp = self.csp.get();
+        if csp.is_empty() || bind::world() != 0 {
+            return true;
+        }
+        let l = csp.peers();
+        !self.broken(&csp, &l, 0, "", "")
+    }
+    /// Text that is not trusted has got to where it would become markup or code: `sink` is what the place is called.
+    pub fn untrusted(&mut self, sink: &str, text: &str, at: Vec<String>) -> bool {
+        let csp = self.csp.get();
+        let l = csp.untrusted();
+        self.broken_at(&csp, &l, "trusted-types-sink", &format!("{sink}|{}", begins(text)), at)
+    }
+    /// Whether there may be no policy with this name that makes trusted text. `had`: there has been one.
+    pub fn bad_policy(&mut self, name: &str, had: bool, at: Vec<String>) -> bool {
+        let csp = self.csp.get();
+        if csp.is_empty() || bind::world() != 0 {
+            return false;
+        }
+        let l = csp.policy(name, had);
+        self.broken_at(&csp, &l, "trusted-types-policy", name, at)
+    }
+    /// The same as `broken`, and the page is told where in its scripts that was: the address, the line and the column.
+    fn broken_at(&mut self, csp: &Csp, l: &[Broken], blocked: &str, text: &str, at: Vec<String>) -> bool {
+        let n = self.breaches.len();
+        let stop = self.broken(csp, l, 0, blocked, text);
+        if let [file, line, col] = &at[..] {
+            let at = (file.clone(), line.parse().unwrap_or(0), col.parse().unwrap_or(0));
+            self.breaches[n..].iter_mut().for_each(|b| b.at = at.clone());
+        }
+        stop
+    }
     /// Notes what has been broken. Returns whether one of the policies stops it.
     pub fn broken(&mut self, csp: &Csp, l: &[Broken], node: NodeId, blocked: &str, text: &str) -> bool {
         // The page hears of nothing that is not its own.
         for b in l.iter().filter(|_| self.outside.is_none()) {
             let Some(p) = csp.policies().get(b.no).filter(|_| self.breaches.len() < MAX_BREACHES) else { continue };
-            let sample = if b.sample { text.chars().take(40).collect() } else { String::new() };
-            self.breaches.push(Breach { node, dir: b.dir.name(), blocked: blocked.into(), sample, policy: p.text.clone(), quiet: p.quiet });
+            // The name of the place comes in front.
+            let sample = if !b.sample { String::new() } else if b.dir == Dir::Trusted { text.into() } else { begins(text) };
+            self.breaches.push(Breach { node, dir: b.dir.name(), blocked: blocked.into(), sample, policy: p.text.clone(), quiet: p.quiet, at: Default::default() });
         }
         csp.stops(l)
     }
@@ -739,13 +909,17 @@ impl Doc {
     /// Stylesheets still loading: these hold back scripts and the first paint.
     pub fn sheets_pending(&self) -> bool {
         self.wants.values().any(|(w, _)| match w {
-            Want::Sheet(n, _) => !self.loose.contains(n),
+            Want::Sheet(n, ..) => !self.loose.contains(n),
             w => matches!(w, Want::Import(..)),
         })
     }
     /// Subresources that delay the `load` event.
     pub fn busy(&self) -> bool {
-        self.wants.values().any(|(w, _)| !matches!(w, Want::Js(_) | Want::Icon))
+        self.wants.values().any(|(w, _)| match w {
+            Want::Js(_) | Want::Icon | Want::Ahead(..) => false,
+            Want::Module(u) => !self.idle.contains(u),
+            _ => true,
+        })
     }
 
     // ---------------------------------------------------------------- resources in the tree
@@ -849,7 +1023,7 @@ impl Doc {
             ("img" | "input" | "video" | "audio" | "source", "src" | "srcset" | "sizes" | "media" | "type" | "poster" | "loading" | "crossorigin") => self.discover_one(n),
             ("iframe", "name") => self.frame_named(n),
             ("iframe", "src" | "srcdoc") if self.d.connected(n) => self.frame_news.push((n, false)),
-            ("link", "href" | "rel" | "as") => self.link_changed(n),
+            ("link", "href" | "rel" | "as" | "imagesrcset") => self.link_changed(n),
             ("link", "media" | "disabled") => {
                 self.link_changed(n);
                 self.sheets_dirty |= self.d.connected(n);
@@ -889,15 +1063,29 @@ impl Doc {
         self.imgs.start_over(n, &u);
         self.imgs.of.insert(n, (u.clone(), k));
         if self.imgs.begin(u.clone()) {
-            if !self.get_image(&u) {
-                self.imgs.loaded(&u, None);
-                self.img_events.push((n, false));
+            // A script may not have said everything about the picture yet.
+            self.soon.push((u, if self.d.tag(n) == "input" { "input" } else if self.d.tag(n) == "video" { "video" } else { "img" }));
+            if self.parsing {
+                self.ask_images();
             }
         } else if let Some(i) = self.imgs.map.get(&u) {
             match i.state {
                 images::State::Loading => {}
                 images::State::Failed => self.img_events.push((n, false)),
                 _ => self.img_events.push((n, true)),
+            }
+        }
+    }
+    /// Asks for the pictures that scripts have named, now that they are done.
+    pub fn ask_images(&mut self) {
+        for (u, by) in std::mem::take(&mut self.soon) {
+            if !self.imgs.of.values().any(|o| o.0 == u) {
+                // It was to be another one in the end.
+                self.imgs.map.remove(&u);
+            } else if !self.get_image(&u, by) {
+                self.imgs.loaded(&u, None);
+                let l: Vec<_> = self.imgs.of.iter().filter(|o| o.1 .0 == u).map(|o| (*o.0, false)).collect();
+                self.img_events.extend(l);
             }
         }
     }
@@ -929,26 +1117,29 @@ impl Doc {
         self.load_asked();
     }
     fn load_asked(&mut self) {
+        self.ask_images();
         let asked = std::mem::take(&mut *self.imgs.asked.borrow_mut());
-        for u in asked {
-            if self.imgs.begin(u.clone()) && !self.get_image(&u) {
+        for (u, by) in asked {
+            if self.imgs.begin(u.clone()) && !self.get_image(&u, by) {
                 self.imgs.loaded(&u, None);
             }
         }
     }
 
-    fn get_image(&mut self, key: &Rc<str>) -> bool {
+    /// `by`: the element, or `css`.
+    fn get_image(&mut self, key: &Rc<str>, by: &'static str) -> bool {
         let (u, how) = key.split_once(images::CORS).unwrap_or((&**key, ""));
         let Some(u) = self.resolve(u) else { return false };
-        let r = Request { cors: !how.is_empty(), credentials: how != "a" || super::fetch::same(&self.site(), &u), ..Request::get(u, Kind::Image, Some(self.site())) };
-        self.request(r, Want::Image(key.clone()));
+        let r = image_request(u, how, self.site());
+        let note = Some(Note { to: self.tally.clone(), by, held: false });
+        self.request(Request { note, ..r }, Want::Image(key.clone()));
         true
     }
     pub fn image_done(&mut self, u: &str, r: Option<Response>) {
         let page = self.site();
         let (from, how) = u.split_once(images::CORS).unwrap_or((u, ""));
         let own = |u: &Url| super::fetch::same(&page, u);
-        let own = Url::parse(from).is_some_and(|u| own(&u)) && r.as_ref().is_some_and(|r| own(&r.url));
+        let own = r.as_ref().is_some_and(|r| serve::open(r).unwrap_or_else(|| Url::parse(from).is_some_and(|u| own(&u)) && own(&r.url)));
         // As in `get_image`: whatever is not 'a' went out with cookies, and then `*` is no leave.
         let r = r.filter(|r| own || how.is_empty() || super::fetch::allowed(r, &page.origin(), how != "a"));
         if let Some(i) = self.imgs.map.get_mut(u) {
@@ -1003,12 +1194,10 @@ impl Doc {
             }
         }
         // `rel="preload stylesheet"` is both; VitePress writes it like that.
-        if (self.rel(n, "preload") || self.rel(n, "prefetch")) && !self.rel(n, "stylesheet") {
-            // A preload fires `load` so that the rel-swap pattern works.
-            if self.d.attr(n, "as").is_some_and(|a| a == "style") {
-                self.sheet_events.push((n, true));
+        if !self.rel(n, "stylesheet") {
+            if ["modulepreload", "preload", "prefetch"].iter().any(|r| self.rel(n, r)) {
+                return self.link_ahead(n);
             }
-            return;
         }
         let off = self.d.attr(n, "disabled").is_some();
         if off && self.sources.get(&n).is_some_and(|s| s.rules.is_some() && self.resolve(&href).is_some_and(|u| s.url == u.to_string())) {
@@ -1039,27 +1228,121 @@ impl Doc {
         if !self.may_load(Dir::StyleElem, &u, &t) {
             return self.sheet_events.push((n, false));
         }
+        let sums = t.sums.clone();
         let guard = self.guard(Dir::StyleElem, t);
         let how = self.d.attr(n, "crossorigin");
         let (r, how) = (style_request(u, how, self.site()), how.map(Arc::from));
-        self.request(Request { late, guard, ..r }, Want::Sheet(n, how));
+        let want = Want::Sheet(n, how, sums.as_str().into());
+        self.request(Request { late, guard, sums, ..r }, want);
+    }
+
+    /// `<link>` with `preload`, `modulepreload` or `prefetch`.
+    fn link_ahead(&mut self, n: NodeId) {
+        let l = self.d.el(n).map_or(vec![], |e| e.attrs.iter().map(|a| (a.0.as_str().to_string(), a.1.to_string())).collect());
+        let t = self.trust(n, self.parsing);
+        self.ask_ahead(n, &l, t);
+    }
+    /// The same for the links that the server has sent with the page. Nobody hears what becomes of them.
+    pub fn linked(&mut self, r: &Response) {
+        for (_, v) in r.headers.iter().filter(|h| h.0.eq_ignore_ascii_case("link")) {
+            for (href, mut l) in super::early::links(v).into_iter().take(100) {
+                l.retain(|a| a.0 != "href");
+                l.push(("href".into(), href));
+                let t = super::early::trust(|k| l.iter().find(|a| a.0 == k).map(|a| a.1.as_str()));
+                self.ask_ahead(0, &l, t);
+            }
+        }
+    }
+    /// Asks for something that the page is going to need. Whoever needs it gets the answer, and the link hears when it is there.
+    /// Kinds of files that nobody would take are left alone.
+    fn ask_ahead(&mut self, n: NodeId, l: &[(String, String)], t: Trust) {
+        let a = |k: &str| l.iter().find(|a| a.0 == k).map(|a| a.1.trim());
+        let low = |k: &str| a(k).unwrap_or("").to_ascii_lowercase();
+        let rel = low("rel");
+        let has = |k: &str| rel.split_ascii_whitespace().any(|r| r == k);
+        let (module, later, what, ty) = (has("modulepreload"), !has("preload"), low("as"), low("type"));
+        if !(module || has("preload") || has("prefetch")) || !a("media").is_none_or(|m| media_matches(&tokenize(m), &self.st.env)) {
+            return;
+        }
+        let shows = ty.is_empty() || match what.as_str() {
+            "script" => ty == "module" || ty.contains("javascript") || ty.contains("ecmascript"),
+            "style" => ty == "text/css",
+            "font" => ["woff", "ttf", "otf", "sfnt", "truetype", "opentype"].iter().any(|t| ty.contains(t)),
+            "image" => crate::css::values::shows(&ty),
+            _ => true,
+        };
+        if !module && !later && (!shows || !matches!(what.as_str(), "script" | "style" | "font" | "image" | "fetch")) {
+            return;
+        }
+        let set = if what == "image" { a("imagesrcset").and_then(|s| images::ahead(s, a("imagesizes"), a("href"), &self.st.env)) } else { None };
+        let Some(u) = set.or(a("href").map(str::to_string)).filter(|h| !h.is_empty()).and_then(|h| self.resolve(&h)) else { return };
+        // Nothing else can be a module.
+        if module && matches!(what.as_str(), "audio" | "document" | "embed" | "fetch" | "font" | "frame" | "iframe" | "image" | "manifest" | "object" | "report" | "style" | "text" | "track" | "video" | "webidentity" | "xslt") {
+            return self.sheet_events.push((n, false));
+        }
+        let id = format!("{module} {later} {what} {:?} {} {u}", t.cross, t.sums);
+        if n != 0 && self.links.insert(n, id.clone()) == Some(id) || self.links.len() > 5000 {
+            return;
+        }
+        let site = self.site();
+        let plain = |u: Url, kind: Kind| {
+            let credentials = t.cross.is_none_or(|c| c) || super::fetch::same(&site, &u);
+            Request { cors: t.cross.is_some(), credentials, always: t.cross == Some(true), ..Request::get(u, kind, Some(site.clone())) }
+        };
+        let r = match what.as_str() {
+            _ if module => return self.pre.push(Pre::Script(n, u.to_string(), true, t)),
+            "script" if !later => return self.pre.push(Pre::Script(n, u.to_string(), false, t)),
+            "fetch" if !later => return self.pre.push(Pre::Fetch(n, u.to_string(), t.cross)),
+            "script" => script_request(u, false, t.cross, &site),
+            "style" => style_request(u, a("crossorigin"), site.clone()),
+            // Without `crossorigin` it is not what `@font-face` asks for.
+            "font" if t.cross == Some(false) => font_request(u, site.clone()),
+            "font" => plain(u, Kind::Font),
+            "image" => image_request(u, match t.cross { None => "", Some(true) => "c", Some(false) => "a" }, site.clone()),
+            _ => plain(u, Kind::Fetch),
+        };
+        let dir = dir_of(r.kind);
+        if !self.may_load(dir, &r.url, &t) {
+            return self.sheet_events.push((n, false));
+        }
+        let guard = self.guard(dir, t.clone());
+        if later {
+            // It only has to be in the cache when another page wants it.
+            let headers = vec![("Sec-Purpose".into(), "prefetch".into())];
+            return self.request(Request { guard, headers, late: true, ..r }, Want::Ahead(n, String::new(), String::new()));
+        }
+        let r = Request { sums: if what == "style" { t.sums.clone() } else { String::new() }, ..r };
+        let k = key(&r);
+        if self.asked_for.contains(&k) || self.ahead.contains_key(&k) {
+            // It is there already, or on its way.
+            return self.sheet_events.push((n, true));
+        }
+        if r.url.is_http() {
+            self.ahead.insert(k.clone(), Ahead::Coming);
+        }
+        self.request(Request { guard, ..r }, Want::Ahead(n, k, t.sums));
     }
 
     /// Whether an answer may be read as a style sheet, going by what the server calls it: the rules that
     /// happen to be found in something else would tell the page what is in it. Old pages get their own
     /// sheets under any name, as in other browsers, but nothing of another site.
     fn is_sheet(&self, r: &Response) -> bool {
-        let (mime, own) = (r.mime(), !r.url.is_http() || super::fetch::same(&self.site(), &r.url));
+        let (mime, own) = (r.mime(), serve::open(r).unwrap_or_else(|| !r.url.is_http() || super::fetch::same(&self.site(), &r.url)));
         r.status < 400 && (mime == "text/css" || !super::fetch::nosniff(r) && (mime.is_empty() || self.d.quirks && own))
     }
-    pub fn sheet_done(&mut self, n: NodeId, how: Option<&str>, r: Result<Response, String>) {
+    /// Returns what the console should hear of it.
+    pub fn sheet_done(&mut self, n: NodeId, how: Option<&str>, sums: &str, r: Result<Response, String>) -> Option<String> {
         let page = self.site();
         let own = |u: &Url| super::fetch::same(&page, u);
-        let near = self.sources.get(&n).and_then(|s| Url::parse(&s.url)).is_some_and(|u| own(&u)) && matches!(&r, Ok(r) if own(&r.url));
+        let near = |r: &Response| self.sources.get(&n).and_then(|s| Url::parse(&s.url)).is_some_and(|u| own(&u)) && own(&r.url);
+        let near = r.as_ref().is_ok_and(|r| serve::open(r).unwrap_or_else(|| near(r)));
         // With `crossorigin` it only counts if its site agrees, and then scripts may read it as well.
         let agreed = |r: &Response| how.is_some_and(|h| super::fetch::allowed(r, &page.origin(), h.eq_ignore_ascii_case("use-credentials")));
         let ok = matches!(&r, Ok(r) if self.is_sheet(r) && (near || how.is_none() || agreed(r)));
         let open = near || how.is_some();
+        let r = r.and_then(|r| if ok { csp::sound(sums, open, &r.body).map(|_| r) } else { Err(String::new()) });
+        let why = r.as_ref().err().filter(|_| ok).map(|e| format!("Failed to load the style sheet {}: {e}", self.sources.get(&n).map_or("", |s| &s.url)));
+        let ok = r.is_ok();
         if let (true, Ok(r)) = (ok, r) {
             let text = r.text();
             let rules = timed(format_args!("parse {}", r.url), || linked_sheet(&text, &r.url, &mut self.st.layers, None));
@@ -1070,6 +1353,7 @@ impl Doc {
             self.sheets_dirty = true;
         }
         self.sheet_events.push((n, ok));
+        why
     }
     pub fn import_done(&mut self, u: String, layer: Option<u32>, r: Result<Response, String>) {
         let rules = match r {
@@ -1133,6 +1417,9 @@ impl Doc {
     }
     /// What is in `n` changes. If it is a `<style>`, that makes a new sheet, without the edits of the old one.
     pub fn style_text(&mut self, n: NodeId) {
+        if self.csp.strict() != 0 && self.d.tag(n) == "script" {
+            self.touched.insert(n);
+        }
         if self.d.tag(n) == "style" {
             if self.sources.get(&n).is_some_and(|s| s.off || s.edited.is_some()) {
                 self.sources.remove(&n);
@@ -1296,8 +1583,9 @@ impl Doc {
             if self.wants.values().any(|(w, _)| matches!(w, Want::Font(u) if *u == src)) {
                 continue;
             }
-            if !self.get(&src, Kind::Font, Want::Font(src.clone())) {
-                self.font_done(&src, None);
+            match self.resolve(&src) {
+                Some(u) => self.request(font_request(u, self.site()), Want::Font(src)),
+                None => self.font_done(&src, None),
             }
         }
     }
@@ -1517,6 +1805,9 @@ impl Doc {
         }
         let mut list = List::new(&mut c, blank, &set.kept, &news);
         drop(news);
+        if !self.first.1 {
+            self.first = list.shows();
+        }
         let (moved, areas) = match set.drawn.take().filter(|d| d.view == view && d.blank == blank) {
             Some(d) => changes(&d, &list, open),
             _ => (None, vec![view]),
@@ -1644,6 +1935,17 @@ impl Doc {
 
     /// The box around an element inside an `<svg>` in its own coordinates, and the way to the viewport.
     pub fn svg_box(&mut self, n: NodeId) -> Option<(Rect, Mat)> {
+        let (root, b, area) = self.svg_root(n)?;
+        let (r, m) = crate::svg::Ruler { d: &self.d, st: &mut self.st, fonts: &mut self.fonts }.measure(root, n, &area);
+        Some((r, self.l.to_view(&self.d, b).mul(&m)))
+    }
+    /// The letters of a text in an `<svg>`.
+    pub fn svg_letters(&mut self, n: NodeId) -> Vec<crate::svg::Letter> {
+        let Some((root, _, area)) = self.svg_root(n) else { return vec![] };
+        crate::svg::Ruler { d: &self.d, st: &mut self.st, fonts: &mut self.fonts }.letters(root, n, &area)
+    }
+    /// The outermost `<svg>` around something in one, its box, and the area for what it holds.
+    fn svg_root(&self, n: NodeId) -> Option<(NodeId, BoxId, Rect)> {
         if self.d.el(n)?.ns != Ns::Svg {
             return None;
         }
@@ -1657,8 +1959,7 @@ impl Doc {
         }
         let q = &self.l.b[b as usize];
         let area = Rect::new(0., 0., q.w, q.h).inset(std::array::from_fn(|k| q.bw[k] + q.pad[k]));
-        let (r, m) = crate::svg::Ruler { d: &self.d, st: &mut self.st, fonts: &mut self.fonts }.measure(root, n, &area);
-        Some((r, self.l.to_view(&self.d, b).mul(&m)))
+        Some((root, b, area))
     }
 
     /// Viewport rectangles of a rendered-text range within one text node, as high as its lines.
@@ -1998,7 +2299,7 @@ mod tests {
                 d.d.set_attr(n, "crossorigin", now);
                 d.sources.insert(n, Source { url: from.into(), ..Default::default() });
                 let headers = allow.split(';').filter_map(|h| h.split_once(": ")).map(|(k, v)| (k.into(), v.into())).collect();
-                d.sheet_done(n, how, Ok(Response { url, status: 200, status_text: String::new(), headers, body: Arc::new(b"a{color:red}".to_vec()), redirected: false }));
+                d.sheet_done(n, how, "", Ok(Response { url, status: 200, status_text: String::new(), headers, body: Arc::new(b"a{color:red}".to_vec()), redirected: false, times: Default::default() }));
                 d.sources[&n].rules.is_some().then(|| !d.sheet_shut(n) && d.sheet_list(n).len() == 1)
             };
             let (own, other) = ("https://shop.example/a.css", "https://cdn.example/a.css");
@@ -2008,6 +2309,63 @@ mod tests {
             assert_eq!([go(other, None, "", ""), go(other, None, all, "anonymous"), go(other, None, us, "use-credentials")], [Some(false); 3]);
             assert_eq!([go(other, Some(""), "", ""), go(other, Some("use-credentials"), all, "anonymous")], [None; 2]);
             assert_eq!([go(other, Some("anonymous"), all, ""), go(other, Some("use-credentials"), us, "")], [Some(true); 2]);
+        });
+    }
+    /// What links ask for in advance, and who gets it.
+    #[test]
+    fn what_links_ask_for() {
+        crate::page::worlds::tests::page("<body><link>", |js, _| {
+            let mut d = js.host.doc.borrow_mut();
+            let n = (1..).find(|n| d.d.tag(*n) == "link").unwrap();
+            let mut link = |l: &str| {
+                let l: Vec<(String, String)> = l.split(' ').map(|a| a.split_once('=').unwrap()).map(|(k, v)| (k.into(), v.into())).collect();
+                let t = super::super::early::trust(|k| l.iter().find(|a| a.0 == k).map(|a| a.1.as_str()));
+                (d.ahead.clear(), d.pre.clear(), d.sheet_events.clear(), d.links.clear());
+                d.ask_ahead(n, &l, t);
+                let pre = d.pre.iter().map(|p| match p {
+                    Pre::Script(_, u, module, t) => format!("script {u} {module} {:?}", t.cross),
+                    Pre::Fetch(_, u, how) => format!("fetch {u} {how:?}"),
+                });
+                pre.chain(d.ahead.keys().cloned()).chain(d.sheet_events.iter().map(|e| format!("event {}", e.1))).collect::<Vec<_>>().join(" ")
+            };
+            assert_eq!(link("rel=preload as=script href=x.js"), "script https://shop.example/a/x.js false None");
+            assert_eq!(link("rel=modulepreload href=x.js crossorigin=use-credentials"), "script https://shop.example/a/x.js true Some(true)");
+            assert_eq!(link("rel=preload as=fetch href=/x crossorigin="), "fetch https://shop.example/x Some(false)");
+            // What nobody is going to want: other kinds of files, and those that only another window would show.
+            for l in ["rel=preload href=x", "rel=preload as=nonsense href=x", "rel=preload as=image type=image/nonsense href=x", "rel=preload as=style type=text/plain href=x", "rel=preload as=style media=print href=x", "rel=preload as=style href=", "rel=stylesheet as=style href=x"] {
+                assert_eq!(link(l), "", "{l}");
+            }
+            assert_eq!(link("rel=modulepreload as=image href=x"), "event false");
+            // It is for whoever asks in the same way.
+            let (site, u) = (d.site(), |s: &str| Url::parse(s).unwrap());
+            let sheet = |to: &str, how| key(&style_request(u(to), how, site.clone()));
+            let own = sheet("https://shop.example/x.css", None);
+            assert_eq!(own, sheet("https://shop.example/x.css#a", None));
+            let l: HashSet<String> = [None, Some(""), Some("use-credentials")].into_iter().map(|h| sheet("https://cdn.example/x.css", h)).collect();
+            assert_eq!(l.len(), 3);
+            let answer = |s: &str, status| Ok(Response { url: u(s), status, status_text: String::new(), headers: vec![], body: Arc::new(b"a".to_vec()), redirected: false, times: Default::default() });
+            // Before it is there, and after that. Whoever comes next asks the server.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let hear = || {
+                let tx = tx.clone();
+                Box::new(move |r: Result<Response, String>| tx.send(r.is_ok()).unwrap())
+            };
+            d.ahead.insert(own.clone(), Ahead::Coming);
+            d.claim(&own, hear());
+            assert!(rx.try_recv().is_err());
+            d.ahead_done(n, own.clone(), "", answer("https://shop.example/x.css", 200));
+            assert_eq!((rx.try_recv(), d.ahead.len(), d.sheet_events.pop()), (Ok(true), 0, Some((n, true))));
+            d.ahead.insert(own.clone(), Ahead::Coming);
+            d.ahead_done(n, own.clone(), "", answer("https://shop.example/x.css", 200));
+            d.claim(&own, hear());
+            assert_eq!((rx.try_recv(), d.ahead.len()), (Ok(true), 0));
+            // Something else than what `integrity` says is for nobody.
+            const NOT: &str = "sha256-a4ayc/80/OGda4BO/1o/V0etpOqiLx1JwB5S3beHW0s=";
+            for (sums, status, ok) in [(NOT, 200, false), ("", 404, false)] {
+                d.ahead.insert(own.clone(), Ahead::Coming);
+                d.ahead_done(n, own.clone(), sums, answer("https://shop.example/x.css", status));
+                assert_eq!(d.sheet_events.pop(), Some((n, ok)));
+            }
         });
     }
     #[test]

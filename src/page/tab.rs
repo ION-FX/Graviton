@@ -8,6 +8,8 @@ use super::frames::{self, Open, Within};
 use super::host::{Due, Host, Nav, Sessions};
 use super::input;
 use super::js::{self, call, fire, Js};
+use super::serve::Seat;
+use super::wish::Wish;
 use super::{local, windows, Cmd, Frame, Look, Msg, Out, Sink};
 use crate::gfx::font::Fonts;
 use crate::gfx::{Canvas, Rect};
@@ -19,8 +21,10 @@ use crate::net::csp::{self, Broken, Csp, Dir, Guard, Live, Trust};
 use crate::net::url::Url;
 use crate::apart::{inside, ELSEWHERE, SAVED};
 use crate::shell::downloads::{self, Saver, Source};
+use crate::serve::talk;
 use crate::util::timed;
 use crate::net::pieces::Took;
+use crate::net::times::{Note, Tally};
 use crate::net::{net, Kept, Kind, Request, Response, BLOCKED};
 use rquickjs::Ctx;
 use std::collections::{HashMap, VecDeque};
@@ -68,7 +72,7 @@ impl Handle {
         // 1 only says that the next page is there.
         let first = leaves(&c) && [0, 1].iter().any(|a| self.away.compare_exchange(*a, now, Ordering::SeqCst, Ordering::SeqCst).is_ok());
         // Its thread may be waiting for the user.
-        if ask::hear(&self.stop, &c) {
+        if ask::hear(&self.stop, &c) || super::wish::hear(&c) {
             return;
         }
         let _ = self.tx.send(Msg::Cmd(c));
@@ -165,6 +169,10 @@ pub struct Load {
     rules: Csp,
     stop: Arc<AtomicBool>,
     early: Option<Arc<Early>>,
+    /// Hears of it, and of all that the page asks for then.
+    tally: Arc<Tally>,
+    /// The place that it will have among those that can have a service worker.
+    seat: Option<Arc<Seat>>,
 }
 impl Load {
     /// Whether a server has to be asked for it. All else is there in a moment.
@@ -300,6 +308,8 @@ pub struct Tab {
     cert: Option<String>,
     /// `navigate` has seen that click, for the load that `start` begins next.
     agreed: bool,
+    /// Who hears of the load that `start` begins next: the page around, if this is a frame.
+    note: Option<Note>,
 }
 impl Drop for Tab {
     fn drop(&mut self) {
@@ -415,7 +425,7 @@ impl Tab {
         super::frame_doc::register(win, above, &bridge_tx, &tx);
         let focused = cfg.within.is_none();
         let calm = Calm { since: Instant::now(), ran: (0, 0), hold: Instant::now(), pause: Instant::now(), spent: Duration::ZERO, packed: 0 };
-        Tab { win, bridge_rx, bridge_tx, calm, seen: true, fresh: cfg.within.is_some(), held: None, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), fit: None, bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![], cert: None, agreed: false }
+        Tab { win, bridge_rx, bridge_tx, calm, seen: true, fresh: cfg.within.is_some(), held: None, cfg, out, tx, rx, stop, away, hist: vec![], at: 0, page: None, load: None, asked: None, film: String::new(), media: 0, looked: Instant::now(), next: 1, focused, sessions, far: Default::default(), last_frame: Instant::now(), last_film: Instant::now(), beat: Instant::now(), cost: Duration::ZERO, still: 0, pointer: (-1., -1.), geo: (None, vec![], 0.), fit: None, bare: false, blink: Instant::now(), blinks: 0, trimmed: Trim::default(), closing: false, detached: false, old: None, ahead: None, spare: None, costs: VecDeque::new(), early: vec![], cert: None, agreed: false, note: None }
     }
 
     fn run(mut self) {
@@ -500,6 +510,9 @@ impl Tab {
         if let Some(t) = p.host.ext.borrow().due() {
             w = w.min(t);
         }
+        if let Some(t) = p.host.post_due() {
+            w = w.min(t);
+        }
         if self.cfg.visible {
             if let Some(f) = self.frame_due(p) {
                 w = w.min(f);
@@ -539,7 +552,7 @@ impl Tab {
     }
     /// Whether somebody listens to the page, or a server wants to hear from it.
     fn needed(&self, p: &Page) -> bool {
-        self.media & super::rest::HEARD != 0 || !p.host.sockets.borrow().is_empty()
+        self.media & super::rest::HEARD != 0 || !p.host.sockets.borrow().is_empty() || p.host.peers.any()
     }
     /// How long until a page that nobody sees may run something.
     fn slow_wait(&self, p: &Page) -> Option<Duration> {
@@ -1011,9 +1024,12 @@ impl Tab {
             (self.out)(Out::Size(d.l.needs.0, d.l.needs.1));
         }
         let layout = self.last_frame.elapsed();
+        // What scripts of the page want to know about that.
+        let (tx, gen) = (self.tx.clone(), p.doc);
+        let tell = |seen| if h.clock.painted(seen) { drop(tx.send(Msg::Timed { gen })) };
         if !d.need_paint {
             self.still += 1;
-            return;
+            return tell((false, false));
         }
         p.painted = true;
         let (ui, k) = (h.ui.borrow(), d.scale);
@@ -1036,6 +1052,7 @@ impl Tab {
                 out(Out::Frame(Frame { size, full, moved, parts, hole, over, dim, film }));
             }
         }));
+        tell(d.first);
         let (rec, all) = (d.recorded.saturating_duration_since(self.last_frame), self.last_frame.elapsed());
         drop(d);
         let ms = |d: Duration| d.as_secs_f32() * 1e3;
@@ -1186,16 +1203,19 @@ impl Tab {
                     timed("new page", || self.commit(l, res));
                 }
             }
-            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
+            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Rtc { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Timed { gen } | Msg::Sound { gen } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Own { gen, .. } | Msg::Wished { gen, .. } | Msg::Served { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
             Msg::Net { gen, id, .. } if self.page.as_ref().is_some_and(|p| matches!(p.host.doc.borrow().wants.get(&id), Some((Want::Js(_), _)))) => self.arrived(gen, m),
             Msg::Net { gen, id, res } => {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
                 let h = &p.host;
                 let Some((w, _)) = h.doc.borrow_mut().wants.remove(&id) else { return };
-                let res = h.doc.borrow_mut().answered(id, res, |r| r.redirected.then(|| r.url.clone()));
+                let res = h.doc.borrow_mut().answered(id, res, super::serve::led);
                 let body = |r: Result<Response, String>| r.ok().filter(|r| r.status < 400);
                 match w {
-                    Want::Sheet(n, how) => h.doc.borrow_mut().sheet_done(n, how.as_deref(), res),
+                    Want::Sheet(n, how, sums) => {
+                        let e = h.doc.borrow_mut().sheet_done(n, how.as_deref(), &sums, res);
+                        e.into_iter().for_each(|e| h.log("error", e));
+                    }
                     Want::Import(u, layer) => h.doc.borrow_mut().import_done(u, layer, res),
                     // Some servers send a picture that says "not found", with that status.
                     Want::Image(u) => {
@@ -1206,7 +1226,9 @@ impl Tab {
                         d.image_done(&u, res.ok());
                     }
                     Want::Font(u) => {
-                        let f = body(res).and_then(|r| crate::gfx::woff::to_sfnt(&r.body));
+                        let page = h.site();
+                        let may = |r: &Response| super::serve::open(r).unwrap_or_else(|| !r.url.is_http() || super::fetch::same(&page, &r.url) || super::fetch::allowed(r, &page.origin(), false));
+                        let f = body(res).filter(may).and_then(|r| crate::gfx::woff::to_sfnt(&r.body));
                         h.doc.borrow_mut().font_done(&u, f)
                     }
                     Want::Icon => {
@@ -1216,6 +1238,7 @@ impl Tab {
                             }
                         }
                     }
+                    Want::Ahead(n, k, sums) => h.doc.borrow_mut().ahead_done(n, k, &sums, res),
                     Want::Js(_) | Want::Module(_) => {}
                 }
             }
@@ -1231,7 +1254,18 @@ impl Tab {
                 }
             }
             Msg::Post(_) => {}
-            Msg::Detached => self.detached = true,
+            Msg::Detached => {
+                self.detached = true;
+                // Nothing comes any more, and what is there is no document of the site now.
+                if let Some(l) = self.load.take() {
+                    l.stop.store(true, Ordering::Relaxed);
+                    l.seat.iter().for_each(|s| s.leave());
+                }
+                if let Some(p) = &self.page {
+                    p.host.aloud.end_all();
+                    p.host.doc.borrow().seat.iter().for_each(|s| s.leave());
+                }
+            }
             Msg::Bridge => {
                 self.stand_in();
                 if let Some(p) = &self.page {
@@ -1243,6 +1277,8 @@ impl Tab {
                 }
                 self.taken();
             }
+            // Of a frame that may not be there any more.
+            Msg::Kid { ev: ev @ Out::Wish { what: Wish::End, .. }, .. } => (self.out)(ev),
             Msg::Kid { gen, node, win, ev } => {
                 // Who has asked, if a frame wants this page to go somewhere: one for each such message, see `SENDERS`.
                 let by = if matches!(ev, Out::Leave { .. }) { senders(|s| s.get_mut(&win).and_then(|q| q.pop_front())).flatten() } else { None };
@@ -1390,6 +1426,7 @@ impl Tab {
                 if self.cfg.within.is_none() {
                     self.warn();
                 }
+                self.load.iter().flat_map(|l| &l.seat).for_each(|s| s.leave());
                 self.leave();
                 self.closing = true;
                 return;
@@ -1475,6 +1512,7 @@ impl Tab {
                         d.need_paint = true;
                         d.painted = false;
                         d.stage.clear();
+                        d.seat.iter().for_each(|s| s.seen(on, self.focused));
                     }
                     let root = p.host.doc.borrow().d.root;
                     p.js.cx.with(|cx| {
@@ -1506,6 +1544,7 @@ impl Tab {
         }
         if let Cmd::Focus(on) = c {
             self.focused = on;
+            self.page.iter().for_each(|p| p.host.doc.borrow().seat.iter().for_each(|s| s.seen(self.cfg.visible, on)));
         }
         (self.blink, self.blinks) = (Instant::now(), 0);
         let scrolls = match &c {
@@ -1684,7 +1723,7 @@ impl Tab {
 
     /// Where a frame goes is decided outside.
     fn open(&mut self, o: Open) {
-        let Open { nav, from, text } = o;
+        let Open { nav, from, text, note } = o;
         let Some(u) = Url::parse(&nav.url).filter(|u| u.scheme != "javascript") else { return };
         let how = if nav.replace || self.hist.is_empty() { How::Replace } else { How::Push };
         let same = self.page.as_ref().is_some_and(|p| p.host.doc.borrow().url.without_fragment() == u.without_fragment());
@@ -1694,9 +1733,10 @@ impl Tab {
         let referrer = if !from.is_http() || from.scheme == "https" && u.scheme == "http" { String::new() } else if from.origin() == u.origin() { from.without_fragment().to_string() } else { format!("{}/", from.origin()) };
         // Such a text is in standards mode without saying so.
         let Some((text, base)) = text else {
+            self.note = note;
             return self.start(u, how, nav.post, referrer, Some(from), Kept::Fresh, (nav.rules, nav.form));
         };
-        let r = Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(format!("<!doctype html>{text}").into_bytes()), redirected: false };
+        let r = Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(format!("<!doctype html>{text}").into_bytes()), redirected: false, times: Default::default() };
         self.start(u, how, None, referrer, Some(from), Kept::Fresh, (nav.rules, false));
         if let Some(l) = &mut self.load {
             // Not the empty page that `start` has found.
@@ -1722,6 +1762,7 @@ impl Tab {
     pub fn start(&mut self, u: Url, how: How, post: Option<(String, Body)>, referrer: String, from: Option<Url>, kept: Kept, (rules, form): (Csp, bool)) {
         // Only `navigate` says so, and for this one load: frames, other windows and the history never do.
         let agreed = std::mem::take(&mut self.agreed);
+        let note = self.note.take();
         if external_url_ok(&u.to_string()) {
             return self.open_external(&u, from.is_some());
         }
@@ -1742,7 +1783,7 @@ impl Tab {
         }
         let id = self.next;
         self.next += 1;
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, tally) = (Arc::new(AtomicBool::new(false)), Arc::new(Tally::default()));
         if self.cfg.within.is_none() && u.is_http() {
             crate::util::mark(|| "go".into());
         }
@@ -1754,7 +1795,7 @@ impl Tab {
         }
         // Nobody goes back to the empty page.
         let how = if first && how == How::Push && self.page.is_some() { How::Replace } else { how };
-        self.load = Some(Load { id, how, kept, post: post.clone(), referrer, asked: u.to_string(), from: from.clone(), base: None, rules: rules.clone(), stop: stop.clone(), early: None });
+        self.load = Some(Load { id, how, kept, post: post.clone(), referrer, asked: u.to_string(), from: from.clone(), base: None, rules: rules.clone(), stop: stop.clone(), early: None, tally: tally.clone(), seat: None });
         let (tx, halt, away) = (self.tx.clone(), self.stop.clone(), self.away.clone());
         let send = move |res| {
             // The page that is there may have asked something. It is over, and must not hold the next one.
@@ -1776,7 +1817,7 @@ impl Tab {
             let b = l.lock().unwrap().get(&u.to_string()).cloned();
             // A page around a picture would not find it.
             let save = |m: &str| framed.is_none() && ["image/", "video/", "audio/"].iter().any(|t| m.starts_with(t));
-            return send(b.and_then(|(b, mime)| Some((b.whole().ok()?, mime))).map(|(body, mime)| Response { url: u, status: 200, status_text: "OK".into(), headers: [save(&mime).then(|| ("content-disposition".into(), "attachment".into())), Some(("content-type".into(), mime))].into_iter().flatten().collect(), body, redirected: false }).ok_or("The address does not exist any more.".into()));
+            return send(b.and_then(|(b, mime)| Some((b.whole().ok()?, mime))).map(|(body, mime)| Response { url: u, status: 200, status_text: "OK".into(), headers: [save(&mime).then(|| ("content-disposition".into(), "attachment".into())), Some(("content-type".into(), mime))].into_iter().flatten().collect(), body, redirected: false, times: Default::default() }).ok_or("The address does not exist any more.".into()));
         }
         if !u.is_http() && !u.is_ext() && u.scheme != "data" && !(u.scheme == "graviton-cert" && agreed && framed.is_none() && post.is_none()) {
             // Web pages must not open local files.
@@ -1798,7 +1839,11 @@ impl Tab {
             r.body = body;
         }
         (r.kept, r.replace) = (kept, how != How::Push || self.hist.is_empty());
-        r.cancel = Some(stop);
+        (r.cancel, r.note) = (Some(stop), note);
+        // The page that is there now, or the one around it, is who wants it.
+        let seat = r.url.is_http().then(|| Seat::new(kept == Kept::Never));
+        let maker = self.page.as_ref().and_then(|p| Some(p.host.doc.borrow().seat.as_ref()?.no));
+        r.by = seat.as_ref().and_then(|s| s.first(&r, maker.unwrap_or(0)));
         let guard = |rules: Csp, dir, also| Guard { rules, dir, trust: Trust::default(), upgrade, also };
         let of_frame = around.filter(|c| !c.is_empty()).map(|c| guard(c, Dir::Frame, None));
         r.guard = if form && !rules.is_empty() { Some(guard(rules, Dir::Form, of_frame.map(Box::new))) } else { of_frame.or_else(|| upgrade.then(|| guard(Csp::default(), Dir::Frame, None))) }.map(Arc::new);
@@ -1818,12 +1863,14 @@ impl Tab {
                 out(Out::Load(l));
                 Some(Took::File(Box::new(s)))
             };
-            let e = Early::follow(&mut r, self.cfg.within.clone(), save, move |r| begin(Ok(r)));
-            l.early = Some(e.clone());
+            let e = Early::follow(&mut r, tally.clone(), seat.clone(), self.cfg.within.clone(), save, move |r| begin(Ok(r)));
+            (l.early, l.seat) = (Some(e.clone()), seat);
+            tally.ask();
             net().fetch(r, move |res| {
                 if let Some(s) = saver.lock().unwrap().take() {
                     return s.end(res);
                 }
+                res.iter().for_each(|r| tally.came(r, true));
                 // Some of the page is better than none.
                 if !e.finish() {
                     if let Ok(r) = &res {
@@ -2025,6 +2072,8 @@ impl Tab {
         let Some(p) = self.page.take() else { return };
         self.farewell(&p, false);
         self.clear_up();
+        // It is only a picture from here on.
+        p.host.doc.borrow().seat.iter().for_each(|s| s.leave());
         self.old = Some(p);
         if super::heap_use().0 > LARGE {
             self.clear_up();
@@ -2038,6 +2087,7 @@ impl Tab {
         p.host.deadline.set(Some(Instant::now() + FAREWELL));
         p.js.cx.with(|cx| {
             fire(&cx, &p.host, -1, "PageTransitionEvent", "pagehide", false, false, None);
+            call::<_, ()>(&cx, &p.host, "silence", (!stays,));
             if !stays {
                 // Other windows keep what they know of its objects.
                 call::<_, ()>(&cx, &p.host, "bequeath", ());
@@ -2077,6 +2127,12 @@ impl Tab {
         d.csp = Live::new(rules.clone().within(&rules));
         if d.site().origin() != "null" {
             (d.blobs, d.lent.to) = (w.blobs.clone(), w.blobs.clone());
+        }
+        let site = d.site();
+        if w.seat > 0 && Seat::fits(&site) {
+            let s = Seat::new(false);
+            s.open(self.tx.clone(), doc, &d.url, talk::Kind::Frame, w.seat);
+            d.seat = Some(s);
         }
         d.framed = Some(w.dark.load(Ordering::Relaxed));
         (d.d.no_scroll, d.d.aside) = (w.no_scroll, !self.focused);
@@ -2165,7 +2221,7 @@ impl Tab {
                 let u = Url::parse("about:blank").unwrap();
                 let (body, token) = if within.is_some() && (e == BLOCKED || csp::told(&e).is_some()) { (String::new(), None) } else { error_page(&e) };
                 cert = token.filter(|_| within.is_none()).and_then(|t| Url::parse(&format!("graviton-cert:{t}"))).map(|u| u.to_string());
-                Response { url: u, status: 0, status_text: String::new(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(body.into_bytes()), redirected: false }
+                Response { url: u, status: 0, status_text: String::new(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(body.into_bytes()), redirected: false, times: Default::default() }
             }
         };
         let mime = r.mime();
@@ -2241,7 +2297,11 @@ impl Tab {
                 self.push(Entry { url: shown.clone(), title: String::new(), state: "null".into(), doc, scroll: (0., 0.), post: l.post.clone(), rules: handed });
             }
         }
-        let early = l.early.clone().filter(|_| !failed).unwrap_or_default();
+        // Of one that a server still sends the rest follows, if it is not there already.
+        if l.is_http() || l.tally.page().is_none() {
+            l.tally.came(&r, !l.is_http());
+        }
+        let early = l.early.clone().filter(|_| !failed).unwrap_or_else(|| Arc::new(Early::new(l.tally.clone())));
         let known = html && early.knows();
         let mut open = false;
         let src = if known {
@@ -2284,7 +2344,15 @@ impl Tab {
             None => rules,
         });
         d.status = r.status;
-        let own = d.site().origin();
+        // A page without an address of its own has the service worker of the one that made it.
+        let site = d.site();
+        d.seat = l.seat.clone().or_else(|| within.as_ref().filter(|w| w.seat > 0 && d.from.is_some()).map(|_| Seat::new(false))).filter(|_| !failed && Seat::fits(&site));
+        if let Some(s) = &d.seat {
+            let kind = if within.is_some() { talk::Kind::Frame } else { talk::Kind::Page };
+            s.open(self.tx.clone(), doc, &d.url, kind, within.as_ref().map_or(0, |w| w.seat));
+            s.seen(self.cfg.visible, self.focused);
+        }
+        let own = site.origin();
         if let Some(w) = within.as_ref().filter(|w| own != "null" && w.above[0].1.origin() == own) {
             // Pages of one origin can use each other's blobs.
             (d.blobs, d.lent.to) = (w.blobs.clone(), w.blobs.clone());
@@ -2312,7 +2380,7 @@ impl Tab {
         if html && !known {
             d.charset = crate::net::page_charset(&r.body, r.header("content-type"));
         }
-        d.early = Some(early.clone());
+        (d.early, d.tally) = (Some(early.clone()), l.tally.clone());
         d.stop = l.stop.clone();
         (d.visible, d.focused, d.transparent) = (self.cfg.visible, self.focused, self.cfg.privileged || within.is_some());
         d.force_dark = self.cfg.look.forces(&r.url, within.is_some());
@@ -2339,6 +2407,9 @@ impl Tab {
         if let Some(v) = r.header("refresh") {
             d.refresh_from(v);
         }
+        if !failed {
+            d.linked(&r);
+        }
         // The window stays if its page has only been a stand-in: scripts may have left something there for this one.
         let own = d.site().origin();
         let first = first.filter(|p| {
@@ -2362,7 +2433,8 @@ impl Tab {
             }
         };
         let host = js.host.clone();
-        host.doc.borrow_mut().t0 = host.start;
+        host.clock.turn(&l.tally);
+        host.doc.borrow_mut().t0 = l.tally.zero;
         host.allow.set(allow);
         {
             let (mut s, mut parser) = (host.s.borrow_mut(), Parser::new(src).with_shades());
@@ -2377,7 +2449,7 @@ impl Tab {
             let mut f = host.frames.borrow_mut();
             (f.look, f.hidden) = (look, !self.seen);
         }
-        host.ui.borrow_mut().touched = touched;
+        host.ui.borrow_mut().touched = touched || super::input::AT_ONCE.load(Ordering::Relaxed);
         js.scriptlets(&shield.run, &shield.find);
         host.ui.borrow_mut().look_again(self.pointer);
         // What script left for this place in the history, and where a video was.
@@ -2389,6 +2461,8 @@ impl Tab {
         }
         self.calm.packed = 0;
         super::frame_doc::is_from(self.win, host.origin());
+        // As many files as `performance` has room for.
+        super::timing::wake(&host, 250);
         self.page = Some(Page { restore, ..Page::new(js, doc) });
         if self.cfg.within.is_none() {
             crate::util::mark(|| "committed".into());

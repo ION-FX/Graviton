@@ -24,14 +24,22 @@ pub mod modules;
 mod moves;
 pub mod moving;
 mod nodes;
+pub mod opfs;
+pub mod passkey;
+pub mod wish;
 pub mod popup;
 pub mod ports;
 pub mod rest;
+pub mod rtc;
+pub mod stream;
+pub mod secret;
+pub mod serve;
 pub mod stage;
 pub mod report;
 mod wasm;
 pub mod storage;
 pub mod tab;
+pub mod timing;
 pub mod windows;
 mod words;
 pub mod worker;
@@ -59,6 +67,8 @@ pub enum Msg {
     /// A script file that was asked for.
     Script { gen: u32, id: u32, res: Result<Box<compile::Loaded>, String> },
     Socket { gen: u32, id: u32, ev: crate::net::ws::Ev },
+    /// Of a connection to another page.
+    Rtc { gen: u32, id: u32, ev: rtc::Ev },
     Worker { gen: u32, id: u32, ev: worker::Ev },
     /// To a worker, from its owner.
     Post(Vec<u8>),
@@ -73,12 +83,22 @@ pub enum Msg {
     Crypto { gen: u32, id: u32, res: crate::crypto::Answer },
     /// Something came through a channel.
     Port { gen: u32, id: u32 },
+    /// News for `performance`.
+    Timed { gen: u32 },
+    /// There is news from the sound that a page makes.
+    Sound { gen: u32 },
     /// Another document has changed what is stored. Without a key everything is gone.
     Stored { gen: u32, session: bool, key: Option<String>, old: Option<String>, new: Option<String>, url: String },
     /// Another document has said something in a `BroadcastChannel`, or the world `by` of this one.
     Cast { gen: u32, name: String, data: std::sync::Arc<Vec<u8>>, by: Option<u32> },
     /// Something from the databases of a document (`idb.rs`).
     Idb { gen: u32, data: Vec<u8> },
+    /// The answer to a question about files that pages make for themselves (`opfs.rs`).
+    Own { gen: u32, id: u32, data: Vec<u8>, file: Option<std::fs::File> },
+    /// Something has come of a wish (`wish.rs`).
+    Wished { gen: u32, id: u32, got: String },
+    /// Something about service workers, or for one (`serve.rs`).
+    Served { gen: u32, what: String, data: Option<std::sync::Arc<Vec<u8>>> },
     /// `postMessage()` from the window `from`, for a page of the origin `to`.
     Mail { from: u32, origin: String, to: String, data: Vec<u8> },
     /// A same-origin window left a request in this engine's bridge inbox, or wants a callback run.
@@ -187,6 +207,8 @@ pub enum Cmd {
     Close,
     /// To a question of the page or of one of its frames, `Out::Ask`. `hush`: it must not ask more.
     Answer { ticket: u32, ok: bool, text: String, hush: bool },
+    /// What has come of `Out::Wish` with this ticket, in a word.
+    Wished { ticket: u32, got: String },
     /// Asks whether the page would rather be kept, `Out::Object`, because somebody wants to leave it.
     Leaving,
     /// The window is made for the page: `Out::Size` tells how large it wants to be.
@@ -435,6 +457,8 @@ pub enum Out {
     /// The page waits for `Cmd::Answer`. `from`: the host that asks, unless it is `framed`, a stranger in the page.
     Ask { ticket: u32, kind: ask::Kind, from: String, framed: bool, text: String, default: String },
     Object(bool),
+    /// A page of this origin wants something that is outside of it, see `wish.rs`.
+    Wish { ticket: u32, origin: String, what: wish::Wish },
     /// A server wants a login for something that the page has asked for. This comes from the browser itself.
     Login(Box<crate::net::login::Login>),
     /// A file has begun to arrive, or the page has made one. This does not come from a page itself either.
@@ -470,6 +494,13 @@ pub fn set_up_heap() {
             mallopt(TRIM_THRESHOLD, 8 << 20);
         }
     }
+}
+
+/// Says where the list of fonts and the compiled scripts of the browser itself are kept between starts. Whoever needs
+/// one of them before that makes it anew.
+pub fn kept_in(dir: &std::path::Path) {
+    let _ = crate::gfx::font::LIST.set(dir.join("fonts.tsv"));
+    let _ = compile::OWN.set(dir.join("code"));
 }
 
 /// Returns freed heap pages to the system. Pages with scripts do it for theirs, see `compile::trim`.
@@ -603,5 +634,5 @@ pub fn local(u: &Url) -> Result<Response, String> {
         "txt" | "md" | "rs" | "toml" | "log" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     };
-    Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), mime.into())], body: Arc::new(body), redirected: false })
+    Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), mime.into())], body: Arc::new(body), redirected: false, times: Default::default() })
 }

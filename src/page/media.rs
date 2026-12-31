@@ -13,8 +13,9 @@ use crate::gfx::*;
 use crate::media::player::{self, Answer, Ev, Fetch, Got, Peek, Player, Shown};
 use crate::media::*;
 use crate::net::csp::{self, Dir, Trust};
+use crate::net::times::Note;
 use crate::net::url::Url;
-use crate::net::{self, Kind, Request};
+use crate::net::{self, Kind, Request, Use};
 use rquickjs::Ctx;
 /// Reads exactly `b` from a file at offset `at`, without moving its cursor.
 fn read_exact_at(f: &std::fs::File, b: &mut [u8], at: u64) -> std::io::Result<()> {
@@ -135,7 +136,7 @@ pub fn micros(t: f64) -> Us {
 
 /// How the player gets the bytes at an address. `cors`: the element has `crossorigin`, and `include`
 /// if that says `use-credentials`.
-fn fetcher(d: &Doc, url: &Url, cors: bool, include: bool, stop: &Arc<AtomicBool>, foreign: &Arc<AtomicBool>, trust: Trust) -> Result<Fetch, String> {
+fn fetcher(d: &Doc, url: &Url, cors: bool, include: bool, stop: &Arc<AtomicBool>, foreign: &Arc<AtomicBool>, trust: Trust, by: &'static str) -> Result<Fetch, String> {
     match url.scheme.as_str() {
         "blob" => {
             let b = d.held(url).ok_or("The address does not exist any more.")?.0;
@@ -175,24 +176,29 @@ fn fetcher(d: &Doc, url: &Url, cors: bool, include: bool, stop: &Arc<AtomicBool>
             let cookies = !cors || include || super::fetch::same(&from, &url);
             // The origin that the first part came from.
             let first: Arc<std::sync::OnceLock<String>> = Arc::default();
+            // All of it counts as one in `performance`, which is there as soon as the first part is.
+            let note = std::sync::Mutex::new(Some(Note { to: d.tally.clone(), by, held: false }));
             // Each part can be sent on elsewhere, but the page hears only once that it may not be from there.
             let (guard, live, told) = (d.guard(Dir::Media, trust), d.csp.clone(), Arc::new(AtomicBool::new(false)));
+            let seat = d.seat.clone();
             Ok(Box::new(move |a, b, answer: Answer| {
                 let mut r = Request::get(url.clone(), Kind::Media, Some(from.clone()));
                 r.headers = vec![("Range".into(), format!("bytes={a}-{}", b - 1)), ("Accept-Encoding".into(), "identity".into())];
-                (r.cors, r.credentials, r.cancel) = (cors, cookies, Some(stop.clone()));
-                r.guard = guard.clone();
+                (r.cors, r.credentials, r.always, r.cancel) = (cors, cookies, include, Some(stop.clone()));
+                r.role = if by == "audio" { Use::Audio } else { Use::None };
+                (r.guard, r.note) = (guard.clone(), note.lock().unwrap().take());
+                r.by = seat.as_ref().and_then(|s| s.by(&r));
                 let (from, foreign, first) = (from.clone(), foreign.clone(), first.clone());
                 let (guard, live, told, asked) = (guard.clone(), live.clone(), told.clone(), csp::told_as(&url));
                 net::net().fetch(r, move |r| {
                     if let Some(g) = guard {
-                        let l = g.end(&r, |r| r.redirected.then(|| r.url.clone()));
+                        let l = g.end(&r, super::serve::led);
                         if !l.is_empty() && !told.swap(true, Ordering::Relaxed) {
                             live.tell(g.rules.clone(), l, asked);
                         }
                     }
                     // The address can lead to another site.
-                    if r.as_ref().is_ok_and(|r| !super::fetch::same(&from, &r.url)) {
+                    if r.as_ref().is_ok_and(|r| !super::serve::open(r).unwrap_or_else(|| super::fetch::same(&from, &r.url))) {
                         if !cors {
                             foreign.store(true, Ordering::Relaxed);
                         } else if r.as_ref().is_ok_and(|r| !super::fetch::allowed(r, &from.origin(), include)) {
@@ -230,8 +236,6 @@ fn part(r: net::Response, a: u64) -> Result<Got, String> {
 
 /// Starts a player. Without an address, the data comes from a media source.
 pub fn open(h: &Host, n: NodeId, url: &str, cors: bool) -> Result<(), String> {
-    static NO: AtomicU32 = AtomicU32::new(1);
-    let no = NO.fetch_add(1, Ordering::Relaxed);
     let stop = Arc::new(AtomicBool::new(false));
     let mut d = h.doc.borrow_mut();
     let foreign = Arc::new(AtomicBool::new(false));
@@ -248,13 +252,25 @@ pub fn open(h: &Host, n: NodeId, url: &str, cors: bool) -> Result<(), String> {
         }
         foreign.store(u.is_http() && u.origin() != d.site().origin() && !cors, Ordering::Relaxed);
         let include = cors && d.d.attr(n, "crossorigin").is_some_and(|c| c.eq_ignore_ascii_case("use-credentials"));
-        Some(fetcher(&d, &u, cors, include, &stop, &foreign, t)?)
+        Some(fetcher(&d, &u, cors, include, &stop, &foreign, t, d.d.tag(n))?)
     };
+    drop(d);
+    put(h, n, stop, foreign, |show, tell| Player::new(fetch, show, tell))
+}
+/// Shows what comes as it happens, or goes on with other tracks.
+pub fn live(h: &Host, n: NodeId, taps: Vec<Arc<player::live::Tap>>) -> Result<(), String> {
+    if with(h, n, |e| e.player.with(|s| s.taps = taps.clone())).is_some() {
+        return Ok(());
+    }
+    put(h, n, Default::default(), Default::default(), |show, tell| Player::live(taps, show, tell))
+}
+fn put(h: &Host, n: NodeId, stop: Arc<AtomicBool>, foreign: Arc<AtomicBool>, make: impl FnOnce(player::Show, Box<dyn Fn(Ev) + Send + Sync>) -> Option<Player>) -> Result<(), String> {
+    static NO: AtomicU32 = AtomicU32::new(1);
+    let no = NO.fetch_add(1, Ordering::Relaxed);
+    let mut d = h.doc.borrow_mut();
     let (tx, gen, stage) = (d.tx.clone(), d.gen, d.stage.clone());
-    let player = Player::new(fetch, Box::new(move |new| stage.show(no, new)), Box::new(move |ev| {
-        let _ = tx.send(Msg::Media { gen, node: n, no, ev });
-    }))
-    .ok_or("No thread could be started.")?;
+    let show = Box::new(move |new: &Shown| stage.show(no, new));
+    let player = make(show, Box::new(move |ev| _ = tx.send(Msg::Media { gen, node: n, no, ev }))).ok_or("No thread could be started.")?;
     d.imgs.film.insert(n, Film { no, from: Some(player.peek()), ..Default::default() });
     drop(d);
     h.s.borrow_mut().players.insert(n, Elem { player, no, bufs: vec![], foreign, stop, was_in: false });

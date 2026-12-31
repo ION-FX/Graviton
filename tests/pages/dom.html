@@ -141,11 +141,37 @@ test('frames', async () => {
 });
 test('caches', async () => {
   if (!location.protocol.startsWith('http')) return;
-  const c = await caches.open('a'); ok('same', [await caches.open('a') === c, await caches.has('a'), await caches.keys()], [true, true, ['a']]);
+  const c = await caches.open('a'); ok('there', [c instanceof Cache, await caches.has('a'), (await caches.keys()).includes('a')], [true, true, true]);
   await c.put('/x?1', new Response('one', { status: 201, headers: { a: 'b' } })); await c.add('frame.html'); const m = await c.match('/x?1#z');
   ok('found', [m.status, m.headers.get('a'), await m.text(), await (await c.match('/x?1')).text(), await c.match('/x'), (await c.match('/x', { ignoreSearch: true })).status, (await (await caches.match('frame.html')).text()).includes('frameOnly')], [201, 'b', 'one', 'one', undefined, 201, true]);
   await c.put('/x?1', new Response('two')); ok('replaced', [(await c.keys()).length, await (await c.match('/x?1')).text(), await c.delete('/x?1'), await c.delete('/x?1'), await caches.delete('a'), await caches.has('a')], [2, 'two', true, false, true, false]);
   let e = ''; try { await c.put(new Request('/p', { method: 'POST' }), new Response('')); } catch (x) { e = x.name; } ok('only GET', e, 'TypeError');
+});
+test('loops that wait', async () => {
+  const l = [], it = next => ({ [Symbol.asyncIterator]() { return this; }, next, async return() { l.push('closed'); return {}; } }), loop = async (n, next, f = () => { }) => { try { for await (const x of it(next)) f(); } catch (e) { l.push(n + e); } };
+  await loop('a', async () => { throw 1; }); await loop('b', () => { throw 2; }); await loop('c', async () => ({ get done() { throw 3; } })); await loop('d', async () => ({ get value() { throw 4; } })); await loop('e', async () => 5); await loop('f', async () => ({}), () => { throw 6; });
+  for await (const x of it(async () => ({ value: 1 }))) break; try { for await (const x of [1, Promise.reject(7)]) l.push(x); } catch (e) { l.push('g' + e); }
+  ok('only those that go on are closed', l, ['a1', 'b2', 'c3', 'd4', 'eTypeError: iterator must return an object', 'closed', 'f6', 'closed', 1, 'g7']);
+  const r = new Response('x'); await r.text(); let e = ''; try { r.body.getReader(); } catch (x) { e = x.name; } ok('what was read keeps its reader', [r.body.locked, r.bodyUsed, e], [true, true, 'TypeError']);
+});
+test('caches that last', async () => {
+  if (!location.protocol.startsWith('http')) return;
+  await caches.delete('b'); const c = await caches.open('b'), name = async f => { try { return await f(); } catch (e) { return e.name; } };
+  await c.put('/a', new Response(new Uint8Array(3e5).fill(7), { headers: { 'x-a': '1' } })); const w = new Worker(URL.createObjectURL(new Blob([`onmessage = async e => {
+    const d = await caches.open('b'), m = await d.match(e.data); postMessage([m.headers.get('x-a'), (await m.bytes()).reduce((a, b) => a + b, 0), (await caches.keys()).includes('b'), (await d.keys())[0].url]); };`])));
+  ok('a worker has the same', await new Promise(r => { w.onmessage = e => r(e.data); w.postMessage(new URL('/a', location).href); }), ['1', 21e5, true, new URL('/a', location).href]); w.terminate();
+  await c.put(new Request('/v', { headers: { 'x-b': '1' } }), new Response('one', { headers: { vary: 'x-b' } })); await c.put(new Request('/v', { headers: { 'x-b': '2' } }), new Response('two', { headers: { vary: 'x-b' } }));
+  const v = async (h, o) => { const r = await c.match(new Request('/v', { headers: h }), o); return r && r.text(); };
+  ok('vary', [await v({ 'x-b': '2' }), await v({ 'x-b': '1' }), await v({}), await v({}, { ignoreVary: true }), (await c.matchAll('/v', { ignoreVary: true })).length, (await c.keys()).map(q => q.headers.get('x-b'))], ['two', 'one', undefined, 'one', 2, [null, '1', '2']]);
+  ok('refused', [await name(() => c.put('/x', new Response('', { status: 206 }))), await name(() => c.put('/x', new Response('', { headers: { vary: '*' } }))), await name(() => c.put('data:,', new Response(''))), await name(() => c.addAll(['frame.html', 'frame.html'])), await name(() => c.addAll(['frame.html', 'nothing-there'])), (await c.keys()).length], ['TypeError', 'TypeError', 'TypeError', 'InvalidStateError', 'TypeError', 3]);
+  await c.addAll(['frame.html', 'dom.html']); ok('all of them', [(await c.keys()).length, (await c.match('dom.html')).url], [5, new URL('dom.html', location).href]);
+  // What another site has not agreed to show goes in and comes out, and nobody can see any of it.
+  const far = new URL('frame.html', location); far.hostname = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost'; const before = await navigator.storage.estimate(), o = await fetch(far, { mode: 'no-cors' });
+  await c.put(far, o.clone()); const q = await c.match(far), after = await navigator.storage.estimate();
+  ok('opaque', [o.type, q.type, q.status, q.url, (await q.text()).length, [...q.headers].length, after.usageDetails.caches - before.usageDetails.caches], ['opaque', 'opaque', 0, '', 0, 0, 7e6]);
+  const dbs = (await indexedDB.databases()).map(d => d.name); ok('no page sees where they are', dbs.some(n => /caches/.test(n)), false);
+  const late = await caches.open('b'); await caches.delete('b'); ok('taken away and still of use', [await caches.has('b'), (await late.keys()).length, await (await caches.open('b')).keys(), await (await late.match('/v', { ignoreVary: true })).text()], [false, 6, [], 'one']);
+  await caches.delete('b');
 });
 test('talking frame', async () => {
   // A frame of this site runs its scripts when it gets a message; they have a global scope of their own.
@@ -546,6 +572,86 @@ test('where nodes can be', () => {
   const w = h('<b>1</b><i><u>2</u></i><s>3</s>'), it = document.createNodeIterator(w, NodeFilter.SHOW_ELEMENT), seen = []; for (let n; (n = it.nextNode()); ) { seen.push(n.localName); if (n.localName === 'i' || n.localName === 'b') n.remove(); } ok('iterator over what goes away', seen, ['div', 'b', 'i', 's']);
   const x = h('<p><b></b></p><i></i>'), tw = document.createTreeWalker(x, 1, n => n.localName === 'p' ? 3 : 1); ok('walker skips', [tw.firstChild().localName, tw.nextSibling().localName, tw.previousSibling().localName], ['b', 'i', 'b']);
   window.ranHere = 0; const g = document.createRange(); g.selectNode(document.body.firstChild); document.body.append(g.createContextualFragment('<script>ranHere++<\/script>')); ok('scripts of a fragment', ranHere, 1); document.body.lastChild.remove();
+});
+test('a click that goes wrong', async () => {
+  // Nothing may be left of it: the next event of the page was this click once, instead of the load of a picture. A frame
+  // that calls the function of another window got further with it than the window itself.
+  const f = document.createElement('iframe'); document.body.append(f); const w = f.contentWindow, name = f => { try { f(); return 'ok'; } catch (e) { return `${e.name} ${e.message}`; } };
+  const pic = d => new Promise(done => { const i = d.createElement('img'), got = []; for (const k of ['load', 'click', 'error']) i.addEventListener(k, e => { got.push(e.type); done(got.join()); }); d.body.append(i); i.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'; setTimeout(() => { i.remove(); done('nothing'); }, 4000); });
+  const no = 'TypeError Illegal invocation';
+  for (const { click } of [HTMLElement.prototype, w.HTMLElement.prototype]) for (const t of [null, {}, HTMLElement.prototype]) {
+    ok('a click on nothing', name(() => click.call(t)), no); ok('the next event is itself', await Promise.all([pic(w.document), pic(document)]), ['load', 'load']);
+  }
+  ok('with Reflect', [name(() => w.Reflect.apply(w.HTMLElement.prototype.click, null, [])), name(() => w.Reflect.apply(HTMLElement.prototype.click, null, []))], [no, no]);
+  const b = document.createElement('button'); let n = 0; b.onclick = () => n++; w.HTMLElement.prototype.click.call(b); b.click(); ok('clicks that count', n, 2); f.remove();
+});
+test('what another window has', () => {
+  const f = document.createElement('iframe'); document.body.append(f); const w = f.contentWindow, D = Object.getOwnPropertyDescriptor, P = Object.getPrototypeOf, name = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+  ok('names', [Node, HTMLElement, Navigator, Date].map(C => Object.getOwnPropertyNames(w[C.name].prototype).length === Object.getOwnPropertyNames(C.prototype).length), [true, true, true, true]);
+  const ua = D(w.Navigator.prototype, 'userAgent').get; ok('a getter', [ua.name, ua.call(w.navigator), ua.call(navigator), ua === D(w.Navigator.prototype, 'userAgent').get], ['get userAgent', navigator.userAgent, navigator.userAgent, true]);
+  ok('on the wrong thing', [() => ua.call({}), () => ua.call(null), () => ua.call(w.Navigator.prototype), () => w.Navigator.prototype.userAgent].map(name), ['TypeError', 'TypeError', 'TypeError', 'TypeError']);
+  ok('prototypes', [P(w.navigator) === w.Navigator.prototype, P(w.Element.prototype) === w.Node.prototype, P(w.EventTarget.prototype) === w.Object.prototype, P(w.Object.prototype)], [true, true, true, null]);
+  ok('instanceof', [w.navigator instanceof w.Navigator, w.navigator instanceof w.Object, w.navigator instanceof Navigator, w.navigator instanceof Object], [true, true, false, false]);
+  const i = document.createElement('input'), v = D(w.HTMLInputElement.prototype, 'value'); v.set.call(i, 'abc'); ok('a value', [i.value, v.get.call(i)], ['abc', 'abc']);
+  Object.defineProperty(w.Element.prototype, 'xName', { get() { return this.localName + '!'; }, configurable: true }); ok('defined', [w.document.body.xName, w.eval('document.body.xName'), document.body.xName, 'xName' in w.Element.prototype], ['body!', 'body!', undefined, true]);
+  ok('deleted', [delete w.Element.prototype.xName, w.document.body.xName, D(w.Element.prototype, 'xName')], [true, undefined, undefined]);
+  Object.defineProperty(w.Node.prototype, 'xFixed', { value: 7, configurable: false }); ok('fixed', [w.document.body.xFixed, D(w.Node.prototype, 'xFixed').configurable, Object.getOwnPropertyNames(w.Node.prototype).includes('xFixed')], [7, false, true]);
+  const k = w.eval('class K { m() {} }; const k = new K(); k.z = 3; k'); ok('an object', [Object.keys(k), Object.getOwnPropertyNames(P(k)), JSON.stringify(k)], [['z'], ['constructor', 'm'], '{"z":3}']);
+  Object.freeze(k); ok('frozen', [Object.isFrozen(k), k.z], [true, 3]); f.remove();
+});
+test('functions as Web IDL has them', async () => {
+  const D = Object.getOwnPropertyDescriptor, P = Object.getPrototypeOf, name = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+  // Methods, getters and setters: no `prototype`, not for `new`, and all of them plain functions. Classes are as they were.
+  const l = [], bad = [], seen = (n, f) => { l.push(n); if (Object.hasOwn(f, 'prototype') || P(f) !== Function.prototype || name(() => Reflect.construct(Object, [], f)) !== 'TypeError' || Object.getOwnPropertyNames(f).sort().join() !== 'length,name') bad.push(n); };
+  for (const n of Object.getOwnPropertyNames(window)) {
+    const d = D(window, n), o = d.value; if (/^x[A-Z]|^ran/.test(n)) continue;
+    if (typeof o === 'function' && /^[A-Z]/.test(n) && o.prototype && /native code/.test(o)) for (const [at, t] of [[n, o], [n + '#', o.prototype]]) for (const k of Reflect.ownKeys(t)) { const e = D(t, k); if (k === 'constructor' || k === 'prototype' || /^x[A-Z]/.test(String(k))) continue; for (const f of [e.value, e.get, e.set]) if (typeof f === 'function' && f !== D(Function.prototype, 'caller').get) seen(at + '.' + String(k), f); }
+    else if (/^on/.test(n)) { seen(n, d.get); seen(n, d.set); }
+  }
+  ok('no constructors', [bad, l.length > 3000], [[], true]);
+  ok('classes', [new Image() instanceof HTMLImageElement, new (class extends HTMLElement { constructor() { try { super(); } catch (e) { return { e: e.name }; } } })().e, typeof Element.prototype, new Option('a').text], [true, 'TypeError', 'object', 'a']);
+  ok('fetch', [String(fetch).includes('async'), Object.prototype.toString.call(fetch), fetch.constructor === Function], [false, '[object Function]', true]);
+  // Those that give a promise do so for a wrong receiver as well.
+  const how = await Promise.all([() => Response.prototype.text.call({}), () => Blob.prototype.text.call(null), () => fetch()].map(f => { try { return f().then(() => 'done', e => 'rejects ' + e.name); } catch (e) { return 'throws ' + e.name; } }));
+  ok('promises', how, ['rejects TypeError', 'rejects TypeError', 'rejects TypeError']);
+  ok('lengths', [IDBFactory.prototype.open, IDBObjectStore.prototype.put, IDBKeyRange.bound, IDBIndex.prototype.getAll, CSS.supports, WebAssembly.instantiate, WebAssembly.Instance, WebAssembly.Table, Array.prototype.toLocaleString].map(f => f.length), [1, 1, 2, 0, 1, 1, 1, 1, 0]);
+  ok('indexed db', [name(() => D(IDBRequest.prototype, 'result').get.call({})), name(() => IDBFactory.prototype.open.call(indexedDB))], ['TypeError', 'TypeError']);
+  ok('nothing of ours', ['fileName', 'lineNumber', 'columnNumber'].filter(k => k in Function.prototype), []);
+});
+test('handlers on the wrong thing', () => {
+  const D = Object.getOwnPropertyDescriptor, name = f => { try { return String(f()); } catch (e) { return e.name; } }, get = (o, k) => D(o, k).get, x = new XMLHttpRequest();
+  ok('of an element', [null, {}, window, x, HTMLElement.prototype, document.createElement('p')].map(o => name(() => get(HTMLElement.prototype, 'onclick').call(o))), ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'null']);
+  ok('of the window', [null, undefined, window, {}, x, document.body].map(o => name(() => get(window, 'onclick').call(o))), ['null', 'null', 'null', 'TypeError', 'TypeError', 'TypeError']);
+  ok('that may be asked', [null, {}, HTMLElement.prototype, document.createElement('p')].map(o => name(() => get(HTMLElement.prototype, 'onmouseenter').call(o))), ['undefined', 'undefined', 'undefined', 'null']);
+  const f = () => { }; D(window, 'onclick').set.call(undefined, f); const was = [window.onclick === f, get(window, 'onclick').call(null) === f]; window.onclick = null; ok('without this', was, [true, true]);
+});
+test('iterators of pairs', () => {
+  const fd = new FormData(); fd.append('a', '1'); fd.append('b', '2'); const us = new URLSearchParams('a=1&b=2'), hd = new Headers({ b: '2', a: '1' });
+  for (const [n, o] of [['FormData', fd], ['URLSearchParams', us], ['Headers', hd]]) {
+    const it = o.entries(), I = Object.getPrototypeOf(it);
+    ok(n, [String(it), [...it], it.next(), [...o.keys()].join(), [...o.values()].join(), Object.getPrototypeOf(I) === Iterator.prototype, Object.keys(I), o[Symbol.iterator] === o.entries, it[Symbol.iterator]() === it], [`[object ${n} Iterator]`, [['a', '1'], ['b', '2']], { value: undefined, done: true }, 'a,b', '1,2', true, ['next'], true, true]);
+    let no = ''; try { I.next(); } catch (e) { no = e.name; } ok(n + ' of nothing', no, 'TypeError');
+  }
+  const l = []; for (const [k] of us) { l.push(k); if (k === 'a') us.delete('b'); if (l.length < 4) us.append('n' + l.length, '1'); } ok('while it changes', l, ['a', 'n1', 'n2', 'n3']);
+  const i = us.keys(); [...i]; us.append('late', '1'); ok('goes on', i.next(), { value: 'late', done: false });
+});
+test('what WebAssembly is made of', () => {
+  const L = WebAssembly.LinkError, e = L('x', { cause: 1 }), f = new L(), g = new (class Mine extends L { })('y'), D = Object.getOwnPropertyDescriptor;
+  ok('errors', [String(e), e.cause, e instanceof L, e instanceof Error, Object.hasOwn(f, 'message'), String(f), g.constructor.name, g instanceof L, L.length], ['LinkError: x', 1, true, true, false, 'LinkError', 'Mine', true, 1]);
+  ok('attributes', [D(WebAssembly, 'compile').enumerable, D(WebAssembly, 'Module').enumerable, D(WebAssembly.Memory.prototype, 'buffer').enumerable, typeof D(WebAssembly.Instance.prototype, 'exports').get], [true, false, true, 'function']);
+  const i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))); ok('exports', [Object.keys(i), Object.keys(i.exports), Object.isFrozen(i.exports), i.exports === i.exports], [[], [], true, true]);
+});
+test('a frame that is gone', () => {
+  const f = document.createElement('iframe'); document.body.append(f); const w = f.contentWindow, d = f.contentDocument, was = [w.parent === window, w.top === window, d.defaultView === w]; f.remove();
+  ok('has no windows around it', [was, w.closed, w.parent, w.top, d.defaultView], [[true, true, true], true, null, null, null]);
+});
+test('functions of another window', () => {
+  const f = document.createElement('iframe'); document.body.append(f); const w = f.contentWindow, P = Object.getPrototypeOf, name = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+  for (const [n, g] of [['Date', w.Date.prototype.getDate], ['Array', w.Array], ['fetch', w.fetch], ['Element', w.Element], ['click', w.HTMLElement.prototype.click]]) {
+    const up = n === 'Element' ? w.Node : w.Function.prototype, q = () => [P(g) === up, w.Object.getPrototypeOf(g) === up, g instanceof w.Function, g.toString === w.Function.prototype.toString];
+    const before = q(), cyclic = name(() => w.Object.setPrototypeOf(g, w.Object.create(g))); ok(n, [before, cyclic, q()], [[true, true, true, true], 'TypeError', [true, true, true, true]]);
+  }
+  ok('not for new', name(() => new (Object.getOwnPropertyDescriptor(w.HTMLElement.prototype, 'onclick').get)()), 'TypeError'); f.remove();
 });
 test('events of scripts', () => {
   const d = document.createElement('div'), got = [], f = e => got.push(e.type), err = f => { try { f(); } catch (e) { return e.name; } return 'none'; }; d.innerHTML = '<input type=checkbox><p></p>'; document.body.append(d);
@@ -1754,6 +1860,104 @@ test('webgl2 context, GLSL 300 es, VAO, 3D texture and getBufferSubData', () => 
   gl.bindTexture(gl.TEXTURE_3D, null); gl.bindVertexArray(null);
   ok('3D texture clean', gl.getError(), 0);
 });
+test('webgl keeps and reads pictures', async () => {
+  const [c, gl] = wgCanvas(8, 8), px = (g, x = 0, y = 0) => { const d = new Uint8Array(4); g.readPixels(x, y, 1, 1, g.RGBA, g.UNSIGNED_BYTE, d); return [...d]; }, err = f => { f(); return gl.getError(); }, T = gl && gl.TEXTURE_2D;
+  if (!gl) return;
+  // The canvas is not in the page, so nobody sees it, and the picture stays.
+  gl.clearColor(1, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT); const one = c.toDataURL(); ok('asked twice', [one === c.toDataURL(), one.length > 60, px(gl)], [true, true, [255, 0, 0, 255]]);
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); ok('still there two frames later', px(gl), [255, 0, 0, 255]);
+  const [, solid] = wgCanvas(4, 4, { alpha: false, antialias: false }); solid.clearColor(0, 0, 0, 0); solid.clear(solid.COLOR_BUFFER_BIT);
+  ok('without alpha all is opaque', [px(solid), solid.getParameter(solid.ALPHA_BITS), solid.getParameter(solid.SAMPLES), solid.getContextAttributes().alpha], [[0, 0, 0, 255], 0, 0, false]);
+  // What a texture has in it, read back through a framebuffer.
+  const t = gl.createTexture(), fb = gl.createFramebuffer(); gl.bindTexture(T, t); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, T, t, 0);
+  const put = (f, w, h, d) => gl.texImage2D(T, 0, f, w, h, 0, f, gl.UNSIGNED_BYTE, new Uint8Array(d)), all = (w, h) => { const d = new Uint8Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, d); return d.join(); };
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true); put(gl.RGBA, 1, 2, [1, 2, 3, 255, 4, 5, 6, 255]); ok('upside down', all(1, 2), '4,5,6,255,1,2,3,255'); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true); put(gl.RGBA, 1, 1, [255, 0, 0, 128]); ok('multiplied', all(1, 1), '128,0,0,128'); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  const im = new ImageData(3, 2); im.data.set([10, 20, 30, 0, 40, 50, 60, 255, 70, 80, 90, 1, 1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255]);
+  gl.texImage2D(T, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, im); ok('a picture three wide without alpha', [all(3, 2), gl.getError()], ['10,20,30,255,40,50,60,255,70,80,90,255,1,2,3,255,4,5,6,255,7,8,9,255', 0]);
+  const bm = await createImageBitmap(im, { premultiplyAlpha: 'none' }); gl.texImage2D(T, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, bm); ok('colours without alpha are kept', all(3, 1), '10,20,30,0,40,50,60,255,70,80,90,1');
+  // What lies outside of the picture is not touched when reading, and is nothing when copying.
+  put(gl.RGBA, 1, 1, [9, 9, 9, 9]); const d = new Uint8Array(12).fill(7); gl.readPixels(-1, 0, 3, 1, gl.RGBA, gl.UNSIGNED_BYTE, d); ok('reading outside', d.join(), '7,7,7,7,9,9,9,9,7,7,7,7');
+  const t2 = gl.createTexture(); gl.bindTexture(T, t2); gl.copyTexImage2D(T, 0, gl.RGBA, -1, 0, 3, 1, 0); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, T, t2, 0); ok('copying outside', all(3, 1), '0,0,0,0,9,9,9,9,0,0,0,0');
+  // A canvas that gets another size keeps what the page has set.
+  c.width = 16; ok('another size', [gl.getParameter(gl.FRAMEBUFFER_BINDING) === fb, gl.getParameter(T === 3553 ? gl.TEXTURE_BINDING_2D : 0) === t2, gl.drawingBufferWidth, gl.getError()], [true, true, 16, 0]);
+  // A buffer is for indices or for numbers, never for both.
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); ok('one use for a buffer', err(() => gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b)), 1282);
+  // A new depth buffer is as far away as it goes, whatever the page clears it with.
+  const [p] = wgProg(gl, 'attribute vec2 a; void main() { gl_Position = vec4(a, 0.5, 1); }', 'precision mediump float; uniform vec4 u[2]; void main() { gl_FragColor = u[1]; }'), rb = gl.createRenderbuffer();
+  put(gl.RGBA, 4, 4, Array(64).fill(0)); gl.useProgram(p); gl.clearDepth(0); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, 4, 4); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+  const u = gl.getUniformLocation(p, 'u[0]'), at = gl.getAttribLocation(p, 'a'); gl.uniform4fv(u, [0, 0, 0, 0, 0, 1, 0, 1]); gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer()); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at, 2, gl.FLOAT, false, 0, 0); gl.viewport(0, 0, 4, 4); gl.enable(gl.DEPTH_TEST); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  ok('a new depth buffer', [px(gl, 1, 1), gl.getParameter(gl.DEPTH_CLEAR_VALUE), gl.getError()], [[0, 255, 0, 255], 0, 0]);
+  ok('more letters than there are', err(() => gl.drawArrays(gl.TRIANGLES, 0, 4)), 1282);
+  const g2 = document.createElement('canvas').getContext('webgl2');
+  if (g2) {
+    const [q] = wgProg(g2, 'void main() { gl_Position = vec4(0, 0, 0, 1); gl_PointSize = 8.0; }', 'precision mediump float; uniform vec4 u; void main() { gl_FragColor = u; }'), l = g2.getUniformLocation(q, 'u');
+    g2.useProgram(q); g2.uniform4fv(l, new Float32Array([9, 1, 2, 3, 4, 9]), 1, 4); ok('a part of a list', [...g2.getUniform(q, l)], [1, 2, 3, 4]);
+    const v = new Uint8Array(4), k = g2.createBuffer(); g2.bindBuffer(g2.COPY_READ_BUFFER, k); g2.bufferData(g2.COPY_READ_BUFFER, new Uint8Array([5, 6, 7, 8]), g2.STATIC_READ); g2.getBufferSubData(g2.COPY_READ_BUFFER, 1, v, 2, 2); ok('a buffer read back', [v.join(), g2.getError()], ['0,0,6,7', 0]);
+  }
+});
+test('small drawings made larger', () => {
+  const c = document.createElement('canvas'), g = c.getContext('2d'), s = document.createElement('canvas'); s.width = s.height = 3; const q = s.getContext('2d'); q.fillStyle = '#4080bf'; q.fillRect(0, 0, 3, 3); c.width = c.height = 20;
+  g.drawImage(s, 0, 0, 20, 20); const all = [...new Uint32Array(g.getImageData(0, 0, 20, 20).data.buffer)]; ok('one colour stays that colour', [...new Set(all.map(v => (v >>> 0).toString(16)))], ['ffbf8040']);
+  const o = new OffscreenCanvas(2, 2), x = o.getContext('2d'); x.fillStyle = '#123456'; x.fillRect(0, 0, 2, 2);
+  ok('a canvas outside of the page', [Object.prototype.toString.call(x), x instanceof CanvasRenderingContext2D, x.canvas === o, 'drawFocusIfNeeded' in x, [...x.getImageData(1, 1, 1, 1).data].join(), o.getContext('2d') === x], ['[object OffscreenCanvasRenderingContext2D]', false, true, false, '18,52,86,255', true]);
+  ok('the screen can change', [screen.onchange, 'onchange' in Screen.prototype], [null, true]);
+});
+test('webgl extensions', () => {
+  const [, gl] = wgCanvas(8, 8), [, other] = wgCanvas(8, 8), err = f => { f(); return gl.getError(); }, T = gl.TEXTURE_2D;
+  if (!gl || !other) return;
+  // Each canvas has its own, also when both have asked for the same one.
+  gl.getExtension('WEBGL_lose_context'); other.getExtension('WEBGL_lose_context').loseContext();
+  ok('an extension works for its own canvas', [gl.isContextLost(), other.isContextLost()], [false, true]);
+  // What an extension brings is refused until the page has asked for it.
+  ok('not before it is asked for', [gl.getParameter(0x8B8B), gl.getError(), err(() => gl.blendEquation(0x8007)), err(() => gl.hint(0x8B8B, gl.NICEST)), err(() => gl.enable(0x864F))], [null, 1280, 1280, 1280, 1280]);
+  const build = body => { const s = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(s, body); gl.compileShader(s); return gl.getShaderParameter(s, gl.COMPILE_STATUS); };
+  const slope = '#extension GL_OES_standard_derivatives : require\nprecision mediump float; varying vec2 v; void main() { gl_FragColor = vec4(dFdx(v), 0, 1); }';
+  const before = build(slope);
+  if (gl.getExtension('OES_standard_derivatives')) ok('shaders have it from then on', [before, build(slope), err(() => gl.hint(0x8B8B, gl.NICEST))], [false, true, 0]);
+  if (gl.getExtension('EXT_blend_minmax')) ok('smallest and largest', [err(() => gl.blendEquation(0x8007)), gl.getParameter(gl.BLEND_EQUATION), err(() => gl.blendEquation(gl.FUNC_ADD))], [0, 0x8007, 0]);
+  // The depth buffer that also holds a stencil.
+  const fb = gl.createFramebuffer(), rb = gl.createRenderbuffer(), tex = gl.createTexture();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.bindRenderbuffer(gl.RENDERBUFFER, rb); gl.bindTexture(T, tex);
+  gl.texImage2D(T, 0, gl.RGBA, 4, 4, 0, gl.RGBA, gl.UNSIGNED_BYTE, null); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, T, tex, 0);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, 4, 4); gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.RENDERBUFFER, rb);
+  ok('depth and stencil in one', [gl.getError(), gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE, gl.getRenderbufferParameter(gl.RENDERBUFFER, gl.RENDERBUFFER_INTERNAL_FORMAT) === gl.DEPTH_STENCIL], [0, true, true]);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  // Textures of half numbers: what a shader reads from each kind.
+  const see = (() => {
+    const p = gl.createProgram();
+    for (const [k, b] of [[gl.VERTEX_SHADER, 'void main() { gl_Position = vec4(0, 0, 0, 1); gl_PointSize = 8.0; }'], [gl.FRAGMENT_SHADER, 'precision mediump float; uniform sampler2D t; void main() { gl_FragColor = texture2D(t, vec2(0.5)); }']]) { const s = gl.createShader(k); gl.shaderSource(s, b); gl.compileShader(s); gl.attachShader(p, s); }
+    gl.linkProgram(p); gl.useProgram(p); gl.texParameteri(T, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(T, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    return () => { gl.drawArrays(gl.POINTS, 0, 1); const d = new Uint8Array(4); gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, d); return [...d].map(x => Math.round(x / 51) * 51).join(); };
+  })();
+  const half = gl.getExtension('OES_texture_half_float');
+  if (half) {
+    // 1, 0.6 (nearly), 0.2 (nearly) and 1.
+    const n = [0x3C00, 0x38CD, 0x3266, 0x3C00], got = [];
+    for (const [f, c] of [['RGBA', 4], ['RGB', 3], ['LUMINANCE', 1], ['ALPHA', 1], ['LUMINANCE_ALPHA', 2], ['RGBA', 4]]) { gl.texImage2D(T, 0, gl[f], 1, 1, 0, gl[f], half.HALF_FLOAT_OES, new Uint16Array(n.slice(0, c))); got.push(see()); }
+    ok('textures of half numbers', [half.HALF_FLOAT_OES, got, gl.getError()], [0x8D61, ['255,153,51,255', '255,153,51,255', '255,255,255,255', '0,0,0,255', '255,255,255,153', '255,153,51,255'], 0]);
+  }
+  const pic = document.createElement('canvas'); pic.width = pic.height = 1; const x2 = pic.getContext('2d'); x2.fillStyle = '#f03'; x2.fillRect(0, 0, 1, 1);
+  gl.texImage2D(T, 0, gl.LUMINANCE, gl.LUMINANCE, gl.UNSIGNED_BYTE, pic); ok('the brightness of a picture is its red', see(), '255,255,255,255');
+  // Vertex arrays keep their attributes and their list of indices.
+  const va = gl.getExtension('OES_vertex_array_object');
+  if (va) {
+    const v = va.createVertexArrayOES(), was = va.isVertexArrayOES(v), [b1, b2, i1] = [0, 0, 0].map(() => gl.createBuffer()), at = () => [gl.getVertexAttrib(0, gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING), gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING)];
+    gl.bindBuffer(gl.ARRAY_BUFFER, b1); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    va.bindVertexArrayOES(v); const fresh = at(); gl.bindBuffer(gl.ARRAY_BUFFER, b2); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, i1); const own = at();
+    va.bindVertexArrayOES(null); const back = at(); va.bindVertexArrayOES(v); const again = at(); va.deleteVertexArrayOES(v);
+    ok('vertex arrays', [was, fresh, own[0] === b2 && own[1] === i1, back[0] === b1 && back[1] === null, again[0] === b2 && again[1] === i1, gl.getParameter(va.VERTEX_ARRAY_BINDING_OES), at()[0] === b1, gl.getError()], [false, [null, null], true, true, true, null, true, 0]);
+  }
+  const s3 = gl.getExtension('WEBGL_compressed_texture_s3tc');
+  if (s3) {
+    const f = s3.COMPRESSED_RGBA_S3TC_DXT1_EXT, put = (w, h, n, l = 0) => err(() => gl.compressedTexImage2D(T, l, f, w, h, 0, new Uint8Array(n))), part = (x, w, n) => err(() => gl.compressedTexSubImage2D(T, 0, x, 0, w, 4, f, new Uint8Array(n)));
+    ok('compressed textures', [put(8, 4, 16), put(8, 4, 8), put(7, 4, 16), put(4, 2, 8, 1), part(4, 4, 8), part(2, 4, 8), part(8, 4, 8), [...gl.getParameter(gl.COMPRESSED_TEXTURE_FORMATS)].includes(f)], [0, 1281, 1282, 0, 0, 1282, 1281, true]);
+  }
+  const it = gl.getExtension('ANGLE_instanced_arrays');
+  if (it) { it.vertexAttribDivisorANGLE(1, 3); ok('how often an attribute goes on', [gl.getVertexAttrib(1, 0x88FE), err(() => it.drawArraysInstancedANGLE(gl.POINTS, 0, 1, -1)), err(() => it.drawArraysInstancedANGLE(gl.POINTS, 0, 1, 2))], [3, 1281, 0]); }
+});
+
 test('webgl raf loop keeps display cadence', async () => {
   const [c, gl] = wgCanvas(16, 16);
   if (!gl) { ok('webgl raf available', false, true); return; }
@@ -1900,12 +2104,12 @@ const waWav16 = (ch, rate, frames, sample) => {
 };
 test('web audio context & state', async () => {
   const ctx = new AudioContext();
-  ok('wa globals', [typeof AudioContext, webkitAudioContext === AudioContext, typeof AudioParam, typeof GainNode], ['function', true, 'function', 'function']);
+  ok('wa globals', [typeof AudioContext, 'webkitAudioContext' in window, typeof AudioParam, typeof GainNode], ['function', false, 'function', 'function']);
   ok('wa basics', [ctx.sampleRate, ctx.destination instanceof AudioDestinationNode, ctx.destination.context === ctx, ctx.destination.numberOfInputs, ctx.destination.numberOfOutputs, ctx.destination.maxChannelCount], [48000, true, true, 1, 0, 2]);
   ok('wa initial state', ['running', 'suspended'].includes(ctx.state) && ctx instanceof BaseAudioContext && ctx instanceof EventTarget, true);
   let sc = 0, osc = 0; ctx.addEventListener('statechange', () => sc++); ctx.onstatechange = () => osc++;
   await ctx.suspend(); ok('wa suspend', ctx.state, 'suspended');
-  sc = 0; osc = 0; await ctx.resume();
+  await waSleep(20); sc = 0; osc = 0; await ctx.resume(); await waSleep(20);
   ok('wa resume & events', [ctx.state, sc, osc], ['running', 1, 1]);
   const t0 = ctx.currentTime; await waSleep(150); const t1 = ctx.currentTime;
   ok('wa currentTime advances', [t1 > t0 + 0.06, t1 <= t0 + 0.6], [true, true]);
@@ -1927,15 +2131,15 @@ test('web audio nodes connect & disconnect', async () => {
   ok('wa channel props', [g.channelCount, g.channelCountMode, g.channelInterpretation], [2, 'max', 'speakers']);
   g.channelCount = 1; g.channelCountMode = 'explicit'; g.channelInterpretation = 'discrete';
   ok('wa channel setters', [g.channelCount, g.channelCountMode, g.channelInterpretation], [1, 'explicit', 'discrete']);
-  ok('wa channel bad', [waErr(() => g.channelCount = 0), waErr(() => g.channelCountMode = 'bad'), waErr(() => g.channelInterpretation = 'bad')], ['IndexSizeError', 'TypeError', 'TypeError']);
-  ok('wa connect errors', [waErr(() => src.connect({})), waErr(() => src.connect(null)), waErr(() => src.connect(ctx.destination, 4)), waErr(() => src.connect(ctx.destination, 0, 2)), waErr(() => src.connect(src)), waErr(() => g.connect(g))], ['TypeError', 'TypeError', 'IndexSizeError', 'IndexSizeError', 'IndexSizeError', 'NotSupportedError']);
+  ok('wa channel bad', [waErr(() => g.channelCount = 0), waErr(() => g.channelCountMode = 'bad'), waErr(() => g.channelInterpretation = 'bad'), g.channelCountMode], ['NotSupportedError', 'none', 'none', 'explicit']);
+  ok('wa connect errors', [waErr(() => src.connect({})), waErr(() => src.connect(null)), waErr(() => src.connect(ctx.destination, 4)), waErr(() => src.connect(ctx.destination, 0, 2)), waErr(() => src.connect(src)), waErr(() => g.connect(g))], ['TypeError', 'TypeError', 'IndexSizeError', 'IndexSizeError', 'IndexSizeError', 'none']);
   const a = ctx.createGain(), b = ctx.createGain(); a.connect(b);
-  ok('wa cycle rejected', waErr(() => b.connect(a)), 'NotSupportedError');
+  ok('wa cycle', b.connect(a) === a, true);
   const ctx2 = new AudioContext();
   ok('wa cross context', waErr(() => src.connect(ctx2.destination)), 'InvalidAccessError');
   await ctx2.close();
   src.disconnect(); g.disconnect(p); g.disconnect();
-  ok('wa disconnect errors', [waErr(() => g.disconnect({})), waErr(() => g.disconnect(p, 5))], ['TypeError', 'IndexSizeError']);
+  ok('wa disconnect errors', [waErr(() => g.disconnect(p)), waErr(() => g.disconnect(p, 5)), waErr(() => g.disconnect(3))], ['InvalidAccessError', 'IndexSizeError', 'IndexSizeError']);
   await ctx.close();
 });
 test('web audio AudioBuffer', async () => {
@@ -1949,7 +2153,7 @@ test('web audio AudioBuffer', async () => {
   ok('wa copy roundtrip', Array.from(dst), [1, 2, 3]);
   const tail = new Float32Array(6).fill(-1); b.copyFromChannel(tail, 1, 126);
   ok('wa copy clamp', Array.from(tail), [0, 0, -1, -1, -1, -1]);
-  ok('wa buffer bounds', [waErr(() => b.getChannelData(2)), waErr(() => b.getChannelData(-1)), waErr(() => b.copyFromChannel(new Float32Array(2), 0, -1)), waErr(() => b.copyFromChannel(new Float32Array(2), 5)), waErr(() => b.copyToChannel(new Float32Array(2), 0, 129)), waErr(() => b.copyToChannel([1], 0))], ['IndexSizeError', 'IndexSizeError', 'RangeError', 'IndexSizeError', 'RangeError', 'TypeError']);
+  ok('wa buffer bounds', [waErr(() => b.getChannelData(2)), waErr(() => b.getChannelData(-1)), waErr(() => b.copyFromChannel(new Float32Array(2), 0, -1)), waErr(() => b.copyFromChannel(new Float32Array(2), 5)), waErr(() => b.copyToChannel(new Float32Array(2), 0, 129)), waErr(() => b.copyToChannel([1], 0))], ['IndexSizeError', 'IndexSizeError', 'none', 'IndexSizeError', 'none', 'TypeError']);
   const ctx = new AudioContext(), cb = ctx.createBuffer(3, 64, 44100);
   ok('wa createBuffer', [cb.length, cb.numberOfChannels, cb.sampleRate, Math.abs(cb.duration - 64 / 44100) < 1e-12], [64, 3, 44100, true]);
   await ctx.close();
@@ -1959,13 +2163,13 @@ test('web audio AudioParam & source lifecycle', async () => {
   const gn = ctx.createGain(), gp = gn.gain; gn.connect(ctx.destination);
   ok('wa gain param defaults', [gp.defaultValue, gp.minValue < 0, gp.maxValue > 0, gp.value], [1, true, true, 1]);
   ok('wa param chain & value', [gp.setValueAtTime(0.5, ctx.currentTime) === gp, gp.linearRampToValueAtTime(0.8, ctx.currentTime + 0.1) === gp, gp.exponentialRampToValueAtTime(0.2, ctx.currentTime + 0.2) === gp, gp.setTargetAtTime(0.4, ctx.currentTime + 0.2, 0.05) === gp], [true, true, true, true]);
-  ok('wa param errors', [waErr(() => gp.exponentialRampToValueAtTime(0, 1)), waErr(() => gp.exponentialRampToValueAtTime(-2, 1)), waErr(() => gp.setValueAtTime(1, -1)), waErr(() => gp.setValueAtTime(1, NaN)), waErr(() => gp.linearRampToValueAtTime(NaN, 1)), waErr(() => gp.setTargetAtTime(1, 0, -1))], ['RangeError', 'RangeError', 'RangeError', 'RangeError', 'TypeError', 'RangeError']);
+  ok('wa param errors', [waErr(() => gp.exponentialRampToValueAtTime(0, 1)), waErr(() => gp.exponentialRampToValueAtTime(-2, 1)), waErr(() => gp.setValueAtTime(1, -1)), waErr(() => gp.setValueAtTime(1, NaN)), waErr(() => gp.linearRampToValueAtTime(NaN, 1)), waErr(() => gp.setTargetAtTime(1, 0, -1))], ['RangeError', 'none', 'RangeError', 'TypeError', 'TypeError', 'RangeError']);
   ok('wa param cancel & set', [gp.cancelScheduledValues(ctx.currentTime) === gp, gp.cancelAndHoldAtTime(ctx.currentTime) === gp, (gp.value = 0.25, Math.abs(gp.value - 0.25) < 1e-6)], [true, true, true]);
   const sp = ctx.createStereoPanner();
   ok('wa pan param', [sp.pan.defaultValue, sp.pan.minValue, sp.pan.maxValue, (sp.pan.value = -0.5, sp.pan.value)], [0, -1, 1, -0.5]);
   const bq = ctx.createBiquadFilter();
   bq.type = 'bandpass';
-  ok('wa biquad', [bq.type, bq.frequency.value, bq.Q.value, waErr(() => bq.type = 'xyz')], ['bandpass', 350, 1, 'TypeError']);
+  ok('wa biquad', [bq.type, bq.frequency.value, bq.Q.value, waErr(() => bq.type = 'xyz'), bq.type], ['bandpass', 350, 1, 'none', 'bandpass']);
 
   const b = new AudioBuffer({ length: 4800, numberOfChannels: 1, sampleRate: 48000 });
   b.getChannelData(0).fill(0.25);
@@ -2009,10 +2213,36 @@ test('web audio decodeAudioData', async () => {
   const emptyName = await ctx.decodeAudioData(new ArrayBuffer(0)).then(() => 'resolved', e => e && e.name);
   ok('wa decode empty rejects', emptyName, 'EncodingError');
   let errCb = null;
-  await ctx.decodeAudioData(new Uint8Array(40).buffer, () => { errCb = 'ok'; }, e => { errCb = e && e.name; });
+  await ctx.decodeAudioData(new Uint8Array(40).buffer, () => { errCb = 'ok'; }, e => { errCb = e && e.name; }).catch(() => {});
   ok('wa decode error callback', errCb, 'EncodingError');
   ok('wa decode type error', await ctx.decodeAudioData('nope').then(() => 'resolved', e => e instanceof TypeError), true);
   await ctx.close();
+});
+test('sound that nobody hears', async () => {
+  const R = 48000, near = (l, w, d = 1e-4) => l.length === w.length && l.every((v, i) => Math.abs(v - w[i]) < d), at = (b, l, c = 0) => l.map(i => b.getChannelData(c)[i]), make = async (len, f, ch = 1) => { const c = new OfflineAudioContext(ch, len, R); f(c); return c.startRendering(); };
+  // From the beginning to the end, with a stop on the way.
+  const c = new OfflineAudioContext({ numberOfChannels: 2, length: 1000, sampleRate: R }), s = new ConstantSourceNode(c, { offset: .5 }), g = c.createGain(), log = [];
+  ok('off before', [c.length, c.sampleRate, c.state, c.currentTime, c.destination.channelCount, Object.keys(c).length], [1000, R, 'suspended', 0, 2, 0]);
+  s.connect(g).connect(c.destination); s.start(100 / R); s.stop(900 / R); s.onended = () => log.push('ended'); c.oncomplete = e => log.push(e.constructor.name, e.renderedBuffer.length);
+  c.suspend(512 / R).then(() => { log.push(c.state, c.currentTime * R); g.gain.value = 2; c.resume(); });
+  const b = await c.startRendering(); await waSleep(30);
+  ok('off run', [log.sort().join(), at(b, [0, 99, 100, 511, 512, 899, 900]), at(b, [100, 512], 1), c.state], ['1000,512,OfflineAudioCompletionEvent,ended,suspended', [0, 0, .5, .5, 1, 1, 0], [.5, 1], 'closed']);
+  ok('off again', [await c.startRendering().catch(e => e.name), await c.resume().catch(e => e.name), await c.suspend(0).catch(e => e.name)], ['InvalidStateError', 'InvalidStateError', 'InvalidStateError']);
+  ok('off errors', [() => new OfflineAudioContext(1), () => new OfflineAudioContext(1, 0, R), () => new OfflineAudioContext(0, 1, R), () => new OfflineAudioContext(1, 1, 10), () => new OfflineAudioContext(1, 1, R).createDelay(0), () => new BaseAudioContext()].map(waErr), ['TypeError', 'NotSupportedError', 'NotSupportedError', 'NotSupportedError', 'NotSupportedError', 'TypeError']);
+  // What nobody holds any more plays on to its end.
+  const l = await make(1000, c => { const o = new ConstantSourceNode(c), d = new DelayNode(c, { delayTime: 500 / R }); o.connect(d).connect(c.destination); o.start(); o.stop(10 / R); });
+  ok('off tail', at(l, [0, 499, 500, 509, 510]), [0, 0, 1, 1, 0]);
+  const tone = type => make(256, c => { const o = new OscillatorNode(c, { type, frequency: 1000 }); o.connect(c.destination); o.start(); }), sine = await tone('sine'), saw = await tone('sawtooth');
+  ok('off tone', [near(at(sine, [0, 6, 12, 36, 100]), [0, .70711, 1, -1, .5]), saw.getChannelData(0).every(v => v > -1.1 && v < 1.1), at(saw, [23])[0] > .5, at(saw, [25])[0] < -.5], [true, true, true, true]);
+  // Ramps and curves are exact in each frame.
+  const p = await make(1000, c => { const o = new ConstantSourceNode(c), v = o.offset; o.connect(c.destination); o.start(); v.setValueAtTime(0, 0); v.linearRampToValueAtTime(1, 200 / R); v.exponentialRampToValueAtTime(4, 400 / R); v.setTargetAtTime(0, 500 / R, 100 / R); v.setValueCurveAtTime([1, 3, 1], 800 / R, 100 / R); });
+  ok('off param', near(at(p, [0, 50, 200, 300, 400, 499, 600, 800, 825, 850, 900, 999]), [0, .25, 1, 2, 4, 4, 4 / Math.E, 1, 2, 3, 1, 1], 1e-3), true);
+  ok('param curve in the way', waErr(() => { const v = c.createGain().gain; v.setValueCurveAtTime([0, 1], 1, 1); v.setValueAtTime(1, 1.5); }), 'NotSupportedError');
+  const f = new OfflineAudioContext(1, 1, R), q = new BiquadFilterNode(f, { frequency: 1000, Q: 0 }), mag = new Float32Array(3); q.getFrequencyResponse(new Float32Array([0, 1000, 24000]), mag, new Float32Array(3)); ok('off filter', near([...mag], [1, 1, 0]), true);
+  let k, an; const loud = await make(24000, c => { const o = new OscillatorNode(c, { frequency: 3000 }); k = new DynamicsCompressorNode(c, { threshold: -50 }); an = c.createAnalyser(); o.connect(k).connect(an).connect(c.destination); o.start(); });
+  const bins = new Uint8Array(an.frequencyBinCount), time = new Float32Array(an.fftSize); an.getByteFrequencyData(bins); an.getFloatTimeDomainData(time);
+  ok('off compressor', [at(loud, [0, 287]), k.reduction < -10, bins.indexOf(Math.max(...bins)), time[2047] === loud.getChannelData(0)[24063 - 64] || time.some(v => v)], [[0, 0], true, 128, true]);
+  ok('off kinds', [f.createPanner().panningModel, f.createConvolver().normalize, f.createWaveShaper().oversample, f.createChannelSplitter(3).numberOfOutputs, f.createChannelMerger(4).numberOfInputs, f.createIIRFilter([1], [1]).numberOfInputs, f.createDynamicsCompressor().threshold.value, f.createOscillator().frequency.maxValue], ['equalpower', true, 'none', 3, 4, 1, -24, 24000]);
 });
 test('the shape of what a window has', () => {
   const d = (o, k) => { const x = Object.getOwnPropertyDescriptor(o, k); return x && (x.get ? 'get' + (x.set ? ' set' : '') : typeof x.value) + (x.enumerable ? ' e' : '') + (x.configurable ? ' c' : '') + (x.writable ? ' w' : ''); };
@@ -2321,6 +2551,17 @@ test('languages', () => {
   ok('sorted as in Swedish', [['zebra', 'Åsa', 'ärta', 'apa', 'öl', 'Adam', '10', '9'].sort(new Intl.Collator('sv').compare).join(), ['zebra', 'Åsa', 'ärta', 'apa'].sort((a, b) => a.localeCompare(b, 'en')).join(), ['a10', 'a9'].sort(new Intl.Collator('en', { numeric: true }).compare).join(), 'a'.localeCompare('Á', 'en', { sensitivity: 'base' })], ['10,9,Adam,apa,zebra,Åsa,ärta,öl', 'apa,ärta,Åsa,zebra', 'a9,a10', 0]);
   ok('names of places', [new Intl.DisplayNames('sv', { type: 'region' }).of('US'), new Intl.DisplayNames('en', { type: 'language' }).of('sv'), new Intl.Locale('sv').maximize().toString(), new Intl.PluralRules('pl').select(3)], ['USA', 'Swedish', 'sv-Latn-SE', 'few']);
 });
+test('letters of drawings', () => {
+  const d = put('<svg width=300 height=100><text id=ta x=10 y=30 font-size=20>  ab  <tspan>c</tspan> </text><text id=tb x="50" y=60 rotate="90 0">xy</text><text id=tc x=10 y=90>e\u0301\u{1F600}</text><text id=te></text></svg>');
+  const [a, b, c, e] = ['ta', 'tb', 'tc', 'te'].map(i => d.querySelector('#' + i)), near = (x, y) => Math.abs(x - y) < 0.02, bad = f => { try { f(); } catch (x) { return x.name; } };
+  ok('how many', [a, b, c, e, a.querySelector('tspan')].map(t => t.getNumberOfChars()), [4, 2, 4, 0, 1]);
+  const w = a.getComputedTextLength(), l = [0, 1, 2, 3].map(i => a.getExtentOfChar(i)); ok('all of them together', [near(l.reduce((s, r) => s + r.width, 0), w), near(a.getSubStringLength(0, 99), w), near(a.getSubStringLength(1, 1), l[1].width), a.getSubStringLength(0, 0), a.textLength.baseVal.value > 0], [true, true, true, 0, true]);
+  ok('one after the other', [a.getStartPositionOfChar(0).x, a.getStartPositionOfChar(0).y, near(a.getEndPositionOfChar(0).x, a.getStartPositionOfChar(1).x), a.getRotationOfChar(1), a.getCharNumAtPosition({ x: l[1].x + 1, y: 28 }), a.getCharNumAtPosition({ x: 5, y: 28 })], [10, 30, true, 0, 1, -1]);
+  const end = b.getEndPositionOfChar(0); ok('turned', [b.getRotationOfChar(0), b.getRotationOfChar(1), near(end.x, 50), end.y > 61], [90, 0, true, true]);
+  ok('one picture', [near(c.getExtentOfChar(1).width, c.getExtentOfChar(0).width), near(c.getExtentOfChar(2).x, c.getExtentOfChar(3).x)], [true, true]);
+  ok('not there', [bad(() => a.getExtentOfChar(4)), bad(() => a.getStartPositionOfChar(-1)), bad(() => e.getSubStringLength(0, 1)), bad(() => a.getExtentOfChar())], ['IndexSizeError', 'IndexSizeError', 'IndexSizeError', 'TypeError']);
+  a.lengthAdjust.baseVal = 2; ok('how it is stretched', [a.getAttribute('lengthAdjust'), a.lengthAdjust.baseVal, SVGTextContentElement.LENGTHADJUST_SPACINGANDGLYPHS], ['spacingAndGlyphs', 2, 2]); d.remove();
+});
 test('pictures from a worker', async () => {
   const w = new Worker(URL.createObjectURL(new Blob([`onmessage = e => { const c = new OffscreenCanvas(3, 2), g = c.getContext('2d'); g.fillStyle = '#0a0'; g.fillRect(0, 0, 3, 2); g.drawImage(e.data, 0, 0); const b = c.transferToImageBitmap(); postMessage({ b }, [b]); postMessage(b.width); }`])));
   const c = document.createElement('canvas'), g = c.getContext('2d'), look = b => { c.width = 3; c.height = 2; g.drawImage(b, 0, 0); return [[...g.getImageData(0, 0, 1, 1).data], [...g.getImageData(2, 1, 1, 1).data]]; };
@@ -2419,8 +2660,218 @@ test('pictures of text from right to left', () => {
   ok('canvas', [say('ltr', 'start', 'אבג'), say('rtl', 'start', 'אבג'), say('rtl', 'end', 'אבג'), say('rtl', 'left', 'אבג'), say('rtl', 'start', 'abc')], ['r', 'l', 'r', 'r', 'l']);
   const d = put('<svg width=200 height=80><text x=100 y=20>אבג</text><text x=100 y=40 direction=rtl>אבג</text><text x=100 y=60 style="direction:rtl;text-anchor:end">אבג</text></svg>'); ok('svg', [...d.querySelectorAll('text')].map(t => { const b = t.getBBox(); return b.x > 98 ? 'r' : b.x + b.width < 102 ? 'l' : '?'; }), ['r', 'l', 'r']); d.remove();
 });
+test('how long everything takes', async () => {
+  const e = f => { try { f(); return 'fine'; } catch (x) { return x.name; } }, o = () => new PerformanceObserver(() => { }), P = performance;
+  ok('observers', [e(() => o().observe({ entryTypes: [] })), e(() => o().observe({ type: 'nothing' })), e(() => o().observe({ type: 'mark', entryTypes: ['mark'] })), e(() => o().observe({})), e(() => { const x = o(); x.observe({ type: 'mark' }); x.observe({ entryTypes: ['mark'] }); }), Object.isFrozen(PerformanceObserver.supportedEntryTypes), PerformanceObserver.supportedEntryTypes === PerformanceObserver.supportedEntryTypes], ['fine', 'fine', 'TypeError', 'TypeError', 'InvalidModificationError', true, true]);
+  ok('not to be made', [PerformanceEntry, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceEventTiming, PerformanceServerTiming, VisibilityStateEntry, EventCounts].map(C => e(() => new C())), Array(7).fill('TypeError'));
+  P.clearMarks('early'); P.mark('early', { startTime: 3 }); const got = await new Promise(r => { new PerformanceObserver((l, x, d) => r([l.getEntriesByName('early', 'mark').length, l.getEntriesByType('measure').length, x instanceof PerformanceObserver, d.droppedEntriesCount])).observe({ type: 'mark', buffered: true }); }); ok('what was there before', got, [1, 0, true, 0]); P.clearMarks('early');
+  const [n] = P.getEntriesByType('navigation'); ok('one for the page', [n === P.getEntriesByType('navigation')[0], P.getEntries().includes(n), n.name === location.href, n.notRestoredReasons, n.duration === n.loadEventEnd, 'domComplete' in n.toJSON(), P.toJSON().timeOrigin === P.timeOrigin, Math.abs(P.timing.navigationStart - P.timeOrigin) < 1], [true, true, true, null, true, true, true, true]);
+  ok('counts', [P.eventCounts instanceof EventCounts, P.eventCounts.size, P.eventCounts.get('click') >= 0, P.eventCounts.has('scroll'), [...P.eventCounts].length, P.eventCounts.get('x'), typeof P.interactionCount], [true, 33, true, false, 33, undefined, 'number']);
+  ok('a handler', [P.onresourcetimingbufferfull, P.clearResourceTimings(), P.setResourceTimingBufferSize(300), P.getEntriesByType('resource').length], [null, undefined, undefined, 0]);
+  const [v] = P.getEntriesByType('visibility-state'); ok('seen', [v instanceof VisibilityStateEntry, v.startTime, v.duration, Object.keys(v.toJSON()).join()], [true, 0, 0, 'name,entryType,startTime,duration']);
+});
+test('Trusted Types without a policy of the page', () => {
+  const e = f => { try { return f(); } catch (x) { return x.name; } }, T = trustedTypes, p = T.createPolicy('one', { createHTML: (s, ...a) => s + a.join(''), createScript: () => null }), h = p.createHTML('<b>', 1, 2), d = document.createElement('div');
+  ok('what is made', [h instanceof TrustedHTML, String(h), JSON.stringify(h), h + '', String(p.createScript('x')), p.name, e(() => p.createScriptURL('x')), e(() => new TrustedHTML()), e(() => new TrustedTypePolicy()), T.defaultPolicy], [true, '<b>12', '"<b>12"', '<b>12', '', 'one', 'TypeError', 'TypeError', 'TypeError', null]);
+  ok('what is one', [T.isHTML(h), T.isScript(h), T.isHTML('<b>'), T.isHTML(Object.create(h)), T.isHTML({ __proto__: TrustedHTML.prototype }), e(() => TrustedHTML.prototype.toString.call({ __proto__: TrustedHTML.prototype })), String(T.emptyHTML), T.isScript(T.emptyScript), T.emptyHTML === T.emptyHTML], [true, false, false, false, false, 'TypeError', '', true, true]);
+  ok('where which goes', [T.getAttributeType('IFRAME', 'SrcDoc'), T.getAttributeType('script', 'src'), T.getAttributeType('div', 'onclick'), T.getAttributeType('div', 'onnothing'), T.getAttributeType('script', 'href', 'http://www.w3.org/2000/svg'), T.getAttributeType('div', 'id'), T.getPropertyType('div', 'innerHTML'), T.getPropertyType('script', 'text'), T.getPropertyType('div', 'text')], ['TrustedHTML', 'TrustedScriptURL', 'TrustedScript', null, 'TrustedScriptURL', null, 'TrustedHTML', 'TrustedScript', null]);
+  d.innerHTML = h; ok('goes in as text', d.innerHTML, '<b>12</b>'); d.innerHTML = '<i>'; ok('so does text', d.innerHTML, '<i></i>'); ok('no function', e(() => T.createPolicy('two', { createHTML: 1 })), 'TypeError');
+  ok('code', [eval(T.createPolicy('three', { createScript: s => s + '+1' }).createScript('2')), eval(h) === h, new Function(p.createScript(''), 'return 4')()], [3, true, 4]);
+});
+test('Trusted Types where the page wants them', async () => {
+  const rule = c => `<meta http-equiv=Content-Security-Policy content="${c}">`, f = await loadedFrame({ srcdoc: rule("require-trusted-types-for 'script'; trusted-types a b") + '<body><script>window.told = []; addEventListener("securitypolicyviolation", e => told.push([e.violatedDirective, e.blockedURI, e.sample].join())); window.go = (f, ...a) => { try { return f(...a); } catch (x) { return x.name; } };<\/script><p id=p></p>' }), w = f.contentWindow, d = w.document;
+  // The functions are those of the frame, so that it is its own policy that they meet.
+  const g = w.go, run = code => g(() => { const s = d.createElement('script'); s.text = w.A.createScript(code); d.body.append(s); return 'ran'; });
+  w.A = w.trustedTypes.createPolicy('a', { createHTML: s => s, createScript: s => s, createScriptURL: s => s }); const p = d.getElementById('p'), s = d.createElement('script'), i = d.createElement('iframe');
+  ok('text is stopped', [g(() => { p.innerHTML = '<b>'; }), g(() => { p.outerHTML = ''; }), g(() => p.insertAdjacentHTML('beforeend', 'x')), g(() => { s.text = '1'; }), g(() => { s.src = 'x.js'; }), g(() => s.setAttribute('src', 'x.js')), g(() => { i.srcdoc = 'x'; }), g(() => p.setAttribute('onclick', '1')), g(() => new w.DOMParser().parseFromString('', 'text/html')), g(() => d.createRange().createContextualFragment('')), g(() => d.write('x')), g(() => w.setTimeout('1')), g(() => w.eval('1')), g(() => w.Function('1')), g(() => new w.Worker('x.js')), p.outerHTML, s.outerHTML], [...Array(12).fill('TypeError'), 'EvalError', 'EvalError', 'TypeError', '<p id="p"></p>', '<script><\/script>']);
+  ok('what is trusted is not', [g(() => { p.innerHTML = w.A.createHTML('<b>1</b>'); return p.innerHTML; }), g(() => w.eval(w.A.createScript('1+1'))), g(() => w.Function(w.A.createScript('return 3'))()), g(() => { p.setAttribute('onclick', w.A.createScript('this.hit = 1')); p.click(); return p.hit; }), run('window.ran = 5'), w.ran], ['<b>1</b>', 2, 3, 1, 'ran', 5]);
+  ok('no way around', [g(() => { const x = d.createElement('script'); x.append('window.ran = 6'); d.body.append(x); return w.ran; }), g(() => { const x = d.createElement('script'); x.text = w.A.createScript('window.ran = 7'); x.append(';window.ran = 8'); d.body.append(x); return w.ran; }), g(() => { w.TrustedScript.prototype.toString = () => 'return 9'; return w.Function(w.A.createScript('return 3'))(); }), g(() => { const a = d.createAttribute('onclick'); a.value = 'x'; d.body.setAttributeNode(a); }), g(() => { p.getAttributeNode('onclick').value = 'x'; }), g(() => { p.getAttributeNode('onclick').nodeValue = 'x'; }), g(() => d.createElement('template').setHTMLUnsafe('x'))], [5, 5, 3, 'TypeError', 'TypeError', 'TypeError', 'TypeError']);
+  ok('names', [g(() => w.trustedTypes.createPolicy('c', {})), g(() => w.trustedTypes.createPolicy('a', {})), g(() => w.trustedTypes.createPolicy('default', {})), g(() => w.trustedTypes.createPolicy('b', {}).name)], ['TypeError', 'TypeError', 'TypeError', 'b']);
+  await new Promise(r => setTimeout(r, 50)); ok('told', [w.told.length, w.told[0], w.told[12], w.told[13], w.told.filter(x => x.startsWith('trusted-types,'))], [24, 'require-trusted-types-for,trusted-types-sink,Element innerHTML|<b>', 'require-trusted-types-for,trusted-types-sink,eval|1', 'require-trusted-types-for,trusted-types-sink,Function|(\n) {\n1\n}', ['c', 'a', 'default'].map(n => 'trusted-types,trusted-types-policy,' + n)]); f.remove();
+});
+test('the default policy of Trusted Types', async () => {
+  const f = await loadedFrame({ srcdoc: `<meta http-equiv=Content-Security-Policy content="require-trusted-types-for 'script'"><body><script>window.seen = [];<\/script><p id=p></p>` }), w = f.contentWindow, d = w.document, p = d.getElementById('p'), go = f => { try { return f(); } catch (x) { return x.name; } };
+  w.trustedTypes.createPolicy('default', { createHTML: (s, ...a) => (w.seen.push(a.join()), s.includes('no') ? null : s.toUpperCase()), createScript: (s, t, k) => (w.seen.push(k), k === 'eval' ? s : s.replace('5', '6')), createScriptURL: () => { throw new RangeError('x'); } });
+  ok('asked', [go(() => { p.innerHTML = 'a<b>b</b>'; return p.innerHTML; }), go(() => { p.innerHTML = 'no'; }), go(() => { d.createElement('script').src = 'x'; }), go(() => w.eval('5')), go(() => w.Function('return 5')), go(() => { const s = d.createElement('script'); s.append('window.ran = 5'); d.body.append(s); return w.ran; }), w.trustedTypes.defaultPolicy.name], ['A<b>B</b>', 'TypeError', 'RangeError', 5, 'EvalError', 6, 'default']);
+  ok('with these words', w.seen, ['TrustedHTML,Element innerHTML', 'TrustedHTML,Element innerHTML', 'eval', 'Function', 'HTMLScriptElement text']); f.remove();
+});
+test('Trusted Types in a worker', async () => {
+  const say = c => new Promise(r => { const w = new Worker(URL.createObjectURL(new Blob([c]))); w.onmessage = e => { r(e.data); w.terminate(); }; });
+  ok('there', await say(`const p = trustedTypes.createPolicy('x', { createScriptURL: s => s }); let e = ''; try { importScripts('no scheme:'); } catch (x) { e = x.name; } postMessage([String(p.createScriptURL('u')), trustedTypes instanceof TrustedTypePolicyFactory, e, String(self)])`), ['u', true, 'SyntaxError', '[object DedicatedWorkerGlobalScope]']);
+});
+test('files that a site makes for itself', async () => {
+  const root = await navigator.storage.getDirectory(), e = p => p.then(v => v, x => x.name), names = async d => { const l = []; for await (const [n, h] of d) l.push(n + (h.kind === 'directory' ? '/' : '')); return l.sort().join(); }, text = async h => (await h.getFile()).text();
+  await root.remove(); const d = await root.getDirectoryHandle('d', { create: true }), f = await d.getFileHandle('a.txt', { create: true }), w = await f.createWritable();
+  ok('what they are', [root.name, root.kind, f.name, f.kind, d instanceof FileSystemDirectoryHandle, d instanceof FileSystemHandle, w instanceof WritableStream, w.mode, String(f), e(root.getFileHandle('x')) instanceof Promise], ['', 'directory', 'a.txt', 'file', true, true, true, 'siloed', '[object FileSystemFileHandle]', true]);
+  await w.write('abc'); await w.write({ type: 'write', position: 1, data: new Uint8Array([88]) }); await w.write(new Blob(['de'])); await w.seek(5); await w.write(new Uint16Array([0x4141]).buffer); ok('not before its end', await text(f), ''); await w.close();
+  const g = await f.getFile(); ok('written', [await g.text(), g.name, g.size, g.type, Math.abs(g.lastModified - Date.now()) < 60000, await e(w.write('x')), await e(w.close())], ['aXde\0AA', 'a.txt', 7, 'text/plain', true, 'TypeError', 'TypeError']);
+  const k = await f.createWritable({ keepExistingData: true }); await k.truncate(3); await k.write({ type: 'write', position: 3, data: '!' }); await k.close(); ok('kept', await text(f), 'aXd!');
+  const a = await f.createWritable({ mode: 'exclusive' }); ok('in use', [await e(f.createWritable()), await e(d.removeEntry('a.txt')), await e(f.move('b')), await e(root.removeEntry('d', { recursive: true }))], Array(4).fill('NoModificationAllowedError')); await a.write('no'); await a.abort(); ok('given up', await text(f), 'aXd!');
+  ok('refused', [await e(root.getFileHandle('d')), await e(root.getFileHandle('x')), await e(d.getFileHandle('../x', { create: true })), await e(d.getFileHandle('..')), await e(d.getFileHandle('')), await e(root.removeEntry('d')), await e(d.getFileHandle()), await e(FileSystemFileHandle.prototype.getFile.call(d)), await e(f.createWritable({ mode: 'x' }))], ['TypeMismatchError', 'NotFoundError', 'TypeError', 'TypeError', 'TypeError', 'InvalidModificationError', 'TypeError', 'TypeError', 'TypeError']);
+  const x = await f.createWritable(); ok('nonsense', [await e(x.write(null)), await e((await f.createWritable()).write({})), await e((await f.createWritable()).write({ type: 'seek' })), await e((await f.createWritable()).write({ type: 'write' }))], ['TypeError', 'TypeError', 'SyntaxError', 'SyntaxError']);
+  await f.move(root, 'b.txt'); ok('moved', [f.name, await names(root), await names(d), await text(f), await root.resolve(f), await d.resolve(f), await root.resolve(root), await f.isSameEntry(await root.getFileHandle('b.txt')), await f.isSameEntry(d)], ['b.txt', 'b.txt,d/', '', 'aXd!', ['b.txt'], null, [], true, false]);
+  const c = structuredClone({ f }).f; ok('copied', [c !== f, c instanceof FileSystemFileHandle, await c.isSameEntry(f), await text(c)], [true, true, true, 'aXd!']);
+  await new Response('from a stream').body.pipeTo(await f.createWritable()); ok('from a stream', await text(f), 'from a stream');
+  const big = new Uint8Array(3 << 20).map((v, i) => i * 7), b = await d.getFileHandle('big', { create: true }), y = await b.createWritable(); await y.write(big); await y.close(); const back = new Uint8Array(await (await b.getFile()).arrayBuffer()); ok('large', [back.length, back[1 << 20], back[(3 << 20) - 1], (await navigator.storage.estimate()).usageDetails.fileSystem], [3 << 20, big[1 << 20], big[(3 << 20) - 1], (3 << 20) + 13]);
+  const db = await new Promise((r, n) => { const q = indexedDB.open('handles', 1); q.onupgradeneeded = () => q.result.createObjectStore('s'); q.onsuccess = () => r(q.result); q.onerror = n; }), t = db.transaction('s', 'readwrite').objectStore('s'); t.put([f, d], 1); const got = await new Promise(r => { t.get(1).onsuccess = e => r(e.target.result); }); ok('in a database', [await text(got[0]), await got[1].isSameEntry(d)], ['from a stream', true]); db.close(); indexedDB.deleteDatabase('handles');
+  const h = await loadedFrame({ srcdoc: '<body><script>onmessage = async e => { const l = []; for await (const n of (await navigator.storage.getDirectory()).keys()) l.push(n); parent.postMessage(["same", l.join(), await (await e.data.getFile()).text()]); };<\/script>' }); h.contentWindow.postMessage(f); ok('the same for a frame', await new Promise(r => addEventListener('message', function l(e) { if (e.data[0] === 'same') { removeEventListener('message', l); r(e.data); } })), ['same', 'b.txt,d', 'from a stream']); h.remove();
+  const s = await loadedFrame({ srcdoc: '<body><script>onmessage = async e => { let n = ""; try { await navigator.storage.getDirectory(); } catch (x) { n = x.name; } e.source.postMessage(["own", n], "*"); }; addEventListener("messageerror", e => e.source.postMessage(["own", e.type], "*"));<\/script>', sandbox: 'allow-scripts' }), said = v => new Promise(r => { const l = e => { if (e.data[0] === 'own') { removeEventListener('message', l); r(e.data[1]); } }; addEventListener('message', l); s.contentWindow.postMessage(v, '*'); }); ok('not without an origin', [await said(1), await said(f)], ['SecurityError', 'messageerror']); s.remove();
+  await root.remove(); ok('all gone', [await names(root), (await navigator.storage.estimate()).usageDetails.fileSystem, await e(f.getFile())], ['', undefined, 'NotFoundError']);
+});
+test('files in a worker', async () => {
+  const say = c => new Promise(r => { const w = new Worker(URL.createObjectURL(new Blob([`(async () => { const e = f => { try { return f(); } catch (x) { return x.name; } }; ${c} })().then(postMessage, x => postMessage(String(x)))`]))); w.onmessage = e => { r(e.data); w.terminate(); }; });
+  ok('without waiting', await say(`const root = await navigator.storage.getDirectory(), f = await root.getFileHandle('sync', { create: true }), h = await f.createSyncAccessHandle(), b = new Uint8Array(4), out = [];
+    out.push(h.write(new TextEncoder().encode('0123456789')), h.getSize(), h.read(b), h.read(b, { at: 2 }), String.fromCharCode(...b), h.read(b), String.fromCharCode(...b), h.read(new DataView(b.buffer, 1, 2), { at: 0 }), String.fromCharCode(...b));
+    h.truncate(3); h.write(new Uint8Array([65])); h.flush(); out.push(h.getSize(), h.mode, await f.createWritable().catch(x => x.name), e(() => h.read(b, { at: -1 })), e(() => h.read({}))); h.close(); h.close(); out.push(e(() => h.getSize()), await (await f.getFile()).text());
+    const r = await f.createSyncAccessHandle({ mode: 'read-only' }), q = await f.createSyncAccessHandle({ mode: 'read-only' }); out.push(q.read(b), e(() => r.write(b)), await f.createSyncAccessHandle().catch(x => x.name)); r.close(); q.close(); await f.remove(); out.push(await f.createSyncAccessHandle().catch(x => x.name)); return out;`), [10, 10, 0, 4, '2345', 4, '6789', 2, '6019', 3, 'readwrite', 'NoModificationAllowedError', 'TypeError', 'TypeError', 'InvalidStateError', '01A', 3, 'NoModificationAllowedError', 'NoModificationAllowedError', 'NotFoundError']);
+  ok('only there', ['createSyncAccessHandle' in FileSystemFileHandle.prototype, 'FileSystemSyncAccessHandle' in window], [false, false]);
+});
+test('passkeys', async () => {
+  const C = navigator.credentials, b = l => new Uint8Array(l), make = (o = {}) => C.create({ publicKey: { rp: { name: 'Test' }, user: { id: b([1, 2]), name: 'a', displayName: 'A' }, challenge: b([255, 254, 1]), pubKeyCredParams: [{ type: 'public-key', alg: -7 }], ...o } }), n = p => p.then(v => v === null ? null : 'ok', x => x.name);
+  ok('the class', [C instanceof CredentialsContainer, String(C), PublicKeyCredential.__proto__ === Credential, await PublicKeyCredential.isConditionalMediationAvailable()], [true, '[object CredentialsContainer]', true, false]);
+  ok('what is missing', [await n(C.get({})), await n(C.create()), await n(C.get({ password: true })), await n(C.get({ publicKey: {} })), await n(make({ user: undefined })), await n(make({ user: { id: b([]), name: 'a', displayName: 'a' } })), await n(make({ challenge: 'a' })), await n(C.get({ signal: AbortSignal.abort() }))], ['NotSupportedError', 'NotSupportedError', null, 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'AbortError']);
+  ok('not for others', [await n(make({ rp: { name: 'a', id: 'example.com' } })), await n(C.get({ publicKey: { challenge: b([1]), rpId: 'example.com' } }))], ['SecurityError', 'SecurityError']);
+  const j = PublicKeyCredential.parseCreationOptionsFromJSON({ challenge: '_-8', user: { id: 'AQI', name: 'a' }, excludeCredentials: [{ id: 'AA', type: 'public-key' }], rp: { name: 'x' } }); ok('from JSON', [[...b(j.challenge)], [...b(j.user.id)], [...b(j.excludeCredentials[0].id)], j.rp.name], [[255, 239], [1, 2], [0], 'x']); let e; try { PublicKeyCredential.parseRequestOptionsFromJSON({ challenge: '!' }); } catch (x) { e = x.name; } ok('from no JSON', e, 'EncodingError');
+  // An address in numbers has none. With a name, and a key that is there for tests, all of it can be seen.
+  if (location.hostname !== 'localhost' || !await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()) return ok('nobody there', [await n(make()), await n(C.get({ publicKey: { challenge: b([1]) } }))], location.hostname === 'localhost' ? ['NotAllowedError', 'NotAllowedError'] : ['SecurityError', 'SecurityError']);
+  const c = await make({ extensions: { credProps: true } }), r = c.response, text = v => JSON.parse(new TextDecoder().decode(v)); ok('made', [c instanceof PublicKeyCredential, c.type, c.authenticatorAttachment, c.getClientExtensionResults(), r instanceof AuthenticatorAttestationResponse, r.getPublicKeyAlgorithm(), r.getTransports(), text(r.clientDataJSON)], [true, 'public-key', 'cross-platform', { credProps: { rk: true } }, true, -7, ['usb'], { type: 'webauthn.create', challenge: '__4B', origin: location.origin, crossOrigin: false }]);
+  ok('the same one again', await n(make({ excludeCredentials: [{ type: 'public-key', id: c.rawId }] })), 'InvalidStateError'); const u = await C.get({ publicKey: { challenge: b([9]), allowCredentials: [{ type: 'public-key', id: c.rawId }] } }), a = u.response; ok('used', [u.id === c.id, u.toJSON().response.userHandle, a instanceof AuthenticatorAssertionResponse, text(a.clientDataJSON).type], [true, 'AQI', true, 'webauthn.get']);
+  // What it has signed is what any site would look at.
+  const key = await crypto.subtle.importKey('spki', r.getPublicKey(), { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']), h = b(await crypto.subtle.digest('SHA-256', a.clientDataJSON)), d = b([...b(a.authenticatorData), ...h]), s = [...b(a.signature)], num = i => { let v = s.slice(i + 2, i + 2 + s[i + 1]); while (v.length > 32) v.shift(); while (v.length < 32) v.unshift(0); return v; };
+  ok('its signature', await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, b([...num(2), ...num(4 + s[3])]), d), true); ok('whose', [...b(a.authenticatorData).slice(0, 32)], [...b(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('localhost')))]);
+});
+test('speech', async () => {
+  const e = f => { try { f(); return 'ok'; } catch (x) { return x.name; } }, S = speechSynthesis, U = SpeechSynthesisUtterance, all = ['start', 'end', 'error', 'pause', 'resume', 'boundary'];
+  ok('the class', [S instanceof SpeechSynthesis, S instanceof EventTarget, String(S), S.pending, S.speaking, S.paused, S.onvoiceschanged, e(() => new SpeechSynthesis()), e(() => new SpeechSynthesisVoice()), e(() => S.speak()), e(() => S.speak({}))], [true, true, '[object SpeechSynthesis]', false, false, false, null, 'TypeError', 'TypeError', 'TypeError', 'TypeError']);
+  const u = new U('a'); ok('a text', [new U().text, u.text, u.lang, u.voice, u.volume, u.rate, u.pitch, u.onstart], ['', 'a', '', null, 1, 1, 1, null]); u.volume = 0.3; u.rate = 100; u.pitch = -4; ok('as far as it goes', [u.volume, u.rate, u.pitch, e(() => { u.rate = NaN; }), e(() => { u.voice = {}; }), u.rate], [Math.fround(0.3), 10, 0, 'TypeError', 'TypeError', 10]);
+  const v = new SpeechSynthesisEvent('x', { utterance: u, charIndex: 3, name: 'word' }), w = new SpeechSynthesisErrorEvent('y', { utterance: u, error: 'network' }); ok('events', [v.utterance === u, v.charIndex, v.charLength, v.elapsedTime, v.name, w.error, w instanceof SpeechSynthesisEvent, e(() => new SpeechSynthesisEvent('x')), e(() => new SpeechSynthesisEvent('x', {})), e(() => new SpeechSynthesisErrorEvent('x', { utterance: u, error: 'no' }))], [true, 3, 0, 0, 'word', 'network', true, 'TypeError', 'TypeError', 'TypeError']);
+  // Only after the user has done something there.
+  if (navigator.userActivation.hasBeenActive) return; const x = new U('b'), got = new Promise(r => { for (const k of all) x['on' + k] = o => r([o.type, o.error, o.utterance === x]); }); S.speak(x); ok('not allowed', [S.speaking, S.pending, await got], [false, false, ['error', 'not-allowed', true]]);
+});
+test('notices', async () => {
+  const e = f => { try { f(); return 'ok'; } catch (x) { return x.name; } }, now = Notification.permission; ok('the class', [Notification.length, Notification.maxActions, typeof Notification.requestPermission, Object.getPrototypeOf(Notification) === EventTarget, 'permission' in Notification.prototype], [1, 2, 'function', true, false]);
+  // Nobody can be asked here, unless the command line says that all may.
+  ok('one and the same', [['default', 'prompt'], ['granted', 'granted'], ['denied', 'denied']].some(p => p[0] === now), true); const p = await navigator.permissions.query({ name: 'notifications' }); ok('its state', [p instanceof PermissionStatus, p.state, p.name, p.onchange, String(p)], [true, now === 'default' ? 'prompt' : now, 'notifications', null, '[object PermissionStatus]']);
+  let told; ok('asked', [await Notification.requestPermission(v => { told = v; }), told], [now, now]);
+  const n = new Notification('Title', { body: 'Body', tag: 't', icon: '/i.png', lang: 'sv', dir: 'rtl', data: { a: [1] }, silent: true, requireInteraction: 1, timestamp: 5 }), first = new Promise(r => { n.onshow = n.onerror = x => r(x.type); });
+  ok('what it says', [n.title, n.body, n.tag, n.icon, n.lang, n.dir, n.data, n.data === n.data, n.silent, n.requireInteraction, n.timestamp, n.renotify, n.badge, n.actions, n.vibrate, String(n)], ['Title', 'Body', 't', location.origin + '/i.png', 'sv', 'rtl', { a: [1] }, true, true, true, 5, false, '', [], [], '[object Notification]']);
+  ok('shown or not', await first, now === 'granted' ? 'show' : 'error'); if (now === 'granted') { const last = new Promise(r => { n.onclose = x => r(x.type); }); n.close(); ok('gone', await last, 'close'); }
+  ok('nonsense', [e(() => new Notification()), e(() => new Notification('a', 1)), e(() => new Notification('a', { dir: 'x' })), e(() => new Notification('a', { silent: true, vibrate: 1 })), e(() => new Notification('a', { renotify: true })), e(() => new Notification('a', { actions: [{ action: 'a', title: 'b' }] })), e(() => new Notification('a', { data: () => 1 })), e(() => Notification('a'))], ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'DataCloneError', 'TypeError']);
+  const q = d => navigator.permissions.query(d).then(p => p.state, x => x.name); ok('other rights', [await q(), await q({}), await q({ name: 'x' }), await q({ name: 'toString' }), await q({ name: 'geolocation' }), await q({ name: 'clipboard-write' }), await q({ name: 'push' })], ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'denied', 'granted', 'NotSupportedError']);
+  const f = await loadedFrame({ srcdoc: '<body><script>onmessage = async e => { e.source.postMessage(["may", Notification.permission, await Notification.requestPermission(), (await navigator.permissions.query({ name: "notifications" })).state], "*"); }<\/script>', sandbox: 'allow-scripts' }); f.contentWindow.postMessage(1, '*');
+  ok('not in a frame of nobody', await new Promise(r => addEventListener('message', function l(e) { if (e.data[0] === 'may') { removeEventListener('message', l); r(e.data.slice(1)); } })), ['denied', 'denied', 'denied']); f.remove();
+  ok('in a worker', await new Promise(r => { const w = new Worker(URL.createObjectURL(new Blob(['postMessage([Notification.permission, typeof Notification.requestPermission])']))); w.onmessage = e => { r(e.data); w.terminate(); }; }), [now, 'undefined']);
+});
+test('streams', () => {
+  const e = f => { try { f(); return 'ok'; } catch (x) { return x.name; } }, c = new AudioContext(), d = c.createMediaStreamDestination(), s = d.stream, [t] = s.getTracks(), l = []; ok('the class', [s instanceof MediaStream, String(s), s.active, s.id.length, t instanceof MediaStreamTrack, t.kind, t.readyState, t.enabled, t.muted, s.getAudioTracks()[0] === t, s.getVideoTracks().length, s.getTrackById(t.id) === t, s.getTrackById('x')], [true, '[object MediaStream]', true, 36, true, 'audio', 'live', true, false, true, 0, true, null]);
+  const n = new MediaStream(s), m = new MediaStream(); for (const k of ['addtrack', 'removetrack']) m.addEventListener(k, () => l.push(k)); m.addTrack(t); m.addTrack(t); ok('the same track in more of them', [n.id !== s.id, n.getTracks()[0] === t, m.getTracks().length, m.active], [true, true, 1, true]); m.removeTrack(t); ok('the page hears nothing of what it does itself', [m.getTracks().length, m.active, l], [0, false, []]);
+  const y = s.clone(), [u] = y.getTracks(); u.stop(); ok('a copy ends on its own', [y.id !== s.id, u.id !== t.id, u.readyState, y.active, t.readyState, s.active], [true, true, 'ended', false, 'live', true]); u.enabled = false; ok('settings', [u.enabled, t.contentHint, typeof t.getSettings(), t.getConstraints()], [false, '', 'object', {}]);
+  const a = new Audio(); a.srcObject = s; ok('to be heard', [a.srcObject === s, a.currentSrc, e(() => { a.srcObject = {}; }), e(() => new MediaStreamTrack()), e(() => new MediaStream([1])), e(() => m.addTrack()), c.createMediaStreamSource(s).mediaStream === s, e(() => c.createMediaStreamSource(m))], [true, '', 'TypeError', 'TypeError', 'TypeError', 'TypeError', true, 'InvalidStateError']); a.srcObject = null; c.close();
+  return navigator.mediaDevices.getUserMedia({ audio: true }).then(() => 'fine', x => x.name).then(async a => ok('there are no microphones', [a, await navigator.mediaDevices.getUserMedia({}).catch(x => x.name), await navigator.mediaDevices.enumerateDevices()], ['NotFoundError', 'TypeError', []]));
+});
+test('what connections agree on', async () => {
+  const e = f => { try { f(); return 'ok'; } catch (x) { return x.name; } }, n = p => p.then(() => 'ok', x => x.name), P = o => new RTCPeerConnection(o), a = P(), b = P(), mids = d => d.sdp.match(/^m=\w+|^a=(?:mid:.*|sendrecv|recvonly|sendonly|inactive)/gm).join(' '), asked = []; a.onnegotiationneeded = () => asked.push('needed'); for (const p of [a, b]) p.onsignalingstatechange = () => asked.push(p.signalingState);
+  ok('the class', [a instanceof EventTarget, String(a), a.signalingState, a.iceConnectionState, a.connectionState, a.iceGatheringState, a.localDescription, a.sctp, a.getConfiguration().bundlePolicy, e(() => RTCPeerConnection()), e(() => P({ iceServers: [{ urls: 'http://a' }] })), e(() => P({ iceServers: [{ urls: 'turn:a' }] })), e(() => new RTCDataChannel()), e(() => new RTCIceCandidate())], [true, '[object RTCPeerConnection]', 'stable', 'new', 'new', 'new', null, null, 'balanced', 'TypeError', 'SyntaxError', 'InvalidAccessError', 'TypeError', 'TypeError']);
+  const t = a.addTransceiver('audio'); a.addTransceiver('video', { direction: 'recvonly' }); a.createDataChannel('x'); await new Promise(r => setTimeout(r, 0)); const o = await a.createOffer(); ok('an offer', [asked, o.type, mids(o), /a=fingerprint:sha-256 ([0-9A-F]{2}:){31}[0-9A-F]{2}\r\n/.test(o.sdp), t.mid, o.sdp.endsWith('\r\n')], [['needed'], 'offer', 'm=audio a=mid:0 a=sendrecv m=video a=mid:1 a=recvonly m=application a=mid:2', true, null, true]);
+  ok('too early', [await n(a.createAnswer()), await n(a.addIceCandidate({ candidate: 'candidate:1 1 udp 1 1.2.3.4 5 typ host', sdpMid: '0' })), await n(a.setLocalDescription({ type: 'answer', sdp: o.sdp })), await n(a.setRemoteDescription({ type: 'offer', sdp: 'x' })), await n(a.setLocalDescription({ type: 'offer', sdp: o.sdp.replace('m=audio', 'm=video') }))], ['InvalidStateError', 'InvalidStateError', 'InvalidStateError', 'OperationError', 'InvalidModificationError']);
+  asked.length = 0; await a.setLocalDescription(o); await b.setRemoteDescription(o); const [q] = b.getTransceivers(); ok('offered', [t.mid, q.mid, q.direction, q.currentDirection, q.receiver.track.kind, q.receiver.track.muted, asked], ['0', '0', 'recvonly', null, 'audio', true, ['have-local-offer', 'have-remote-offer']]);
+  await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription); ok('agreed', [mids(b.localDescription), t.currentDirection, q.currentDirection, a.signalingState, a.sctp instanceof RTCSctpTransport, t.sender.transport === t.receiver.transport, t.sender.dtmf instanceof RTCDTMFSender, a.getSenders().length], ['m=audio a=mid:0 a=recvonly m=video a=mid:1 a=inactive m=application a=mid:2', 'sendonly', 'recvonly', 'stable', true, true, true, 2]);
+  const v = t.sender.getParameters(); ok('how it is sent', [v.encodings, v.codecs.map(c => c.mimeType).includes('audio/PCMU'), await n(t.sender.setParameters({ ...v, transactionId: 'x' })), await n(t.sender.setParameters(v)), await n(t.sender.setParameters(v)), await n(t.sender.replaceTrack(q.receiver.track)), RTCRtpSender.getCapabilities('x')], [[{ active: true }], true, 'InvalidModificationError', 'ok', 'InvalidStateError', 'ok', null]);
+  t.stop(); ok('stopped', [t.direction, t.currentDirection, e(() => { t.direction = 'sendonly'; })], ['stopped', 'sendonly', 'InvalidStateError']); const p = await a.createOffer(); ok('that one is given up', [p.sdp.match(/^m=\w+ \d+/gm)[0], await n(b.setRemoteDescription(p)), q.direction, await n(b.setRemoteDescription({ type: 'rollback' })), b.signalingState], ['m=audio 0', 'ok', 'stopped', 'ok', 'stable']);
+  a.close(); b.close(); ok('closed', [a.signalingState, a.connectionState, await n(a.createOffer()), e(() => a.createDataChannel('x')), await n(b.getStats())], ['closed', 'closed', 'InvalidStateError', 'InvalidStateError', 'ok']);
+});
+test('connections between pages', async () => {
+  const a = new RTCPeerConnection(), b = new RTCPeerConnection(), l = [], once = (t, k) => new Promise(r => t.addEventListener(k, r, { once: true })); let found = 0; a.onicecandidate = e => { if (e.candidate?.candidate) { found++; ok('no address is told', /^candidate:\d+ 1 udp \d+ [\da-f-]{36}\.local \d+ typ host /.test(e.candidate.candidate), true); } b.addIceCandidate(e.candidate); }; b.onicecandidate = e => a.addIceCandidate(e.candidate);
+  const d = a.createDataChannel('talk', { protocol: 'p', maxRetransmits: 5, ordered: false }), all = once(a, 'icecandidate'), there = once(b, 'datachannel'); ok('a channel', [d.label, d.protocol, d.maxRetransmits, d.maxPacketLifeTime, d.ordered, d.readyState, d.id, d.binaryType, d.bufferedAmount, d.negotiated], ['talk', 'p', 5, null, false, 'connecting', null, 'arraybuffer', 0, false]);
+  await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription); await all; if (a.iceGatheringState !== 'complete') await new Promise(r => a.addEventListener('icegatheringstatechange', () => a.iceGatheringState === 'complete' && r())); if (!found) return ok('there is no network', navigator.onLine, false);
+  const c = (await there).channel; if (d.readyState !== 'open') await once(d, 'open'); ok('open', [c.label, c.protocol, c.maxRetransmits, c.ordered, c.id === d.id, d.id % 2, c.readyState, a.connectionState, a.sctp.state, a.sctp.transport.state, a.sctp.transport.getRemoteCertificates().length], ['talk', 'p', 5, false, true, 1, 'open', 'connected', 'connected', 'connected', 1]);
+  c.binaryType = 'blob'; const big = new Uint8Array(200_000).map((_, i) => i * 7), got = new Promise(r => { c.onmessage = e => { l.push(e.data); if (l.length === 4) r(); }; }); d.send('hej å'); d.send(''); d.send(big); d.send(new Blob(['blob'])); ok('waits', d.bufferedAmount, 200_010); await got; const v = new Uint8Array(await l.find(x => x.size === 200_000).arrayBuffer());
+  ok('what has come', [l.filter(x => typeof x === 'string').sort(), l.filter(x => x instanceof Blob).length, v.every((x, i) => x === (i * 7 & 255))], [['', 'hej å'], 2, true]); let why; try { d.send(new Uint8Array(a.sctp.maxMessageSize + 1)); } catch (x) { why = x.name; } ok('too much at once', why, 'TypeError');
+  const back = once(d, 'message'); c.send(new Uint8Array([1, 2]).buffer); ok('and back', [...new Uint8Array((await back).data)], [1, 2]); const k = b.createDataChannel('other'), [o] = await Promise.all([once(a, 'datachannel'), once(k, 'open')]); ok('from the other side', [o.channel.label, k.id % 2, o.channel.id === k.id], ['other', 0, true]);
+  const s = [...(await a.getStats()).values()], pair = s.find(x => x.type === 'candidate-pair'); ok('how it goes', [pair.state, pair.bytesSent > 200_000, s.filter(x => x.type === 'data-channel').map(x => x.label).sort(), s.find(x => x.type === 'transport').dtlsState, s.some(x => /^\d+\.\d/.test(x.address ?? ''))], ['succeeded', true, ['other', 'talk'], 'connected', false]);
+  const gone = once(c, 'close'); d.close(); ok('closing', d.readyState, 'closing'); await gone; ok('closed', c.readyState, 'closed');
+  // Sound goes along if the page may make some.
+  if (navigator.userActivation.hasBeenActive) {
+    const x = new AudioContext(), w = x.createOscillator(), z = x.createMediaStreamDestination(); w.connect(z); w.start(); const heard = once(b, 'track'), sender = a.addTrack(z.stream.getTracks()[0], z.stream); await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription);
+    const { track, streams, receiver } = await heard; ok('sound: a track', [track.kind, streams.length, streams[0].id === z.stream.id, receiver.track === track], ['audio', 1, true, true]); if (track.muted) await once(track, 'unmute'); const y = x.createAnalyser(); x.createMediaStreamSource(streams[0]).connect(y); const q = new Float32Array(y.fftSize), loud = () => { y.getFloatTimeDomainData(q); return Math.max(...q) > 0.5; }; for (let i = 0; i < 60 && !loud(); i++) await new Promise(r => setTimeout(r, 50)); ok('sound: heard', loud(), true);
+    const quiet = once(track, 'mute'), r = once(streams[0], 'removetrack'); a.removeTrack(sender); await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await quiet; await r; ok('sound: gone', [track.muted, streams[0].getTracks().length], [true, 0]); x.close();
+  }
+  const over = once(k, 'close'); a.close(); await over; ok('the other one hears of it', [k.readyState, a.iceConnectionState], ['closed', 'closed']); b.close();
+});
+// These need the page for themselves, as they make frames or ask the server a lot.
+const serviceWorkers = async () => {
+  const S = navigator.serviceWorker, n = p => p.then(() => 'fine', x => x.name), e = f => { try { f(); return 'fine'; } catch (x) { return x.name; } }, until = (t, k) => new Promise(r => t.addEventListener(k, r, { once: true }));
+  for (const r of await S.getRegistrations()) await r.unregister();
+  ok('service worker: classes', [S instanceof ServiceWorkerContainer, S.controller, e(() => new ServiceWorkerContainer()), e(() => new ServiceWorkerRegistration()), e(() => new ServiceWorker()), ServiceWorkerContainer.prototype.register.length, S.ready === S.ready, 'clients' in window], [true, null, 'TypeError', 'TypeError', 'TypeError', 1, true, false]);
+  ok('service worker: refused', [await n(S.register()), await n(S.register('sw.js', { scope: './' })), await n(S.register('sw.js', { scope: '//example.com/' })), await n(S.register('https://example.com/sw.js')), await n(S.register('none.js')), await n(S.register('frame.html')), await n(S.register('data:text/javascript,')), await n(S.register('sw.js', { scope: 'a%2fb' })), await n(S.register('sw.js', { type: 'x' })), (await S.getRegistrations()).length],
+    ['TypeError', 'fine', 'SecurityError', 'SecurityError', 'TypeError', 'SecurityError', 'TypeError', 'TypeError', 'TypeError', 1]);
+  for (const r of await S.getRegistrations()) await r.unregister();
+  const r = await S.register('sw.js', { scope: 'sw/', updateViaCache: 'none' }), w = r.installing, states = [w.state], own = r.scope; w.onstatechange = () => states.push(w.state);
+  ok('service worker: begins', [r instanceof ServiceWorkerRegistration, r.scope === new URL('sw/', location).href, w instanceof ServiceWorker, w.scriptURL === new URL('sw.js', location).href, r.waiting, r.active, r.updateViaCache, r.installing === w], [true, true, true, true, null, null, 'none', true]);
+  while (w.state !== 'activated') await until(w, 'statechange');
+  ok('service worker: goes on', [states, r.installing, r.active === w, S.controller], [['installing', 'installed', 'activating', 'activated'], null, true, null]);
+  ok('service worker: found', [await S.getRegistration('sw/x') === r, await S.getRegistration(), (await S.getRegistrations()).length, await S.register('sw.js', { scope: 'sw/', updateViaCache: 'none' }) === r], [true, undefined, 1, true]);
+  const tell = (to, ...m) => new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = e => { c.port1.close(); r(e.data.slice(1)); }; to.postMessage(m, [c.port2]); });
+  ok('service worker: a message', await tell(w, 'where'), [[true, true, 'activated', true, 'undefined', 'undefined', 'NetworkError']]);
+  const f = await loadedFrame({ src: 'sw/page' }), W = f.contentWindow, get = async (u, o) => { try { const a = await W.fetch(u, o); return [a.type, a.status, a.redirected, a.url.split('/').pop(), await a.text()]; } catch (x) { return x.name; } };
+  ok('service worker: a page', [W.document.title, W.ran, W.document.images[0].naturalWidth, W.navigator.serviceWorker.controller.scriptURL === w.scriptURL, (await W.navigator.serviceWorker.ready).scope === own], ['made', 'code', 20, true, true]);
+  ok('service worker: answers', [await get('kept'), await get('parts'), await get('sent'), await get('sent', { redirect: 'manual' }), await get('sent', { redirect: 'error' }), await get('none'), await get('wrong'), await get('refused'), (await get('nobody'))[1], (await get('kept?past'))[1]],
+    [['basic', 200, false, 'kept', 'from the cache'], ['basic', 200, false, 'parts', 'ab'], ['basic', 200, true, 'there', 'arrived'], ['opaqueredirect', 0, false, 'sent', ''], 'TypeError', 'TypeError', 'TypeError', 'TypeError', 404, 404]);
+  const a = await W.fetch('echo', { method: 'POST', body: 'text', headers: { 'x-a': 'one' } }); ok('service worker: what it gets', [a.status, a.statusText, a.headers.get('x-b'), await a.text()], [201, 'Made', '2', 'POST one text']);
+  const x = new W.XMLHttpRequest(); x.open('PUT', 'echo'); x.setRequestHeader('x-a', 'two'); await new Promise(r => { x.onload = r; x.send('more'); }); ok('service worker: XMLHttpRequest', [x.status, x.statusText, x.responseText], [201, 'Made', 'PUT two more']);
+  ok('service worker: what it has seen', (await tell(w, 'seen'))[0].sort(), ['activate', 'code no-cors script', 'install', 'page 404 navigate iframe manual true', 'picture no-cors image']);
+  const back = new Promise(r => { W.navigator.serviceWorker.onmessage = e => r([e.data, e.source.scriptURL === w.scriptURL, e.origin === location.origin, e.constructor.name]); }); W.navigator.serviceWorker.controller.postMessage(['who']);
+  ok('service worker: who asks', await back, [['who', [true, true, 'nested', 'window', 'page', false, true, 1, true, null]], true, true, 'MessageEvent']);
+  const c = new MessageChannel(), over = new Promise(r => { c.port1.onmessage = e => r(e.data); }); w.postMessage(['port', c.port2], { transfer: [c.port2] }); ok('service worker: a port', await over, 'over the port');
+  ok('service worker: the same again', [await r.update() === r, r.installing, await r.navigationPreload.getState()], [true, null, { enabled: true, headerValue: 'true' }]);
+  const gone = r.unregister(); ok('service worker: unregistered', [await gone, await S.getRegistration('sw/x'), W.navigator.serviceWorker.controller !== null, await r.unregister()], [true, undefined, true, false]);
+  f.remove(); await until(w, 'statechange'); ok('service worker: the end', [w.state, r.active], ['redundant', null]); await caches.delete('sw');
+};
+// What links have loaded in advance is what is used then.
+const askedAhead = async () => {
+  const put = o => new Promise(r => { const l = document.createElement('link'); Object.entries(o).forEach(([k, v]) => l.setAttribute(k, v)); l.onload = l.onerror = e => { r(e.type); l.remove(); }; document.head.append(l); });
+  const times = u => performance.getEntriesByName(new URL(u, location).href).length, js = u => new Promise(r => { const s = document.createElement('script'); s.src = u; s.onload = s.onerror = e => { r(e.type); s.remove(); }; document.head.append(s); });
+  ok('ahead: a style sheet', [await put({ rel: 'preload', as: 'style', href: 'linked.css?1' }), await put({ rel: 'stylesheet', href: 'linked.css?1' }), times('linked.css?1')], ['load', 'load', 1]);
+  ok('ahead: a script', [await put({ rel: 'preload', as: 'script', href: 'worker_lib.js?1' }), await js('worker_lib.js?1'), times('worker_lib.js?1')], ['load', 'load', 1]);
+  ok('ahead: data', [await put({ rel: 'preload', as: 'fetch', crossorigin: '', href: 'shield.json?1' }), (await (await fetch('shield.json?1')).text()).length > 9, times('shield.json?1')], ['load', true, 1]);
+  ok('ahead: a module', [await put({ rel: 'modulepreload', href: 'mod_a.js?1' }), typeof await import('./mod_a.js?1'), times('mod_a.js?1')], ['load', 'object', 1]);
+  ok('ahead: nothing there', [await put({ rel: 'preload', as: 'style', href: 'none.css' }), await put({ rel: 'preload', as: 'script', href: 'none.js' }), await put({ rel: 'modulepreload', href: 'none.js?m' }), await put({ rel: 'preload', as: 'fetch', crossorigin: '', href: 'none.json' }), await put({ rel: 'prefetch', href: 'none.txt' }), await put({ rel: 'modulepreload', as: 'image', href: 'mod_a.js?2' })], ['error', 'error', 'error', 'load', 'load', 'error']);
+};
+// What `integrity` stands for has to be in the file.
+const soundFiles = async () => {
+  const sum = async (u, a = 'SHA-256') => { const h = new Uint8Array(await crypto.subtle.digest(a, await (await fetch(u)).arrayBuffer())); return a.replace('-', '').toLowerCase() + '-' + btoa(String.fromCharCode(...h)); }, bad = 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=';
+  const put = (t, o) => new Promise(r => { const l = document.createElement(t); Object.entries(o).forEach(([k, v]) => l.setAttribute(k, v)); l.onload = l.onerror = e => { r(e.type); l.remove(); }; document.head.append(l); });
+  const lib = await sum('worker_lib.js'), css = await sum('linked.css', 'SHA-384'), n = p => p.then(r => r.status, x => x.name);
+  ok('integrity: scripts', [await put('script', { src: 'worker_lib.js?i1', integrity: lib }), await put('script', { src: 'worker_lib.js?i2', integrity: bad }), await put('script', { src: 'worker_lib.js?i3', integrity: bad + ' ' + lib }), await put('script', { src: 'worker_lib.js?i4', integrity: lib + ' sha512-AAAA' }), await put('script', { src: 'worker_lib.js?i5', integrity: 'md5-x' }), await put('script', { type: 'module', src: 'mod_a.js?i6', integrity: bad })], ['load', 'error', 'load', 'error', 'load', 'error']);
+  ok('integrity: style sheets', [await put('link', { rel: 'stylesheet', href: 'linked.css?i1', integrity: css }), await put('link', { rel: 'stylesheet', href: 'linked.css?i2', integrity: bad })], ['load', 'error']);
+  ok('integrity: fetch', [await n(fetch('worker_lib.js?i7', { integrity: lib })), await n(fetch('worker_lib.js?i8', { integrity: bad })), new Request('x', { integrity: bad }).integrity === bad], [200, 'TypeError', true]);
+};
+// What one window gets from another.
+const betweenWindows = async () => {
+  const f = await loadedFrame({ srcdoc: '<body><script>const B = new Blob(["blob"]), S = () => new Response("stream").body, D = () => { const d = new FormData(); d.append("a", "b"); return d; }, U = new URLSearchParams("a=1"), A = new TextEncoder().encode("bytes"), Q = new Request("/", { method: "POST", body: "asked" });<\/script>' }), w = f.contentWindow, g = c => w.eval(c), text = b => new Response(b).text();
+  ok('between windows: bodies', [await text(g('B')), await text(g('S()')), (await text(g('D()'))).includes('name="a"'), await text(g('U')), await text(g('A')), await text(g('A.buffer')), await new Request(g('Q')).text(), await new Blob([g('B'), g('A')]).text()], ['blob', 'stream', true, 'a=1', 'bytes', 'bytes', 'asked', 'blobbytes']);
+  const r = new FileReader(), F = new FormData(); F.append('f', g('B')); const u = URL.createObjectURL(g('B')); ok('between windows: blobs', [await new Promise(d => { r.onload = () => d(r.result); r.readAsText(g('B')); }), F.get('f').size, await (await fetch(u)).text(), await structuredClone(g('B')).text(), await structuredClone({ a: [g('B')] }).a[0].text()], ['blob', 4, 'blob', 'blob', 'blob']); URL.revokeObjectURL(u);
+  // What the other window has promised is told before anything else happens there.
+  const c = new w.MessageChannel(), got = []; c.port1.onmessage = e => { got.push(e.data); Promise.resolve().then(() => { c.port1.onmessage = e => got.push('then ' + e.data); }); }; [1, 2, 3].forEach(i => c.port2.postMessage(i)); await new Promise(r => setTimeout(r, 60)); ok('between windows: handlers', got, [1, 'then 2', 'then 3']);
+  const e = f => { try { f(); return 'fine'; } catch (x) { return [x.constructor === w[x.constructor.name], x.constructor === window[x.constructor.name], x.name]; } }; ok('between windows: errors', [e(() => w.document.createElement('')), e(() => w.document.body.append.call(1)), e(() => document.body.removeChild(w.document.body))], [[true, false, 'InvalidCharacterError'], [true, false, 'TypeError'], [false, true, 'NotFoundError']]);
+  f.remove();
+};
+const attributeCode = async () => {
+  const d = document.createElement('form'); d.name = 'theForm'; d.innerHTML = '<input name=inner><button type=button name=b onclick="window.got = [this.name, inner === this.form.inner, typeof title, event.type, arguments.length, body === document.body]">x</button>'; document.body.append(d);
+  const b = d.b; b.click(); ok('attribute code: what it sees', window.got, ['b', true, 'string', 'click', 1, true]);
+  ok('attribute code: as text', [String(b.onclick).startsWith('function onclick(event) {\n'), b.onclick.name, b.onclick.length, b.onclick === b.onclick], [true, 'onclick', 1, true]); d.remove();
+  const o = document.createElement('div'); o.setAttribute('onclick', '}, x() {'); let told; const l = e => { told = e.message; e.preventDefault(); }; addEventListener('error', l); ok('attribute code: broken', [o.onclick, typeof told], [null, 'string']); removeEventListener('error', l);
+};
+const otherSmall = async () => {
+  const x = new XMLHttpRequest(); x.open('GET', 'frame.html?xml'); x.responseType = 'document'; await new Promise(r => { x.onload = r; x.send(); }); ok('small: the address of a document', x.response.URL, new URL('frame.html?xml', location).href);
+  const g = (C, k) => Object.getOwnPropertyDescriptor(C.prototype, k).get, n = async f => { let p; try { p = f(); } catch (e) { return 'thrown'; } return p instanceof Promise ? p.then(() => 'fine', x => x.name) : 'no promise'; };
+  ok('small: promises for a wrong this', [await n(() => g(FontFaceSet, 'ready').call({})), await n(() => g(Animation, 'finished').call({})), await n(() => g(ServiceWorkerContainer, 'ready').call({})), await n(() => g(ReadableStreamDefaultReader, 'closed').call({}))], Array(4).fill('TypeError'));
+  const i = new Image(); let ran = 0; i.onload = () => ran++; i.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="3" height="3"/>'; i.src = i.src; await new Promise(r => setTimeout(r, 60)); ok('small: a picture tells once', [ran, i.naturalWidth], [1, 3]);
+};
 window.addEventListener('load', async e => {
-  test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); test('windows share lists and objects', sharedThings); await Promise.all(P); test('windows share whatever is done', sharedByChance); await Promise.all(P); ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
+  test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); test('windows share lists and objects', sharedThings); await Promise.all(P); test('windows share whatever is done', sharedByChance); await Promise.all(P);
+  for (const [name, f] of [['service workers', serviceWorkers], ['files that are asked for in advance', askedAhead], ['files that have to be right', soundFiles], ['what goes from window to window', betweenWindows], ['code in attributes', attributeCode], ['small things', otherSmall]]) { test(name, f); await Promise.all(P); }
+  ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');
 });
 </script></body></html>

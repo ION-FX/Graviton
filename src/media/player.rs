@@ -1,5 +1,7 @@
 //! Playback of one element: a thread that decodes, keeps sound and picture together and hands
 //! finished pictures to the page.
+pub mod live;
+
 use super::av::{self, Decoder, Picture, Raw, Step};
 use super::buffer::{Buffer, Key};
 use super::file::{File, Into, Next};
@@ -54,6 +56,8 @@ pub struct State {
     pub video: Buffer,
     pub audio: Buffer,
     pub tracks: Vec<Arc<Track>>,
+    /// What it plays if that comes as it happens.
+    pub taps: Vec<Arc<live::Tap>>,
     pub dur: Option<Us>,
     /// All data is there.
     pub whole: bool,
@@ -185,10 +189,19 @@ impl Drop for Player {
 }
 impl Player {
     pub fn new(fetch: Option<Fetch>, show: Show, tell: Box<dyn Fn(Ev) + Send + Sync>) -> Option<Player> {
+        Player::start(fetch, None, show, tell)
+    }
+    /// One that plays what comes as it happens.
+    pub fn live(taps: Vec<Arc<live::Tap>>, show: Show, tell: Box<dyn Fn(Ev) + Send + Sync>) -> Option<Player> {
+        Player::start(None, Some(taps), show, tell)
+    }
+    fn start(fetch: Option<Fetch>, taps: Option<Vec<Arc<live::Tap>>>, show: Show, tell: Box<dyn Fn(Ev) + Send + Sync>) -> Option<Player> {
+        let is_live = taps.is_some();
         let st = State {
             video: Buffer::default(),
             audio: Buffer::default(),
             tracks: vec![],
+            taps: taps.unwrap_or_default(),
             dur: None,
             whole: false,
             read: fetch.as_ref().map(|_| (0, [0; 2])),
@@ -216,7 +229,7 @@ impl Player {
         let s = Arc::new(Shared { m: Mutex::new(st), wake: Condvar::new(), show, tell });
         let t = s.clone();
         let run = move || {
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Loop::new(t.clone(), fetch).run()));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| if is_live { live::Live::new(t.clone()).run() } else { Loop::new(t.clone(), fetch).run() }));
             if r.is_err() {
                 (t.tell)(Ev::Failed("Playback has crashed.".into()));
             }
@@ -625,6 +638,11 @@ impl Screen {
                 t.wake.notify_one();
             }
         }
+        self.put(s, now, new, lost, size);
+        next
+    }
+    /// Draws the picture that is to be seen, if it is new or its size is.
+    fn put(&mut self, s: &Shared, now: Us, new: bool, lost: u32, size: (i32, i32)) {
         if let Some(p) = &self.now {
             let (w, h) = p.shown;
             let size = if size.0 > 0 && size.1 > 0 { size } else { (w.min(1280) as i32, (h as i64 * w.min(1280) as i64 / w.max(1) as i64) as i32) };
@@ -653,7 +671,6 @@ impl Screen {
                 }
             }
         }
-        next
     }
 }
 

@@ -12,6 +12,8 @@ struct Shown {
     clip: String,
     frames: usize,
     cursor: String,
+    /// The number of the last notice.
+    notice: u16,
     /// Pointer lock holds the cursor hidden until the page or user releases it.
     locked: bool,
     /// The size before the window filled the screen.
@@ -108,6 +110,14 @@ impl Window for Memory {
         let _ = self.1.send(Ev::Win(WinEv::Size(size.0, size.1)));
     }
     fn raise(&mut self) {}
+    fn notice(&mut self, c: &super::notice::Card) -> bool {
+        println!("notice {}: {} | {} | {}{}", c.no, c.from, c.what.title, c.what.body, if c.what.icon.is_empty() { "" } else { " | icon" });
+        self.0.lock().unwrap().notice = c.no;
+        self.1.send(Ev::Win(WinEv::Notice(c.no, super::notice::Deed::Shown))).is_ok()
+    }
+    fn hide_notice(&mut self, no: u16) {
+        println!("notice {no} is taken away");
+    }
     fn grab(&mut self, _: Edge) {}
     fn dragged(&mut self, ok: bool) {
         println!("dragged: {}", if ok { "yes" } else { "no" });
@@ -155,7 +165,7 @@ pub fn run(a: &[String], start: Start) -> i32 {    let dir = start.dir.clone();
         return 1;
     }
     #[cfg(windows)]
-    let start = Start { locked: start.locked && outside::works(), ..start };
+    let start = Start { locked: start.locked && outside::works(&dir), ..start };
     crate::util::TIMELINE.store(a.iter().any(|x| x == "--timeline"), std::sync::atomic::Ordering::Relaxed);
     let (tx, rx) = channel();
     let shown = Arc::new(Mutex::new(Shown::default()));
@@ -223,6 +233,11 @@ pub fn run(a: &[String], start: Start) -> i32 {    let dir = start.dir.clone();
             }
             "clip" => send(WinEv::Clip { text: String::new(), uris: vec![], png: std::fs::read(arg).ok() }),
             "wait" => settle = arg.parse().unwrap_or(500),
+            // What the user does with the last notice: `click` or `close`.
+            "notice" => {
+                let no = shown.lock().unwrap().notice;
+                send(WinEv::Notice(no, if arg == "click" { super::notice::Deed::Clicked } else { super::notice::Deed::Closed }));
+            }
             // Runs script in the interface or in the active page; prints `eval` results.
             "ui" => b.ui.send(Cmd::Eval(arg.into())),
             "page" => b.send(Cmd::Eval(arg.into())),

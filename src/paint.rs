@@ -20,6 +20,10 @@ pub trait Pics {
     fn node(&mut self, n: NodeId, w: i32, h: i32) -> Option<Arc<Bitmap>>;
     fn url(&mut self, url: &str, w: i32, h: i32) -> Option<Arc<Bitmap>>;
     fn url_size(&self, url: &str) -> Option<(f32, f32)>;
+    /// The same for an `<image>`.
+    fn image_size(&self, url: &str) -> Option<(f32, f32)> {
+        self.url_size(url)
+    }
     /// Lends a drawing from which another one uses a part. It has to be given back.
     fn sheet(&mut self, _url: &str) -> Option<Box<crate::svg::SvgImage>> {
         None

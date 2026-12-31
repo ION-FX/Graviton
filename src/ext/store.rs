@@ -166,7 +166,7 @@ pub fn serve(u: &Url, from: Option<&Url>, page: bool) -> Result<Response, String
     let own = from.map_or(page, |f| f.scheme == SCHEME && f.host == u.host);
     if u.path == "/_favicon/" && own && l.may("favicon") {
         let (body, kind) = super::desk::icon(u);
-        return Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), kind)], body: Arc::new(body), redirected: false });
+        return Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), kind)], body: Arc::new(body), redirected: false, times: Default::default() });
     }
     let path = String::from_utf8_lossy(&crate::net::url::percent_decode(&u.path)).into_owned();
     let path = super::manifest::path(&path).filter(|p| !p.is_empty()).ok_or("There is no such file in the extension")?;
@@ -191,7 +191,7 @@ pub fn serve(u: &Url, from: Option<&Url>, page: bool) -> Result<Response, String
     if !own {
         headers.push(("access-control-allow-origin".into(), "*".into()));
     }
-    Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers, body: Arc::new(body), redirected: false })
+    Ok(Response { url: u.clone(), status: 200, status_text: "OK".into(), headers, body: Arc::new(body), redirected: false, times: Default::default() })
 }
 
 /// What a document gets from all extensions. `blank`: it has no address of its own, and `u` is that of the

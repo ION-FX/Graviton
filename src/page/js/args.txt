@@ -1,20 +1,25 @@
 AbortController abort:0
 AbortSignal:0! abort:0
 AbstractRange:0
-Animation finish:0
+Animation finish:0 finished:~ ready:~
 AnimationEffect updateTiming:0
+Array toLocaleString:0
 Attr:0
 Audio:0
 AudioBuffer copyFromChannel:2 copyToChannel:2
 AudioBufferSourceNode:1 start:0 stop:0
-AudioContext:0 close:~ resume:~ suspend:~
+AudioContext:0 close:~ createMediaStreamDestination:0 createMediaStreamSource:1 resume:~ suspend:~
 AudioDestinationNode:0
 AudioNode:0 connect:1
 AudioParam:0
+AuthenticatorAssertionResponse:0!
+AuthenticatorAttestationResponse:0! getAuthenticatorData:0 getPublicKey:0 getPublicKeyAlgorithm:0 getTransports:0
+AuthenticatorResponse:0!
 BaseAudioContext:0! decodeAudioData:1~
 BeforeUnloadEvent:0
 BigInt toLocaleString:0
 BiquadFilterNode:1
+CSS supports:1
 CSSConditionRule:0!
 CSSContainerRule:0!
 CSSCounterStyleRule:0!
@@ -35,10 +40,15 @@ CSSStyleRule:0!
 CSSStyleSheet:0 addRule:0 replace:~
 CSSSupportsRule:0!
 Cache delete:1 keys:0 match:1 matchAll:0
+CacheStorage match:1
 CanvasGradient:0!
 CanvasPattern:0! setTransform:0
 CanvasRenderingContext2D:0 clip:0 createConicGradient:3 createImageData:1 createLinearGradient:4 createRadialGradient:6 drawFocusIfNeeded:1 drawImage:3 fill:0 fillText:3 getImageData:4 isPointInPath:2 isPointInStroke:2 measureText:1 roundRect:4 strokeText:3 arc:5 arcTo:5 bezierCurveTo:6 clearRect:4 ellipse:7 fillRect:4 lineTo:2 moveTo:2 quadraticCurveTo:4 rect:4 rotate:1 scale:2 stroke:0 strokeRect:4 transform:6 translate:2
+Client:0! postMessage:1
+Clients:0! claim:0~ get:1~ matchAll:0~ openWindow:1~
 Clipboard write:1~ read:~ readText:~ writeText:~
+Credential:0! .isConditionalMediationAvailable:0~
+CredentialsContainer:0! create:0~ get:0~ preventSilentAccess:0~ store:1~
 CustomElementRegistry whenDefined:~
 DOMImplementation createHTMLDocument:0
 DOMMatrix multiplySelf:0 preMultiplySelf:0
@@ -54,12 +64,21 @@ Document caretRangeFromPoint:0 createElement:1 createExpression:1 createNodeIter
 Element getHTML:0 animate:1 checkVisibility:0 getAnimations:0 hasPointerCapture:1 releasePointerCapture:1 requestPointerLock:0~ scroll:0 scrollBy:0 scrollIntoView:0 scrollTo:0 setPointerCapture:1 toggleAttribute:1 requestFullscreen:~
 ElementInternals:0! setValidity:1
 Event:1
+EventCounts:0! forEach:1
 EventSource:1
 EventTarget addEventListener:2 removeEventListener:2
+ExtendableEvent:1 waitUntil:1
+ExtendableMessageEvent:1
+FetchEvent:2 handled:~ preloadResponse:~ respondWith:1
 File:2
 FileReader readAsText:1
-FontFace:2 load:0~
-FontFaceSet:0! forEach:1 load:~
+FileSystemDirectoryHandle:0! getDirectoryHandle:1~ getFileHandle:1~ removeEntry:1~ resolve:1~
+FileSystemFileHandle:0! createWritable:0~ createSyncAccessHandle:0~ getFile:0~ move:1~
+FileSystemHandle:0! isSameEntry:1~ queryPermission:0~ remove:0~ requestPermission:0~
+FileSystemSyncAccessHandle:0! read:1 write:1 truncate:1
+FileSystemWritableFileStream:0! seek:1~ truncate:1~ write:1~
+FontFace:2 load:0~ loaded:~
+FontFaceSet:0! forEach:1 load:~ ready:~
 FormData:0 append:2 set:2 forEach:1
 FormDataEvent:2
 GainNode:1
@@ -82,9 +101,16 @@ Headers:0 forEach:1
 Highlight forEach:1
 HighlightRegistry forEach:1
 History:0! pushState:2 replaceState:2
+IDBCursor continue:0
+IDBDatabase createObjectStore:1
+IDBFactory open:1
+IDBIndex count:0 getAll:0 getAllKeys:0 getAllRecords:0 openCursor:0 openKeyCursor:0
+IDBKeyRange .bound:2 .lowerBound:1 .upperBound:1
+IDBObjectStore add:1 count:0 createIndex:2 getAll:0 getAllKeys:0 getAllRecords:0 openCursor:0 openKeyCursor:0 put:1
 Image:0
 ImageBitmap:0
 ImageData:2
+InstallEvent:1
 IntersectionObserverEntry:0!
 KeyframeEffect:1
 Location:0!
@@ -94,17 +120,26 @@ MediaError:0!
 MediaList:0!
 MediaQueryList:0!
 MediaSource endOfStream:0
+MediaStream:0 addTrack:1 clone:0 getAudioTracks:0 getTrackById:1 getTracks:0 getVideoTracks:0 removeTrack:1
+MediaStreamAudioDestinationNode:1
+MediaStreamAudioSourceNode:2
+MediaStreamTrack:0! applyConstraints:0~ clone:0 getCapabilities:0 getConstraints:0 getSettings:0 stop:0
+MediaStreamTrackEvent:2
 MessagePort:0! postMessage:1
 MimeTypeArray namedItem:1
 MutationObserver observe:1
 MutationRecord:0!
 NamedNodeMap:0!
+NavigationPreloadManager:0! disable:0~ enable:0~ getState:0~ setHeaderValue:1~
 Navigator:0! sendBeacon:1 vibrate:1 registerProtocolHandler:2
 Node hasChildNodes:0
 NodeIterator:0
 NodeList:0! forEach:1
+Notification:1 .requestPermission:0~
+NotificationEvent:2
 Number toLocaleString:0
 OffscreenCanvas getContext:1 convertToBlob:~
+OverconstrainedError:1
 Path2D:0 addPath:1 roundRect:4 arc:5 arcTo:5 bezierCurveTo:6 ellipse:7 lineTo:2 moveTo:2 quadraticCurveTo:4 rect:4
 Performance clearMarks:0 clearMeasures:0 getEntriesByName:1 mark:1 measure:1 setResourceTimingBufferSize:1
 PerformanceEntry:0!
@@ -117,14 +152,37 @@ PerformanceObserver observe:0
 PerformanceObserverEntryList:0! getEntriesByName:1
 PerformancePaintTiming:0!
 PerformanceResourceTiming:0!
-Permissions query:~
+PermissionStatus:0!
+Permissions query:1~
 PluginArray namedItem:1
 PromiseRejectionEvent:2
+PublicKeyCredential:0! getClientExtensionResults:0 toJSON:0 .getClientCapabilities:0~ .isConditionalMediationAvailable:0~ .isUserVerifyingPlatformAuthenticatorAvailable:0~ .parseCreationOptionsFromJSON:1 .parseRequestOptionsFromJSON:1 .signalAllAcceptedCredentials:1~ .signalCurrentUserDetails:1~ .signalUnknownCredential:1~
+RTCCertificate:0! getFingerprints:0
+RTCDTMFSender:0! insertDTMF:1
+RTCDTMFToneChangeEvent:1
+RTCDataChannel:0! close:0 send:1
+RTCDataChannelEvent:2
+RTCDtlsTransport:0! getRemoteCertificates:0
+RTCError:1
+RTCErrorEvent:2
+RTCIceCandidate:0 toJSON:0
+RTCIceCandidatePair:0!
+RTCIceTransport:0! getLocalCandidates:0 getLocalParameters:0 getRemoteCandidates:0 getRemoteParameters:0 getSelectedCandidatePair:0
+RTCPeerConnection:0 addIceCandidate:0~ addTrack:1 addTransceiver:1 close:0 createAnswer:0~ createDataChannel:1 createOffer:0~ getConfiguration:0 getReceivers:0 getSenders:0 getStats:0~ getTransceivers:0 removeTrack:1 restartIce:0 setConfiguration:0 setLocalDescription:0~ setRemoteDescription:1~ .generateCertificate:1~
+RTCPeerConnectionIceErrorEvent:2
+RTCPeerConnectionIceEvent:1
+RTCRtpReceiver:0! getContributingSources:0 getParameters:0 getStats:0~ getSynchronizationSources:0 .getCapabilities:1
+RTCRtpSender:0! getParameters:0 getStats:0~ replaceTrack:1~ setParameters:1~ setStreams:0 .getCapabilities:1
+RTCRtpTransceiver:0! getHeaderExtensionsToNegotiate:0 getNegotiatedHeaderExtensions:0 setCodecPreferences:1 setHeaderExtensionsToNegotiate:1 stop:0
+RTCSctpTransport:0!
+RTCSessionDescription:0 toJSON:0
+RTCStatsReport:0! entries:0 forEach:1 get:1 has:1 keys:0 values:0
+RTCTrackEvent:2
 RadioNodeList:0!
 ReadableStream:0 cancel:0~ getReader:0 pipeThrough:1 pipeTo:1~ values:0
 ReadableStreamBYOBReader:1 cancel:~ read:~
 ReadableStreamDefaultController:0! enqueue:0 error:0
-ReadableStreamDefaultReader cancel:~ read:~
+ReadableStreamDefaultReader cancel:~ closed:~ read:~
 ReportingObserver:1
 Request:1
 ResizeObserverEntry:0!
@@ -134,10 +192,19 @@ SVGElement focus:0
 Scheduler postTask:~ yield:~
 Screen:0!
 ScreenOrientation lock:1~
-ShadowRoot getHTML:0
 Selection:0! getRangeAt:1 modify:0 setPosition:1
+ServiceWorker:0! postMessage:1
+ServiceWorkerContainer:0! getRegistration:0~ getRegistrations:0~ ready:~ register:1~ startMessages:0
+ServiceWorkerGlobalScope:0!
+ServiceWorkerRegistration:0! getNotifications:0~ showNotification:1~ unregister:0~ update:0~
+ShadowRoot getHTML:0
 SourceBuffer:0
 SourceBufferList:0!
+SpeechSynthesis:0! speak:1
+SpeechSynthesisErrorEvent:2
+SpeechSynthesisEvent:2
+SpeechSynthesisUtterance:0
+SpeechSynthesisVoice:0!
 StereoPannerNode:1
 Storage:0!
 StorageManager estimate:~ persisted:~ getDirectory:~ persist:~
@@ -153,15 +220,19 @@ TimeRanges:0!
 TransformStream:0
 TransformStreamDefaultController:0! enqueue:0 error:0
 TreeWalker:0
+TrustedTypePolicy createHTML:1 createScript:1 createScriptURL:1
+TrustedTypePolicyFactory createPolicy:1 getAttributeType:2 getPropertyType:2
 URL:1 canParse:1 parse:1
 URLSearchParams:0 delete:1 has:1 forEach:1
+WebAssembly instantiate:1 instantiateStreaming:1
 WebGL2RenderingContext activeTexture:1 attachShader:2 bindAttribLocation:3 bindRenderbuffer:2 blendColor:4 blendEquation:1 blendEquationSeparate:2 blendFunc:2 blendFuncSeparate:4 bufferData:3 bufferSubData:3 checkFramebufferStatus:1 compileShader:1 compressedTexImage2D:7 compressedTexSubImage2D:8 copyTexImage2D:8 copyTexSubImage2D:8 createShader:1 cullFace:1 deleteBuffer:1 deleteFramebuffer:1 deleteProgram:1 deleteRenderbuffer:1 deleteShader:1 deleteTexture:1 depthFunc:1 depthMask:1 depthRange:2 detachShader:2 disable:1 enable:1 framebufferRenderbuffer:4 framebufferTexture2D:5 frontFace:1 generateMipmap:1 getActiveAttrib:2 getActiveUniform:2 getAttachedShaders:1 getAttribLocation:2 getBufferParameter:2 getFramebufferAttachmentParameter:3 getProgramInfoLog:1 getProgramParameter:2 getRenderbufferParameter:2 getShaderInfoLog:1 getShaderParameter:2 getShaderPrecisionFormat:2 getShaderSource:1 getTexParameter:2 getUniform:2 getUniformLocation:2 getVertexAttrib:2 getVertexAttribOffset:2 hint:2 isBuffer:1 isEnabled:1 isFramebuffer:1 isProgram:1 isRenderbuffer:1 isShader:1 isTexture:1 lineWidth:1 linkProgram:1 pixelStorei:2 polygonOffset:2 readPixels:7 renderbufferStorage:4 sampleCoverage:2 shaderSource:2 stencilFunc:3 stencilFuncSeparate:4 stencilMask:1 stencilMaskSeparate:2 stencilOp:3 stencilOpSeparate:4 texImage2D:6 texImage3D:10 texParameterf:3 texParameteri:3 texSubImage2D:7 texSubImage3D:11 useProgram:1 validateProgram:1 waitSync:3 bindBuffer:2 bindFramebuffer:2 bindTexture:2 clear:1 clearColor:4 clearDepth:1 clearStencil:1 colorMask:4 disableVertexAttribArray:1 drawArrays:3 drawElements:4 enableVertexAttribArray:1 scissor:4 uniform1f:2 uniform1fv:2 uniform1i:2 uniform1iv:2 uniform2f:3 uniform2fv:2 uniform2i:3 uniform2iv:2 uniform3f:4 uniform3fv:2 uniform3i:4 uniform3iv:2 uniform4f:5 uniform4fv:2 uniform4i:5 uniform4iv:2 uniformMatrix2fv:3 uniformMatrix3fv:3 uniformMatrix4fv:3 vertexAttrib1f:2 vertexAttrib1fv:2 vertexAttrib2f:3 vertexAttrib2fv:2 vertexAttrib3f:4 vertexAttrib3fv:2 vertexAttrib4f:5 vertexAttrib4fv:2 vertexAttribPointer:6 viewport:4
 WebGLRenderingContext activeTexture:1 attachShader:2 bindAttribLocation:3 bindRenderbuffer:2 blendColor:4 blendEquation:1 blendEquationSeparate:2 blendFunc:2 blendFuncSeparate:4 bufferData:3 bufferSubData:3 checkFramebufferStatus:1 compileShader:1 compressedTexImage2D:7 compressedTexSubImage2D:8 copyTexImage2D:8 copyTexSubImage2D:8 createShader:1 cullFace:1 deleteBuffer:1 deleteFramebuffer:1 deleteProgram:1 deleteRenderbuffer:1 deleteShader:1 deleteTexture:1 depthFunc:1 depthMask:1 depthRange:2 detachShader:2 disable:1 enable:1 framebufferRenderbuffer:4 framebufferTexture2D:5 frontFace:1 generateMipmap:1 getActiveAttrib:2 getActiveUniform:2 getAttachedShaders:1 getAttribLocation:2 getBufferParameter:2 getFramebufferAttachmentParameter:3 getParameter:1 getProgramInfoLog:1 getProgramParameter:2 getRenderbufferParameter:2 getShaderInfoLog:1 getShaderParameter:2 getShaderPrecisionFormat:2 getShaderSource:1 getTexParameter:2 getUniform:2 getUniformLocation:2 getVertexAttrib:2 getVertexAttribOffset:2 hint:2 isBuffer:1 isEnabled:1 isFramebuffer:1 isProgram:1 isRenderbuffer:1 isShader:1 isTexture:1 lineWidth:1 linkProgram:1 pixelStorei:2 polygonOffset:2 readPixels:7 renderbufferStorage:4 sampleCoverage:2 shaderSource:2 stencilFunc:3 stencilFuncSeparate:4 stencilMask:1 stencilMaskSeparate:2 stencilOp:3 stencilOpSeparate:4 texImage2D:6 texParameterf:3 texParameteri:3 texSubImage2D:7 useProgram:1 validateProgram:1 bindBuffer:2 bindFramebuffer:2 bindTexture:2 clear:1 clearColor:4 clearDepth:1 clearStencil:1 colorMask:4 disableVertexAttribArray:1 drawArrays:3 drawElements:4 enableVertexAttribArray:1 scissor:4 uniform1f:2 uniform1fv:2 uniform1i:2 uniform1iv:2 uniform2f:3 uniform2fv:2 uniform2i:3 uniform2iv:2 uniform3f:4 uniform3fv:2 uniform3i:4 uniform3iv:2 uniform4f:5 uniform4fv:2 uniform4i:5 uniform4iv:2 uniformMatrix2fv:3 uniformMatrix3fv:3 uniformMatrix4fv:3 vertexAttrib1f:2 vertexAttrib1fv:2 vertexAttrib2f:3 vertexAttrib2fv:2 vertexAttrib3f:4 vertexAttrib3fv:2 vertexAttrib4f:5 vertexAttrib4fv:2 vertexAttribPointer:6 viewport:4
 WebSocket close:0
+WindowClient:0! focus:0~ navigate:1~
 Worker:1 postMessage:1
 WritableStream:0 abort:~ close:~
 WritableStreamDefaultController:0! error:0
-WritableStreamDefaultWriter abort:~ write:~ close:~
+WritableStreamDefaultWriter abort:~ close:~ closed:~ ready:~ write:~
 XMLHttpRequest send:0
 XMLHttpRequestEventTarget:0!
 XMLHttpRequestUpload:0!

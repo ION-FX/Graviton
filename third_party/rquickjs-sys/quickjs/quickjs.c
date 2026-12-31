@@ -1447,6 +1447,8 @@ static __exception int JS_ToArrayLengthFree(JSContext *ctx, uint32_t *plen,
                                             JSValue val, bool is_array_ctor);
 static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
                              JSValueConst val, int flags, int scope_idx);
+static JSValue JS_EvalParts(JSContext *ctx, JSValueConst this_obj, JSValueConst val,
+                            int flags, int scope_idx, int argc, JSValueConst *parts);
 static JSValue js_new_suppressed_error(JSContext *ctx, JSValueConst error,
                                        JSValueConst suppressed);
 static __maybe_unused void JS_DumpString(JSRuntime *rt, JSString *p);
@@ -7151,7 +7153,7 @@ static no_inline void js_init_function_props(JSObject *p)
         abort();
     prop[0].u.value = js_int32(b->defined_arg_count);
     prop[1].u.value = name;
-    if (b->has_prototype) {
+    if (p->shape->prop_count > 2) {
         init = js_malloc_rt(rt, sizeof(*init));
         if (!init)
             abort();
@@ -7525,13 +7527,50 @@ static void js_guard_function(JSObject *p, int guard)
 {
     JSFunctionBytecode *b;
 
-    if (p && p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+    if (p && (p->class_id == JS_CLASS_BYTECODE_FUNCTION || p->class_id == JS_CLASS_ASYNC_FUNCTION)) {
         b = p->u.func.function_bytecode;
         /* classes may share a function, which then wants what all of them can give */
-        if (b->func_kind == JS_FUNC_NORMAL && (!b->guard || guard < b->guard) &&
-            b->guard != JS_GUARD_CLASS)
+        if ((!b->guard || guard < b->guard) && b->guard != JS_GUARD_CLASS)
             b->guard = guard;
+        if (b->func_kind == JS_FUNC_ASYNC)
+            b->rejects = true;
     }
+}
+
+static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom);
+static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj, JSValueConst proto_val,
+                                   bool throw_flag);
+
+/* graviton: a method, getter or setter of the browser is no constructor, so it
+   has no 'prototype', and a function like all others, also if it is async */
+static int js_plain_function(JSContext *ctx, JSObject *p)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSShape *sh;
+
+    if (!p || (p->class_id != JS_CLASS_BYTECODE_FUNCTION && p->class_id != JS_CLASS_ASYNC_FUNCTION))
+        return 0;
+    if (p->class_id == JS_CLASS_ASYNC_FUNCTION)
+        return JS_SetPrototypeInternal(ctx, JS_MKPTR(JS_TAG_OBJECT, p),
+                                       ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION], false) < 0 ? -1 : 0;
+    /* a class has got its 'prototype' in another way */
+    if (!p->u.func.function_bytecode->has_prototype || !p->is_constructor)
+        return 0;
+    p->is_constructor = false;
+    sh = ctx->func_shapes[JS_FUNC_SHAPE_PLAIN];
+    if (!p->prop && sh && p->shape == ctx->func_shapes[JS_FUNC_SHAPE_WITH_PROTOTYPE]) {
+        js_free_shape(ctx->rt, p->shape);
+        p->shape = js_dup_shape(sh);
+        return 0;
+    }
+    prs = find_own_property(&pr, p, JS_ATOM_prototype);
+    if (!prs)
+        return 0;
+    if (js_shape_prepare_update(ctx, p, &prs))
+        return -1;
+    prs->flags |= JS_PROP_CONFIGURABLE;
+    return delete_property(ctx, p, JS_ATOM_prototype) < 0 ? -1 : 0;
 }
 
 /* graviton: 'p' is called 'atom', with 'prefix' before it, if the source text
@@ -7812,7 +7851,6 @@ int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard)
     JSProperty *pr;
     JSObject *p;
     uint32_t i, j;
-    int how;
 
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return 0;
@@ -7829,9 +7867,22 @@ int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard)
             continue;
         pr = &p->prop[i];
         if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
-            if (JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT)
-                js_guard_function(JS_VALUE_GET_OBJ(pr->u.value), guard);
+            if (JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT) {
+                /* the classes of WebAssembly look at their arguments themselves */
+                if (guard != JS_GUARD_ARGS || p->class_id != JS_CLASS_OBJECT ||
+                    !JS_IsConstructor(ctx, pr->u.value))
+                    js_guard_function(JS_VALUE_GET_OBJ(pr->u.value), guard);
+                /* Image and the like are made with 'new' */
+                name = __JS_AtomIsTaggedInt(prs->atom) ? NULL : ctx->rt->atom_array[prs->atom];
+                if ((!name || name->atom_type != JS_ATOM_TYPE_STRING || name->is_wide_char || !name->len ||
+                     str8(name)[0] < 'A' || str8(name)[0] > 'Z') &&
+                    js_plain_function(ctx, JS_VALUE_GET_OBJ(pr->u.value)))
+                    return -1;
+            }
         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && !__JS_AtomIsTaggedInt(prs->atom)) {
+            if (js_plain_function(ctx, pr->u.getset->getter) ||
+                js_plain_function(ctx, pr->u.getset->setter))
+                return -1;
             name = ctx->rt->atom_array[prs->atom];
             if (name->atom_type == JS_ATOM_TYPE_STRING &&
                 (js_name_function(ctx, pr->u.getset->getter, "get ", prs->atom) < 0 ||
@@ -7839,20 +7890,18 @@ int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard)
                 return -1;
             if (guard == JS_GUARD_ARGS)
                 continue;
-            how = guard;
             if (!name->is_wide_char && name->len > 2 && !memcmp(str8(name), "on", 2) &&
                 memcmp(str8(name), "onLine", min_int(name->len, 6))) {
-                /* these the window has as well, and three may be asked for on anything */
+                /* three may be asked for on anything */
                 for(j = 0; j < countof(lenient); j++) {
                     if (name->len == strlen(lenient[j]) && !memcmp(str8(name), lenient[j], name->len))
                         break;
                 }
                 if (j < countof(lenient))
                     continue;
-                how = JS_GUARD_GLOBAL;
             }
-            js_guard_function(pr->u.getset->getter, how);
-            js_guard_function(pr->u.getset->setter, how);
+            js_guard_function(pr->u.getset->getter, guard);
+            js_guard_function(pr->u.getset->setter, guard);
         }
     }
     return 0;
@@ -11050,7 +11099,11 @@ static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
             JSValue result = js_bytecode_eval(ctx, qjsc_builtin_iterator_zip,
                                               sizeof(qjsc_builtin_iterator_zip),
                                               countof(argv), argv);
-            JS_SetConstructorBit(ctx, result, false);
+            /* graviton: also without 'prototype' */
+            if (JS_IsObject(result) && js_plain_function(ctx, JS_VALUE_GET_OBJ(result))) {
+                JS_FreeValue(ctx, result);
+                return JS_EXCEPTION;
+            }
             return result;
         }
     case JS_BUILTIN_ITERATOR_ZIP_KEYED:
@@ -11073,7 +11126,11 @@ static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
             JSValue result = js_bytecode_eval(ctx, qjsc_builtin_iterator_zip_keyed,
                                               sizeof(qjsc_builtin_iterator_zip_keyed),
                                               countof(argv), argv);
-            JS_SetConstructorBit(ctx, result, false);
+            /* graviton: also without 'prototype' */
+            if (JS_IsObject(result) && js_plain_function(ctx, JS_VALUE_GET_OBJ(result))) {
+                JS_FreeValue(ctx, result);
+                return JS_EXCEPTION;
+            }
             return result;
         }
     }
@@ -12418,7 +12475,8 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
 }
 
 /* graviton: whether the script that has made the context runs, be it by way of
-   a native function */
+   a native function. What it calls for a page, with JS_ApplyForPage() or
+   JS_ConstructForPage(), is a call of that page. */
 static bool js_is_own_script(JSContext *ctx, JSAtom filename)
 {
     JSStackFrame *sf = ctx->rt->current_stack_frame;
@@ -12428,6 +12486,10 @@ static bool js_is_own_script(JSContext *ctx, JSAtom filename)
         p = JS_VALUE_GET_OBJ(sf->cur_func);
         if (js_class_has_bytecode(p->class_id))
             return p->u.func.function_bytecode->filename == filename;
+        if (p->class_id == JS_CLASS_C_FUNCTION &&
+            (p->u.cfunc.c_function.generic == JS_ApplyForPage ||
+             p->u.cfunc.c_function.generic == JS_ConstructForPage))
+            return false;
     }
     return false;
 }
@@ -18823,28 +18885,6 @@ static JSValue js_throw_type_error(JSContext *ctx, JSValueConst this_val,
     return JS_UNDEFINED;
 }
 
-static JSValue js_function_proto_fileName(JSContext *ctx,
-                                          JSValueConst this_val)
-{
-    JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);
-    if (b) {
-        return JS_AtomToString(ctx, b->filename);
-    }
-    return JS_UNDEFINED;
-}
-
-static JSValue js_function_proto_int32(JSContext *ctx,
-                                       JSValueConst this_val,
-                                       int magic)
-{
-    JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);
-    if (b) {
-        int *field = (int *) ((char *)b + magic);
-        return js_int32(*field);
-    }
-    return JS_UNDEFINED;
-}
-
 static int js_arguments_define_own_property(JSContext *ctx,
                                             JSValueConst this_obj,
                                             JSAtom prop, JSValueConst val,
@@ -19586,6 +19626,20 @@ static __exception int js_op_using_check(JSContext *ctx, JSValueConst val,
     return 0;
 }
 
+/* graviton: calls next() of the iterator of a for-await loop. An iterator that
+   fails is not closed: without its catch offset nothing knows of it, until
+   js_iterator_get_value_done puts it back. */
+static __exception int js_for_await_of_next(JSContext *ctx, JSValue *sp)
+{
+    JSValue obj;
+    sp[-1] = JS_UNDEFINED;
+    obj = JS_Call(ctx, sp[-2], sp[-3], 0, NULL);
+    if (JS_IsException(obj))
+        return -1;
+    sp[0] = obj;
+    return 0;
+}
+
 static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp)
 {
     JSValue obj, value;
@@ -19599,6 +19653,7 @@ static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp)
     if (JS_IsException(value))
         return -1;
     JS_FreeValue(ctx, obj);
+    sp[-2] = JS_NewCatchOffset(ctx, 0); /* graviton: see js_for_await_of_next */
     sp[-1] = value;
     sp[0] = js_bool(done);
     if (done) {
@@ -21915,6 +21970,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 goto exception;
             sp += 1;
             *sp++ = JS_NewCatchOffset(ctx, 0);
+            BREAK;
+        CASE(OP_for_await_of_next):
+            sf->cur_pc = pc;
+            if (js_for_await_of_next(ctx, sp))
+                goto exception;
+            sp += 1;
             BREAK;
         CASE(OP_iterator_get_value_done):
             sf->cur_pc = pc;
@@ -24233,6 +24294,15 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
 {
     JSValue promise;
     JSAsyncFunctionData *s;
+    JSObject *p = JS_VALUE_GET_OBJ(func_obj);
+
+    if (unlikely(p->u.func.function_bytecode->guard)) {
+        int how = js_guard_call(ctx, p, this_obj, argc, flags); /* graviton */
+        if (unlikely(how > 0))
+            return js_far_call(p, this_obj, argc, argv);
+        if (unlikely(how < 0))
+            return js_rejected(p->u.func.function_bytecode->realm);
+    }
 
     s = js_mallocz_gc(ctx, sizeof(*s));
     if (!s)
@@ -32472,10 +32542,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         if (is_async) {
             /* call the next method */
             /* stack: iter_obj next catch_offset */
-            emit_op(s, OP_dup3);
-            emit_op(s, OP_drop);
-            emit_op(s, OP_call_method);
-            emit_u16(s, 0);
+            emit_op(s, OP_for_await_of_next);
             /* get the result of the promise */
             emit_op(s, OP_await);
             /* unwrap the value and done values */
@@ -41756,29 +41823,56 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                               flags, scope_idx);
 }
 
-static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
-                             JSValueConst val, int flags, int scope_idx)
+/* graviton: 'parts' are the arguments that the text of a function is made of,
+   or NULL for eval(). See JS_SetEvalFunction() */
+static JSValue JS_EvalParts(JSContext *ctx, JSValueConst this_obj,
+                            JSValueConst val, int flags, int scope_idx,
+                            int argc, JSValueConst *parts)
 {
-    JSValue ret;
+    JSValue ret, text = JS_UNDEFINED;
+    JSValueConst args[2];
     const char *str;
     size_t len;
 
-    if (!JS_IsString(val))
+    if (!JS_IsString(val) &&
+        (!JS_IsObject(val) || JS_IsUndefined(ctx->eval_func)))
         return js_dup(val);
     if (!JS_IsUndefined(ctx->eval_func)) { /* graviton */
-        ret = JS_Call(ctx, ctx->eval_func, JS_UNDEFINED, 1, &val);
+        args[0] = val;
+        args[1] = JS_UNDEFINED;
+        if (parts) {
+            JSValue l = js_create_array(ctx, argc, parts);
+            if (JS_IsException(l))
+                return l;
+            args[1] = l;
+            ret = JS_Call(ctx, ctx->eval_func, JS_UNDEFINED, 2, args);
+            JS_FreeValue(ctx, l);
+        } else {
+            ret = JS_Call(ctx, ctx->eval_func, JS_UNDEFINED, 2, args);
+        }
         if (JS_IsException(ret))
             return ret;
-        if (!JS_ToBoolFree(ctx, ret))
+        if (JS_IsUndefined(ret)) /* an object that stands for no text */
+            return js_dup(val);
+        if (JS_IsString(ret))
+            val = text = ret;
+        else if (!JS_ToBoolFree(ctx, ret))
             return js_throw_eval_error(ctx, "The Content Security Policy of the page does not allow text to become code: 'unsafe-eval' is missing");
     }
     str = JS_ToCStringLen(ctx, &len, val);
+    JS_FreeValue(ctx, text);
     if (!str)
         return JS_EXCEPTION;
     ret = JS_EvalInternal(ctx, this_obj, str, len, "<input>", 1, flags, scope_idx);
     JS_FreeCString(ctx, str);
     return ret;
 
+}
+
+static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
+                             JSValueConst val, int flags, int scope_idx)
+{
+    return JS_EvalParts(ctx, this_obj, val, flags, scope_idx, 0, NULL);
 }
 
 JSValue JS_EvalThis(JSContext *ctx, JSValueConst this_obj,
@@ -41983,7 +42077,7 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 130 /* graviton: not the format of upstream */
+#define BC_VERSION 131 /* graviton: not the format of upstream */
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -46291,6 +46385,24 @@ static JSValue js_function_proto(JSContext *ctx, JSValueConst this_val,
 }
 
 /* XXX: add a specific eval mode so that Function("}), ({") is rejected */
+/* graviton: one of the texts that a function is made of. An object can stand
+   for one, which nobody but the host knows, see JS_SetEvalFunction() */
+static int js_concat_code(JSContext *ctx, StringBuffer *b, JSValueConst v)
+{
+    JSValueConst args[2] = { v, JS_NULL };
+    JSValue ret;
+    int res;
+
+    if (!JS_IsObject(v) || JS_IsUndefined(ctx->eval_func))
+        return string_buffer_concat_value(b, v);
+    ret = JS_Call(ctx, ctx->eval_func, JS_UNDEFINED, 2, args);
+    if (JS_IsException(ret))
+        return -1;
+    res = string_buffer_concat_value(b, JS_IsString(ret) ? ret : v);
+    JS_FreeValue(ctx, ret);
+    return res;
+}
+
 static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
                                        int argc, JSValueConst *argv, int magic)
 {
@@ -46317,12 +46429,12 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
         if (i != 0) {
             string_buffer_putc8(b, ',');
         }
-        if (string_buffer_concat_value(b, argv[i]))
+        if (js_concat_code(ctx, b, argv[i]))
             goto fail;
     }
     string_buffer_puts8(b, "\n) {\n");
     if (n >= 0) {
-        if (string_buffer_concat_value(b, argv[n]))
+        if (js_concat_code(ctx, b, argv[n]))
             goto fail;
     }
     string_buffer_puts8(b, "\n})");
@@ -46330,7 +46442,11 @@ static JSValue js_function_constructor(JSContext *ctx, JSValueConst new_target,
     if (JS_IsException(s))
         goto fail1;
 
-    obj = JS_EvalObject(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1);
+    { /* graviton */
+        JSValueConst none = JS_UNDEFINED;
+        obj = JS_EvalParts(ctx, ctx->global_obj, s, JS_EVAL_TYPE_INDIRECT, -1,
+                           argc, argc ? argv : &none);
+    }
     JS_FreeValue(ctx, s);
     if (JS_IsException(obj))
         goto fail1;
@@ -46658,11 +46774,7 @@ static const JSCFunctionListEntry js_function_proto_funcs[] = {
     JS_CFUNC_DEF("bind", 1, js_function_bind ),
     JS_CFUNC_DEF("toString", 0, js_function_toString ),
     JS_CFUNC_DEF("[Symbol.hasInstance]", 1, js_function_hasInstance ),
-    JS_CGETSET_DEF("fileName", js_function_proto_fileName, NULL ),
-    JS_CGETSET_MAGIC_DEF("lineNumber", js_function_proto_int32, NULL,
-                         offsetof(JSFunctionBytecode, line_num)),
-    JS_CGETSET_MAGIC_DEF("columnNumber", js_function_proto_int32, NULL,
-                         offsetof(JSFunctionBytecode, col_num)),
+    /* graviton: without fileName, lineNumber and columnNumber, as no other browser has them */
 };
 
 /* Error class */
@@ -56566,6 +56678,22 @@ static JSValue js_reflect_construct(JSContext *ctx, JSValueConst this_val,
     ret = JS_CallConstructor2(ctx, func, new_target, len, vc(tab));
     free_arg_list(ctx, tab, len);
     return ret;
+}
+
+/* graviton: Reflect.apply() and Reflect.construct() for what a page asks of
+   another window, see js_is_own_script() */
+JSValue JS_ApplyForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 3)
+        return JS_ThrowTypeError(ctx, "apply");
+    return js_reflect_apply(ctx, this_val, argc, argv);
+}
+
+JSValue JS_ConstructForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (argc < 2)
+        return JS_ThrowTypeError(ctx, "construct");
+    return js_reflect_construct(ctx, this_val, argc, argv);
 }
 
 static JSValue js_reflect_deleteProperty(JSContext *ctx, JSValueConst this_val,

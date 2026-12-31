@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn what_servers_call_it() {
-        let r = |h: &[&str]| realm(&Response { url: Url::parse("http://a/").unwrap(), status: 401, status_text: String::new(), headers: h.iter().map(|h| ("www-authenticate".into(), h.to_string())).collect(), body: Default::default(), redirected: false });
+        let r = |h: &[&str]| realm(&Response { url: Url::parse("http://a/").unwrap(), status: 401, status_text: String::new(), headers: h.iter().map(|h| ("www-authenticate".into(), h.to_string())).collect(), body: Default::default(), redirected: false, times: Default::default() });
         for (h, want) in [("Basic realm=\"My \\\"router\\\"\"", "My \"router\""), ("basic", ""), ("Basic realm=x, charset=\"UTF-8\"", "x"), ("Digest realm=\"a\", nonce=\"b\", Basic realm=\"c\"", "c"), ("Basic Realm=\"\u{202}a\nb\"", "\u{202}ab")] {
             assert_eq!(r(&[h]).as_deref(), Some(want), "{h}");
         }

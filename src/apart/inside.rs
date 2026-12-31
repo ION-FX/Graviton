@@ -29,7 +29,7 @@ use std::os::fd::OwnedFd;
 #[cfg(windows)]
 use std::os::windows::io::OwnedHandle as OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -68,6 +68,7 @@ struct Wait {
     body: Vec<u8>,
 }
 type Reply = (Vec<u8>, Option<OwnedFd>);
+type Answer = Box<dyn FnOnce(Reply) + Send>;
 /// What script sees of the cookies for an address, at which state of them and when.
 type Seen = HashMap<String, (u64, Instant, String)>;
 
@@ -77,9 +78,10 @@ pub struct Me {
     waits: Mutex<HashMap<u32, Wait>>,
     /// Whoever sends files does that alone.
     lends: Mutex<()>,
-    asks: Mutex<HashMap<u32, SyncSender<Reply>>>,
+    asks: Mutex<HashMap<u32, Answer>>,
     sockets: Mutex<HashMap<u32, Box<dyn Fn(Ev) + Send>>>,
     bases: Mutex<HashMap<u32, Box<dyn Fn(Vec<u8>) + Send>>>,
+    ways: Mutex<HashMap<u32, Box<crate::rtc::ways::Told>>>,
     /// Changes when cookies do.
     clock: OnceLock<Map>,
     cookies: Mutex<Seen>,
@@ -118,7 +120,7 @@ impl Me {
             return Default::default();
         }
         let (ask, (tx, rx)) = (self.number(), sync_channel(1));
-        self.asks.lock().unwrap().insert(ask, tx);
+        self.asks.lock().unwrap().insert(ask, Box::new(move |r| drop(tx.send(r))));
         self.say(&m(ask));
         rx.recv().unwrap_or_default()
     }
@@ -196,6 +198,11 @@ impl Me {
         self.text(|ask| Up::Trouble { ask, origin: origin.into() }).lines().map(String::from).collect()
     }
 
+    /// 0 if the user has to be asked whether an origin may show notices, 1 if it may.
+    pub fn may(&self, origin: &str) -> u32 {
+        self.ask(|ask| Up::May { ask, origin: origin.into() }).0.first().map_or(2, |n| *n as u32)
+    }
+
     pub fn cookies(&self, u: &Url, reach: Reach, part: &str) -> String {
         // SAFETY: a page of memory of the browser, which only ever counts this up.
         let now = self.clock.get().map_or(0, |c| unsafe { &*c.place::<AtomicU64>() }.load(Ordering::Acquire));
@@ -226,6 +233,19 @@ impl Me {
         Socket { id, seen: AtomicUsize::new(0), me: self }
     }
 
+    /// A connection to another page.
+    pub fn way(&'static self, told: Box<crate::rtc::ways::Told>) -> Way {
+        let id = self.number();
+        self.ways.lock().unwrap().insert(id, told);
+        self.say(&Up::Way(id));
+        Way { id, me: self }
+    }
+
+    /// Something about service workers.
+    pub fn serve(&self, m: crate::serve::talk::Say, data: Option<Arc<Vec<u8>>>) {
+        send(&self.line, &Up::Serve(m), data, None);
+    }
+
     // ---------------------------------------------------------------- stores
 
     pub fn databases(&'static self, origin: String, hear: Box<dyn Fn(Vec<u8>) + Send>) -> Databases {
@@ -233,6 +253,13 @@ impl Me {
         self.bases.lock().unwrap().insert(id, hear);
         self.say(&Up::Bases { id, origin });
         Databases { id, me: self }
+    }
+
+    /// The files that the pages of an origin make for themselves.
+    pub fn own_files(&'static self, origin: String) -> OwnFiles {
+        let id = self.number();
+        self.say(&Up::Own { id, origin });
+        OwnFiles { id, me: self }
     }
 
     pub fn code(&self, key: &str) -> Option<Arc<Code>> {
@@ -369,6 +396,26 @@ impl Drop for Socket {
     }
 }
 
+/// The tab's end of a connection to another page.
+pub struct Way {
+    id: u32,
+    me: &'static Me,
+}
+impl Way {
+    pub fn tell(&self, what: crate::rtc::ways::Do) {
+        self.me.say(&Up::WayDo { id: self.id, what });
+    }
+    pub fn send(&self, b: Vec<u8>) {
+        send(&self.me.line, &Up::WayData(self.id), Some(Arc::new(b)), None);
+    }
+}
+impl Drop for Way {
+    fn drop(&mut self) {
+        self.me.ways.lock().unwrap().remove(&self.id);
+        self.me.say(&Up::WayEnd(self.id));
+    }
+}
+
 /// A page's end of its databases (`page/idb.rs`).
 pub struct Databases {
     id: u32,
@@ -386,13 +433,30 @@ impl Drop for Databases {
     }
 }
 
+/// A page's end of the files that it makes for itself (`page/opfs.rs`).
+pub struct OwnFiles {
+    id: u32,
+    me: &'static Me,
+}
+impl OwnFiles {
+    pub fn ask(&self, b: Vec<u8>, back: crate::opfs::Back) {
+        let ask = self.me.number();
+        self.me.asks.lock().unwrap().insert(ask, Box::new(move |(b, f): Reply| back(b, f.map(Into::into))));
+        send(&self.me.line, &Up::OwnDo { ask, id: self.id }, Some(Arc::new(b)), None);
+    }
+}
+impl Drop for OwnFiles {
+    fn drop(&mut self) {
+        self.me.say(&Up::OwnEnd(self.id));
+    }
+}
+
 // ---------------------------------------------------------------- the process
 
 /// Does in advance what every tab would do for itself: all of them are copies of this process.
 #[cfg(not(windows))]
 pub fn prepare(dir: &std::path::Path) {
-    let _ = crate::gfx::font::LIST.set(dir.join("fonts.tsv"));
-    let _ = crate::page::compile::OWN.set(dir.join("code"));
+    crate::page::kept_in(dir);
     crate::gfx::font::system_fonts();
     crate::page::js::prepare();
     crate::page::trim_heap();
@@ -464,7 +528,7 @@ pub fn run(line: End) -> ! {
     let line = Line::new(line, true);
     say(&line, &Up::Hello(std::process::id()));
     shared::share(&line);
-    let me = Me { line: line.clone(), next: AtomicU32::new(1), waits: Default::default(), lends: Default::default(), asks: Default::default(), sockets: Default::default(), bases: Default::default(), clock: OnceLock::new(), cookies: Default::default(), flying: Default::default() };
+    let me = Me { line: line.clone(), next: AtomicU32::new(1), waits: Default::default(), lends: Default::default(), asks: Default::default(), sockets: Default::default(), ways: Default::default(), bases: Default::default(), clock: OnceLock::new(), cookies: Default::default(), flying: Default::default() };
     let _ = ME.set(me);
     listen(ME.get().unwrap(), line.reader());
     // Ends the process at once, without running cleanups of threads that are gone.
@@ -504,7 +568,11 @@ fn listen(me: &'static Me, mut r: Reader) {
             }
             Down::Cmd(mut c) => {
                 files_of(&mut c, |b| *b = lent.fill(b).unwrap_or_default());
-                tab.iter().for_each(|t| t.send(c.clone()))
+                match &tab {
+                    Some(t) => t.send(c),
+                    // A service worker has no tab, only what it has wished for.
+                    None => drop(crate::page::wish::hear(&c)),
+                }
             }
             #[cfg(windows)]
             Down::Kit(zone) => {
@@ -515,20 +583,24 @@ fn listen(me: &'static Me, mut r: Reader) {
             Down::Lend(no) => lent.put(no, fd, None),
             Down::Sent { id, n } => me.sent(id, n),
             Down::Sessions(l) => sessions.lock().unwrap().extend(l),
+            Down::End if tab.is_none() => return,
             Down::End => tab = None,
+            Down::Serve(m) => crate::page::serve::told(m, (!tail.is_empty()).then(|| Arc::new(tail))),
             Down::Answer { id, res } => me.answer(id, res, tail),
             Down::Head { id, res } => me.head(id, res),
             Down::Body(id) => me.body(id, tail),
             Down::Reply(ask) => {
-                if let Some(tx) = me.asks.lock().unwrap().remove(&ask) {
-                    let _ = tx.send((tail, fd));
+                let f = me.asks.lock().unwrap().remove(&ask);
+                if let Some(f) = f {
+                    f((tail, fd));
                 }
             }
             Down::Storage { ask, origin, map } => {
                 // Before anything that has changed since then.
                 storage::fill(&origin, map);
-                if let Some(tx) = me.asks.lock().unwrap().remove(&ask) {
-                    let _ = tx.send(Default::default());
+                let f = me.asks.lock().unwrap().remove(&ask);
+                if let Some(f) = f {
+                    f(Default::default());
                 }
             }
             Down::Stored { origin, key, value, mine } => storage::changed(&origin, key, value, mine),
@@ -536,6 +608,7 @@ fn listen(me: &'static Me, mut r: Reader) {
                 let data = Arc::new(tail);
                 ports::tell(&ports::channel_of(&origin, &name), None, |gen| Msg::Cast { gen, name: name.clone(), data: data.clone(), by: None });
             }
+            Down::Way { id, what } => _ = me.ways.lock().unwrap().get(&id).inspect(|f| f(what, tail)),
             Down::Bases(id) => drop(me.bases.lock().unwrap().get(&id).map(|f| f(tail))),
             Down::Done(no) => me.landed(no),
             Down::Socket { id, ev } => {

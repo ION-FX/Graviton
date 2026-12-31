@@ -12,6 +12,7 @@ use crate::css::style::Cursor;
 use crate::dom::{NodeId, BUILD};
 use crate::gfx::{Bitmap, Rect};
 use crate::net::csp::{self, Live};
+use crate::net::times::Note;
 use crate::net::url::Url;
 use crate::net::{net, Kind, Response, Verdict};
 use rquickjs::{Ctx, Value};
@@ -78,6 +79,8 @@ pub struct Within {
     pub dark: AtomicBool,
     /// What the page around it has ruled out, which goes for where the frame is sent as well.
     pub csp: Arc<Live>,
+    /// The place of that page among those that can have a service worker, or 0.
+    pub seat: u32,
 }
 impl Within {
     /// The site that a page of `site` in this frame is part of: the top one, or one in between
@@ -104,6 +107,8 @@ pub struct Open {
     pub from: Url,
     /// The text of the page, for `srcdoc`, and what its links are relative to.
     pub text: Option<(String, Url)>,
+    /// The document of the frame's element hears of it, if that has a new address.
+    pub note: Option<Note>,
 }
 
 pub struct Kid {
@@ -194,8 +199,14 @@ pub fn alive(h: &Host, id: u32) -> bool {
 pub fn mail(h: &Host, id: u32, to: String, v: &Value) -> rquickjs::Result<()> {
     let data = worker::pack(v)?;
     let m = Msg::Mail { from: h.win, origin: h.origin(), to, data };
-    windows(|w| w.get(&id).map(|t| t.send(m)));
+    match &mut *h.post.borrow_mut() {
+        Some(p) if id != h.win => p.1.push((id, m)),
+        _ => post(id, m),
+    }
     Ok(())
+}
+pub fn post(id: u32, m: Msg) {
+    windows(|w| w.get(&id).map(|t| t.send(m)));
 }
 pub fn mail_came(cx: &Ctx, h: &Host, from: u32, origin: String, to: &str, data: &[u8]) {
     if to != "*" && to != h.origin() {
@@ -327,7 +338,7 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
     let (r, z) = place(&d, n).unwrap_or((Rect::default(), 1.));
     let (win, gen, tx) = (NEXT.fetch_add(1, Ordering::Relaxed), d.gen, d.tx.clone());
     let ups = above.iter().map(|a| a.0).collect();
-    let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark: dark.into(), csp: d.csp.clone() };
+    let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark: dark.into(), csp: d.csp.clone(), seat: d.seat.as_ref().map_or(0, |s| s.no) };
     let cfg = Config { w: r.w / z, h: r.h / z, scale: d.scale, look: fr.look.clone(), visible: d.visible, screen: h.screen, outer: h.outer.get(), privileged: false, headless: h.headless, within: Some(Arc::new(w)), around: (0, 0), sessions: Default::default() };
     let up = fr.held_up.clone();
     super::frame_doc::expect(win, ups, if let Source::At(u) = &src { u.is_http().then(|| u.origin()) } else { None });
@@ -337,7 +348,7 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
         }
     }));
     windows(|w| w.insert(win, handle.tx.clone()));
-    let mut o = open(src, from, &d);
+    let mut o = open(src, from, &d, n);
     if let Some(by) = by {
         (o.nav.post, o.nav.form) = (by.post, by.form);
     }
@@ -360,13 +371,19 @@ fn stale(h: &Host, n: NodeId) -> bool {
     let old = h.frames.borrow().kids.get(&n).map(|k| k.allow);
     old.is_some_and(|a| a != sandbox(h, &h.doc.borrow(), n))
 }
-fn open(s: Source, from: Url, d: &Doc) -> Open {
+fn open(s: Source, from: Url, d: &Doc, n: NodeId) -> Open {
+    let note = Some(Note { to: d.tally.clone(), by: d.d.tag(n), held: false });
     let (url, text) = match s {
         Source::Blank => ("about:blank".into(), Some((String::new(), d.base.clone()))),
         Source::At(u) => (u.to_string(), None),
         Source::Text(t) => ("about:srcdoc".into(), Some((t, d.base.clone()))),
     };
-    Open { nav: Nav { url, replace: true, rules: d.csp.get(), ..Default::default() }, from, text }
+    Open { nav: Nav { url, replace: true, rules: d.csp.get(), ..Default::default() }, from, text, note }
+}
+/// A script wants something of the window of a frame, which has to know by then if it has been taken out of the page.
+pub fn settle(h: &Host, win: u32) {
+    let n = h.frames.borrow().kids.iter().find(|(n, k)| k.win == win && !h.doc.borrow().d.connected(**n)).map(|k| *k.0);
+    n.into_iter().for_each(|n| drop_kid(h, n));
 }
 fn drop_kid(h: &Host, n: NodeId) {
     let k = h.frames.borrow_mut().kids.remove(&n);
@@ -451,7 +468,7 @@ pub fn look(h: &Host) {
                     drop_kid(h, n);
                     make(h, n, s, None);
                 }
-                Some(s) => h.frames.borrow().kids[&n].handle.send(Cmd::Open(Box::new(open(s, d.site(), &d)))),
+                Some(s) => h.frames.borrow().kids[&n].handle.send(Cmd::Open(Box::new(open(s, d.site(), &d, n)))),
                 None => {
                     drop(d);
                     drop_kid(h, n);
@@ -643,7 +660,7 @@ pub fn news(cx: &Ctx, h: &Host, n: NodeId, win: u32, ev: Out) {
         }
         // The policy that counts is that of the page around.
         Out::OpenWin { no, win, name, nav, from, .. } => h.send(Out::OpenWin { no, win, name, nav, from, policy: h.policy() }),
-        Out::Ext(_) | Out::Ran { .. } | Out::OpenTab { .. } | Out::OpenExternal(_) | Out::Ask { .. } | Out::Load(_) | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
+        Out::Ext(_) | Out::Ran { .. } | Out::OpenTab { .. } | Out::OpenExternal(_) | Out::Ask { .. } | Out::Wish { .. } | Out::Load(_) | Out::WinSay { .. } | Out::WinDo { .. } | Out::Heard { .. } | Out::Download { .. } | Out::Copy(_) | Out::Notify(_) | Out::Advise(_) => h.send(ev),
         _ => {}
     }
 }
@@ -675,7 +692,7 @@ pub fn send(h: &Host, n: NodeId, nav: Nav) {
         drop_kid(h, n);
     }
     if let Some(k) = h.frames.borrow().kids.get(&n) {
-        return k.handle.send(Cmd::Open(Box::new(Open { nav, from: h.site(), text: None })));
+        return k.handle.send(Cmd::Open(Box::new(Open { nav, from: h.site(), text: None, note: None })));
     }
     if let Some(u) = u {
         make(h, n, Source::At(u), Some(nav));
@@ -823,8 +840,8 @@ mod tests {
     fn who_may_embed() {
         let u = |s: &str| Url::parse(s).unwrap();
         let ok = |head: (&str, &str), above: &[&str]| {
-            let w = Within { win: 1, above: above.iter().map(|a| (0, u(a))).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default() };
-            let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![(head.0.into(), head.1.into())], body: Default::default(), redirected: false };
+            let w = Within { win: 1, above: above.iter().map(|a| (0, u(a))).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default(), seat: 0 };
+            let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![(head.0.into(), head.1.into())], body: Default::default(), redirected: false, times: Default::default() };
             may_show(&r, &w)
         };
         let xfo = "x-frame-options";
@@ -836,7 +853,7 @@ mod tests {
         assert!(csp("https:", "https://b.example/") && !csp("https:", "http://b.example/") && !csp("", "https://a.example/"));
         assert!(ok(("content-security-policy", "default-src 'none'"), &["https://b.example/"]));
         let sand = |v: &str, outer: Option<&str>| {
-            let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![("Content-Security-Policy".into(), v.into())], body: Default::default(), redirected: false };
+            let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![("Content-Security-Policy".into(), v.into())], body: Default::default(), redirected: false, times: Default::default() };
             Allow::of(&r, outer.map(Allow::read))
         };
         assert!(sand("default-src 'none'; img-src x", None).is_none() && sand("default-src 'none'; Sandbox", None) == Some(Allow::read("")));
@@ -856,13 +873,13 @@ mod tests {
         assert_eq!(source(&d, by_id("d")), Some(Source::Text("<p>hi</p>".into())));
         assert_eq!(source(&d, by_id("e")), Some(Source::At(Url::parse("https://site.test/dir/sub/f.html").unwrap())));
         assert_eq!(source(&d, by_id("f")), Some(Source::At(Url::parse("data:text/html,x").unwrap())));
-        let o = open(Source::Blank, d.site(), &d);
+        let o = open(Source::Blank, d.site(), &d, 0);
         assert_eq!(o.nav.url, "about:blank");
         assert_eq!(o.text.as_ref().map(|t| &t.1), Some(&Url::parse("https://site.test/dir/page.html").unwrap()));
     }
     #[test]
     fn site_around() {
-        let w = |l: &[&str]| Within { win: 1, above: l.iter().map(|a| (0, Url::parse(a).unwrap())).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default() };
+        let w = |l: &[&str]| Within { win: 1, above: l.iter().map(|a| (0, Url::parse(a).unwrap())).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default(), seat: 0 };
         assert_eq!(&*w(&["https://b.org/", "https://a.org/"]).top_for("b.org"), "a.org");
         assert_eq!(&*w(&["https://x.a.org/", "https://a.org/"]).top_for("a.org"), "a.org");
         // The page around knows more than the one in the middle of the same site.

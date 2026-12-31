@@ -68,7 +68,7 @@ pub struct Images {
     pub film: HashMap<NodeId, super::media::Film>,
     pub base: Url,
     /// URLs that layout or paint needed but nobody has requested yet.
-    pub asked: RefCell<Vec<Rc<str>>>,
+    pub asked: RefCell<Vec<(Rc<str>, &'static str)>>,
     pub tx: Sender<Msg>,
     pub gen: u32,
     /// Decode on the calling thread; used for one-off renders.
@@ -79,6 +79,8 @@ pub struct Images {
     pub(super) moved: Option<Instant>,
     pub(super) tick: u64,
     fonts: Fonts,
+    /// What `plain` gave, and when it was last asked for it: some pages send the same picture over and over.
+    plain: Vec<(Rc<str>, Arc<Vec<u8>>, u64)>,
 }
 
 fn decode_sized(b: &[u8], w: i32, h: i32) -> Option<Bitmap> {
@@ -86,9 +88,16 @@ fn decode_sized(b: &[u8], w: i32, h: i32) -> Option<Bitmap> {
     Some(if (bm.w, bm.h) == (w, h) { bm } else { image::resize(&bm, w, h) })
 }
 
+/// A picture as RGBA with its own colours.
+pub fn plain_bytes(b: &[u8]) -> Option<Vec<u8>> {
+    // One that is broken in a new way must not end the page.
+    let bm = std::panic::catch_unwind(|| image::decode_plain(b)).ok()??;
+    Some(bm.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8]).collect())
+}
+
 impl Images {
     pub fn new(base: Url, tx: Sender<Msg>, gen: u32) -> Images {
-        Images { map: HashMap::new(), of: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), drawn: RefCell::default(), shut: vec![], film: HashMap::new(), base, asked: RefCell::default(), tx, gen, sync: false, decoding: 0, moving: vec![], moved: None, tick: 0, fonts: Fonts::default() }
+        Images { map: HashMap::new(), of: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), drawn: RefCell::default(), shut: vec![], film: HashMap::new(), base, asked: RefCell::default(), tx, gen, sync: false, decoding: 0, moving: vec![], moved: None, tick: 0, fonts: Fonts::default(), plain: vec![] }
     }
 
     pub fn resolve(&self, u: &str) -> Rc<str> {
@@ -110,6 +119,10 @@ impl Images {
             _ => u,
         }
     }
+    /// The elements whose picture is still on its way.
+    pub fn coming(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.of.iter().filter(|(_, o)| self.map.get(&o.0).is_some_and(|i| matches!(i.state, State::Loading))).map(|o| *o.0)
+    }
     /// Whether script may read what the element shows.
     pub fn open(&self, n: NodeId) -> bool {
         self.of.get(&n).and_then(|(u, _)| self.map.get(u)).is_some_and(|i| i.open)
@@ -127,6 +140,7 @@ impl Images {
     pub fn loaded(&mut self, u: &str, body: Option<Arc<Vec<u8>>>) -> bool {
         let Some(i) = self.map.get_mut(u) else { return false };
         (i.motion, i.still) = (None, false);
+        self.plain.retain(|p| &*p.0 != u);
         i.state = match body {
             Some(b) if image::is_svg(&b) => SvgImage::parse(&b).map_or(State::Failed, |s| State::Svg(Box::new(s))),
             Some(b) => match image::dimensions(&b) {
@@ -188,6 +202,7 @@ impl Images {
         // Some have gone from the page.
         self.moving.retain(|m| Rc::strong_count(m) > 1);
         self.trim();
+        self.plain.retain(|p| p.2 + 60 > self.tick);
         !self.moving.is_empty() && self.look_ahead()
     }
     fn trim(&mut self) {
@@ -295,11 +310,34 @@ impl Images {
         r
     }
 
-    fn ask(&self, u: &Rc<str>) {
+    /// The picture of an element as RGBA, as it is in the file: what `full` gives has lost some of the colours that one sees
+    /// through. Nothing for what script may not read, and for drawings.
+    pub fn plain(&mut self, n: NodeId, w: i32, h: i32) -> Option<Arc<Vec<u8>>> {
+        let (u, _) = self.of.get(&n)?.clone();
+        let Img { open: true, state: State::Ready(b, size), .. } = self.map.get(&u)? else { return None };
+        if (size.0 as i32, size.1 as i32) != (w, h) {
+            return None;
+        }
+        if let Some(p) = self.plain.iter_mut().find(|p| p.0 == u) {
+            p.2 = self.tick;
+            return Some(p.1.clone());
+        }
+        let r = Arc::new(plain_bytes(b).filter(|r| r.len() == w as usize * h as usize * 4)?);
+        while !self.plain.is_empty() && self.plain.iter().map(|p| p.1.len()).sum::<usize>() + r.len() > BUDGET {
+            self.plain.remove(0);
+        }
+        if r.len() <= BUDGET {
+            self.plain.push((u, r.clone(), self.tick));
+        }
+        Some(r)
+    }
+
+    /// `by`: see `Entry::by` in `times.rs`.
+    fn ask(&self, u: &Rc<str>, by: &'static str) {
         if !u.is_empty() && !self.map.contains_key(u) {
             let mut a = self.asked.borrow_mut();
-            if !a.contains(u) {
-                a.push(u.clone());
+            if !a.iter().any(|x| x.0 == *u) {
+                a.push((u.clone(), by));
             }
         }
     }
@@ -353,18 +391,22 @@ impl Pics for Images {
     }
     fn url(&mut self, url: &str, w: i32, h: i32) -> Option<Arc<Bitmap>> {
         let u = self.resolve(url);
-        self.ask(&u);
+        self.ask(&u, "css");
         self.get(&u, w, h)
+    }
+    fn image_size(&self, url: &str) -> Option<(f32, f32)> {
+        self.ask(&self.resolve(url), "image");
+        self.url_size(url)
     }
     fn url_size(&self, url: &str) -> Option<(f32, f32)> {
         let u = self.resolve(url);
-        self.ask(&u);
+        self.ask(&u, "css");
         self.size_of(&u)
     }
     fn sheet(&mut self, url: &str) -> Option<Box<SvgImage>> {
         let u = self.resolve(url);
         let web = Url::parse(&u).filter(|u| u.origin() == self.base.origin())?.is_http();
-        self.ask(&u);
+        self.ask(&u, "css");
         // `<base>` can call any site the page's own. On the web only what was found to be that is read into the page.
         let s = &mut self.map.get_mut(&u).filter(|i| i.open || !web)?.state;
         if !matches!(s, State::Svg(_)) {
@@ -427,11 +469,18 @@ fn slot_width(sizes: Option<&str>, env: &Env) -> f32 {
 
 /// `src` takes part if it is given and there is nothing else for a normal screen.
 fn from_set<'a>(d: &'a Dom, n: NodeId, sizes: Option<&'a str>, src: Option<&'a str>, env: &Env) -> Option<(&'a str, f32)> {
-    let mut c = srcset(d.attr(n, "srcset")?);
+    choose(d.attr(n, "srcset")?, d.attr(n, "sizes").or(sizes), src, env)
+}
+/// The picture that a link asks for in advance if there are several.
+pub fn ahead(set: &str, sizes: Option<&str>, src: Option<&str>, env: &Env) -> Option<String> {
+    choose(set, sizes, src, env).map(|p| p.0.trim().to_string())
+}
+fn choose<'a>(set: &'a str, sizes: Option<&'a str>, src: Option<&'a str>, env: &Env) -> Option<(&'a str, f32)> {
+    let mut c = srcset(set);
     if let Some(u) = src.map(|u| u.trim()).filter(|u| !u.is_empty() && !c.is_empty() && c.iter().all(|x| !x.2 && x.1 != 1.)) {
         c.push((u, 1., false));
     }
-    let sw = slot_width(d.attr(n, "sizes").or(sizes), env);
+    let sw = slot_width(sizes, env);
     for x in c.iter_mut() {
         if x.2 {
             x.1 /= sw;

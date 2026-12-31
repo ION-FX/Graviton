@@ -1,5 +1,6 @@
 //! Responses that are used while they are still arriving: pages, so that they can ask for what they
 //! need and show their beginning before the rest is there.
+use super::times::Clock;
 use super::{Net, Request, Response, MAX_BODY};
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
@@ -86,7 +87,7 @@ impl Pieces {
     pub fn begun(&self) -> bool {
         matches!(*self.0.lock().unwrap(), State::Taking(..) | State::Saving(_) | State::Bad(_))
     }
-    pub(super) fn head(&self, net: &Net, req: &Request, status: u16, text: &str, headers: &[(String, String)]) {
+    pub(super) fn head(&self, net: &Net, req: &Request, status: u16, text: &str, headers: &[(String, String)], clock: Clock) {
         let mut s = self.0.lock().unwrap();
         // Redirects and errors come as a whole.
         if !matches!(*s, State::Waiting(_, parts) if status == 200 || parts && status == 206) {
@@ -101,10 +102,11 @@ impl Pieces {
         });
         let enc = headers.iter().find(|h| h.0 == "content-encoding").map_or("", |h| &h.1);
         let Some(un) = Unpacker::new(enc) else { return };
-        let mut resp = Response { url: req.url.clone(), status, status_text: text.into(), headers: changed.as_deref().unwrap_or(headers).to_vec(), body: Default::default(), redirected: false };
+        let mut resp = Response { url: req.url.clone(), status, status_text: text.into(), headers: changed.as_deref().unwrap_or(headers).to_vec(), body: Default::default(), redirected: false, times: Default::default() };
         if !matches!(un, Unpacker::Plain) {
             resp.headers.retain(|(k, _)| k != "content-encoding" && k != "content-length");
         }
+        resp.times = clock.done(req, &resp);
         // What the page asks for next needs them.
         net.take_cookies(req, changed.as_deref().unwrap_or(headers));
         let endless = resp.mime() == "text/event-stream";
@@ -115,7 +117,7 @@ impl Pieces {
                 *s = State::Taking(f, un, 0);
             }
             Took::File(mut to) => {
-                let resp = Response { url: req.url.clone(), status, status_text: text.into(), headers: headers.to_vec(), body: Default::default(), redirected: false };
+                let resp = Response { url: req.url.clone(), status, status_text: text.into(), headers: headers.to_vec(), body: Default::default(), redirected: false, times: Default::default() };
                 let of = resp.header("content-length").and_then(|n| n.trim().parse().ok()).filter(|_| resp.header("transfer-encoding").is_none());
                 self.1.store(true, Ordering::Relaxed);
                 *s = if !to.head(&resp) { State::Bad("not wanted".into()) } else { State::Saving(Saving { to, un: if resp.stays_packed() { Unpacker::Plain } else { un }, raw: 0, of }) };
@@ -160,19 +162,41 @@ impl Pieces {
         }
         yes
     }
+    /// The answer of a service worker. Unlike a server's, it can also become a file.
+    pub fn start(&self, r: &Response) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let State::Waiting(mut f, _) = std::mem::replace(&mut *s, State::Off) else { return false };
+        *s = match f(Piece::Head(r.clone())) {
+            Took::No => return false,
+            Took::Pieces => State::Taking(f, Unpacker::Plain, 0),
+            Took::File(mut to) => {
+                self.1.store(true, Ordering::Relaxed);
+                if to.head(r) { State::Saving(Saving { to, un: Unpacker::Plain, raw: 0, of: None }) } else { State::Bad("not wanted".into()) }
+            }
+        };
+        true
+    }
     pub fn feed(&self, b: Vec<u8>) {
-        if let State::Taking(f, ..) = &mut *self.0.lock().unwrap() {
-            f(Piece::Body(b));
+        let mut s = self.0.lock().unwrap();
+        match &mut *s {
+            State::Taking(f, ..) => drop(f(Piece::Body(b))),
+            State::Saving(f) => {
+                f.raw += b.len() as u64;
+                if !f.to.body(&b, b.len()) {
+                    *s = State::Bad("not wanted".into());
+                }
+            }
+            _ => {}
         }
     }
     pub fn endless(&self) -> bool {
         self.1.load(Ordering::Relaxed)
     }
-    /// How it went, once everything is there. `None` if nothing has been taken in pieces.
-    pub(super) fn end(&self) -> Option<Result<(), String>> {
+    /// How it went, once everything is there, and how much it was. `None` if nothing has been taken in pieces.
+    pub(super) fn end(&self) -> Option<Result<usize, String>> {
         match &*self.0.lock().unwrap() {
-            State::Taking(..) => Some(Ok(())),
-            State::Saving(s) => Some(if s.of.is_none_or(|n| n == s.raw) { Ok(()) } else { Err("closed too early".into()) }),
+            State::Taking(_, _, n) => Some(Ok(*n)),
+            State::Saving(s) => Some(if s.of.is_none_or(|n| n == s.raw) { Ok(s.raw as usize) } else { Err("closed too early".into()) }),
             State::Bad(e) => Some(Err(e.clone())),
             _ => None,
         }

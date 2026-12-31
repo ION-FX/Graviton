@@ -38,6 +38,7 @@ use std::os::fd::OwnedFd;
 #[cfg(windows)]
 use std::os::windows::io::OwnedHandle as OwnedFd;
 use std::sync::{Arc, Mutex, OnceLock};
+use crate::serve::talk::{Say, Tell};
 use std::time::Instant;
 use wire::{choices, records, Wire};
 
@@ -153,10 +154,23 @@ pub enum Up {
     Bases { id: u32, origin: String },
     BasesDo(u32),
     BasesEnd(u32),
+    /// The same for the files that pages make for themselves (`crate::opfs`), but each question has an answer.
+    Own { id: u32, origin: String },
+    OwnDo { ask: u32, id: u32 },
+    OwnEnd(u32),
+    /// Whether pages of this origin may show notices, as a number of `shell::notice::May`.
+    May { ask: u32, origin: String },
     /// A file that the page has made is to be saved. It is the tail.
     Save(String),
     /// A file comes along that the next request with this number in its body sends.
     Lend(u32),
+    /// Something about service workers, maybe with bytes as its tail.
+    Serve(Say),
+    /// A connection to another page (`crate::rtc`): there is one, something is to be done with it, a datagram as the tail, and its end.
+    Way(u32),
+    WayDo { id: u32, what: crate::rtc::ways::Do },
+    WayData(u32),
+    WayEnd(u32),
     /// What extensions put into a document. `blank`: it has no address of its own, and this is that of the page that has made it.
     Puts { ask: u32, url: Url, framed: bool, blank: bool },
 }
@@ -203,6 +217,10 @@ pub enum Down {
     Lend(u32),
     /// So much of the body of a request has gone out.
     Sent { id: u32, n: u64 },
+    /// From service workers, or to one. Bytes may be its tail.
+    Serve(Tell),
+    /// What becomes of a connection to another page. A datagram may be its tail.
+    Way { id: u32, what: crate::rtc::ways::Way },
     /// What all tabs have in common comes along, and the time zone that the user is in.
     Kit(String),
 }
@@ -218,9 +236,9 @@ choices!(Up {
     1 Hello(a), 2 Out(a), 3 Frame { size, full, moved, parts, film }, 4 Memory(a), 5 Forget(a), 6 Fetch { id, req, flows, lasts }, 7 Cancel(a), 8 Warm { url, page }, 9 Cookies { ask, url, reach, part },
     10 Cookie { url, text, reach, part }, 11 Storage { ask, origin }, 12 Store { origin, key, value }, 13 Code { ask, key }, 14 Keep(a), 15 Trouble { ask, origin }, 16 File { ask, path },
     17 Socket { id, url, page, protocols }, 18 Say { id, text }, 19 Seen { id, n }, 20 Hang { id, code, reason }, 21 Unsent { ask, id }, 22 Drop(a), 23 Voice { ask, id, hz }, 24 Sound { id, what }, 25 Blocked, 26 Cast { origin, name }, 27 Font { ask, no }, 28 Draws(a),
-    65 Bases { id, origin }, 66 BasesDo(a), 67 BasesEnd(a),
+    65 Bases { id, origin }, 66 BasesDo(a), 67 BasesEnd(a), 29 Own { id, origin }, 30 OwnDo { ask, id }, 31 OwnEnd(a), 32 May { ask, origin },
     75 Save(a),
-    55 Lend(a),
+    55 Lend(a), 33 Serve(a), 34 Way(a), 35 WayDo { id, what }, 36 WayData(a), 37 WayEnd(a),
     85 Puts { ask, url, framed, blank },
 });
 choices!(Down {
@@ -228,7 +246,7 @@ choices!(Down {
     13 Stored { origin, key, value, mine }, 14 Done(a), 15 Socket { id, ev }, 16 Cast { origin, name },
     65 Bases(a),
     55 Lend(a), 56 Sent { id, n },
-    17 Kit(a),
+    17 Kit(a), 18 Serve(a), 19 Way { id, what },
 });
 
 /// Files go by their numbers, and separately before this.
@@ -307,14 +325,15 @@ impl Lent {
 /// Without what only makes sense in its own process.
 impl Wire for Request {
     fn put(&self, o: &mut Vec<u8>) {
-        let Request { url, method, headers, body, kind, initiator, cors, credentials, follow, kept, late, replace, guard, gone: _, cancel: _, pieces: _, bound: _, away: _, asks: _, who: _, track: _ } = self;
-        (url.put(o), method.put(o), headers.put(o), body.put(o), kind.put(o), initiator.put(o));
-        ([cors, credentials, follow, late, replace].map(|b| b.put(o)), kept.put(o), guard.put(o));
+        let Request { url, method, headers, body, kind, role, initiator, cors, credentials, follow, kept, late, replace, guard, gone: _, cancel: _, pieces: _, bound: _, away: _, asks: _, who: _, track: _, note: _, always: _, sums: _, by } = self;
+        (url.put(o), method.put(o), headers.put(o), body.put(o), kind.put(o), role.put(o), initiator.put(o));
+        ([cors, credentials, follow, late, replace].map(|b| b.put(o)), kept.put(o), guard.put(o), by.as_deref().cloned().put(o));
     }
     fn get(i: &mut &[u8]) -> Option<Request> {
         let mut r = Request::get(Wire::get(i)?, crate::net::Kind::Fetch, None);
-        (r.method, r.headers, r.body, r.kind, r.initiator) = (Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?);
+        (r.method, r.headers, r.body, r.kind, r.role, r.initiator) = (Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?);
         (r.cors, r.credentials, r.follow, r.late, r.replace, r.kept, r.guard) = (Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?, Wire::get(i)?);
+        r.by = Option::<crate::serve::talk::By>::get(i)?.map(Box::new);
         Some(r)
     }
 }

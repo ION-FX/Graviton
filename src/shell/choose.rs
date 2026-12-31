@@ -7,10 +7,10 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
-type P = *mut c_void;
-type Hr = i32;
+pub(super) type P = *mut c_void;
+pub(super) type Hr = i32;
 #[repr(C)]
-struct Guid(u32, u16, u16, [u8; 8]);
+pub(super) struct Guid(pub u32, pub u16, pub u16, pub [u8; 8]);
 const DIALOG: Guid = Guid(0xdc1c_5a9c, 0xe88a, 0x4dde, [0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7]);
 const OPEN_DIALOG: Guid = Guid(0xd57c_7288, 0xd4ad, 0x4768, [0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60]);
 const SHELL_ITEM: Guid = Guid(0x4382_6d1e, 0xe718, 0x42ee, [0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe]);
@@ -22,8 +22,8 @@ const CANCELLED: Hr = 0x8007_04c7_u32 as Hr;
 extern "system" {
     fn CoInitializeEx(reserved: P, how: u32) -> Hr;
     fn CoUninitialize();
-    fn CoCreateInstance(class: *const Guid, outer: P, context: u32, kind: *const Guid, to: *mut P) -> Hr;
-    fn CoTaskMemFree(p: P);
+    pub(super) fn CoCreateInstance(class: *const Guid, outer: P, context: u32, kind: *const Guid, to: *mut P) -> Hr;
+    pub(super) fn CoTaskMemFree(p: P);
 }
 #[link(name = "shell32")]
 extern "system" {
@@ -56,31 +56,38 @@ macro_rules! call {
         f(p $(, $v)*)
     }};
 }
+pub(super) use call;
 
 /// A counted reference to an object of Windows.
-struct Com(P);
+pub(super) struct Com(pub P);
 impl Drop for Com {
     fn drop(&mut self) {
         // SAFETY: never null, and this reference is given back once.
         unsafe { call!(self, 2) };
     }
 }
-fn made(f: impl FnOnce(*mut P) -> Hr) -> Result<Com, Hr> {
+pub(super) fn made(f: impl FnOnce(*mut P) -> Hr) -> Result<Com, Hr> {
     let mut p = null_mut();
     let r = f(&mut p);
     if p.is_null() { Err(r) } else { Some(Com(p)).filter(|_| r >= 0).ok_or(r) }
 }
-fn wide(s: &str) -> Vec<u16> {
+pub(super) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().filter(|c| *c != 0).chain(Some(0)).collect()
 }
 
 /// COM in this thread, until this is dropped.
-struct Room;
+pub(super) struct Room;
 impl Room {
     fn new() -> Result<Room, Hr> {
         const APARTMENT_NO_OLE1: u32 = 2 | 4;
         // SAFETY: only a call; the thread belongs to the dialog.
         let r = unsafe { CoInitializeEx(null_mut(), APARTMENT_NO_OLE1) };
+        if r >= 0 { Ok(Room) } else { Err(r) }
+    }
+    /// One without messages, which all threads of its kind share.
+    pub(super) fn shared() -> Result<Room, Hr> {
+        // SAFETY: only a call, in a thread of the caller's own.
+        let r = unsafe { CoInitializeEx(null_mut(), 0) };
         if r >= 0 { Ok(Room) } else { Err(r) }
     }
 }

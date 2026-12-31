@@ -337,7 +337,8 @@ impl Decoder {
             k.set(&BITS, bits);
             k.set(&BLOCK, if track.codec == Codec::Flac { track.channels * bits.div_ceil(8) } else { 1 });
         }
-        if track.codec == Codec::H264 {
+        // With one thread, whoever asks wants each picture at once.
+        if track.codec == Codec::H264 || track.codec.video() && threads == 1 {
             // SAFETY: gives the decoder's own settings.
             if let Some(a) = Com::made(|p| unsafe { call!(t, 8, p => *mut P) }) {
                 a.set(&AT_ONCE, 1);
