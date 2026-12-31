@@ -100,7 +100,10 @@ Changes to the C code are marked with `graviton:`:
   is compiled, does not crash.
 - Strings of one ASCII character exist once per runtime.
 - `sort` with a function gives the order that Chrome gives, also if the function never returns 1 or 0.
-- Dates as text end in the name of the time zone (`js_zone_name`).
+- Dates as text end in the name of the time zone (`js_zone_name`). On Windows it comes from the host, and so does the
+  offset before 2010 (`JS_SetZoneFunctions`): Windows itself has names in the user's language and the rules of the last years.
+- A local time that comes twice when the clocks are changed is the first one, and one that is left out counts from before.
+- A negative number that is no integer of 32 bits is compared with a negative BigInt the right way round.
 - A comparison or a copy of a value does the jump behind it at once, `===` knows without a call that `undefined`, `null`
   and booleans only equal themselves, and the functions behind the operators try numbers of any size first.
 - Clang keeps what every opcode needs in registers (`KEEP_IN_REGISTERS`), whatever was counted.

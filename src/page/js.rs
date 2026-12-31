@@ -412,7 +412,7 @@ impl Js {
 /// Puts everything that scripts find into a new context, and returns the entry points.
 pub fn fill(cx: &Ctx, h: &Rc<Host>, world: u32) -> Result<Persistent<Object<'static>>, String> {
     let fail = |e: Error| error_text(cx, e);
-    compile::set_packer(cx);
+    compile::set_helpers(cx);
     bind::enter(cx, h, world);
     let n = install(cx, h).map_err(fail)?;
     n.set("world", world).map_err(fail)?;

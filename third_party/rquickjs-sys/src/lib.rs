@@ -25,9 +25,12 @@ pub const JS_EVAL_FLAG_NO_RESOLVE: u32 = 256;
 /// The bytecode outlives the runtime, so that it does not have to be copied.
 pub const JS_READ_OBJ_STATIC: u32 = 1 << 4;
 pub const JS_READ_OBJ_INNER_NAMES: u32 = 1 << 5;
+pub type JSZoneNameFunc = Option<unsafe extern "C" fn(t: f64, buf: *mut u8, size: usize) -> bool>;
+pub type JSZoneOffsetFunc = Option<unsafe extern "C" fn(t: f64, minutes: *mut i32) -> bool>;
 pub type JSSourcePackFunc = Option<unsafe extern "C" fn(from: *const u8, from_len: usize, to: *mut u8, size: usize) -> usize>;
 pub type JSSourceUnpackFunc = Option<unsafe extern "C" fn(from: *const u8, from_len: usize, to: *mut u8, len: usize) -> bool>;
 extern "C" {
+    pub fn JS_SetZoneFunctions(name: JSZoneNameFunc, offset: JSZoneOffsetFunc);
     pub fn JS_SetSourcePacker(rt: *mut JSRuntime, pack: JSSourcePackFunc, unpack: JSSourceUnpackFunc);
     pub fn JS_PackSources(rt: *mut JSRuntime, max: usize) -> bool;
     pub fn JS_GetUnpackedSize(rt: *mut JSRuntime) -> usize;

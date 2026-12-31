@@ -15741,10 +15741,11 @@ static int js_bigint_float64_cmp(JSContext *ctx, const JSBigInt *a,
         /* compute f so that 2^f <= abs(a) < 2^(f+1) */
         a_mant = js_bigint_get_mant_exp(ctx, &f, a);
         if (f != e) {
+            /* graviton: the one that is further from 0 is the smaller one if both are negative */
             if (f < e)
-                return -1;
+                return 2 * a_sign - 1;
             else
-                return 1;
+                return 1 - 2 * a_sign;
         } else {
             mant = (mant | ((uint64_t)1 << 52)) << 11; /* align to a_mant */
             if (a_mant < mant)
@@ -53367,20 +53368,41 @@ static const JSCFunctionListEntry js_math_obj[] = {
 
 /* Date */
 
+/* graviton: what the host knows better than C's library, see JS_SetZoneFunctions() */
+static JSZoneNameFunc *js_host_zone_name;
+static JSZoneOffsetFunc *js_host_zone_offset;
+
+void JS_SetZoneFunctions(JSZoneNameFunc *name, JSZoneOffsetFunc *offset)
+{
+    __atomic_store_n(&js_host_zone_name, name, __ATOMIC_RELAXED);
+    __atomic_store_n(&js_host_zone_offset, offset, __ATOMIC_RELAXED);
+}
+
 /* OS dependent. d = argv[0] is in ms from 1970. Return the difference
    between UTC time and local time 'd' in minutes */
 static int getTimezoneOffset(int64_t time) {
 #if defined(_WIN32)
-    /* graviton: by the rules for that time, not by those of today. Windows looks into the registry for
-       them, so the last quarter of an hour is remembered. */
-    static _Thread_local int64_t last = INT64_MIN;
-    static _Thread_local int offset;
+    /* graviton: by the rules for that time, not by those of today. It takes a while to look them up, so some
+       quarters of an hour are remembered. 'last' is their number + 1, as 0 is none. */
+    static _Thread_local struct { int64_t last; int offset; } known[64], *k;
     /* 1601 and 30827 */
     const int64_t first = -11644473600000, end = 910670515199999;
     ULARGE_INTEGER a, b;
     FILETIME f;
     SYSTEMTIME utc, local;
+    JSZoneOffsetFunc *ask = __atomic_load_n(&js_host_zone_offset, __ATOMIC_RELAXED);
+    int64_t quarter = time / 900000 - (time % 900000 < 0);
+    int offset;
 
+    k = &known[quarter & 63];
+    if (k->last == quarter + 1)
+        return k->offset;
+    /* Windows itself only has the rules of the last years, here from 2010 on. For others the host has to load a large
+       library first. */
+    if (time < 1262304000000 && ask && ask((double)time, &offset)) {
+        k->last = quarter + 1;
+        return k->offset = -offset;
+    }
     time = time < first ? first : time > end ? end : time;
     a.QuadPart = (uint64_t)(time - first) * 10000;
     f.dwLowDateTime = a.LowPart;
@@ -53390,9 +53412,8 @@ static int getTimezoneOffset(int64_t time) {
         return 0;
     b.LowPart = f.dwLowDateTime;
     b.HighPart = f.dwHighDateTime;
-    offset = (int)((int64_t)(a.QuadPart - b.QuadPart) / 600000000);
-    last = time / 900000;
-    return offset;
+    k->last = quarter + 1;
+    return k->offset = (int)((int64_t)(a.QuadPart - b.QuadPart) / 600000000);
 #else
     time_t ti;
     struct tm tm;
@@ -62541,8 +62562,16 @@ static double set_date_fields(double fields[minimum_length(7)], int is_local) {
 
     /* adjust for local time and clip */
     if (is_local) {
-        int64_t ti = tv < INT64_MIN ? INT64_MIN : tv >= 0x1p63 ? INT64_MAX : (int64_t)tv;
-        tv += getTimezoneOffset(ti) * 60000;
+        /* graviton: a time that comes twice is the first one, and one that is left out counts from before the clocks
+           were changed. No two changes are within these two days. */
+        if (fabs(tv) < 9e15) {
+            int64_t ti = tv;
+            int before = getTimezoneOffset(ti - 86400000), after = getTimezoneOffset(ti + 86400000);
+            if (before != after && getTimezoneOffset(ti + (int64_t)before * 60000) != before &&
+                getTimezoneOffset(ti + (int64_t)after * 60000) == after)
+                before = after;
+            tv += (int64_t)before * 60000;
+        }
     }
     d = time_clip(tv);
 out:
@@ -62651,11 +62680,15 @@ static const char *js_zone_name(double t, int offset, char *buf, size_t size)
         }
     }
 #else
-    /* C's localtime_s has no zone abbreviation, so use the GMT offset below. */
+    /* C's localtime_s has no zone abbreviation. */
     (void)ti;
     (void)tm;
     (void)i;
+    (void)zones;
 #endif
+    JSZoneNameFunc *name = __atomic_load_n(&js_host_zone_name, __ATOMIC_RELAXED);
+    if (name && name(t, buf, size))
+        return buf;
     snprintf(buf, size, "GMT%c%02d:%02d", offset < 0 ? '-' : '+', abs(offset) / 60, abs(offset) % 60);
     return buf;
 }
@@ -62672,7 +62705,7 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv, int magic)
 {
     // _string(obj, fmt, part)
-    char buf[128], zone[16];
+    char buf[128], zone[64];
     double fields[9], t;
     int res, fmt, part, pos;
     int y, mon, d, h, m, s, ms, wd, tz;

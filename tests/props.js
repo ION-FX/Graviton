@@ -159,6 +159,15 @@ twice(() => { // operators in the ways that the interpreter has for them: as a v
     eq(null == undefined, true, "null"); eq(null == 0, false, "null"); eq(null >= 0, true, "null"); eq(undefined >= 0, false, "undefined"); eq("10" < "9", true, "texts"); eq("10" < 9, false, "text and number"); throws(() => 1n | 1, TypeError, "mixed"); throws(() => 1n >>> 0n, TypeError, "no such operator"); eq({ valueOf() { return 6; } } & 3, 2, "an object");
     let order = ""; const say = (n, v) => ({ valueOf() { order += n; return v; } }); say("a", 1) < say("b", 2); say("c", 4294967296) | say("d", 1); say("e", 1) >>> say("f", 2); eq(order, "abcdef", "from left to right");
 });
+twice(() => { // numbers against BigInts, on both sides of 0
+    const big = [0n, 1n, -1n, 31n, -31n, 2147483648n, -2147483648n, 9007199254740993n, -9007199254740993n, 18446744073709551616n, -18446744073709551616n, -1180591620717411303424n], half = [0, 1, -1, 31, -31, 2147483648, -2147483648, 9007199254740992, -9007199254740992, 18446744073709551616, -18446744073709551616, -1180591620717411303424, 1e300, -1e300];
+    for (const a of big) { for (const n of half) for (const add of [0, 0.5, -0.5]) { const x = n + add, w = Math.floor(x), f = BigInt(w), part = x !== w, less = part ? f < a : f < a, same = !part && f === a, k = x + " and " + a; eq(x < a, less, k + " <"); eq(x <= a, less || same, k + " <="); eq(x > a, !less && !same, k + " >"); eq(x >= a, !less, k + " >="); eq(a > x, less, k + " turned >"); eq(a >= x, less || same, k + " turned >="); eq(a < x, !less && !same, k + " turned <"); eq(a <= x, !less, k + " turned <="); eq(a == x, same, k + " =="); } eq(a < NaN, false, "NaN"); eq(a >= NaN, false, "NaN"); eq(a < Infinity, true, "Infinity"); eq(a > -Infinity, true, "Infinity"); }
+});
+{ // local times when the clocks are changed, wherever this runs: one that comes twice is the first one, and one that is left out counts from before
+    const at = t => -new Date(t).getTimezoneOffset() * 6e4, local = t => { const u = new Date(t); return new Date(u.getUTCFullYear(), u.getUTCMonth(), u.getUTCDate(), u.getUTCHours(), u.getUTCMinutes()).getTime(); };
+    for (let y = 1950; y < 2040; y += 3) for (let m = 0; m < 12; m++) { let a = Date.UTC(y, m, 1), b = Date.UTC(y, m + 1, 1); const from = at(a), to = at(b); if (from === to) { eq(local(a + from), a, "a time"); continue; } while (b - a > 6e4) { const c = a + Math.round((b - a) / 12e4) * 6e4; if (at(c) === from) a = c; else b = c; } if (at(b) !== to || at(b - 36e5 * 40) !== from) continue; for (let k = -180; k <= 180; k += 15) { const t = b + k * 6e4, l = t + (k < 0 ? from : to); if (k < 0) eq(local(l), t, "before the change"); else eq(local(l), l - from < b ? l - from : t, "after the change"); } for (let l = b + from; l < b + to; l += 9e5) eq(local(l), l - from, "a time that is left out"); }
+    const s = new Date(2026, 0, 15).toString(); eq(/ GMT[+-]\d{4} \([^()]+\)$/.test(s), true, "the name of the zone: " + s);
+}
 global.propChecks = checks;
 if (typeof print === "function") print(checks + " checks of properties passed");
 })(globalThis);

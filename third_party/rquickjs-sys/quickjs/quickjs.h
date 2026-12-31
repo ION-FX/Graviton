@@ -1401,6 +1401,13 @@ JS_EXTERN uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst ob
 JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
                                    int flags, JSSABTab *psab_tab);
 
+/* graviton: the local time zone at 't' (ms since 1970), for systems whose C library does not know enough of it. 'name'
+   writes what it is called in English and ASCII into 'buf', which has room for 'size' bytes with the 0 at its end.
+   'offset' gives the minutes that it is ahead of UTC. Both return false if they do not know. For the whole process. */
+typedef bool JSZoneNameFunc(double t, char *buf, size_t size);
+typedef bool JSZoneOffsetFunc(double t, int *minutes);
+JS_EXTERN void JS_SetZoneFunctions(JSZoneNameFunc *name, JSZoneOffsetFunc *offset);
+
 /* graviton: scripts keep their text for Function.prototype.toString(), and
    bytecode. Both are compressed by functions of the host: 'pack' returns the
    size of the result or 0 if it does not fit, 'unpack' whether it produced
