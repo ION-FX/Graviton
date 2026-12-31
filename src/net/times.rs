@@ -244,9 +244,12 @@ impl Tally {
     pub fn ask(&self) {
         self.log.lock().unwrap().asked = Some(Instant::now());
     }
-    /// The document has begun to come, or is there.
+    /// The document has begun to come, or is there. Both can be told at the same time, and then it is there.
     pub fn came(&self, r: &Response, whole: bool) {
         let mut l = self.log.lock().unwrap();
+        if !whole && l.page.is_some() {
+            return;
+        }
         let end = whole.then(Instant::now);
         l.page = Some(Entry { url: r.url.to_string(), by: "navigation", begin: self.zero, base: l.asked.unwrap_or(self.zero), end, t: r.times, status: r.status, mime: r.mime(), server: said(r), held: false });
     }
@@ -402,6 +405,18 @@ mod tests {
         assert_eq!(e.marks(zero, false)[9..], [20., 20., 20.]);
         e.t.open = false;
         assert_eq!(e.marks(zero, false), [10., 0., 0., 10., 0., 0., 0., 0., 0., 0., 0., 20.]);
+    }
+
+    /// Two threads tell of the document, and either can be first.
+    #[test]
+    fn a_document_that_is_there_stays_there() {
+        let t = Tally::default();
+        t.came(&answer("https://a.org/", None), false);
+        assert!(t.page().unwrap().end.is_none());
+        t.came(&answer("https://a.org/", None), true);
+        let end = t.page().unwrap().end;
+        t.came(&answer("https://a.org/", None), false);
+        assert!(end.is_some() && t.page().unwrap().end == end);
     }
 
     #[test]

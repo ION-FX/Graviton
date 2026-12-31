@@ -342,393 +342,504 @@ const mediaCapabilities = { decodingInfo: async c => {
 def(G, { MediaError, TimeRanges, TextTrack, TextTrackCue, VTTCue, TextTrackList, MediaSource, SourceBuffer, SourceBufferList });
 
 // ---------------------------------------------------------------- Web Audio API
-// Graph topology, parameter timelines and mixing run natively (media/webaudio.rs); here are
-// the script-facing wrappers, events and Promise lifecycles.
-const WA_F32MIN = -3.4028234663852886e38, WA_F32MAX = 3.4028234663852886e38;
-let waDestOk = false, waParamOk = false;
-const waContexts = new Set();
-let waTimer = 0, waDecSeq = 0, waUnlockBound = false;
-
-const waDom = (msg, name) => new DOMException(msg, name);
-const waIdx = (v, dflt) => { if (v === undefined) return dflt; const n = Number(v); return Number.isFinite(n) ? Math.trunc(n) : 0; };
-const waTimeArg = t => { t = Number(t); if (!Number.isFinite(t) || t < 0) throw new RangeError('The time must be non-negative and finite.'); return t; };
-const waValArg = v => { v = Number(v); if (!Number.isFinite(v)) throw new TypeError('The provided double value is non-finite.'); return v; };
-const waChCount = v => { v = Number(v); if (!Number.isInteger(v) || v < 1 || v > 32) throw waDom('The channel count is not valid.', 'NotSupportedError'); return v; };
-
-const waKick = () => { if (!waTimer) waTimer = setTimeout(waTick, 15); };
-const waTick = () => {
-  waTimer = 0;
-  let busy = false;
-  for (const ctx of [...waContexts]) {
-    if (ctx._wstate === 'closed') { waContexts.delete(ctx); continue; }
-    const done = N.waEnded(ctx._wid);
-    if (done && done.length) {
-      for (const nid of done) {
-        const src = ctx._wsrcs.get(nid);
-        ctx._wsrcs.delete(nid);
-        if (src && !src._wended) {
-          src._wended = true;
-          ctx._wlive = Math.max(0, ctx._wlive - 1);
-          deliver(src, new Event('ended'));
-        }
-      }
-    }
-    if (ctx._wlive > 0 && ctx._wstate !== 'closed') busy = true;
-  }
-  if (busy) waTimer = setTimeout(waTick, 15);
-};
-const waBindUnlock = () => {
-  if (waUnlockBound || !G || typeof G.addEventListener !== 'function') return;
-  waUnlockBound = true;
-  const unlock = () => { for (const c of [...waContexts]) if (c._wauto && c._wstate === 'suspended') c.resume().catch(() => {}); };
-  for (const t of ['click', 'keydown', 'pointerdown', 'touchend']) G.addEventListener(t, unlock, true);
-};
+// The graph, its parameters and all sound are native (media/webaudio.rs). Here are the things that a page has in its hands,
+// which know the native ones by number: `[WA]` has the context `c`, the number `n` and what script can read.
+const WA = secret('audio'), waKey = {};
+// The contexts that can still tell something, and what is being decoded.
+const waAll = new Map(), waDecoding = new Map();
+let waBufNo = 0, waOver = false;
+// What nobody has any more is taken out of the graph as soon as it is silent.
+const waLost = new FinalizationRegistry(([c, n]) => { if (n) N.waLeave(c, n); else N.waClose(c); });
+const waNo = (name, text) => { throw new DOMException(text, name); };
+const waReal = v => { v = Number(v); if (!Number.isFinite(v)) throw new TypeError('The provided double value is non-finite.'); return v; };
+const waSingle = v => { v = Math.fround(Number(v)); if (!Number.isFinite(v)) throw new TypeError('The provided float value is non-finite.'); return v; };
+const waAfter = (v, what = 'The time') => { v = waReal(v); if (v < 0) throw new RangeError(`${what} (${v}) must not be negative.`); return v; };
+const waOneOf = (l, v, what) => { v = String(v); if (!l.includes(v)) throw new TypeError(`The provided value '${v}' is not a valid enum value of type ${what}.`); return v; };
+const waDict = (o, what) => { if (o === undefined || o === null) return {}; if (typeof o !== 'object' && typeof o !== 'function') throw new TypeError(`${what}: The provided value is not an object.`); return o; };
+const waFloats = v => { const l = Array.from(v), r = new Float32Array(l.length); for (let i = 0; i < l.length; i++) r[i] = waSingle(l[i]); return r; };
+const waIsRate = v => v >= 3000 && v <= 768000;
+const WA_MOST = 3.4028234663852886e38, WA_CENTS = 153600, waModes = ['max', 'clamped-max', 'explicit'], waWays = ['speakers', 'discrete'];
 
 class AudioParam {
-  constructor(ctx, ownerNid, slot, def, min, max) {
-    if (!waParamOk) throw new TypeError('Illegal constructor');
-    hide(this, '_wctx', ctx); hide(this, '_wnid', ownerNid); hide(this, '_wslot', slot);
-    hide(this, '_wdef', def); hide(this, '_wmin', min); hide(this, '_wmax', max);
+  constructor(...of) { const [k, s] = of; if (k !== waKey) throw new TypeError('Illegal constructor'); hide(this, WA, s); }
+  get value() { const s = this[WA]; return N.waParamGet(s.c.id, s.n, s.i) ?? s.def; }
+  set value(v) { const s = this[WA]; v = waSingle(v); if (!N.waParamSet(s.c.id, s.n, s.i, v)) waNo('NotSupportedError', 'The value is given by a curve now.'); }
+  get automationRate() { return this[WA].rate; }
+  set automationRate(v) {
+    const s = this[WA]; v = String(v); if (v !== 'a-rate' && v !== 'k-rate') return;
+    if (s.fixed && v !== s.rate) waNo('InvalidStateError', `The automationRate of this parameter is always '${s.rate}'.`);
+    s.rate = v; N.waParamSlow(s.c.id, s.n, s.i, v === 'k-rate');
   }
-  get value() {
-    const v = N.waParamGet(this._wctx._wid, this._wnid, this._wslot);
-    return Number.isFinite(v) ? Math.min(this._wmax, Math.max(this._wmin, v)) : this._wdef;
+  get defaultValue() { return this[WA].def; }
+  get minValue() { return this[WA].min; }
+  get maxValue() { return this[WA].max; }
+  setValueAtTime(value, startTime) { return waPlan(this, 0, waSingle(value), waAfter(startTime)); }
+  linearRampToValueAtTime(value, endTime) { return waPlan(this, 1, waSingle(value), waAfter(endTime)); }
+  exponentialRampToValueAtTime(value, endTime) {
+    value = waSingle(value); endTime = waReal(endTime);
+    if (value === 0) throw new RangeError('The value must not be 0.');
+    return waPlan(this, 2, value, waAfter(endTime));
   }
-  set value(v) { v = waValArg(v); N.waParamSet(this._wctx._wid, this._wnid, this._wslot, v); }
-  get defaultValue() { return this._wdef; }
-  get minValue() { return this._wmin; }
-  get maxValue() { return this._wmax; }
-  setValueAtTime(value, startTime) { const v = waValArg(value), t = waTimeArg(startTime); N.waParamSched(this._wctx._wid, this._wnid, this._wslot, 0, v, t, 0); return this; }
-  linearRampToValueAtTime(value, endTime) { const v = waValArg(value), t = waTimeArg(endTime); N.waParamSched(this._wctx._wid, this._wnid, this._wslot, 1, v, t, 0); return this; }
-  exponentialRampToValueAtTime(value, endTime) { const t = waTimeArg(endTime), v = Number(value); if (!Number.isFinite(v)) throw new TypeError('The provided double value is non-finite.'); if (!(v > 0)) throw new RangeError('exponentialRampToValueAtTime value must be strictly positive.'); N.waParamSched(this._wctx._wid, this._wnid, this._wslot, 2, v, t, 0); return this; }
-  setTargetAtTime(target, startTime, timeConstant) { const v = waValArg(target), t = waTimeArg(startTime), tc = Number(timeConstant); if (!Number.isFinite(tc) || tc < 0) throw new RangeError('timeConstant must be non-negative and finite.'); N.waParamSched(this._wctx._wid, this._wnid, this._wslot, 3, v, t, tc); return this; }
-  cancelScheduledValues(cancelTime) { const t = waTimeArg(cancelTime); N.waParamSched(this._wctx._wid, this._wnid, this._wslot, 4, 0, t, 0); return this; }
-  cancelAndHoldAtTime(cancelTime) { const t = waTimeArg(cancelTime); N.waParamSched(this._wctx._wid, this._wnid, this._wslot, 5, 0, t, 0); return this; }
+  setTargetAtTime(target, startTime, timeConstant) { target = waSingle(target); startTime = waReal(startTime); timeConstant = waSingle(timeConstant); return waPlan(this, 3, target, waAfter(startTime), waAfter(timeConstant, 'The time constant')); }
+  setValueCurveAtTime(values, startTime, duration) {
+    const s = this[WA], l = waFloats(values); startTime = waReal(startTime); duration = waReal(duration);
+    if (l.length < 2) waNo('InvalidStateError', 'A curve has to have at least 2 values.');
+    waAfter(startTime); if (duration <= 0) throw new RangeError('The duration must be more than 0.');
+    if (!N.waParamCurve(s.c.id, s.n, s.i, startTime, duration, l.buffer)) waNo('NotSupportedError', 'The curve overlaps something else.');
+    return this;
+  }
+  cancelScheduledValues(cancelTime) { return waPlan(this, 4, 0, waAfter(cancelTime)); }
+  cancelAndHoldAtTime(cancelTime) { return waPlan(this, 5, 0, waAfter(cancelTime)); }
 }
-const waMakeParam = (ctx, nid, slot, def, min, max) => { waParamOk = true; try { return new AudioParam(ctx, nid, slot, def, min, max); } finally { waParamOk = false; } };
+const waPlan = (p, kind, v, t, x = 0) => { const s = p[WA]; if (!N.waParamPlan(s.c.id, s.n, s.i, kind, v, t, x)) waNo('NotSupportedError', 'This overlaps a curve.'); return p; };
+// The parameters of a kind of node: name, what they are by themselves, the least, the most, and 1 if one value counts for
+// a piece at a time and nobody can change that.
+const waParams = (c, n, l, o) => l.map(([name, def, min, max, slow], i) => new AudioParam(waKey, { c, n, i, def: Math.fround(def), min: Math.fround(min), max: Math.fround(max), rate: slow ? 'k-rate' : 'a-rate', fixed: slow || o }));
+const waWide = (name, def) => [name, def, -WA_MOST, WA_MOST];
 
 class AudioNode extends EventTarget {
-  constructor(ctx, kind, name, a, b, nin, nout, chMode) {
-    if (new.target === AudioNode) throw new TypeError('Illegal constructor');
+  // `how` has the number of the native kind, two numbers for it, the parameters `p`, how many inputs and outputs it has, how it
+  // takes channels, and `no`, which says what a page cannot set. `o` are the options.
+  constructor(...of) {
+    const [k, ctx, kind, how, o] = of; if (k !== waKey) throw new TypeError('Illegal constructor');
     super();
-    if (!ctx || !(ctx instanceof BaseAudioContext)) throw new TypeError("Failed to construct AudioNode: parameter 1 is not of type 'BaseAudioContext'.");
-    const nid = N.waNode(ctx._wid, kind, name || '', a, b);
-    hide(this, '_wctx', ctx); hide(this, '_wnid', nid); hide(this, '_nout', nout); hide(this, '_nin', nin);
-    hide(this, '_wcc', 2); hide(this, '_wcm', chMode || 'max'); hide(this, '_wci', 'speakers');
+    const c = ctx[WA], { a = 0, b = 0, p = [], ins = 1, outs = 1, count = 2, mode = 'max', way = 'speakers', no } = how;
+    const n = typeof kind === 'function' ? kind(c) : N.waNode(c.id, kind, a, b, ...p.flatMap(([name, def, min, max, slow]) => [o[name] === undefined ? def : waSingle(o[name]), def, min, max, slow ? 1 : 0]));
+    if (!n) waNo('NotSupportedError', 'There is no room for such a node.');
+    const s = { c, n, ins, outs, count, mode, way, no, p: {} };
+    hide(this, WA, s); waParams(c, n, p).forEach((x, i) => { s.p[p[i][0]] = x; });
+    if (count !== 2) N.waPut(c.id, n, 0, count);
+    if (mode !== 'max') N.waPut(c.id, n, 1, waModes.indexOf(mode));
+    if (way !== 'speakers') N.waPut(c.id, n, 2, 1);
+    if (o.channelCount !== undefined) this.channelCount = o.channelCount;
+    if (o.channelCountMode !== undefined) this.channelCountMode = waOneOf(waModes, o.channelCountMode, 'ChannelCountMode');
+    if (o.channelInterpretation !== undefined) this.channelInterpretation = waOneOf(waWays, o.channelInterpretation, 'ChannelInterpretation');
+    waLost.register(this, [c.id, n]);
   }
-  connect(destination, output, input) {
-    if (!destination || !(destination instanceof AudioNode)) throw new TypeError("Failed to execute 'connect' on 'AudioNode': parameter 1 is not of type 'AudioNode'.");
-    if (destination.context !== this.context) throw waDom('Cannot connect nodes from different AudioContexts.', 'InvalidAccessError');
-    const out = waIdx(output, 0), inp = waIdx(input, 0);
-    if (out < 0 || out >= this._nout || inp < 0 || inp >= destination._nin) throw waDom('The output or input index is not valid.', 'IndexSizeError');
-    const r = N.waConnect(this._wctx._wid, this._wnid, destination._wnid, out, inp);
-    if (r === 0) throw waDom('Connecting these nodes would create a cycle.', 'NotSupportedError');
-    if (r === 2) throw waDom('The output or input index is not valid.', 'IndexSizeError');
-    return destination;
+  get context() { return this[WA].c.self; }
+  get numberOfInputs() { return this[WA].ins; }
+  get numberOfOutputs() { return this[WA].outs; }
+  get channelCount() { return this[WA].count; }
+  set channelCount(v) {
+    const s = this[WA]; v = v >>> 0;
+    if (s.no) s.no(s, 'count', v);
+    if (v < 1 || v > 32) waNo('NotSupportedError', `The channel count provided (${v}) is outside the range [1, 32].`);
+    s.count = v; N.waPut(s.c.id, s.n, 0, v);
   }
-  disconnect(...args) {
-    const ctx = this._wctx._wid, W = 0xffffffff;
-    if (args.length === 0) { N.waDisconnect(ctx, this._wnid, W, W, W); return; }
-    const dst = args[0];
-    if (!dst || !(dst instanceof AudioNode)) throw new TypeError("Failed to execute 'disconnect' on 'AudioNode': parameter 1 is not of type 'AudioNode'.");
-    if (dst.context !== this.context) throw waDom('Cannot disconnect nodes from different AudioContexts.', 'InvalidAccessError');
-    if (args.length === 1) { N.waDisconnect(ctx, this._wnid, dst._wnid, W, W); return; }
-    const out = waIdx(args[1], 0);
-    if (out < 0 || out >= this._nout) throw waDom('The output index is not valid.', 'IndexSizeError');
-    if (args.length === 2) { N.waDisconnect(ctx, this._wnid, dst._wnid, out, W); return; }
-    const inp = waIdx(args[2], 0);
-    if (inp < 0 || inp >= dst._nin) throw waDom('The input index is not valid.', 'IndexSizeError');
-    N.waDisconnect(ctx, this._wnid, dst._wnid, out, inp);
+  get channelCountMode() { return this[WA].mode; }
+  set channelCountMode(v) { const s = this[WA]; v = String(v); if (!waModes.includes(v)) return; if (s.no) s.no(s, 'mode', v); s.mode = v; N.waPut(s.c.id, s.n, 1, waModes.indexOf(v)); }
+  get channelInterpretation() { return this[WA].way; }
+  set channelInterpretation(v) { const s = this[WA]; v = String(v); if (!waWays.includes(v)) return; if (s.no) s.no(s, 'way', v); s.way = v; N.waPut(s.c.id, s.n, 2, waWays.indexOf(v)); }
+  connect(destination, output = 0, input = 0) {
+    
+    const s = this[WA], param = destination instanceof AudioParam, d = (param || destination instanceof AudioNode) && destination[WA];
+    if (!d) throw new TypeError("Failed to execute 'connect' on 'AudioNode': Overload resolution failed.");
+    output = output >>> 0; input = input >>> 0;
+    if (output >= s.outs) waNo('IndexSizeError', `The output index (${output}) is outside the range [0, ${s.outs}).`);
+    if (d.c !== s.c) waNo('InvalidAccessError', 'The destination belongs to another audio context.');
+    if (!param && input >= d.ins) waNo('IndexSizeError', `The input index (${input}) is outside the range [0, ${d.ins}).`);
+    if (!N.waConnect(s.c.id, s.n, output, d.n, param ? d.i : input, param)) waNo('NotSupportedError', 'There is no room for more connections.');
+    if (!param) return destination;
+  }
+  disconnect(...how) {
+    const s = this[WA], [destination, output, input] = how, l = how.length, off = (out, to, at, param) => N.waDisconnect(s.c.id, s.n, out, to, at, param);
+    const out = v => { v = v >>> 0; if (v >= s.outs) waNo('IndexSizeError', `The output index (${v}) is outside the range [0, ${s.outs}).`); return v; };
+    if (!l) return void off(-1, -1, -1, false);
+    const param = destination instanceof AudioParam, d = (param || destination instanceof AudioNode) && destination[WA];
+    if (!d) { if (l > 1) throw new TypeError("Failed to execute 'disconnect' on 'AudioNode': Overload resolution failed."); return void off(out(destination), -1, -1, false); }
+    const from = l > 1 ? out(output) : -1; let at = param ? d.i : -1;
+    if (l > 2 && !param) { at = input >>> 0; if (at >= d.ins) waNo('IndexSizeError', `The input index (${at}) is outside the range [0, ${d.ins}).`); }
+    if (d.c !== s.c || !off(from, d.n, at, param)) waNo('InvalidAccessError', 'The given destination is not connected.');
   }
 }
-def(AudioNode.prototype, {
-  get context() { return this._wctx; },
-  get numberOfInputs() { return this._nin; },
-  get numberOfOutputs() { return this._nout; },
-  get channelCount() { return this._wcc; },
-  set channelCount(v) { v = Number(v); if (!Number.isInteger(v) || v < 1 || v > 32) throw waDom('Invalid channelCount.', 'IndexSizeError'); this._wcc = v; },
-  get channelCountMode() { return this._wcm; },
-  set channelCountMode(v) { v = String(v); if (v !== 'max' && v !== 'clamped-max' && v !== 'explicit') throw new TypeError(`Invalid channelCountMode '${v}'.`); this._wcm = v; },
-  get channelInterpretation() { return this._wci; },
-  set channelInterpretation(v) { v = String(v); if (v !== 'speakers' && v !== 'discrete') throw new TypeError(`Invalid channelInterpretation '${v}'.`); this._wci = v; },
-});
+// What some nodes do not let a page set.
+const waTwo = (s, k, v) => { if (k === 'count' && v > 2) waNo('NotSupportedError', `The channel count (${v}) must not be more than 2.`); if (k === 'mode' && v === 'max') waNo('NotSupportedError', "The channelCountMode must not be 'max'."); };
+const waAlways = (s, k, v) => { if (v !== s[k]) waNo('InvalidStateError', 'This cannot be changed for such a node.'); };
+const waOnly = (s, k, v) => { if (k !== 'way') waAlways(s, k, v); };
+const waCheck = (l, name) => { if (!(l[0] instanceof BaseAudioContext)) throw new TypeError(`Failed to construct '${name}': parameter 1 is not of type 'BaseAudioContext'.`); return waDict(l[1], `Failed to construct '${name}'`); };
 
 class AudioDestinationNode extends AudioNode {
-  constructor(ctx) {
-    if (!waDestOk) throw new TypeError('Illegal constructor');
-    super(ctx, 1, '', 0, 0, 1, 0, 'explicit');
-    // Destination is native node 1.
-    this._wnid = 1; this._wcc = 2;
-  }
-  get maxChannelCount() { return 2; }
+  constructor(...of) { const [k, ctx, count, most, no] = of; super(k, ctx, () => 1, { outs: 0, count, mode: 'explicit', no }, {}); this[WA].most = most; }
+  get maxChannelCount() { return this[WA].most; }
 }
+class AudioListener { constructor(...of) { const [k, c] = of; if (k !== waKey) throw new TypeError('Illegal constructor'); hide(this, WA, waParams(c, 2, [0, 0, 0, 0, 0, -1, 0, 1, 0].map(v => waWide('', v)))); } }
+['positionX', 'positionY', 'positionZ', 'forwardX', 'forwardY', 'forwardZ', 'upX', 'upY', 'upZ'].forEach((k, i) => def(AudioListener.prototype, Object.defineProperty({}, k, { get() { return this[WA][i]; }, enumerable: true, configurable: true })));
+def(AudioListener.prototype, {
+  setPosition(x, y, z) { [x, y, z].map(waSingle).forEach((v, i) => { this[WA][i].value = v; }); },
+  setOrientation(x, y, z, xUp, yUp, zUp) { [x, y, z, xUp, yUp, zUp].map(waSingle).forEach((v, i) => { this[WA][3 + i].value = v; }); },
+});
+const waHas = (C, l) => { for (const k of l.split(' ')) def(C.prototype, Object.defineProperty({}, k, { get() { return this[WA].p[k]; }, enumerable: true, configurable: true })); };
 
-const BQ_TYPES = ['lowpass', 'highpass', 'bandpass', 'lowshelf', 'highshelf', 'peaking', 'notch', 'allpass'];
+class GainNode extends AudioNode { constructor(context, options = undefined) { const o = waCheck(arguments, 'GainNode'); super(waKey, context, 1, { p: [waWide('gain', 1)] }, o); } }
+waHas(GainNode, 'gain');
+class StereoPannerNode extends AudioNode { constructor(context, options = undefined) { const o = waCheck(arguments, 'StereoPannerNode'); super(waKey, context, 2, { p: [['pan', 0, -1, 1]], mode: 'clamped-max', no: waTwo }, o); } }
+waHas(StereoPannerNode, 'pan');
 
-class GainNode extends AudioNode {
-  constructor(ctx, options) {
-    const o = options && typeof options === 'object' ? options : {};
-    const gv = o.gain !== undefined ? waValArg(o.gain) : 1;
-    super(ctx, 2, '', gv, 0, 1, 1, 'max');
-    hide(this, '_wgp', waMakeParam(ctx, this._wnid, 0, 1, WA_F32MIN, WA_F32MAX));
+const waDistances = ['linear', 'inverse', 'exponential'], waModels = ['equalpower', 'HRTF'], waPlace = ['refDistance', 'maxDistance', 'rolloffFactor', 'coneInnerAngle', 'coneOuterAngle', 'coneOuterGain'];
+class PannerNode extends AudioNode {
+  constructor(context, options = undefined) {
+    const o = waCheck(arguments, 'PannerNode');
+    super(waKey, context, 3, { p: [waWide('positionX', 0), waWide('positionY', 0), waWide('positionZ', 0), waWide('orientationX', 1), waWide('orientationY', 0), waWide('orientationZ', 0)], mode: 'clamped-max', no: waTwo }, o);
+    Object.assign(this[WA], { model: 'equalpower', far: 'inverse', set: [1, 10000, 1, 360, 360, 0] });
+    if (o.panningModel !== undefined) this.panningModel = waOneOf(waModels, o.panningModel, 'PanningModelType');
+    if (o.distanceModel !== undefined) this.distanceModel = waOneOf(waDistances, o.distanceModel, 'DistanceModelType');
+    for (const k of waPlace) if (o[k] !== undefined) this[k] = o[k];
   }
-  get gain() { return this._wgp; }
+  get panningModel() { return this[WA].model; }
+  set panningModel(v) { v = String(v); if (waModels.includes(v)) this[WA].model = v; }
+  get distanceModel() { return this[WA].far; }
+  set distanceModel(v) { const s = this[WA]; v = String(v); if (!waDistances.includes(v)) return; s.far = v; N.waPut(s.c.id, s.n, 3, waDistances.indexOf(v)); }
+  setPosition(x, y, z) { const { p } = this[WA]; [x, y, z].map(waSingle).forEach((v, i) => { p[['positionX', 'positionY', 'positionZ'][i]].value = v; }); }
+  setOrientation(x, y, z) { const { p } = this[WA]; [x, y, z].map(waSingle).forEach((v, i) => { p[['orientationX', 'orientationY', 'orientationZ'][i]].value = v; }); }
 }
+waHas(PannerNode, 'positionX positionY positionZ orientationX orientationY orientationZ');
+waPlace.forEach((k, i) => prop(PannerNode.prototype, k, Object.getOwnPropertyDescriptor({ get [k]() { return this[WA].set[i]; } }, k).get, Object.getOwnPropertyDescriptor({ set [k](v) {
+  const s = this[WA]; v = waReal(v);
+  if (i < 3 && (v < 0 || i === 1 && v === 0)) throw new RangeError(`The value ${v} is not allowed for ${k}.`);
+  if (i === 5 && !(v >= 0 && v <= 1)) waNo('InvalidStateError', `The value ${v} is outside the range [0, 1].`);
+  s.set[i] = v; N.waPut(s.c.id, s.n, 10 + i, v);
+} }, k).set));
 
-class StereoPannerNode extends AudioNode {
-  constructor(ctx, options) {
-    const o = options && typeof options === 'object' ? options : {};
-    const pv = o.pan !== undefined ? Math.min(1, Math.max(-1, waValArg(o.pan))) : 0;
-    super(ctx, 3, '', pv, 0, 1, 1, 'clamped-max');
-    this._wcm = 'clamped-max';
-    hide(this, '_wpp', waMakeParam(ctx, this._wnid, 0, 0, -1, 1));
-  }
-  get pan() { return this._wpp; }
-}
-
+const waFilters = ['lowpass', 'highpass', 'bandpass', 'lowshelf', 'highshelf', 'peaking', 'notch', 'allpass'];
+// What a filter does with the tones in `hz` goes into the other two.
+const waAnswer = (node, l) => {
+  for (const a of l) if (!(a instanceof Float32Array)) throw new TypeError("getFrequencyResponse: The provided value is not of type 'Float32Array'.");
+  const [hz, mag, phase] = l, s = node[WA]; if (mag.length !== hz.length || phase.length !== hz.length) waNo('InvalidAccessError', 'All arrays have to have the same length.');
+  const r = new Float32Array(N.waAsk(s.c.id, s.n, 2, 0, 0, new Float32Array(hz).buffer)); mag.set(r.subarray(0, hz.length)); phase.set(r.subarray(hz.length));
+};
 class BiquadFilterNode extends AudioNode {
-  constructor(ctx, options) {
-    const o = options && typeof options === 'object' ? options : {};
-    const type = o.type !== undefined ? String(o.type) : 'lowpass';
-    if (!BQ_TYPES.includes(type)) throw new TypeError(`Invalid BiquadFilterType '${type}'.`);
-    const f = o.frequency !== undefined ? waValArg(o.frequency) : 350;
-    const q = o.Q !== undefined ? waValArg(o.Q) : 1;
-    super(ctx, 4, type, f, q, 1, 1, 'max');
-    const nid = this._wnid;
-    hide(this, '_wft', type);
-    hide(this, '_wfp', waMakeParam(ctx, nid, 0, 350, 0, ctx.sampleRate / 2));
-    hide(this, '_wqp', waMakeParam(ctx, nid, 1, 1, 0.00001, 1000));
-    hide(this, '_wbp', waMakeParam(ctx, nid, 2, 0, WA_F32MIN, WA_F32MAX));
-    if (o.gain !== undefined) this._wbp.value = waValArg(o.gain);
+  constructor(context, options = undefined) {
+    const o = waCheck(arguments, 'BiquadFilterNode'), type = o.type === undefined ? 'lowpass' : waOneOf(waFilters, o.type, 'BiquadFilterType');
+    super(waKey, context, 4, { p: [['frequency', 350, 0, context.sampleRate / 2], ['detune', 0, -WA_CENTS, WA_CENTS], waWide('Q', 1), ['gain', 0, -WA_MOST, 1541.273681640625]] }, o);
+    this[WA].type = 'lowpass'; this.type = type;
   }
-  get type() { return this._wft; }
-  set type(v) {
-    v = String(v); if (!BQ_TYPES.includes(v)) throw new TypeError(`Invalid BiquadFilterType '${v}'.`);
-    this._wft = v; N.waBqType(this._wctx._wid, this._wnid, BQ_TYPES.indexOf(v));
-  }
-  get frequency() { return this._wfp; }
-  get Q() { return this._wqp; }
-  get gain() { return this._wbp; }
+  get type() { return this[WA].type; }
+  set type(v) { const s = this[WA]; v = String(v); if (!waFilters.includes(v)) return; s.type = v; N.waPut(s.c.id, s.n, 3, waFilters.indexOf(v)); }
+  getFrequencyResponse(frequencyHz, magResponse, phaseResponse) { waAnswer(this, arguments); }
 }
-
-class AudioBufferSourceNode extends AudioNode {
-  constructor(ctx, options) {
-    super(ctx, 5, '', 0, 0, 0, 1, 'max');
-    hide(this, '_wbuf', null); hide(this, '_wloop', false); hide(this, '_wls', 0); hide(this, '_wle', 0);
-    hide(this, '_wstarted', false); hide(this, '_wended', false);
-    hide(this, '_wpr', waMakeParam(ctx, this._wnid, 0, 1, WA_F32MIN, WA_F32MAX));
-    if (options && typeof options === 'object') {
-      if (options.buffer !== undefined) this.buffer = options.buffer;
-      if (options.loop !== undefined) this.loop = options.loop;
-      if (options.loopStart !== undefined) this.loopStart = options.loopStart;
-      if (options.loopEnd !== undefined) this.loopEnd = options.loopEnd;
-      if (options.playbackRate !== undefined) this._wpr.value = waValArg(options.playbackRate);
-    }
+waHas(BiquadFilterNode, 'frequency detune Q gain');
+class IIRFilterNode extends AudioNode {
+  constructor(context, options) {
+    const o = waCheck(arguments, 'IIRFilterNode'), [f, b] = ['feedforward', 'feedback'].map(k => { if (o[k] === undefined) throw new TypeError(`Failed to construct 'IIRFilterNode': required member ${k} is undefined.`); return Array.from(o[k], waReal); });
+    for (const l of [f, b]) if (!l.length || l.length > 20) waNo('NotSupportedError', `The number of coefficients (${l.length}) is outside the range [1, 20].`);
+    if (f.every(v => v === 0)) waNo('InvalidStateError', 'At least one of the feedforward coefficients must not be 0.');
+    if (b[0] === 0) waNo('InvalidStateError', 'The first feedback coefficient must not be 0.');
+    super(waKey, context, c => N.waIir(c.id, new Float64Array(f).buffer, new Float64Array(b).buffer), {}, o);
   }
-  get buffer() { return this._wbuf; }
+  getFrequencyResponse(frequencyHz, magResponse, phaseResponse) { waAnswer(this, arguments); }
+}
+class DelayNode extends AudioNode {
+  constructor(context, options = undefined) {
+    const o = waCheck(arguments, 'DelayNode'), most = o.maxDelayTime === undefined ? 1 : waReal(o.maxDelayTime);
+    if (!(most > 0 && most < 180)) waNo('NotSupportedError', `The maximum delay (${most}) must be between 0 and 180 seconds.`);
+    super(waKey, context, 10, { a: most, p: [['delayTime', 0, 0, most]] }, o);
+  }
+}
+waHas(DelayNode, 'delayTime');
+class DynamicsCompressorNode extends AudioNode {
+  constructor(context, options = undefined) { const o = waCheck(arguments, 'DynamicsCompressorNode'); super(waKey, context, 8, { p: [['threshold', -24, -100, 0, 1], ['knee', 30, 0, 40, 1], ['ratio', 12, 1, 20, 1], ['attack', 0.003, 0, 1, 1], ['release', 0.25, 0, 1, 1]], mode: 'clamped-max', no: waTwo }, o); }
+  get reduction() { const s = this[WA]; return new Float32Array(N.waAsk(s.c.id, s.n, 3, 0, 0, null))[0] ?? 0; }
+}
+waHas(DynamicsCompressorNode, 'threshold knee ratio attack release');
+class AnalyserNode extends AudioNode {
+  constructor(context, options = undefined) {
+    const o = waCheck(arguments, 'AnalyserNode');
+    super(waKey, context, 9, {}, o); Object.assign(this[WA], { size: 2048, low: -100, high: -30, smooth: 0.8 });
+    if (o.fftSize !== undefined) this.fftSize = o.fftSize;
+    const low = o.minDecibels === undefined ? -100 : waReal(o.minDecibels), high = o.maxDecibels === undefined ? -30 : waReal(o.maxDecibels);
+    if (low >= high) waNo('IndexSizeError', `minDecibels (${low}) must be less than maxDecibels (${high}).`);
+    Object.assign(this[WA], { low, high }); if (o.smoothingTimeConstant !== undefined) this.smoothingTimeConstant = o.smoothingTimeConstant;
+  }
+  get fftSize() { return this[WA].size; }
+  set fftSize(v) { const s = this[WA]; v = v >>> 0; if (v < 32 || v > 32768 || v & v - 1) waNo('IndexSizeError', `The value ${v} is not a power of two between 32 and 32768.`); if (s.size !== v) N.waPut(s.c.id, s.n, 7, 0); s.size = v; }
+  get frequencyBinCount() { return this[WA].size / 2; }
+  get minDecibels() { return this[WA].low; }
+  set minDecibels(v) { const s = this[WA]; v = waReal(v); if (v >= s.high) waNo('IndexSizeError', `minDecibels (${v}) must be less than maxDecibels (${s.high}).`); s.low = v; }
+  get maxDecibels() { return this[WA].high; }
+  set maxDecibels(v) { const s = this[WA]; v = waReal(v); if (v <= s.low) waNo('IndexSizeError', `maxDecibels (${v}) must be more than minDecibels (${s.low}).`); s.high = v; }
+  get smoothingTimeConstant() { return this[WA].smooth; }
+  set smoothingTimeConstant(v) { v = waReal(v); if (v < 0 || v > 1) waNo('IndexSizeError', `The value ${v} is outside the range [0, 1].`); this[WA].smooth = v; }
+  getFloatFrequencyData(array) { waLook(this, 1, array, Float32Array, v => v); }
+  getByteFrequencyData(array) { const { low, high } = this[WA]; waLook(this, 1, array, Uint8Array, v => 255 / (high - low) * (v - low)); }
+  getFloatTimeDomainData(array) { waLook(this, 0, array, Float32Array, v => v); }
+  getByteTimeDomainData(array) { waLook(this, 0, array, Uint8Array, v => 128 * (1 + v)); }
+}
+const waLook = (node, what, to, C, f) => {
+  if (!(to instanceof C)) throw new TypeError(`parameter 1 is not of type '${C.name}'.`);
+  const s = node[WA], l = new Float32Array(N.waAsk(s.c.id, s.n, what, s.size, s.smooth, null)), n = Math.min(l.length, to.length);
+  for (let i = 0; i < n; i++) { const v = f(l[i]); to[i] = C === Uint8Array ? Math.max(0, Math.min(255, Math.floor(v))) : v; }
+};
+// A buffer whose sound has been given away has none.
+const waBuffers = (s, b, flag = false) => { const { key, rate, ch } = b && !b[WA].ch.some(c => c.buffer.detached) ? b[WA] : { key: 0, rate: 0, ch: [] }; N.waData(s.c.id, s.n, key, rate, flag, ...ch.map(c => c.buffer)); };
+class ConvolverNode extends AudioNode {
+  constructor(context, options = undefined) {
+    const o = waCheck(arguments, 'ConvolverNode'); super(waKey, context, 11, { mode: 'clamped-max', no: waTwo }, o);
+    Object.assign(this[WA], { buffer: null, even: !o.disableNormalization }); if (o.buffer !== undefined) this.buffer = o.buffer;
+  }
+  get buffer() { return this[WA].buffer; }
   set buffer(v) {
-    if (v !== null && !(v instanceof AudioBuffer)) throw new TypeError("Failed to set 'buffer': value is not an AudioBuffer.");
-    this._wbuf = v;
-    const c = this._wctx._wid;
-    if (v) N.waBuffer(c, this._wnid, v._wsr, ...v._wdata.map(a => a.buffer));
-    else N.waBuffer(c, this._wnid, 0, []);
+    const s = this[WA]; if (v === undefined) v = null; if (v !== null && !(v instanceof AudioBuffer)) throw new TypeError("Failed to set 'buffer' on 'ConvolverNode': The provided value is not of type 'AudioBuffer'.");
+    if (v && (![1, 2, 4].includes(v.numberOfChannels) || v.sampleRate !== s.c.rate)) waNo('NotSupportedError', 'The buffer must have 1, 2 or 4 channels and the sample rate of the context.');
+    waBuffers(s, v, s.even); s.buffer = v;
   }
-  get loop() { return this._wloop; }
-  set loop(v) { this._wloop = !!v; N.waLoop(this._wctx._wid, this._wnid, this._wloop, this._wls, this._wle); }
-  get loopStart() { return this._wls; }
-  set loopStart(v) { v = Number(v); if (Number.isFinite(v)) { this._wls = Math.max(0, v); N.waLoop(this._wctx._wid, this._wnid, this._wloop, this._wls, this._wle); } }
-  get loopEnd() { return this._wle; }
-  set loopEnd(v) { v = Number(v); if (Number.isFinite(v)) { this._wle = Math.max(0, v); N.waLoop(this._wctx._wid, this._wnid, this._wloop, this._wls, this._wle); } }
-  get playbackRate() { return this._wpr; }
-  start(when, offset, duration) {
-    if (this._wstarted) throw waDom('AudioBufferSourceNode.start() can only be called once.', 'InvalidStateError');
-    when = when === undefined ? 0 : Number(when);
-    if (!Number.isFinite(when)) throw new TypeError('start when is non-finite.');
-    when = Math.max(0, when);
-    offset = offset === undefined ? 0 : Number(offset);
-    if (!Number.isFinite(offset) || offset < 0) throw new RangeError('start offset must be non-negative.');
-    let dur = -1;
-    if (duration !== undefined) { dur = Number(duration); if (!Number.isFinite(dur) || dur < 0) throw new RangeError('start duration must be non-negative.'); }
-    const b = this._wbuf, ctx = this._wctx;
-    if (b) N.waBuffer(ctx._wid, this._wnid, b._wsr, ...b._wdata.map(a => a.buffer));
-    N.waLoop(ctx._wid, this._wnid, this._wloop, this._wls, this._wle);
-    if (!N.waStart(ctx._wid, this._wnid, when, offset, dur)) throw waDom('AudioBufferSourceNode.start() failed.', 'InvalidStateError');
-    this._wstarted = true;
-    if (ctx._wstate !== 'closed') {
-      ctx._wsrcs.set(this._wnid, this); ctx._wlive++; waKick();
-    }
+  get normalize() { return this[WA].even; }
+  set normalize(v) { this[WA].even = !!v; }
+}
+const waTimes = ['none', '2x', '4x'];
+class WaveShaperNode extends AudioNode {
+  constructor(context, options = undefined) {
+    const o = waCheck(arguments, 'WaveShaperNode'), times = o.oversample === undefined ? 'none' : waOneOf(waTimes, o.oversample, 'OverSampleType'), curve = o.curve === undefined ? null : waFloats(o.curve);
+    super(waKey, context, 12, {}, o); Object.assign(this[WA], { curve: null, times: 'none' }); this.oversample = times; if (curve) this.curve = curve;
   }
-  stop(when) {
-    if (!this._wstarted) throw waDom('AudioBufferSourceNode.stop() called before start().', 'InvalidStateError');
-    when = when === undefined ? 0 : Number(when);
-    if (!Number.isFinite(when)) throw new TypeError('stop when is non-finite.');
-    N.waStop(this._wctx._wid, this._wnid, Math.max(0, when));
-    waKick();
+  get curve() { return this[WA].curve; }
+  set curve(v) {
+    const s = this[WA]; if (v === undefined) v = null; if (v !== null && !(v instanceof Float32Array)) throw new TypeError("Failed to set the 'curve' property on 'WaveShaperNode': The provided value is not of type 'Float32Array'.");
+    if (v && v.length < 2) waNo('InvalidStateError', `The curve length provided (${v.length}) is less than the minimum bound (2).`);
+    s.curve = v && new Float32Array(v); N.waData(s.c.id, s.n, 0, 0, false, ...(v ? [s.curve.buffer] : []));
+  }
+  get oversample() { return this[WA].times; }
+  set oversample(v) { const s = this[WA]; v = String(v); if (!waTimes.includes(v)) return; s.times = v; N.waPut(s.c.id, s.n, 3, 1 << waTimes.indexOf(v)); }
+}
+const waMany = (v, what) => { v = v === undefined ? 6 : v >>> 0; if (v < 1 || v > 32) waNo('IndexSizeError', `The number of ${what} provided (${v}) is outside the range [1, 32].`); return v; };
+class ChannelSplitterNode extends AudioNode { constructor(context, options = undefined) { const o = waCheck(arguments, 'ChannelSplitterNode'), n = waMany(o.numberOfOutputs, 'outputs'); super(waKey, context, 13, { b: n, outs: n, count: n, mode: 'explicit', way: 'discrete', no: waAlways }, o); } }
+class ChannelMergerNode extends AudioNode { constructor(context, options = undefined) { const o = waCheck(arguments, 'ChannelMergerNode'), n = waMany(o.numberOfInputs, 'inputs'); super(waKey, context, 14, { a: n, ins: n, count: 1, mode: 'explicit', no: waOnly }, o); } }
+
+class AudioScheduledSourceNode extends AudioNode {
+  constructor(...of) { const [k, ctx, kind, how, o] = of; if (k !== waKey) throw new TypeError('Illegal constructor'); super(k, ctx, kind, { ins: 0, ...how }, o); this[WA].begun = false; }
+  start(when = 0) { waStart(this, waAfter(when), 0, -1); }
+  stop(when = 0) { const s = this[WA]; when = waAfter(when); if (!s.begun) waNo('InvalidStateError', 'cannot call stop without calling start first.'); N.waStop(s.c.id, s.n, when); }
+}
+addHandlers(AudioScheduledSourceNode.prototype, ['ended']);
+// What plays is kept until it ends, as it tells of that.
+const waStart = (node, when, offset, length) => {
+  const s = node[WA]; if (s.begun) waNo('InvalidStateError', 'cannot call start more than once.');
+  s.begun = true; if (s.c.state !== 'closed') s.c.playing.set(s.n, node); N.waStart(s.c.id, s.n, when, offset, length);
+};
+class AudioBufferSourceNode extends AudioScheduledSourceNode {
+  constructor(context, options = undefined) {
+    const o = waCheck(arguments, 'AudioBufferSourceNode'); super(waKey, context, 5, { p: [[...waWide('playbackRate', 1), 1], [...waWide('detune', 0), 1]] }, o);
+    Object.assign(this[WA], { buffer: null, given: false, loop: false, from: 0, to: 0 });
+    for (const k of ['buffer', 'loop', 'loopStart', 'loopEnd']) if (o[k] !== undefined) this[k] = o[k];
+  }
+  get buffer() { return this[WA].buffer; }
+  set buffer(v) {
+    const s = this[WA]; if (v === undefined) v = null; if (v !== null && !(v instanceof AudioBuffer)) throw new TypeError("Failed to set the 'buffer' property on 'AudioBufferSourceNode': Failed to convert value to 'AudioBuffer'.");
+    if (v && s.given) waNo('InvalidStateError', 'Cannot set buffer to non-null after it has been already been set to a non-null buffer');
+    s.given ||= !!v; s.buffer = v; if (s.begun) waBuffers(s, v);
+  }
+  get loop() { return this[WA].loop; }
+  set loop(v) { const s = this[WA]; s.loop = !!v; N.waPut(s.c.id, s.n, 4, +s.loop); }
+  get loopStart() { return this[WA].from; }
+  set loopStart(v) { const s = this[WA]; s.from = waReal(v); N.waPut(s.c.id, s.n, 5, s.from); }
+  get loopEnd() { return this[WA].to; }
+  set loopEnd(v) { const s = this[WA]; s.to = waReal(v); N.waPut(s.c.id, s.n, 6, s.to); }
+  start(when = 0, offset = 0, duration = undefined) {
+    const s = this[WA]; when = waReal(when); offset = waReal(offset); if (duration !== undefined) duration = waReal(duration);
+    if (s.begun) waNo('InvalidStateError', 'cannot call start more than once.');
+    waAfter(when); waAfter(offset, 'The offset'); if (duration !== undefined) waAfter(duration, 'The duration');
+    if (s.buffer) waBuffers(s, s.buffer); waStart(this, when, offset, duration ?? -1);
   }
 }
-addHandlers(AudioBufferSourceNode.prototype, ['ended']);
+waHas(AudioBufferSourceNode, 'playbackRate detune');
+class ConstantSourceNode extends AudioScheduledSourceNode { constructor(context, options = undefined) { const o = waCheck(arguments, 'ConstantSourceNode'); super(waKey, context, 7, { p: [waWide('offset', 1)] }, o); } }
+waHas(ConstantSourceNode, 'offset');
+class PeriodicWave {
+  constructor(context, options = undefined) {
+    const o = waCheck(arguments, 'PeriodicWave'); let re = o.real === undefined ? null : waFloats(o.real), im = o.imag === undefined ? null : waFloats(o.imag);
+    if (re && im && re.length !== im.length) waNo('IndexSizeError', `The length of the real array (${re.length}) and the length of the imaginary array (${im.length}) must match.`);
+    if ((re || im || [0, 0]).length < 2) waNo('IndexSizeError', 'The length of the arrays must be at least 2.');
+    if (!re && !im) { re = new Float32Array(2); im = new Float32Array([0, 1]); }
+    hide(this, WA, { c: context[WA], l: [re || new Float32Array(im.length), im || new Float32Array(re.length)], even: !o.disableNormalization });
+  }
+}
+const waShapes = ['sine', 'square', 'sawtooth', 'triangle', 'custom'];
+class OscillatorNode extends AudioScheduledSourceNode {
+  constructor(context, options = undefined) {
+    const o = waCheck(arguments, 'OscillatorNode'), type = o.type === undefined ? 'sine' : waOneOf(waShapes, o.type, 'OscillatorType'), wave = o.periodicWave;
+    if (wave !== undefined && !(wave instanceof PeriodicWave)) throw new TypeError("Failed to construct 'OscillatorNode': Failed to convert value to 'PeriodicWave'.");
+    if (type === 'custom' && !wave) waNo('InvalidStateError', "A PeriodicWave must be specified if the type is set to 'custom'");
+    super(waKey, context, 6, { p: [['frequency', 440, -context.sampleRate / 2, context.sampleRate / 2], ['detune', 0, -WA_CENTS, WA_CENTS]] }, o);
+    this[WA].type = 'sine'; if (wave) this.setPeriodicWave(wave); else if (type !== 'sine') this.type = type;
+  }
+  get type() { return this[WA].type; }
+  set type(v) { const s = this[WA]; v = String(v); if (!waShapes.includes(v)) return; if (v === 'custom') { if (s.type === v) return; waNo('InvalidStateError', "'type' cannot be set directly to 'custom'.  Use setPeriodicWave() to create a custom Oscillator type."); } s.type = v; N.waPut(s.c.id, s.n, 3, waShapes.indexOf(v)); }
+  setPeriodicWave(periodicWave) {
+    const s = this[WA]; if (!(periodicWave instanceof PeriodicWave)) throw new TypeError("Failed to execute 'setPeriodicWave' on 'OscillatorNode': parameter 1 is not of type 'PeriodicWave'.");
+    const w = periodicWave[WA]; if (w.c !== s.c) waNo('InvalidAccessError', 'The wave belongs to another audio context.');
+    N.waData(s.c.id, s.n, 0, 0, w.even, w.l[0].buffer, w.l[1].buffer); s.type = 'custom';
+  }
+}
+waHas(OscillatorNode, 'frequency detune');
 
 class AudioBuffer {
   constructor(options) {
-    if (!options || typeof options !== 'object') throw new TypeError("Failed to construct 'AudioBuffer': options are required.");
-    const len = options.length === undefined ? 0 : Math.floor(Number(options.length));
-    if (!Number.isFinite(len) || len < 0 || len > (1 << 26)) throw new RangeError('Invalid AudioBuffer length.');
-    const ch = options.numberOfChannels === undefined ? 1 : waChCount(options.numberOfChannels);
-    const sr = options.sampleRate === undefined ? 48000 : Number(options.sampleRate);
-    if (!Number.isFinite(sr) || sr < 8000 || sr > 192000) throw waDom('The sampleRate is outside the supported range.', 'NotSupportedError');
-    hide(this, '_wlen', len); hide(this, '_wsr', sr); hide(this, '_wch', ch);
-    hide(this, '_wdata', Array.from({ length: ch }, () => new Float32Array(len)));
+    const o = waDict(options, "Failed to construct 'AudioBuffer'");
+    for (const k of ['length', 'sampleRate']) if (o[k] === undefined) throw new TypeError(`Failed to construct 'AudioBuffer': Failed to read the '${k}' property from 'AudioBufferOptions': Required member is undefined.`);
+    const len = o.length >>> 0, n = o.numberOfChannels === undefined ? 1 : o.numberOfChannels >>> 0, rate = waSingle(o.sampleRate);
+    if (n < 1 || n > 32) waNo('NotSupportedError', `The number of channels provided (${n}) is outside the range [1, 32].`);
+    if (!waIsRate(rate)) waNo('NotSupportedError', `The sample rate provided (${rate}) is outside the range [3000, 768000].`);
+    if (!len) waNo('NotSupportedError', 'The number of frames provided (0) is less than or equal to the minimum bound (0).');
+    if (len > 1 << 28) waNo('NotSupportedError', 'There is no room for so many frames.');
+    waSound(this, rate, len, Array.from({ length: n }, () => new Float32Array(len)));
   }
-  get length() { return this._wlen; }
-  get duration() { return this._wlen / this._wsr; }
-  get numberOfChannels() { return this._wch; }
-  get sampleRate() { return this._wsr; }
-  getChannelData(channel) {
-    channel = Number(channel);
-    if (!Number.isInteger(channel) || channel < 0 || channel >= this._wch) throw waDom('The channel index is not valid.', 'IndexSizeError');
-    return this._wdata[channel];
+  get length() { return this[WA].len; }
+  get duration() { const s = this[WA]; return s.len / s.rate; }
+  get numberOfChannels() { return this[WA].ch.length; }
+  get sampleRate() { return this[WA].rate; }
+  getChannelData(channel) { return waChannel(this, channel); }
+  copyFromChannel(destination, channelNumber, bufferOffset = 0) {
+    if (!(destination instanceof Float32Array)) throw new TypeError("Failed to execute 'copyFromChannel' on 'AudioBuffer': parameter 1 is not of type 'Float32Array'.");
+    const l = waChannel(this, channelNumber); bufferOffset = bufferOffset >>> 0; if (bufferOffset < l.length) destination.set(l.subarray(bufferOffset, bufferOffset + destination.length));
   }
-  copyFromChannel(destination, channelNumber, startInChannel) {
-    if (!(destination instanceof Float32Array)) throw new TypeError("parameter 1 is not of type 'Float32Array'");
-    channelNumber = Number(channelNumber);
-    if (!Number.isInteger(channelNumber) || channelNumber < 0 || channelNumber >= this._wch) throw waDom('The channel index is not valid.', 'IndexSizeError');
-    let st = startInChannel === undefined ? 0 : Number(startInChannel);
-    if (!Number.isFinite(st) || st < 0 || st > this._wlen) throw new RangeError('startInChannel is out of range.');
-    st = Math.floor(st);
-    const n = Math.max(0, Math.min(destination.length, this._wlen - st));
-    destination.set(this._wdata[channelNumber].subarray(st, st + n));
-  }
-  copyToChannel(source, channelNumber, startInChannel) {
-    if (!(source instanceof Float32Array)) throw new TypeError("parameter 1 is not of type 'Float32Array'");
-    channelNumber = Number(channelNumber);
-    if (!Number.isInteger(channelNumber) || channelNumber < 0 || channelNumber >= this._wch) throw waDom('The channel index is not valid.', 'IndexSizeError');
-    let st = startInChannel === undefined ? 0 : Number(startInChannel);
-    if (!Number.isFinite(st) || st < 0 || st > this._wlen) throw new RangeError('startInChannel is out of range.');
-    st = Math.floor(st);
-    const n = Math.max(0, Math.min(source.length, this._wlen - st));
-    this._wdata[channelNumber].set(source.subarray(0, n), st);
+  copyToChannel(source, channelNumber, bufferOffset = 0) {
+    if (!(source instanceof Float32Array)) throw new TypeError("Failed to execute 'copyToChannel' on 'AudioBuffer': parameter 1 is not of type 'Float32Array'.");
+    const l = waChannel(this, channelNumber); bufferOffset = bufferOffset >>> 0; if (bufferOffset < l.length) l.set(source.subarray(0, l.length - bufferOffset), bufferOffset);
   }
 }
+const waSound = (b, rate, len, ch) => { hide(b, WA, { key: ++waBufNo, rate, len, ch }); return b; };
+const waChannel = (b, i) => { const { ch } = b[WA]; i = i >>> 0; if (i >= ch.length) waNo('IndexSizeError', `channel index (${i}) exceeds number of channels (${ch.length})`); return ch[i]; };
+// Sound that is already there, without a round of silence first.
+const waFilled = (rate, len, ch) => waSound(Object.create(AudioBuffer.prototype), rate, len, ch);
 
 class BaseAudioContext extends EventTarget {
-  get sampleRate() { return this._wsr; }
-  get currentTime() {
-    if (this._wstate === 'running') {
-      const t = N.waTime(this._wid) / this._wsr;
-      if (t > this._wtime) this._wtime = t;
-    }
-    return this._wtime;
-  }
-  get state() { return this._wstate; }
-  get destination() { return this._dest; }
-  get baseLatency() { return 256 / this._wsr; }
-  get outputLatency() { return 0.05; }
-  getOutputTimestamp() { return { contextTime: this.currentTime, performanceTime: performance.now() }; }
-  createGain() { return new GainNode(this); }
-  createBufferSource() { return new AudioBufferSourceNode(this); }
-  createStereoPanner() { return new StereoPannerNode(this); }
-  createBiquadFilter() { return new BiquadFilterNode(this); }
-  createBuffer(numberOfChannels, length, sampleRate) {
-    return new AudioBuffer({ numberOfChannels, length, sampleRate: sampleRate === undefined ? this._wsr : sampleRate });
-  }
-  decodeAudioData(data, successCallback, errorCallback) {
-    let ab = null;
-    try {
-      if (data instanceof ArrayBuffer) ab = data.slice(0);
-      else if (ArrayBuffer.isView(data)) ab = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-    } catch (e) { ab = null; }
-    if (ab === null) {
-      return Promise.reject(new TypeError("parameter 1 is not of type 'ArrayBuffer' or 'ArrayBufferView'."));
-    }
-    const id = ++waDecSeq, sr = this._wsr;
-    N.waDecStart(id, ab, sr);
-    const p = new Promise((res, rej) => {
-      let tries = 0;
-      const poll = () => {
-        const raw = N.waDecPoll(id);
-        if (raw) {
-          try {
-            const dv = new DataView(raw);
-            if (raw.byteLength < 16 || dv.getUint32(0, true) !== 1) { rej(waDom('Unable to decode audio data.', 'EncodingError')); return; }
-            const nch = dv.getUint32(4, true), len = dv.getUint32(8, true), rate = dv.getUint32(12, true);
-            const chans = [];
-            for (let c = 0; c < nch; c++) chans.push(new Float32Array(raw, 16 + c * len * 4, len).slice());
-            const buf = new AudioBuffer({ length: len, numberOfChannels: nch, sampleRate: rate });
-            hide(buf, '_wdata', chans);
-            res(buf);
-          } catch (e) { rej(e); }
-          return;
-        }
-        if (++tries > 4000) { rej(waDom('Audio decoding timed out.', 'EncodingError')); return; }
-        setTimeout(poll, 8);
-      };
-      setTimeout(poll, 4);
-    });
-    if (typeof successCallback === 'function' || typeof errorCallback === 'function') {
-      return p.then(b => { if (typeof successCallback === 'function') successCallback(b); return b; }, e => {
-        if (typeof errorCallback === 'function') { errorCallback(e); return undefined; }
-        throw e;
-      });
-    }
-    return p;
-  }
-}
-
-class AudioContext extends BaseAudioContext {
-  constructor(options) {
+  constructor(...of) {
+    const [k, rate, count, len] = of; if (k !== waKey) throw new TypeError('Illegal constructor');
+    if (waOver) waNo('InvalidStateError', 'The window has been closed.');
     super();
-    const o = options && typeof options === 'object' ? options : {};
-    const sr = o.sampleRate === undefined ? 48000 : Number(o.sampleRate);
-    if (!Number.isFinite(sr) || sr < 8000 || sr > 192000) throw waDom('The requested sampleRate is not supported.', 'NotSupportedError');
-    hide(this, '_wsr', Math.round(sr));
-    const touched = N.touched();
-    const run = touched;
-    const wid = N.waOpen(this._wsr, run);
-    if (!wid) throw new Error('Could not start Web Audio engine.');
-    hide(this, '_wid', wid);
-    hide(this, '_wstate', run ? 'running' : 'suspended');
-    hide(this, '_wtime', 0); hide(this, '_wauto', !touched);
-    hide(this, '_wsrcs', new Map()); hide(this, '_wlive', 0);
-    waDestOk = true;
-    try { hide(this, '_dest', new AudioDestinationNode(this)); } finally { waDestOk = false; }
-    waContexts.add(this);
-    waBindUnlock();
+    const id = N.waOpen(rate, count, len);
+    const s = { id, rate, len, self: this, state: 'suspended', playing: new Map(), auto: false, waits: new Map(), done: null };
+    hide(this, WA, s);
+    s.dest = new AudioDestinationNode(waKey, this, count, len ? count : 2, len ? waOnly : (d, k, v) => { if (k === 'count' && v > d.most) waNo('IndexSizeError', `The channel count provided (${v}) is more than ${d.most}.`); });
+    s.ears = new AudioListener(waKey, s);
+    waLost.register(this, [id, 0]);
   }
-  resume() {
-    if (this._wstate === 'closed') return Promise.reject(waDom('Cannot resume a closed AudioContext.', 'InvalidStateError'));
-    this._wauto = false;
-    N.waResume(this._wid);
-    if (this._wstate !== 'running') { this._wstate = 'running'; deliver(this, new Event('statechange')); }
-    waKick();
-    return new Promise(r => setTimeout(r, 0));
-  }
-  suspend() {
-    if (this._wstate === 'closed') return Promise.reject(waDom('Cannot suspend a closed AudioContext.', 'InvalidStateError'));
-    this._wauto = false;
-    N.waSuspend(this._wid);
-    const t = N.waTime(this._wid) / this._wsr;
-    if (t > this._wtime) this._wtime = t;
-    if (this._wstate !== 'suspended') { this._wstate = 'suspended'; deliver(this, new Event('statechange')); }
-    return new Promise(r => setTimeout(r, 20));
-  }
-  close() {
-    if (this._wstate === 'closed') return Promise.resolve();
-    const t = N.waTime(this._wid) / this._wsr;
-    if (t > this._wtime) this._wtime = t;
-    N.waClose(this._wid);
-    this._wstate = 'closed';
-    this._wsrcs.clear();
-    this._wlive = 0;
-    waContexts.delete(this);
-    deliver(this, new Event('statechange'));
-    return new Promise(r => setTimeout(r, 0));
+  get destination() { return this[WA].dest; }
+  get sampleRate() { return this[WA].rate; }
+  get currentTime() { const s = this[WA]; return N.waTime(s.id) / s.rate; }
+  get listener() { return this[WA].ears; }
+  get state() { return waOver ? 'closed' : this[WA].state; }
+  get renderQuantumSize() { return 128; }
+  createAnalyser() { return new AnalyserNode(this); }
+  createBiquadFilter() { return new BiquadFilterNode(this); }
+  createBuffer(numberOfChannels, length, sampleRate) { return new AudioBuffer({ numberOfChannels, length, sampleRate }); }
+  createBufferSource() { return new AudioBufferSourceNode(this); }
+  createChannelMerger(numberOfInputs = 6) { return new ChannelMergerNode(this, { numberOfInputs }); }
+  createChannelSplitter(numberOfOutputs = 6) { return new ChannelSplitterNode(this, { numberOfOutputs }); }
+  createConstantSource() { return new ConstantSourceNode(this); }
+  createConvolver() { return new ConvolverNode(this); }
+  createDelay(maxDelayTime = 1) { return new DelayNode(this, { maxDelayTime }); }
+  createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
+  createGain() { return new GainNode(this); }
+  createIIRFilter(feedforward, feedback) { return new IIRFilterNode(this, { feedforward, feedback }); }
+  createOscillator() { return new OscillatorNode(this); }
+  createPanner() { return new PannerNode(this); }
+  createPeriodicWave(real, imag, constraints = undefined) { return new PeriodicWave(this, { real, imag, disableNormalization: !!waDict(constraints, 'createPeriodicWave').disableNormalization }); }
+  createStereoPanner() { return new StereoPannerNode(this); }
+  createWaveShaper() { return new WaveShaperNode(this); }
+  decodeAudioData(audioData, successCallback = undefined, errorCallback = undefined) {
+    if (!(this instanceof BaseAudioContext) || !(audioData instanceof ArrayBuffer)) return Promise.reject(new TypeError("Failed to execute 'decodeAudioData' on 'BaseAudioContext': parameter 1 is not of type 'ArrayBuffer'."));
+    if (waOver) return Promise.reject(new DOMException('The window has been closed.', 'InvalidStateError'));
+    const call = f => typeof f === 'function' ? f : null;
+    if (audioData.detached) { const e = new DOMException('Cannot decode detached ArrayBuffer', 'DataCloneError'), f = call(errorCallback); if (f) soon(() => f(e)); return Promise.reject(e); }
+    const id = N.waDecStart(audioData, this[WA].rate); audioData.transfer();
+    const [then, or] = [successCallback, errorCallback].map(call);
+    return new Promise((ok, no) => waDecoding.set(id, { c: this, end(fine, v) { (fine ? ok : no)(v); const f = fine ? then : or; if (f) try { f(v); } catch (e) { report(e); } } }));
   }
 }
-addHandlers(AudioContext.prototype, ['statechange']);
-for (const [C, n] of [[BaseAudioContext, 'BaseAudioContext'], [AudioContext, 'AudioContext'], [AudioNode, 'AudioNode'], [AudioDestinationNode, 'AudioDestinationNode'], [AudioParam, 'AudioParam'], [AudioBuffer, 'AudioBuffer'], [AudioBufferSourceNode, 'AudioBufferSourceNode'], [GainNode, 'GainNode'], [StereoPannerNode, 'StereoPannerNode'], [BiquadFilterNode, 'BiquadFilterNode']]) {
-  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: n, configurable: true });
+addHandlers(BaseAudioContext.prototype, ['statechange']);
+const waState = (s, v) => { if (s.state === v) return; s.state = v; soon(() => deliver(s.self, new Event('statechange'))); };
+const waDecoded = (id, raw) => {
+  const w = waDecoding.get(id), h = new Uint32Array(raw, 0, 4); waDecoding.delete(id);
+  if (h[0] !== 1 || !h[2]) { const e = new DOMException('Unable to decode audio data', 'EncodingError'); return void w.end(false, e); }
+  const b = waFilled(h[3], h[2], Array.from({ length: h[1] }, (_, c) => new Float32Array(raw.slice(16 + c * h[2] * 4, 16 + (c + 1) * h[2] * 4))));
+  w.end(true, b);
+};
+// The native side has news: something has ended, waits, or is there.
+const waTurn = () => {
+  for (const ctx of [...waAll.values()]) for (let s = ctx[WA], l = N.waNews(s.id), i = 0; i < l.length; i += 2) {
+    const at = l[i + 1];
+    if (l[i] === 0) { const n = s.playing.get(at); s.playing.delete(at); if (n) deliver(n, new Event('ended')); }
+    else if (l[i] === 1) { const w = s.waits.get(at); if (!w) continue; s.waits.delete(at); s.held = true; waState(s, 'suspended'); w(); }
+    else if (s.done) {
+      const { ok, no } = s.done, ch = N.waTake(s.id).map(c => new Float32Array(c)); s.done = null; waAll.delete(s.id); s.playing.clear();
+      if (!ch.length) { no(new DOMException('There is no room for the sound.', 'EncodingError')); continue; }
+      const renderedBuffer = waFilled(s.rate, s.len, ch); ok(renderedBuffer);
+      soon(() => deliver(ctx, new OfflineAudioCompletionEvent('complete', { renderedBuffer }))); waState(s, 'closed');
+    }
+  }
+  for (const id of [...waDecoding.keys()]) { const raw = N.waDecPoll(id); if (raw) waDecoded(id, raw); }
+};
+// The document goes, and the window too if it is `over`.
+const waEnd = over => { for (const c of waAll.values()) c[WA].state = 'closed'; waAll.clear(); waOver = over; };
+
+let waBound = false;
+// A page may make sound once somebody has touched it.
+const waTouch = () => {
+  if (waBound) return; waBound = true;
+  const go = () => { for (const c of [...waAll.values()]) if (c[WA].auto && c[WA].state === 'suspended') c.resume().catch(() => {}); };
+  for (const t of ['click', 'keydown', 'pointerdown', 'touchend']) G.addEventListener(t, go, true);
+};
+class AudioContext extends BaseAudioContext {
+  constructor(contextOptions = undefined) {
+    const o = waDict(contextOptions, "Failed to construct 'AudioContext'"), rate = o.sampleRate === undefined ? 48000 : waSingle(o.sampleRate);
+    if (o.latencyHint !== undefined && typeof o.latencyHint !== 'number') waOneOf(['balanced', 'interactive', 'playback'], o.latencyHint, 'AudioContextLatencyCategory');
+    if (!waIsRate(rate)) waNo('NotSupportedError', `The hardware sample rate provided (${rate}) is outside the range [3000, 768000].`);
+    super(waKey, Math.round(rate), 2, 0);
+    const s = this[WA]; waAll.set(s.id, this);
+    // It begins by itself if it may.
+    s.auto = true; if (N.touched()) soon(() => { if (s.auto && s.state === 'suspended') this.resume().catch(() => {}); }); else waTouch();
+  }
+  get baseLatency() { return 128 / this[WA].rate; }
+  get outputLatency() { const s = this[WA]; return s.state === 'running' ? N.waLate(s.id) / s.rate : 0; }
+  getOutputTimestamp() { return { contextTime: Math.max(0, this.currentTime - this.outputLatency), performanceTime: performance.now() }; }
+  resume() { return waGo(this, 'running'); }
+  suspend() { return waGo(this, 'suspended'); }
+  close() { return waGo(this, 'closed'); }
 }
-def(G, {
-  BaseAudioContext, AudioContext, webkitAudioContext: AudioContext, AudioNode, AudioDestinationNode,
-  AudioParam, AudioBuffer, AudioBufferSourceNode, GainNode, StereoPannerNode, BiquadFilterNode,
-});
+addHandlers(AudioContext.prototype, ['error']);
+const waGo = async (ctx, to) => {
+  const s = ctx[WA]; if (ctx.state === 'closed') waNo('InvalidStateError', `Cannot ${to === 'running' ? 'resume' : to === 'closed' ? 'close' : 'suspend'} a closed AudioContext.`);
+  s.auto = false;
+  if (to === 'closed') { N.waEnd(s.id); waAll.delete(s.id); s.playing.clear(); waState(s, to); } else if (!N.waRun(s.id, to === 'running')) waNo('InvalidStateError', 'There are too many audio contexts.');
+  await new Promise(soon); if (s.state !== 'closed') waState(s, to);
+};
+class OfflineAudioContext extends BaseAudioContext {
+  constructor(numberOfChannels, length = undefined, sampleRate = undefined) {
+    if (arguments.length < 3) {
+      const o = numberOfChannels; if (arguments.length > 1 || Object(o) !== o) throw new TypeError("Failed to construct 'OfflineAudioContext': Overload resolution failed.");
+      for (const k of ['length', 'sampleRate']) if (o[k] === undefined) throw new TypeError(`Failed to construct 'OfflineAudioContext': Failed to read the '${k}' property from 'OfflineAudioContextOptions': Required member is undefined.`);
+      [numberOfChannels, length, sampleRate] = [o.numberOfChannels === undefined ? 1 : o.numberOfChannels, o.length, o.sampleRate];
+    }
+    const n = numberOfChannels >>> 0, len = length >>> 0, rate = waSingle(sampleRate);
+    if (n < 1 || n > 32) waNo('NotSupportedError', `The number of channels provided (${n}) is outside the range [1, 32].`);
+    if (!len || len * n > 1 << 28) waNo('NotSupportedError', `The number of frames provided (${len}) is outside of what is possible.`);
+    if (!waIsRate(rate)) waNo('NotSupportedError', `The sample rate provided (${rate}) is outside the range [3000, 768000].`);
+    super(waKey, rate, n, len);
+  }
+  get length() { return this[WA].len; }
+  async startRendering() {
+    const s = this[WA]; if (waOver) waNo('InvalidStateError', 'The window has been closed.'); if (s.begun) waNo('InvalidStateError', 'cannot call startRendering more than once');
+    s.begun = true; if (!N.waRun(s.id, true)) waNo('NotSupportedError', 'There is no room for the sound.');
+    waAll.set(s.id, this); waState(s, 'running'); return new Promise((ok, no) => { s.done = { ok, no }; });
+  }
+  async suspend(suspendTime) {
+    const s = this[WA], t = waReal(suspendTime), at = Math.ceil(Math.max(0, Math.round(t * s.rate * 1e6) / 1e6) / 128) * 128;
+    if (t < 0 || !N.waStopAt(s.id, at)) waNo('InvalidStateError', `Cannot suspend at ${t} seconds: that is over, too late, or has been asked for before.`);
+    return new Promise(ok => s.waits.set(at, ok));
+  }
+  async resume() {
+    const s = this[WA]; if (!s.begun || this.state === 'closed') waNo('InvalidStateError', s.begun ? 'cannot resume a closed offline context' : 'cannot resume an offline context that has not started');
+    if (!s.held) return; s.held = false; waState(s, 'running'); N.waRun(s.id, true);
+  }
+}
+addHandlers(OfflineAudioContext.prototype, ['complete']);
+class OfflineAudioCompletionEvent extends Event {
+  constructor(type, eventInitDict) { super(type, eventInitDict); const b = eventInitDict.renderedBuffer; if (!(b instanceof AudioBuffer)) throw new TypeError("Failed to construct 'OfflineAudioCompletionEvent': Failed to read the 'renderedBuffer' property from 'OfflineAudioCompletionEventInit': Failed to convert value to 'AudioBuffer'."); hide(this, WA, b); }
+  get renderedBuffer() { return this[WA]; }
+}
+const waClasses = {
+  BaseAudioContext, AudioContext, OfflineAudioContext, OfflineAudioCompletionEvent, AudioNode, AudioScheduledSourceNode, AudioDestinationNode, AudioListener, AudioParam, AudioBuffer, AudioBufferSourceNode, AnalyserNode, BiquadFilterNode,
+  ChannelMergerNode, ChannelSplitterNode, ConstantSourceNode, ConvolverNode, DelayNode, DynamicsCompressorNode, GainNode, IIRFilterNode, OscillatorNode, PannerNode, PeriodicWave, StereoPannerNode, WaveShaperNode,
+};
+for (const n in waClasses) Object.defineProperty(waClasses[n].prototype, Symbol.toStringTag, { value: n, configurable: true });
+def(G, waClasses);

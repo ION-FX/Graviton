@@ -1898,12 +1898,12 @@ const waWav16 = (ch, rate, frames, sample) => {
 };
 test('web audio context & state', async () => {
   const ctx = new AudioContext();
-  ok('wa globals', [typeof AudioContext, webkitAudioContext === AudioContext, typeof AudioParam, typeof GainNode], ['function', true, 'function', 'function']);
+  ok('wa globals', [typeof AudioContext, 'webkitAudioContext' in window, typeof AudioParam, typeof GainNode], ['function', false, 'function', 'function']);
   ok('wa basics', [ctx.sampleRate, ctx.destination instanceof AudioDestinationNode, ctx.destination.context === ctx, ctx.destination.numberOfInputs, ctx.destination.numberOfOutputs, ctx.destination.maxChannelCount], [48000, true, true, 1, 0, 2]);
   ok('wa initial state', ['running', 'suspended'].includes(ctx.state) && ctx instanceof BaseAudioContext && ctx instanceof EventTarget, true);
   let sc = 0, osc = 0; ctx.addEventListener('statechange', () => sc++); ctx.onstatechange = () => osc++;
   await ctx.suspend(); ok('wa suspend', ctx.state, 'suspended');
-  sc = 0; osc = 0; await ctx.resume();
+  await waSleep(20); sc = 0; osc = 0; await ctx.resume(); await waSleep(20);
   ok('wa resume & events', [ctx.state, sc, osc], ['running', 1, 1]);
   const t0 = ctx.currentTime; await waSleep(150); const t1 = ctx.currentTime;
   ok('wa currentTime advances', [t1 > t0 + 0.06, t1 <= t0 + 0.6], [true, true]);
@@ -1925,15 +1925,15 @@ test('web audio nodes connect & disconnect', async () => {
   ok('wa channel props', [g.channelCount, g.channelCountMode, g.channelInterpretation], [2, 'max', 'speakers']);
   g.channelCount = 1; g.channelCountMode = 'explicit'; g.channelInterpretation = 'discrete';
   ok('wa channel setters', [g.channelCount, g.channelCountMode, g.channelInterpretation], [1, 'explicit', 'discrete']);
-  ok('wa channel bad', [waErr(() => g.channelCount = 0), waErr(() => g.channelCountMode = 'bad'), waErr(() => g.channelInterpretation = 'bad')], ['IndexSizeError', 'TypeError', 'TypeError']);
-  ok('wa connect errors', [waErr(() => src.connect({})), waErr(() => src.connect(null)), waErr(() => src.connect(ctx.destination, 4)), waErr(() => src.connect(ctx.destination, 0, 2)), waErr(() => src.connect(src)), waErr(() => g.connect(g))], ['TypeError', 'TypeError', 'IndexSizeError', 'IndexSizeError', 'IndexSizeError', 'NotSupportedError']);
+  ok('wa channel bad', [waErr(() => g.channelCount = 0), waErr(() => g.channelCountMode = 'bad'), waErr(() => g.channelInterpretation = 'bad'), g.channelCountMode], ['NotSupportedError', 'none', 'none', 'explicit']);
+  ok('wa connect errors', [waErr(() => src.connect({})), waErr(() => src.connect(null)), waErr(() => src.connect(ctx.destination, 4)), waErr(() => src.connect(ctx.destination, 0, 2)), waErr(() => src.connect(src)), waErr(() => g.connect(g))], ['TypeError', 'TypeError', 'IndexSizeError', 'IndexSizeError', 'IndexSizeError', 'none']);
   const a = ctx.createGain(), b = ctx.createGain(); a.connect(b);
-  ok('wa cycle rejected', waErr(() => b.connect(a)), 'NotSupportedError');
+  ok('wa cycle', b.connect(a) === a, true);
   const ctx2 = new AudioContext();
   ok('wa cross context', waErr(() => src.connect(ctx2.destination)), 'InvalidAccessError');
   await ctx2.close();
   src.disconnect(); g.disconnect(p); g.disconnect();
-  ok('wa disconnect errors', [waErr(() => g.disconnect({})), waErr(() => g.disconnect(p, 5))], ['TypeError', 'IndexSizeError']);
+  ok('wa disconnect errors', [waErr(() => g.disconnect(p)), waErr(() => g.disconnect(p, 5)), waErr(() => g.disconnect(3))], ['InvalidAccessError', 'IndexSizeError', 'IndexSizeError']);
   await ctx.close();
 });
 test('web audio AudioBuffer', async () => {
@@ -1947,7 +1947,7 @@ test('web audio AudioBuffer', async () => {
   ok('wa copy roundtrip', Array.from(dst), [1, 2, 3]);
   const tail = new Float32Array(6).fill(-1); b.copyFromChannel(tail, 1, 126);
   ok('wa copy clamp', Array.from(tail), [0, 0, -1, -1, -1, -1]);
-  ok('wa buffer bounds', [waErr(() => b.getChannelData(2)), waErr(() => b.getChannelData(-1)), waErr(() => b.copyFromChannel(new Float32Array(2), 0, -1)), waErr(() => b.copyFromChannel(new Float32Array(2), 5)), waErr(() => b.copyToChannel(new Float32Array(2), 0, 129)), waErr(() => b.copyToChannel([1], 0))], ['IndexSizeError', 'IndexSizeError', 'RangeError', 'IndexSizeError', 'RangeError', 'TypeError']);
+  ok('wa buffer bounds', [waErr(() => b.getChannelData(2)), waErr(() => b.getChannelData(-1)), waErr(() => b.copyFromChannel(new Float32Array(2), 0, -1)), waErr(() => b.copyFromChannel(new Float32Array(2), 5)), waErr(() => b.copyToChannel(new Float32Array(2), 0, 129)), waErr(() => b.copyToChannel([1], 0))], ['IndexSizeError', 'IndexSizeError', 'none', 'IndexSizeError', 'none', 'TypeError']);
   const ctx = new AudioContext(), cb = ctx.createBuffer(3, 64, 44100);
   ok('wa createBuffer', [cb.length, cb.numberOfChannels, cb.sampleRate, Math.abs(cb.duration - 64 / 44100) < 1e-12], [64, 3, 44100, true]);
   await ctx.close();
@@ -1957,13 +1957,13 @@ test('web audio AudioParam & source lifecycle', async () => {
   const gn = ctx.createGain(), gp = gn.gain; gn.connect(ctx.destination);
   ok('wa gain param defaults', [gp.defaultValue, gp.minValue < 0, gp.maxValue > 0, gp.value], [1, true, true, 1]);
   ok('wa param chain & value', [gp.setValueAtTime(0.5, ctx.currentTime) === gp, gp.linearRampToValueAtTime(0.8, ctx.currentTime + 0.1) === gp, gp.exponentialRampToValueAtTime(0.2, ctx.currentTime + 0.2) === gp, gp.setTargetAtTime(0.4, ctx.currentTime + 0.2, 0.05) === gp], [true, true, true, true]);
-  ok('wa param errors', [waErr(() => gp.exponentialRampToValueAtTime(0, 1)), waErr(() => gp.exponentialRampToValueAtTime(-2, 1)), waErr(() => gp.setValueAtTime(1, -1)), waErr(() => gp.setValueAtTime(1, NaN)), waErr(() => gp.linearRampToValueAtTime(NaN, 1)), waErr(() => gp.setTargetAtTime(1, 0, -1))], ['RangeError', 'RangeError', 'RangeError', 'RangeError', 'TypeError', 'RangeError']);
+  ok('wa param errors', [waErr(() => gp.exponentialRampToValueAtTime(0, 1)), waErr(() => gp.exponentialRampToValueAtTime(-2, 1)), waErr(() => gp.setValueAtTime(1, -1)), waErr(() => gp.setValueAtTime(1, NaN)), waErr(() => gp.linearRampToValueAtTime(NaN, 1)), waErr(() => gp.setTargetAtTime(1, 0, -1))], ['RangeError', 'none', 'RangeError', 'TypeError', 'TypeError', 'RangeError']);
   ok('wa param cancel & set', [gp.cancelScheduledValues(ctx.currentTime) === gp, gp.cancelAndHoldAtTime(ctx.currentTime) === gp, (gp.value = 0.25, Math.abs(gp.value - 0.25) < 1e-6)], [true, true, true]);
   const sp = ctx.createStereoPanner();
   ok('wa pan param', [sp.pan.defaultValue, sp.pan.minValue, sp.pan.maxValue, (sp.pan.value = -0.5, sp.pan.value)], [0, -1, 1, -0.5]);
   const bq = ctx.createBiquadFilter();
   bq.type = 'bandpass';
-  ok('wa biquad', [bq.type, bq.frequency.value, bq.Q.value, waErr(() => bq.type = 'xyz')], ['bandpass', 350, 1, 'TypeError']);
+  ok('wa biquad', [bq.type, bq.frequency.value, bq.Q.value, waErr(() => bq.type = 'xyz'), bq.type], ['bandpass', 350, 1, 'none', 'bandpass']);
 
   const b = new AudioBuffer({ length: 4800, numberOfChannels: 1, sampleRate: 48000 });
   b.getChannelData(0).fill(0.25);
@@ -2007,10 +2007,36 @@ test('web audio decodeAudioData', async () => {
   const emptyName = await ctx.decodeAudioData(new ArrayBuffer(0)).then(() => 'resolved', e => e && e.name);
   ok('wa decode empty rejects', emptyName, 'EncodingError');
   let errCb = null;
-  await ctx.decodeAudioData(new Uint8Array(40).buffer, () => { errCb = 'ok'; }, e => { errCb = e && e.name; });
+  await ctx.decodeAudioData(new Uint8Array(40).buffer, () => { errCb = 'ok'; }, e => { errCb = e && e.name; }).catch(() => {});
   ok('wa decode error callback', errCb, 'EncodingError');
   ok('wa decode type error', await ctx.decodeAudioData('nope').then(() => 'resolved', e => e instanceof TypeError), true);
   await ctx.close();
+});
+test('sound that nobody hears', async () => {
+  const R = 48000, near = (l, w, d = 1e-4) => l.length === w.length && l.every((v, i) => Math.abs(v - w[i]) < d), at = (b, l, c = 0) => l.map(i => b.getChannelData(c)[i]), make = async (len, f, ch = 1) => { const c = new OfflineAudioContext(ch, len, R); f(c); return c.startRendering(); };
+  // From the beginning to the end, with a stop on the way.
+  const c = new OfflineAudioContext({ numberOfChannels: 2, length: 1000, sampleRate: R }), s = new ConstantSourceNode(c, { offset: .5 }), g = c.createGain(), log = [];
+  ok('off before', [c.length, c.sampleRate, c.state, c.currentTime, c.destination.channelCount, Object.keys(c).length], [1000, R, 'suspended', 0, 2, 0]);
+  s.connect(g).connect(c.destination); s.start(100 / R); s.stop(900 / R); s.onended = () => log.push('ended'); c.oncomplete = e => log.push(e.constructor.name, e.renderedBuffer.length);
+  c.suspend(512 / R).then(() => { log.push(c.state, c.currentTime * R); g.gain.value = 2; c.resume(); });
+  const b = await c.startRendering(); await waSleep(30);
+  ok('off run', [log.sort().join(), at(b, [0, 99, 100, 511, 512, 899, 900]), at(b, [100, 512], 1), c.state], ['1000,512,OfflineAudioCompletionEvent,ended,suspended', [0, 0, .5, .5, 1, 1, 0], [.5, 1], 'closed']);
+  ok('off again', [await c.startRendering().catch(e => e.name), await c.resume().catch(e => e.name), await c.suspend(0).catch(e => e.name)], ['InvalidStateError', 'InvalidStateError', 'InvalidStateError']);
+  ok('off errors', [() => new OfflineAudioContext(1), () => new OfflineAudioContext(1, 0, R), () => new OfflineAudioContext(0, 1, R), () => new OfflineAudioContext(1, 1, 10), () => new OfflineAudioContext(1, 1, R).createDelay(0), () => new BaseAudioContext()].map(waErr), ['TypeError', 'NotSupportedError', 'NotSupportedError', 'NotSupportedError', 'NotSupportedError', 'TypeError']);
+  // What nobody holds any more plays on to its end.
+  const l = await make(1000, c => { const o = new ConstantSourceNode(c), d = new DelayNode(c, { delayTime: 500 / R }); o.connect(d).connect(c.destination); o.start(); o.stop(10 / R); });
+  ok('off tail', at(l, [0, 499, 500, 509, 510]), [0, 0, 1, 1, 0]);
+  const tone = type => make(256, c => { const o = new OscillatorNode(c, { type, frequency: 1000 }); o.connect(c.destination); o.start(); }), sine = await tone('sine'), saw = await tone('sawtooth');
+  ok('off tone', [near(at(sine, [0, 6, 12, 36, 100]), [0, .70711, 1, -1, .5]), saw.getChannelData(0).every(v => v > -1.1 && v < 1.1), at(saw, [23])[0] > .5, at(saw, [25])[0] < -.5], [true, true, true, true]);
+  // Ramps and curves are exact in each frame.
+  const p = await make(1000, c => { const o = new ConstantSourceNode(c), v = o.offset; o.connect(c.destination); o.start(); v.setValueAtTime(0, 0); v.linearRampToValueAtTime(1, 200 / R); v.exponentialRampToValueAtTime(4, 400 / R); v.setTargetAtTime(0, 500 / R, 100 / R); v.setValueCurveAtTime([1, 3, 1], 800 / R, 100 / R); });
+  ok('off param', near(at(p, [0, 50, 200, 300, 400, 499, 600, 800, 825, 850, 900, 999]), [0, .25, 1, 2, 4, 4, 4 / Math.E, 1, 2, 3, 1, 1], 1e-3), true);
+  ok('param curve in the way', waErr(() => { const v = c.createGain().gain; v.setValueCurveAtTime([0, 1], 1, 1); v.setValueAtTime(1, 1.5); }), 'NotSupportedError');
+  const f = new OfflineAudioContext(1, 1, R), q = new BiquadFilterNode(f, { frequency: 1000, Q: 0 }), mag = new Float32Array(3); q.getFrequencyResponse(new Float32Array([0, 1000, 24000]), mag, new Float32Array(3)); ok('off filter', near([...mag], [1, 1, 0]), true);
+  let k, an; const loud = await make(24000, c => { const o = new OscillatorNode(c, { frequency: 3000 }); k = new DynamicsCompressorNode(c, { threshold: -50 }); an = c.createAnalyser(); o.connect(k).connect(an).connect(c.destination); o.start(); });
+  const bins = new Uint8Array(an.frequencyBinCount), time = new Float32Array(an.fftSize); an.getByteFrequencyData(bins); an.getFloatTimeDomainData(time);
+  ok('off compressor', [at(loud, [0, 287]), k.reduction < -10, bins.indexOf(Math.max(...bins)), time[2047] === loud.getChannelData(0)[24063 - 64] || time.some(v => v)], [[0, 0], true, 128, true]);
+  ok('off kinds', [f.createPanner().panningModel, f.createConvolver().normalize, f.createWaveShaper().oversample, f.createChannelSplitter(3).numberOfOutputs, f.createChannelMerger(4).numberOfInputs, f.createIIRFilter([1], [1]).numberOfInputs, f.createDynamicsCompressor().threshold.value, f.createOscillator().frequency.maxValue], ['equalpower', true, 'none', 3, 4, 1, -24, 24000]);
 });
 test('the shape of what a window has', () => {
   const d = (o, k) => { const x = Object.getOwnPropertyDescriptor(o, k); return x && (x.get ? 'get' + (x.set ? ' set' : '') : typeof x.value) + (x.enumerable ? ' e' : '') + (x.configurable ? ' c' : '') + (x.writable ? ' w' : ''); };

@@ -76,6 +76,8 @@ pub enum Msg {
     Port { gen: u32, id: u32 },
     /// News for `performance`.
     Timed { gen: u32 },
+    /// There is news from the sound that a page makes.
+    Sound { gen: u32 },
     /// Another document has changed what is stored. Without a key everything is gone.
     Stored { gen: u32, session: bool, key: Option<String>, old: Option<String>, new: Option<String>, url: String },
     /// Another document has said something in a `BroadcastChannel`, or the world `by` of this one.

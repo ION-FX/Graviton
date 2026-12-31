@@ -662,7 +662,7 @@ mod tests {
         let (l, _) = under("", "<link rel=stylesheet href='/style?own'><script src='/script?own'></script>
             <body><img src='http://localhost:{port}/img?far'><img src='http://localhost:{port}/img?timed'><img src='/to?http://localhost:{port}/img?led'><img src='/to?/img?back'>
             <img src='/to?http://localhost:{port}/to?http://127.0.0.1:{port}/img?round'><iframe src='/frame?own'></iframe><p>x<script nonce=ok type=module>
-                const heard = []; new PerformanceObserver(l => heard.push(...l.getEntries().map(e => e.name.split('?').pop()))).observe({ type: 'resource' });
+                const heard = []; new PerformanceObserver(l => heard.push(...l.getEntries().filter(e => e.initiatorType === 'fetch').map(e => e.name.split('?').pop()))).observe({ type: 'resource' });
                 await until(() => document.readyState === 'complete'); const far = 'http://localhost:{port}';
                 await fetch('/style?mine').then(r => r.text()); await fetch(far + '/style?cors').then(r => r.text()); await fetch(far + '/style?blind', { mode: 'no-cors' }); await fetch(far + '/style?timed').then(r => r.text());
                 await fetch('/to?' + far + '/style?hop').then(r => r.text()); await fetch('/sends?' + far + '/style?timed-hop').then(r => r.text()); await fetch('http://127.0.0.1:1/none').catch(() => 0); await fetch('data:,x');

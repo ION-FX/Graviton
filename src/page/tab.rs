@@ -1195,7 +1195,7 @@ impl Tab {
                     timed("new page", || self.commit(l, res));
                 }
             }
-            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Timed { gen } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
+            Msg::Part { gen, .. } | Msg::Socket { gen, .. } | Msg::Worker { gen, .. } | Msg::Port { gen, .. } | Msg::Timed { gen } | Msg::Sound { gen } | Msg::Stored { gen, .. } | Msg::Cast { gen, .. } | Msg::Crypto { gen, .. } | Msg::Idb { gen, .. } | Msg::Files { gen, .. } | Msg::Ext { gen, .. } => self.arrived(gen, m),
             Msg::Net { gen, id, .. } if self.page.as_ref().is_some_and(|p| matches!(p.host.doc.borrow().wants.get(&id), Some((Want::Js(_), _)))) => self.arrived(gen, m),
             Msg::Net { gen, id, res } => {
                 let Some(p) = self.page.as_ref().filter(|p| p.doc == gen) else { return };
@@ -2051,6 +2051,7 @@ impl Tab {
         p.host.deadline.set(Some(Instant::now() + FAREWELL));
         p.js.cx.with(|cx| {
             fire(&cx, &p.host, -1, "PageTransitionEvent", "pagehide", false, false, None);
+            call::<_, ()>(&cx, &p.host, "silence", (!stays,));
             if !stays {
                 // Other windows keep what they know of its objects.
                 call::<_, ()>(&cx, &p.host, "bequeath", ());
@@ -2254,8 +2255,8 @@ impl Tab {
                 self.push(Entry { url: shown.clone(), title: String::new(), state: "null".into(), doc, scroll: (0., 0.), post: l.post.clone(), rules: handed });
             }
         }
-        if l.tally.page().is_none() {
-            // Of one that a server still sends the rest follows.
+        // Of one that a server still sends the rest follows, if it is not there already.
+        if l.is_http() || l.tally.page().is_none() {
             l.tally.came(&r, !l.is_http());
         }
         let early = l.early.clone().filter(|_| !failed).unwrap_or_else(|| Arc::new(Early::new(l.tally.clone())));

@@ -140,9 +140,10 @@ that you have built yourself finds them if `graviton-media.so` or `graviton-medi
 - WebGL 1 and WebGL 2 on the system's OpenGL ES libraries (`libEGL` and `libGLESv2`, loaded at
   runtime, so a machine without them still runs pages), on Windows on the OpenGL ES in the graphics driver: shaders, textures, framebuffers, vertex
   array objects and instancing. Not inside Web Workers yet
-- Web Audio (`AudioContext`) for page and game sounds: `decodeAudioData` (WAV built in, the rest like
-  videos), buffers, sources with loops and playback rate, gain and stereo-pan automation
-  and biquad filters, mixed into the click-free sound output
+- Web Audio for page and game sounds, heard (`AudioContext`) or worked out in the background
+  (`OfflineAudioContext`): oscillators, buffers, filters, delays, convolution reverb, compressors,
+  waveshapers, analysers and 3D panning, with parameters that move exactly in each sample, and
+  `decodeAudioData` (WAV built in, the rest like videos)
 - Pointer Lock for games: pages can capture the mouse after a user click (relative `movementX` and
   `movementY`, hidden cursor) and Escape always releases it
 - Settings page with sections on the left and search over all settings; clicking the lock icon in
@@ -220,8 +221,8 @@ are already there. A tab with nothing to do uses next to no CPU.
   card
 - WebAssembly threads, shared and service workers, WebRTC (voice and
   video calls), protected video (DRM)
-- Web Audio nodes beyond the basics: oscillators, convolution reverb, delays, dynamics
-  compressors, waveshapers, analysers, 3D panning and `AudioWorklet` are not in yet
+- Web Audio code of a page's own (`AudioWorklet`, `ScriptProcessorNode`), sound from media elements and
+  streams in Web Audio, and panning by how heads hear (`HRTF`, which sounds like `equalpower`)
 - Windows that a page opens are tabs: pages cannot reach into each other's document or call each
   other's functions, and cannot send a `MessagePort`.
 - HTTP/3

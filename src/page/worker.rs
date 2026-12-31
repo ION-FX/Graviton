@@ -324,6 +324,12 @@ pub fn arrived(cx: &Ctx, h: &Host, m: Msg) {
             fetch::socket(cx, h, id, ev);
         }
         Msg::Port { id, .. } => super::ports::came(cx, h, id),
+        Msg::Sound { .. } => {
+            h.arm();
+            for no in std::iter::once(0).chain(h.worlds.list().iter().map(|w| w.no)) {
+                call::<_, ()>(&h.worlds.at(cx, no), h, "sound", ());
+            }
+        }
         Msg::Timed { .. } => {
             h.arm();
             for no in std::iter::once(0).chain(h.worlds.list().iter().map(|w| w.no)) {

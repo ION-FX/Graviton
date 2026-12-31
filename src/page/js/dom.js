@@ -3887,6 +3887,8 @@ return {
   sweep(roots, gc) { attrsOf = attrList = null; holdRanges(); const cand = loosen(roots); gc(); return fasten(cand); },
   // There is news for `performance`: files, or something new can be seen.
   timed() { look(); arm(); if (unseen.length) seenAt(N.lastPaint()); },
+  // There is news from `media/webaudio.rs`.
+  sound: waTurn, silence: waEnd,
   bridge: bridgeEntry, bequeath,
   // Another document comes into this window, and what scripts have put on the one before is not on it.
   turn() {

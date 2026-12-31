@@ -2237,53 +2237,57 @@ fn media<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
 }
 
 
-thread_local! {
-    /// What `decodeAudioData` waits for in the documents of this thread: whose it is, its number there, and the
-    /// number that `webaudio.rs` keeps the result under. That one is for the whole process, where every document
-    /// counts from one: by its own number, one could take what another has asked for.
-    static DECODING: std::cell::RefCell<Vec<(std::rc::Weak<Host>, u32, u32)>> = const { std::cell::RefCell::new(vec![]) };
-}
+/// What is being decoded has numbers that nobody else has had.
 static DECODED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// Has a document ask what there is of new sound.
+fn sound(h: &Rc<Host>) -> impl Fn() + Send + Sync + 'static {
+    let d = h.doc.borrow();
+    let (tx, gen) = (std::sync::Mutex::new(d.tx.clone()), d.gen);
+    move || drop(tx.lock().map(|tx| tx.send(Msg::Sound { gen })))
+}
+fn doubles(b: &[u8]) -> Vec<f64> {
+    b.chunks_exact(8).map(|b| f64::from_ne_bytes(b.try_into().unwrap())).collect()
+}
 
 /// Web Audio API contexts, graph nodes, parameters and decoding (`media/webaudio.rs`).
 fn webaudio<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {
     use crate::media::webaudio as wa;
     prims! { o, cx, h;
-        waOpen |hz: u32, run: bool| wa::open(Rc::as_ptr(&h) as usize, hz, run);
+        waOpen |hz: f64, channels: u32, len: f64| wa::open(Rc::as_ptr(h) as usize, hz, channels as usize, len as u64, sound(h));
         waClose |id: u32| wa::close(id);
-        waState |id: u32| wa::state(id);
-        waTime |id: u32| wa::time_frames(id);
-        waResume |id: u32| wa::resume(id);
-        waSuspend |id: u32| wa::suspend(id);
-        waNode |ctx: u32, kind: u32, name: T, a: f64, b: f64| wa::node(ctx, kind, name.0, a, b);
-        waConnect |ctx: u32, src: u32, dst: u32, out: u32, inp: u32| wa::connect(ctx, src, dst, out, inp);
-        waDisconnect |ctx: u32, src: u32, dst: u32, out: u32, inp: u32| wa::disconnect(ctx, src, dst, out, inp);
-        waLoop |ctx: u32, node: u32, on: bool, ls: f64, le: f64| wa::set_loop(ctx, node, on, ls, le);
-        waBqType |ctx: u32, node: u32, code: u32| wa::set_biquad_type(ctx, node, code);
-        waBuffer |ctx: u32, node: u32, rate: u32, chs: Rest<Buf>| wa::set_buffer(ctx, node, rate, chs.0.into_iter().map(|b| b.0).collect());
-        waStart |ctx: u32, node: u32, when: f64, offset: f64, dur: f64| wa::start(ctx, node, when, offset, dur);
+        waEnd |id: u32| wa::end(id);
+        waRun |id: u32, on: bool| wa::run(id, on);
+        waTime |id: u32| wa::time(id);
+        waLate |id: u32| wa::late(id);
+        waStopAt |id: u32, frame: f64| wa::stop_at(id, frame as u64);
+        waNews |id: u32| wa::news(id);
+        waTake |id: u32| wa::take(id).into_iter().map(Buf).collect::<Vec<_>>();
+        waNode |ctx: u32, kind: u32, a: f64, b: f64, l: Rest<f64>| wa::node(ctx, kind, a, b, &l.0);
+        waIir |ctx: u32, forward: Buf, back: Buf| wa::iir(ctx, doubles(&forward.0), doubles(&back.0));
+        waLeave |ctx: u32, node: u32| wa::leave(ctx, node);
+        waConnect |ctx: u32, src: u32, out: u32, dst: u32, at: u32, param: bool| wa::connect(ctx, src, out, dst, at, param);
+        waDisconnect |ctx: u32, src: u32, out: i32, dst: i32, at: i32, param: bool| wa::disconnect(ctx, src, out, dst, at, param);
+        waPut |ctx: u32, node: u32, what: u32, v: f64| wa::put(ctx, node, what, v);
+        waData |ctx: u32, node: u32, key: u32, rate: f64, flag: bool, l: Rest<ArrayBuffer>| {
+            // SAFETY: no script runs before all of it has been copied.
+            let l: Vec<&[u8]> = l.0.iter().map(|b| b.as_raw().map_or(&[][..], |p| unsafe { p.as_ref() })).collect();
+            wa::data(Rc::as_ptr(h) as usize, ctx, node, key, rate, flag, &l)
+        };
+        waStart |ctx: u32, node: u32, when: f64, offset: f64, len: f64| wa::start(ctx, node, when, offset, len);
         waStop |ctx: u32, node: u32, when: f64| wa::stop(ctx, node, when);
-        waParamGet |ctx: u32, node: u32, slot: u32| wa::param_get(ctx, node, slot);
+        waAsk |ctx: u32, node: u32, what: u32, a: f64, b: f64, tones: Buf| Buf(wa::ask(ctx, node, what, a, b, &tones.0));
+        waParamGet |ctx: u32, node: u32, slot: u32| Nul(wa::param_get(ctx, node, slot));
         waParamSet |ctx: u32, node: u32, slot: u32, v: f64| wa::param_set(ctx, node, slot, v);
-        waParamSched |ctx: u32, node: u32, slot: u32, kind: u32, v: f64, t: f64, x: f64| wa::param_sched(ctx, node, slot, kind, v, t, x);
-        waEnded |ctx: u32| wa::ended(ctx);
-        waDecStart |id: u32, data: Buf, rate: u32| {
+        waParamSlow |ctx: u32, node: u32, slot: u32, slow: bool| wa::param_slow(ctx, node, slot, slow);
+        waParamPlan |ctx: u32, node: u32, slot: u32, kind: u32, v: f64, t: f64, x: f64| wa::param_plan(ctx, node, slot, kind, v, t, x);
+        waParamCurve |ctx: u32, node: u32, slot: u32, t: f64, time: f64, l: Buf| wa::param_curve(ctx, node, slot, t, time, &l.0);
+        waDecStart |data: Buf, rate: f64| {
             let k = DECODED.fetch_add(1, Ordering::Relaxed);
-            DECODING.with(|l| {
-                let mut l = l.borrow_mut();
-                l.retain(|w| w.0.strong_count() > 0 && (w.0.as_ptr() != Rc::as_ptr(h) || w.1 != id));
-                l.push((Rc::downgrade(h), id, k));
-            });
-            wa::decode_start(k, data.0, rate)
+            wa::decode_start(Rc::as_ptr(h) as usize, k, data.0, rate as u32, sound(h));
+            k
         };
-        waDecPoll |id: u32| {
-            let k = DECODING.with(|l| l.borrow().iter().find(|w| w.0.as_ptr() == Rc::as_ptr(h) && w.1 == id).map(|w| w.2));
-            let r = k.and_then(wa::decode_poll);
-            if r.is_some() {
-                DECODING.with(|l| l.borrow_mut().retain(|w| Some(w.2) != k));
-            }
-            Nul(r.map(Buf))
-        };
+        waDecPoll |id: u32| Nul(wa::decode_poll(Rc::as_ptr(h) as usize, id).map(Buf));
     }
     Ok(())
 }
