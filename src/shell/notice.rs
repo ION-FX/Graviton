@@ -112,8 +112,11 @@ impl Browser {
             }
             Wish::End => match self.notices.list.iter().find(|o| (o.tab, o.ticket) == (id, ticket)).map(|o| o.no) {
                 Some(no) => self.end_notice(no),
+                None if self.end_key(id, Some(ticket)) => {}
                 None => self.wish_aloud(id, ticket, Wish::End),
             },
+            Wish::Keys => self.wish_keys(id, ticket),
+            Wish::Key(k) => self.wish_key(id, ticket, &origin, k),
             what => self.wish_aloud(id, ticket, what),
         }
     }
@@ -149,8 +152,10 @@ impl Browser {
         self.hide_notice(no);
         self.noticed(no, Deed::Closed);
     }
-    /// The page that has shown them is not there any more.
-    pub(super) fn end_notices(&mut self, tab: u32) {
+    /// The page that has wished for something is not there any more.
+    pub(super) fn end_wishes(&mut self, tab: u32) {
+        self.end_aloud(tab);
+        self.end_key(tab, None);
         let l: Vec<u16> = self.notices.list.iter().filter(|o| o.tab == tab).map(|o| o.no).collect();
         l.into_iter().for_each(|no| self.end_notice(no));
     }

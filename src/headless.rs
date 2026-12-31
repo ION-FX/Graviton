@@ -8,7 +8,7 @@ use crate::given::{Given, Picked};
 use crate::page::wish::Wish;
 use crate::page::{ask, Cmd, Look, Out};
 use crate::shell::links::{Act, Links};
-use crate::shell::speech;
+use crate::shell::{passkey, speech};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::mpsc::channel;
@@ -92,6 +92,7 @@ pub const HELP: &str = "  --headless URL           load a page without a window
   --timeout MS             give up waiting for the load event (25000)
   --notices yes|no         whether pages may show notices, which are printed; otherwise they have to ask
   --voices                 pages find two voices that print what they say; otherwise there are none
+  --keys                   pages find a security key that agrees to everything; otherwise there is none
   --dark                   prefer dark colours; --force-dark also darkens pages without a dark design
   --do ACTION              repeatable, runs in order after loading:
                            click:X,Y  move:X,Y  scroll:X,Y,DY  type:TEXT  key:NAME
@@ -134,6 +135,7 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
     let choice = std::cell::Cell::new((0u32, 0u32));
     // Nothing can be heard here, but the voices of the tests print what they say.
     let aloud = a.iter().any(|x| x == "--voices").then(|| Arc::new(Mutex::new(speech::Talk::default())));
+    let keys = a.iter().any(|x| x == "--keys").then(|| Mutex::new(passkey::Soft::default()));
     let tell = |l: Vec<speech::Word>| {
         for (_, ticket, got) in l {
             crate::page::wish::hear(&Cmd::Wished { ticket, got });
@@ -144,7 +146,7 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
         if let Out::Ask { ticket, kind, .. } = &o {
             ask::answer(*ticket, *kind == ask::Kind::Leave, String::new(), false);
         }
-        if let Out::Wish { ticket, what, .. } = &o {
+        if let Out::Wish { ticket, what, origin } = &o {
             let say = |got: &str| {
                 crate::page::wish::hear(&Cmd::Wished { ticket: *ticket, got: got.into() });
             };
@@ -158,10 +160,21 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
                 Wish::End if aloud.is_none() => say("closed"),
                 Wish::Voices if aloud.is_none() => say("voices"),
                 Wish::Say(_) if aloud.is_none() => say("failed"),
+                Wish::Keys => say(if keys.is_some() { "keys 1 9" } else { "keys 0 0" }),
+                Wish::Key(k) => match &keys {
+                    Some(s) => {
+                        println!("passkey: {} one of {} for {origin}", if k.make { "make" } else { "use" }, k.rp);
+                        say(&s.lock().unwrap().answer(k, origin));
+                    }
+                    None => say("error NotAllowedError"),
+                },
                 what => {
                     let Some(a) = &aloud else { return };
                     let b = a.clone();
                     let l = a.lock().unwrap().wish((id, *ticket), what.clone(), true, || speech::start(true, move |s| tell(b.lock().unwrap().said(s))));
+                    if l.is_empty() && matches!(what, Wish::End) {
+                        say("closed");
+                    }
                     tell(l);
                 }
             }

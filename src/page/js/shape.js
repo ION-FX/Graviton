@@ -45,7 +45,7 @@ F.listed(G, atFirst.filter(k => k !== 'queueMicrotask' && k !== 'atob' && k !== 
 // What pages only have if nobody on the way can have changed them.
 if (!N.secure()) {
   const gone = (o, l) => { for (const k of l.split(' ')) delete o[k]; };
-  gone(G, 'Cache CacheStorage caches Clipboard SubtleCrypto CryptoKey Lock LockManager MediaDevices StorageManager FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle');
+  gone(G, 'Cache CacheStorage caches Clipboard SubtleCrypto CryptoKey Lock LockManager MediaDevices StorageManager FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle Credential CredentialsContainer PublicKeyCredential AuthenticatorResponse AuthenticatorAttestationResponse AuthenticatorAssertionResponse');
   gone(Crypto.prototype, 'randomUUID subtle');
   gone(Object.getPrototypeOf(navigator), 'clipboard credentials deviceMemory getUserMedia locks login mediaDevices registerProtocolHandler unregisterProtocolHandler share canShare storage');
 }

@@ -4,6 +4,7 @@
 use super::bind;
 use super::host::Host;
 use super::js::{call, prims, S};
+use super::passkey::{owns, Passkey};
 use super::{Cmd, Msg, Out, Sink};
 use crate::shell::notice;
 use rquickjs::{qjs, Ctx, Object, Result};
@@ -26,6 +27,10 @@ pub enum Wish {
     Say(Box<Speech>),
     /// To have that wait, or go on.
     Hold(bool),
+    /// To hear what there is for passkeys.
+    Keys,
+    /// To have one made or used.
+    Key(Box<Passkey>),
 }
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Speech {
@@ -168,6 +173,13 @@ pub fn install<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> Result<()> 
         hold |ticket: u32, wait: bool| h.send(Out::Wish { ticket, origin: h.origin(), what: Wish::Hold(wait) });
         // Also when it has ended by itself, which costs nothing.
         hush |ticket: u32| h.aloud.end(ticket);
+        // Whether the page can have passkeys of this name: 0 if none at all, 1 if not these, 2 if so.
+        mayKey |rp: S| {
+            let at = h.site();
+            if h.origin() == "null" || !h.secure() || !h.part().is_empty() || !at.is_http() { 0 } else { 1 + owns(&at, &rp.0) as u32 }
+        };
+        askKeys |id: u32| { send(&h, id, Wish::Keys); };
+        passkey |id: u32, what: S| Passkey::read(&what.0).map_or(0, |k| send(&h, id, Wish::Key(Box::new(k))));
         endNotice |ticket: u32| h.send(Out::Wish { ticket, origin: h.origin(), what: Wish::End });
     }
     Ok(())

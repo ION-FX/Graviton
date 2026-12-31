@@ -51,6 +51,7 @@ const TRUSTED_JS: &str = include_str!("js/trusted.js");
 const OPFS_JS: &str = include_str!("js/opfs.js");
 const NOTICE_JS: &str = include_str!("js/notice.js");
 const SPEECH_JS: &str = include_str!("js/speech.js");
+const PASSKEY_JS: &str = include_str!("js/passkey.js");
 const SHARED_JS: &str = include_str!("js/shared.js");
 const SCRIPTLETS_JS: &str = include_str!("js/scriptlets.js");
 const HIDE_JS: &str = include_str!("js/hide.js");
@@ -60,7 +61,8 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 /// The parts of the browser's own script, where `dom.js` has lines with their names.
-const PARTS: [(&str, &str); 18] = [
+const PARTS: [(&str, &str); 19] = [
+    ("__PASSKEY__", PASSKEY_JS),
     ("__SPEECH__", SPEECH_JS),
     ("__NOTICE__", NOTICE_JS),
     ("__OPFS__", OPFS_JS),

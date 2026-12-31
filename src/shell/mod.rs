@@ -13,6 +13,7 @@ mod give;
 pub mod helper;
 pub mod notice;
 pub mod speech;
+pub mod passkey;
 mod instead;
 #[cfg(target_os = "linux")]
 mod icon;
@@ -162,6 +163,8 @@ pub enum Ev {
     ExtOpened(bool, String),
     /// From the one who reads aloud.
     Said(speech::Said),
+    /// What the system says about the passkey with this number.
+    Key(u32, String),
 }
 
 /// What runs the page of a tab: a process of its own, or a thread if Graviton is not locked in.
@@ -517,6 +520,7 @@ pub struct Browser {
     asks: ask::Asks,
     notices: notice::Notices,
     talk: speech::Talk,
+    keys: passkey::Keys,
     loads: downloads::Loads,
     exts: exts::Exts,
 }
@@ -627,6 +631,7 @@ impl Browser {
             asks: Default::default(),
             notices: Default::default(),
             talk: Default::default(),
+            keys: Default::default(),
             loads: Default::default(),
             exts: Default::default(),
             films: crate::util::logs("film").then(Vec::new),
@@ -1767,8 +1772,7 @@ impl Browser {
 
     fn close(&mut self, id: u32) {
         self.unask(id);
-        self.end_notices(id);
-        self.end_aloud(id);
+        self.end_wishes(id);
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else { return };
         // From a window that a page has opened people get back to that page.
         let opener = self.links.opener(id).filter(|o| self.get(*o).is_some());
@@ -2093,6 +2097,7 @@ impl Browser {
             Ev::ExtOpened(false, scheme) => self.toast("toast", &format!("No program for this link was found on this computer — nothing handles {scheme}: links on this computer")),
             Ev::ExtOpened(true, _) => {}
             Ev::Said(s) => self.heard_voice(s),
+            Ev::Key(no, got) => self.had_key(no, &got),
         }
     }
 

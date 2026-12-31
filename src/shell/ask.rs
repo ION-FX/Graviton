@@ -238,8 +238,7 @@ impl Browser {
     /// There is another page in a tab.
     pub(super) fn new_page(&mut self, id: u32) {
         self.unask(id);
-        self.end_notices(id);
-        self.end_aloud(id);
+        self.end_wishes(id);
         let Some(t) = self.get_mut(id) else { return };
         (t.told.used, t.told.hushed, t.told.saver) = (None, false, None);
         if let Some((_, then)) = t.told.leaving.take() {

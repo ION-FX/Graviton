@@ -25,6 +25,7 @@ mod moves;
 pub mod moving;
 mod nodes;
 pub mod opfs;
+pub mod passkey;
 pub mod wish;
 pub mod popup;
 pub mod ports;

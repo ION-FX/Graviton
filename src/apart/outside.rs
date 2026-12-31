@@ -1077,11 +1077,12 @@ impl Kid {
             Out::Wish { ticket, origin, what } => {
                 let what = match what {
                     // Whoever that is may speak, once the user has done something in the tab.
-                    Wish::Voices | Wish::Hold(_) | Wish::End => what,
+                    Wish::Voices | Wish::Hold(_) | Wish::End | Wish::Keys => what,
                     Wish::Say(s) => Wish::Say(Box::new(s.bound())),
                     _ if !self.own(&origin) || Url::parse(&origin).is_none_or(|u| u.origin() != origin) => return,
                     Wish::Notice(n) => Wish::Notice(Box::new(n.bound())),
                     Wish::Right => what,
+                    Wish::Key(k) => Wish::Key(Box::new(k.bound())),
                 };
                 Out::Wish { ticket, origin, what }
             }
