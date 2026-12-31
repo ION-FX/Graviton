@@ -511,6 +511,6 @@ function idbMake() {
     run();
   }
   const all = { IDBCursor, IDBCursorWithValue, IDBDatabase, IDBFactory, IDBIndex, IDBKeyRange, IDBObjectStore, IDBOpenDBRequest, IDBRecord, IDBRequest, IDBTransaction, IDBVersionChangeEvent, indexedDB };
-  tagged(Object.values(all));
+  const made = Object.values(all); tagged(made); for (const C of made) if (typeof C === 'function') F.shaped(C);
   return { all, came, rest, question };
 }

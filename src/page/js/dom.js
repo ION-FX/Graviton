@@ -1313,12 +1313,19 @@ const handlersOf = l => { for (const id of l) { const e = wrap(id), a = N.attrs(
 // Without `came` they are new ones.
 const handlersIn = (l, came = true) => { for (const [id, n] of l) attrHandler(wrap(id), n, N.attr(id, n), 0, came); };
 const handlers = 'abort animationcancel animationend animationiteration animationstart auxclick beforeinput beforetoggle blur cancel canplay canplaythrough change click close contextlost contextmenu contextrestored copy cuechange cut dblclick drag dragend dragenter dragleave dragover dragstart drop durationchange emptied ended error focus formdata gotpointercapture input invalid keydown keypress keyup load loadeddata loadedmetadata loadstart lostpointercapture mousedown mouseenter mouseleave mousemove mouseout mouseover mouseup paste pause play playing pointercancel pointerdown pointerenter pointerleave pointermove pointerout pointerover pointerup progress ratechange reset resize scroll scrollend securitypolicyviolation seeked seeking select selectionchange selectstart slotchange stalled submit suspend timeupdate toggle transitioncancel transitionend transitionrun transitionstart volumechange waiting webkitanimationend webkitanimationiteration webkitanimationstart webkittransitionend wheel'.split(' ');
-const onProps = Object.create(null);
+const onProps = [Object.create(null), Object.create(null)];
 // Three may be asked for on a prototype too, see `JS_GuardProperties()`: then they are nothing.
 const lenient = { __proto__: null, readystatechange: 1, mouseenter: 1, mouseleave: 1 }, isProto = o => o != null && hasOwn(o, 'constructor');
 const handlerOf = (t, h) => { const m = t[H], o = m && m[h]; return o && !(o.code && asleep(t)) ? o.fn : null; };
-const onProp = h => onProps[h] || (onProps[h] = h in lenient ? [function () { if (this != null && (isProto(this) || !(this instanceof EventTarget))) return; return handlerOf(this == null ? G : this, h); }, function (v) { if (!isProto(this)) setHandler(this == null ? G : this, h, v); }] : [function () { return handlerOf(this == null ? G : this, h); }, function (v) { setHandler(this == null ? G : this, h, v); }]);
-const addHandlers = (proto, list) => { for (const h of list) { const [g, s] = onProp(h); prop(proto, 'on' + h, g, s); } };
+// Classes share them. Each kind is written on its own, as what a function wants for `this` belongs to where it is written:
+// those that may be asked for on anything, those of nodes, those of the rest, and those of the window, which can do without.
+const onAny = h => [function () { return this == null || isProto(this) || !(this instanceof EventTarget) ? undefined : handlerOf(this, h); }, function (v) { if (this != null && !isProto(this)) setHandler(this, h, v); }];
+const onNode = h => [function () { return handlerOf(this, h); }, function (v) { setHandler(this, h, v); }];
+const onRest = h => [function () { return handlerOf(this, h); }, function (v) { setHandler(this, h, v); }];
+const wrongWindow = t => { if (t != null && t !== G) throw new TypeError('Illegal invocation'); };
+const onWindow = h => h in lenient ? [function () { return this == null || this === G ? handlerOf(G, h) : undefined; }, function (v) { if (this == null || this === G) setHandler(G, h, v); }] : [function () { wrongWindow(this); return handlerOf(G, h); }, function (v) { wrongWindow(this); setHandler(G, h, v); }];
+const onProp = (h, node) => { const l = onProps[+node]; return l[h] || (l[h] = (h in lenient ? onAny : node ? onNode : onRest)(h)); };
+const addHandlers = (proto, list) => { const node = proto instanceof Node; for (const h of list) { const [g, s] = proto === G ? onWindow(h) : onProp(h, node); prop(proto, 'on' + h, g, s); } };
 
 const putStyle = (id, p, v, i) => { if (away) return change('style', id, p, v, i); const l = askers(ATTRS, id, 'style'), o = l && N.attr(id, 'style'); if (N.styleSet(id, p, v, i) && l) attrNews(l, id, 'style', o); };
 const elemMixin = {
@@ -2489,6 +2496,18 @@ const atob = s => { s = String(s).replace(/[\t\n\f\r ]/g, ''); if (s.length % 4 
 // ---------------------------------------------------------------- URL
 // Text for an address: half a character is none.
 const usv = v => String(v).toWellFormed();
+// What Web IDL gives a class that is a list of pairs. An iterator looks at each step into the list as it is then.
+const pairsOf = (C, list) => {
+  const next = { next() {
+    const s = this?._pi; if (s === undefined) throw new TypeError('Illegal invocation');
+    const e = list(s.on)[s.i]; if (e === undefined) return { value: undefined, done: true };
+    s.i++; return { value: s.what === 2 ? [e[0], e[1]] : e[s.what], done: false };
+  } }.next;
+  const P = Object.create(Iterator.prototype); Object.defineProperty(P, 'next', { value: next, writable: true, enumerable: true, configurable: true }); Object.defineProperty(P, Symbol.toStringTag, { value: C.name + ' Iterator', configurable: true });
+  const start = (on, what) => { const it = Object.create(P); hide(it, '_pi', { on, what, i: 0 }); return it; };
+  def(C.prototype, { entries() { return start(this, 2); }, keys() { return start(this, 0); }, values() { return start(this, 1); } });
+  hide(C.prototype, Symbol.iterator, C.prototype.entries);
+};
 class URLSearchParams {
   constructor(i) {
     hide(this, '_l', []); hide(this, '_u', null);
@@ -2503,9 +2522,10 @@ class URLSearchParams {
   get(k) { const e = this._l.find(e => e[0] === String(k)); return e ? e[1] : null; } getAll(k) { return this._l.filter(e => e[0] === String(k)).map(e => e[1]); } has(k, v) { return this._l.some(e => e[0] === String(k) && (v === undefined || e[1] === String(v))); }
   set(k, v) { k = usv(k); v = usv(v); const i = this._l.findIndex(e => e[0] === k); if (i < 0) this._l.push([k, v]); else { this._l[i][1] = v; for (let j = this._l.length - 1; j > i; j--) if (this._l[j][0] === k) this._l.splice(j, 1); } this._c(); }
   sort() { this._l.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0); this._c(); } get size() { return this._l.length; }
-  forEach(f, t) { for (const [k, v] of this._l) f.call(t, v, k, this); } *keys() { for (const e of this._l) yield e[0]; } *values() { for (const e of this._l) yield e[1]; } *entries() { for (const e of this._l) yield [e[0], e[1]]; } [Symbol.iterator]() { return this.entries(); }
+  forEach(f, t) { for (const [k, v] of this._l) f.call(t, v, k, this); }
   toString() { const e = s => encodeURIComponent(s.toWellFormed()).replace(/%20/g, '+').replace(/[!'()~]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase()); return this._l.map(([k, v]) => e(k) + '=' + e(v)).join('&'); }
 }
+pairsOf(URLSearchParams, o => o._l);
 class URL {
   constructor(u, b) { const p = N.url(usv(u), b === undefined ? '' : usv(b)); if (!p) throw new TypeError(`Failed to construct 'URL': Invalid URL`); hide(this, '_p', p); }
   // Parts: href, protocol, username, password, hostname, port, pathname, search, hash, origin.
@@ -2539,8 +2559,8 @@ class FormData {
   append(k, v, n) { if (arguments.length < 2 || n !== undefined && !(v instanceof Blob)) throw new TypeError("Failed to execute 'append' on 'FormData': parameter 2 is not of type 'Blob'."); this._l.push([String(k), v instanceof Blob ? (v instanceof File && n === undefined ? v : new File([v], n || 'blob', { type: v.type })) : String(v)]); }
   set(k, v, n) { const i = this._l.findIndex(e => e[0] === String(k)); this.delete(k); this.append(k, v, n); if (i >= 0) this._l.splice(i, 0, this._l.pop()); } delete(k) { const f = this._l.filter(e => e[0] !== String(k)); this._l.length = 0; this._l.push(...f); }
   get(k) { const e = this._l.find(e => e[0] === String(k)); return e ? e[1] : null; } getAll(k) { return this._l.filter(e => e[0] === String(k)).map(e => e[1]); } has(k) { return this._l.some(e => e[0] === String(k)); } forEach(f, t) { for (const [k, v] of this._l) f.call(t, v, k, this); }
-  *entries() { yield* this._l.map(e => [e[0], e[1]]); } *keys() { for (const e of this._l) yield e[0]; } *values() { for (const e of this._l) yield e[1]; } [Symbol.iterator]() { return this.entries(); }
 }
+pairsOf(FormData, o => o._l);
 function multipart(fd) {
   const b = '----GravitonForm' + Math.random().toString(36).slice(2), p = [];
   for (const [k, v] of fd) { const q = s => String(s).replace(/"/g, '%22').replace(/\r\n?|\n/g, '%0D%0A'); p.push(`--${b}\r\nContent-Disposition: form-data; name="${q(k)}"`); if (typeof v === 'string') p.push(`\r\n\r\n${v.replace(/\r\n?|\n/g, '\r\n')}\r\n`); else p.push(`; filename="${q(v.name)}"\r\nContent-Type: ${v.type || 'application/octet-stream'}\r\n\r\n`, v, '\r\n'); }
@@ -2556,8 +2576,9 @@ class Headers {
   }
   _k(k) { k = String(k).toLowerCase(); if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(k)) throw new TypeError(`Invalid name: ${k}`); return k; } _w(v) { v = String(v).replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, ''); if (/[\0\n\r\u0100-\uffff]/.test(v)) throw new TypeError('Invalid value'); return v; }
   append(k, v) { k = this._k(k); v = this._w(v); this._m.set(k, this._m.has(k) ? this._m.get(k) + ', ' + v : v); } set(k, v) { this._m.set(this._k(k), this._w(v)); } get(k) { const v = this._m.get(this._k(k)); return v === undefined ? null : v; } has(k) { return this._m.has(this._k(k)); } delete(k) { this._m.delete(this._k(k)); } getSetCookie() { return []; }
-  forEach(f, t) { for (const [k, v] of this) f.call(t, v, k, this); } *entries() { yield* [...this._m].sort((a, b) => a[0] < b[0] ? -1 : 1); } *keys() { for (const e of this.entries()) yield e[0]; } *values() { for (const e of this.entries()) yield e[1]; } [Symbol.iterator]() { return this.entries(); }
+  forEach(f, t) { for (const [k, v] of this) f.call(t, v, k, this); }
 }
+pairsOf(Headers, o => [...o._m].sort((a, b) => a[0] < b[0] ? -1 : 1));
 // Streams. What a stream consists of is in its `_str`: chunks with their sizes in `q`, reads that wait in `w`.
 // `end`: nothing will be added any more, `done`: and everything has been read.
 const pledge = () => { const d = {}; d.p = new Promise((ok, no) => { d.ok = ok; d.no = no; }); d.p.catch(() => { }); return d; };
@@ -3261,6 +3282,8 @@ const brSeen = (l, v) => { for (; l; l = l.up) if (l.v === v) return true; retur
 const brWords = { __proto__: null }; for (const k of ['__p', '__win', '__winRef', '__sym', '__dt', '__re', '__ta', '__map', '__set', '__err', '__fn', '__cb', '__mine', '__o']) brWords[k] = true;
 // The arrays of numbers that are copied across: no other class is made of what the other side names.
 const brArrays = { __proto__: null }; for (const k of ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array']) if (typeof G[k] === 'function') brArrays[k] = G[k];
+// The class that a class extends.
+const brAbove = (v, res, c) => { const p = F.shape(v, true) ? null : brProto(v); return typeof p === 'function' && p !== Function.prototype ? brPack(p, res, c) : undefined; };
 function brPack(v, res, c, depth = 0) {
   if (v === null || v === undefined || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return v;
   if (typeof v === 'symbol') { const k = brSyms.get(v); return k ? { __sym: k } : Symbol.keyFor(v) !== undefined ? { __sym: Symbol.keyFor(v), reg: 1 } : String(v); }
@@ -3276,7 +3299,7 @@ function brPack(v, res, c, depth = 0) {
       // such as Function.prototype.constructor. The receiver reads each value on demand.
       const ctor = isCtor(v), keys = ctor || v === Function.prototype ? brNamesOf(v) : [];
       if (keys.length > 128) keys.length = 128;
-      return { __fn: brStore(v), __w: N.win, __i: brInst, name: String(v.name || ''), len: typeof v.length === 'number' ? v.length : 0, ctor, keys, home: brHome(v) };
+      return { __fn: brStore(v), __w: N.win, __i: brInst, name: String(v.name || ''), len: typeof v.length === 'number' ? v.length : 0, ctor, keys, home: brHome(v), up: ctor ? brAbove(v, res, c) : undefined };
     }
     let id = brCbIds.get(v);
     if (id === undefined) {
@@ -3335,6 +3358,7 @@ function brUnpack(v, shot, held) {
       brRefs.set(f, st);
       if (st.here && v.ctor) brDefine(f, Symbol.hasInstance, { value: function (x) { return brApply(brHas, this === f ? st.here : this, [x]) || this === f && brOfThere(st, x); } });
       for (let i = 0, l = v.keys || []; i < l.length; i++) if (!brOwns(f, l[i]) && l[i] !== 'arguments' && l[i] !== 'caller') brShow(f, l[i]);
+      if (v.home !== 'Function.prototype') { const P = v.up !== undefined ? brUnpack(v.up) : brFunctions(v.__w, v.__i); if (typeof P === 'function') brSetProto(f, P); }
       brWinFns.set(key, new WeakRef(f));
       if (brWinFns.size > 8000) brWinFns.delete(brWinFns.keys().next().value);
     }
@@ -3366,6 +3390,13 @@ function brUnpack(v, shot, held) {
   }
   held ??= { __proto__: null }; const o = {}, l = brKeys(v); for (let i = 0; i < l.length; i++) o[l[i]] = brUnpack(v[l[i]], shot, held); return o;
 }
+// What is behind the functions of a window: its own `Function.prototype`.
+const brFunctions = (win, inst) => {
+  const st = brState(win, inst); if (st.fp === undefined) { st.fp = null; const r = brAsk(win, { op: 'functions', i: inst }); if (r && r.ok) {
+    const P = brUnpack(r.v); brDefine(P, 'arguments', brDesc(Function.prototype, 'arguments')); brDefine(P, 'caller', brDesc(Function.prototype, 'caller')); brSetProto(P, brBase(st, false)); st.fp = P;
+  } }
+  return st.fp;
+};
 // A property of a function of another window, read and written over there.
 function brShow(f, k) {
   const st = brRefs.get(f), spec = { o: st.id };
@@ -3403,7 +3434,7 @@ const brPlain = {}, brTraps = {
       if (k === Symbol.iterator) return function* () { const n = brGetProp(me.st, me.t, 'length') || 0; for (let i = 0; i < n; i++) yield brGetProp(me.st, me.t, String(i)); };
       return undefined;
     }
-    if (me.id === 0 && k === 'defaultView') return windowOf(me.win);
+    if (me.id === 0 && k === 'defaultView') return N.winAlive(me.win) ? windowOf(me.win) : null;
     return brGetProp(me.st, me.t, k);
   },
   set(t, k, v, r) { const me = t[ME]; return me.on !== null ? brSet(t, k, v, r) : me.id < 0 && r !== me.st.objs[me.id] ? brSet(brNone, k, v, r) : brSetProp(me.st, me.t, k, v); },
@@ -3461,10 +3492,11 @@ function winFnCall(win, id, isNew, thisVal, argsArr, inst) {
     const as = st.describes && of && of.here && (argsArr.length < 2 ? !of.changed : brShown.has(brDesc(first, argsArr[1])?.get));
     if (st.pass || shared || !(of && !of.here) && !as) {
       // It has to stay the same one from now on, as long as its window is known.
-      if (st.changes && of && of.here && !of.changed) { of.changed = true; const w = brRefs.get(of.owner); if (w) w.own = { f: first, next: w.own }; }
       // `this` is what `new` was used on: that function itself, or a class that extends it.
-      const own = st.method ? null : brRefs.get(thisVal)?.here;
-      return isNew ? brPageNew(here, argsArr, own || thisVal) : brPageApply(here, own || thisVal, argsArr);
+      const own = st.method ? null : brRefs.get(thisVal)?.here, r = isNew ? brPageNew(here, argsArr, own || thisVal) : brPageApply(here, own || thisVal, argsArr);
+      // Not if it could not be done, which is an error.
+      if (st.changes && of && of.here && !of.changed) { of.changed = true; const w = brRefs.get(of.owner); if (w) w.own = { f: first, next: w.own }; }
+      return r;
     }
     // Else in the window that the object is from, which has this function as well.
     if (!isNew) to = of;
@@ -3508,6 +3540,7 @@ function bridgeEntry(req, from) {
       const v = brNamed(home !== undefined && brNew.has(f) ? brGift(out, true) : brPack(out, true), f, self, a); return q ? { ok: true, v, q } : { ok: true, v };
     }
     if (req.t !== 'win' && req.t !== 'doc' && req.i !== undefined && req.i !== brInst) return { ok: false };
+    if (req.op === 'functions') return { ok: true, v: brPack(Function.prototype, true) };
     if (req.op === 'cb') {
       // Only the window that this document has given the function to may run it.
       const c = req.i === brInst ? brCbs.get(req.cb) : undefined, f = c && c.to[from] === true ? c.f : undefined;
@@ -3627,6 +3660,7 @@ function windowOf(id) {
       if (k === 'frameElement') { const n = N.frameNode(id); if (n && !mayOpenDoc(wrap(n))) throw denied(); return n ? wrap(n) : null; }
       if (k === 'document') { const st = winDocState(id); if (st) return st.doc; if (st === false) throw denied(); return null; }
       if (k === 'location') { const l = winGet('location'); return l && l.v !== undefined ? l.v : loc; }
+      if ((k === 'top' || k === 'parent') && !N.winAlive(id)) return null;
       if (k === 'top') return N.above.length ? windowOf(N.above[N.above.length - 1]) : G;
       if (k === 'parent') { if (i >= 0) return windowOf(N.above[Math.min(i + 1, N.above.length - 1)]); const l = N.kidWin(id) ? null : winGet('parent'); return l ? l.v : G; }
       const l = winGet(k); if (l) return l.v;

@@ -573,6 +573,60 @@ test('what another window has', () => {
   const k = w.eval('class K { m() {} }; const k = new K(); k.z = 3; k'); ok('an object', [Object.keys(k), Object.getOwnPropertyNames(P(k)), JSON.stringify(k)], [['z'], ['constructor', 'm'], '{"z":3}']);
   Object.freeze(k); ok('frozen', [Object.isFrozen(k), k.z], [true, 3]); f.remove();
 });
+test('functions as Web IDL has them', async () => {
+  const D = Object.getOwnPropertyDescriptor, P = Object.getPrototypeOf, name = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+  // Methods, getters and setters: no `prototype`, not for `new`, and all of them plain functions. Classes are as they were.
+  const l = [], bad = [], seen = (n, f) => { l.push(n); if (Object.hasOwn(f, 'prototype') || P(f) !== Function.prototype || name(() => Reflect.construct(Object, [], f)) !== 'TypeError' || Object.getOwnPropertyNames(f).sort().join() !== 'length,name') bad.push(n); };
+  for (const n of Object.getOwnPropertyNames(window)) {
+    const d = D(window, n), o = d.value; if (/^x[A-Z]|^ran/.test(n)) continue;
+    if (typeof o === 'function' && /^[A-Z]/.test(n) && o.prototype && /native code/.test(o)) for (const [at, t] of [[n, o], [n + '#', o.prototype]]) for (const k of Reflect.ownKeys(t)) { const e = D(t, k); if (k === 'constructor' || k === 'prototype' || /^x[A-Z]/.test(String(k))) continue; for (const f of [e.value, e.get, e.set]) if (typeof f === 'function' && f !== D(Function.prototype, 'caller').get) seen(at + '.' + String(k), f); }
+    else if (/^on/.test(n)) { seen(n, d.get); seen(n, d.set); }
+  }
+  ok('no constructors', [bad, l.length > 3000], [[], true]);
+  ok('classes', [new Image() instanceof HTMLImageElement, new (class extends HTMLElement { constructor() { try { super(); } catch (e) { return { e: e.name }; } } })().e, typeof Element.prototype, new Option('a').text], [true, 'TypeError', 'object', 'a']);
+  ok('fetch', [String(fetch).includes('async'), Object.prototype.toString.call(fetch), fetch.constructor === Function], [false, '[object Function]', true]);
+  // Those that give a promise do so for a wrong receiver as well.
+  const how = await Promise.all([() => Response.prototype.text.call({}), () => Blob.prototype.text.call(null), () => fetch()].map(f => { try { return f().then(() => 'done', e => 'rejects ' + e.name); } catch (e) { return 'throws ' + e.name; } }));
+  ok('promises', how, ['rejects TypeError', 'rejects TypeError', 'rejects TypeError']);
+  ok('lengths', [IDBFactory.prototype.open, IDBObjectStore.prototype.put, IDBKeyRange.bound, IDBIndex.prototype.getAll, CSS.supports, WebAssembly.instantiate, WebAssembly.Instance, WebAssembly.Table, Array.prototype.toLocaleString].map(f => f.length), [1, 1, 2, 0, 1, 1, 1, 1, 0]);
+  ok('indexed db', [name(() => D(IDBRequest.prototype, 'result').get.call({})), name(() => IDBFactory.prototype.open.call(indexedDB))], ['TypeError', 'TypeError']);
+  ok('nothing of ours', ['fileName', 'lineNumber', 'columnNumber'].filter(k => k in Function.prototype), []);
+});
+test('handlers on the wrong thing', () => {
+  const D = Object.getOwnPropertyDescriptor, name = f => { try { return String(f()); } catch (e) { return e.name; } }, get = (o, k) => D(o, k).get, x = new XMLHttpRequest();
+  ok('of an element', [null, {}, window, x, HTMLElement.prototype, document.createElement('p')].map(o => name(() => get(HTMLElement.prototype, 'onclick').call(o))), ['TypeError', 'TypeError', 'TypeError', 'TypeError', 'TypeError', 'null']);
+  ok('of the window', [null, undefined, window, {}, x, document.body].map(o => name(() => get(window, 'onclick').call(o))), ['null', 'null', 'null', 'TypeError', 'TypeError', 'TypeError']);
+  ok('that may be asked', [null, {}, HTMLElement.prototype, document.createElement('p')].map(o => name(() => get(HTMLElement.prototype, 'onmouseenter').call(o))), ['undefined', 'undefined', 'undefined', 'null']);
+  const f = () => { }; D(window, 'onclick').set.call(undefined, f); const was = [window.onclick === f, get(window, 'onclick').call(null) === f]; window.onclick = null; ok('without this', was, [true, true]);
+});
+test('iterators of pairs', () => {
+  const fd = new FormData(); fd.append('a', '1'); fd.append('b', '2'); const us = new URLSearchParams('a=1&b=2'), hd = new Headers({ b: '2', a: '1' });
+  for (const [n, o] of [['FormData', fd], ['URLSearchParams', us], ['Headers', hd]]) {
+    const it = o.entries(), I = Object.getPrototypeOf(it);
+    ok(n, [String(it), [...it], it.next(), [...o.keys()].join(), [...o.values()].join(), Object.getPrototypeOf(I) === Iterator.prototype, Object.keys(I), o[Symbol.iterator] === o.entries, it[Symbol.iterator]() === it], [`[object ${n} Iterator]`, [['a', '1'], ['b', '2']], { value: undefined, done: true }, 'a,b', '1,2', true, ['next'], true, true]);
+    let no = ''; try { I.next(); } catch (e) { no = e.name; } ok(n + ' of nothing', no, 'TypeError');
+  }
+  const l = []; for (const [k] of us) { l.push(k); if (k === 'a') us.delete('b'); if (l.length < 4) us.append('n' + l.length, '1'); } ok('while it changes', l, ['a', 'n1', 'n2', 'n3']);
+  const i = us.keys(); [...i]; us.append('late', '1'); ok('goes on', i.next(), { value: 'late', done: false });
+});
+test('what WebAssembly is made of', () => {
+  const L = WebAssembly.LinkError, e = L('x', { cause: 1 }), f = new L(), g = new (class Mine extends L { })('y'), D = Object.getOwnPropertyDescriptor;
+  ok('errors', [String(e), e.cause, e instanceof L, e instanceof Error, Object.hasOwn(f, 'message'), String(f), g.constructor.name, g instanceof L, L.length], ['LinkError: x', 1, true, true, false, 'LinkError', 'Mine', true, 1]);
+  ok('attributes', [D(WebAssembly, 'compile').enumerable, D(WebAssembly, 'Module').enumerable, D(WebAssembly.Memory.prototype, 'buffer').enumerable, typeof D(WebAssembly.Instance.prototype, 'exports').get], [true, false, true, 'function']);
+  const i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))); ok('exports', [Object.keys(i), Object.keys(i.exports), Object.isFrozen(i.exports), i.exports === i.exports], [[], [], true, true]);
+});
+test('a frame that is gone', () => {
+  const f = document.createElement('iframe'); document.body.append(f); const w = f.contentWindow, d = f.contentDocument, was = [w.parent === window, w.top === window, d.defaultView === w]; f.remove();
+  ok('has no windows around it', [was, w.closed, w.parent, w.top, d.defaultView], [[true, true, true], true, null, null, null]);
+});
+test('functions of another window', () => {
+  const f = document.createElement('iframe'); document.body.append(f); const w = f.contentWindow, P = Object.getPrototypeOf, name = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+  for (const [n, g] of [['Date', w.Date.prototype.getDate], ['Array', w.Array], ['fetch', w.fetch], ['Element', w.Element], ['click', w.HTMLElement.prototype.click]]) {
+    const up = n === 'Element' ? w.Node : w.Function.prototype, q = () => [P(g) === up, w.Object.getPrototypeOf(g) === up, g instanceof w.Function, g.toString === w.Function.prototype.toString];
+    const before = q(), cyclic = name(() => w.Object.setPrototypeOf(g, w.Object.create(g))); ok(n, [before, cyclic, q()], [[true, true, true, true], 'TypeError', [true, true, true, true]]);
+  }
+  ok('not for new', name(() => new (Object.getOwnPropertyDescriptor(w.HTMLElement.prototype, 'onclick').get)()), 'TypeError'); f.remove();
+});
 test('events of scripts', () => {
   const d = document.createElement('div'), got = [], f = e => got.push(e.type), err = f => { try { f(); } catch (e) { return e.name; } return 'none'; }; d.innerHTML = '<input type=checkbox><p></p>'; document.body.append(d);
   const [c, p] = d.children; c.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })); ok('sent click ticks', c.checked, true);

@@ -2195,7 +2195,7 @@ fn canvas<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         cvFilter |f: S| !canvas2d::filter_ops(&f.0).is_empty();
         cvMeasure |f: S, l: S, w: S, b: S, t: S| {
             let x = Line::new(&mut h.doc.borrow_mut().fonts, &f.0, &l.0, &w.0, &b.0, &t.0, false);
-            [x.w, x.asc, x.desc, x.down].map(|v| v as f64).to_vec()
+            [x.w, x.asc, x.desc, x.down, x.em.0, x.em.1].map(|v| v as f64).to_vec()
         };
         cvInk |f: S, l: S, w: S, b: S, _a: S, d: S, t: S| {
             let fonts = &mut h.doc.borrow_mut().fonts;

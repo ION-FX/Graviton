@@ -3,6 +3,7 @@ AbortSignal:0! abort:0
 AbstractRange:0
 Animation finish:0
 AnimationEffect updateTiming:0
+Array toLocaleString:0
 Attr:0
 Audio:0
 AudioBuffer copyFromChannel:2 copyToChannel:2
@@ -15,6 +16,7 @@ BaseAudioContext:0! decodeAudioData:1~
 BeforeUnloadEvent:0
 BigInt toLocaleString:0
 BiquadFilterNode:1
+CSS supports:1
 CSSConditionRule:0!
 CSSContainerRule:0!
 CSSCounterStyleRule:0!
@@ -54,6 +56,7 @@ Document caretRangeFromPoint:0 createElement:1 createExpression:1 createNodeIter
 Element getHTML:0 animate:1 checkVisibility:0 getAnimations:0 hasPointerCapture:1 releasePointerCapture:1 requestPointerLock:0~ scroll:0 scrollBy:0 scrollIntoView:0 scrollTo:0 setPointerCapture:1 toggleAttribute:1 requestFullscreen:~
 ElementInternals:0! setValidity:1
 Event:1
+EventCounts:0! forEach:1
 EventSource:1
 EventTarget addEventListener:2 removeEventListener:2
 File:2
@@ -82,6 +85,12 @@ Headers:0 forEach:1
 Highlight forEach:1
 HighlightRegistry forEach:1
 History:0! pushState:2 replaceState:2
+IDBCursor continue:0
+IDBDatabase createObjectStore:1
+IDBFactory open:1
+IDBIndex count:0 getAll:0 getAllKeys:0 getAllRecords:0 openCursor:0 openKeyCursor:0
+IDBKeyRange .bound:2 .lowerBound:1 .upperBound:1
+IDBObjectStore add:1 count:0 createIndex:2 getAll:0 getAllKeys:0 getAllRecords:0 openCursor:0 openKeyCursor:0 put:1
 Image:0
 ImageBitmap:0
 ImageData:2
@@ -134,8 +143,8 @@ SVGElement focus:0
 Scheduler postTask:~ yield:~
 Screen:0!
 ScreenOrientation lock:1~
-ShadowRoot getHTML:0
 Selection:0! getRangeAt:1 modify:0 setPosition:1
+ShadowRoot getHTML:0
 SourceBuffer:0
 SourceBufferList:0!
 StereoPannerNode:1
@@ -155,6 +164,7 @@ TransformStreamDefaultController:0! enqueue:0 error:0
 TreeWalker:0
 URL:1 canParse:1 parse:1
 URLSearchParams:0 delete:1 has:1 forEach:1
+WebAssembly instantiate:1 instantiateStreaming:1
 WebGL2RenderingContext activeTexture:1 attachShader:2 bindAttribLocation:3 bindRenderbuffer:2 blendColor:4 blendEquation:1 blendEquationSeparate:2 blendFunc:2 blendFuncSeparate:4 bufferData:3 bufferSubData:3 checkFramebufferStatus:1 compileShader:1 compressedTexImage2D:7 compressedTexSubImage2D:8 copyTexImage2D:8 copyTexSubImage2D:8 createShader:1 cullFace:1 deleteBuffer:1 deleteFramebuffer:1 deleteProgram:1 deleteRenderbuffer:1 deleteShader:1 deleteTexture:1 depthFunc:1 depthMask:1 depthRange:2 detachShader:2 disable:1 enable:1 framebufferRenderbuffer:4 framebufferTexture2D:5 frontFace:1 generateMipmap:1 getActiveAttrib:2 getActiveUniform:2 getAttachedShaders:1 getAttribLocation:2 getBufferParameter:2 getFramebufferAttachmentParameter:3 getProgramInfoLog:1 getProgramParameter:2 getRenderbufferParameter:2 getShaderInfoLog:1 getShaderParameter:2 getShaderPrecisionFormat:2 getShaderSource:1 getTexParameter:2 getUniform:2 getUniformLocation:2 getVertexAttrib:2 getVertexAttribOffset:2 hint:2 isBuffer:1 isEnabled:1 isFramebuffer:1 isProgram:1 isRenderbuffer:1 isShader:1 isTexture:1 lineWidth:1 linkProgram:1 pixelStorei:2 polygonOffset:2 readPixels:7 renderbufferStorage:4 sampleCoverage:2 shaderSource:2 stencilFunc:3 stencilFuncSeparate:4 stencilMask:1 stencilMaskSeparate:2 stencilOp:3 stencilOpSeparate:4 texImage2D:6 texImage3D:10 texParameterf:3 texParameteri:3 texSubImage2D:7 texSubImage3D:11 useProgram:1 validateProgram:1 waitSync:3 bindBuffer:2 bindFramebuffer:2 bindTexture:2 clear:1 clearColor:4 clearDepth:1 clearStencil:1 colorMask:4 disableVertexAttribArray:1 drawArrays:3 drawElements:4 enableVertexAttribArray:1 scissor:4 uniform1f:2 uniform1fv:2 uniform1i:2 uniform1iv:2 uniform2f:3 uniform2fv:2 uniform2i:3 uniform2iv:2 uniform3f:4 uniform3fv:2 uniform3i:4 uniform3iv:2 uniform4f:5 uniform4fv:2 uniform4i:5 uniform4iv:2 uniformMatrix2fv:3 uniformMatrix3fv:3 uniformMatrix4fv:3 vertexAttrib1f:2 vertexAttrib1fv:2 vertexAttrib2f:3 vertexAttrib2fv:2 vertexAttrib3f:4 vertexAttrib3fv:2 vertexAttrib4f:5 vertexAttrib4fv:2 vertexAttribPointer:6 viewport:4
 WebGLRenderingContext activeTexture:1 attachShader:2 bindAttribLocation:3 bindRenderbuffer:2 blendColor:4 blendEquation:1 blendEquationSeparate:2 blendFunc:2 blendFuncSeparate:4 bufferData:3 bufferSubData:3 checkFramebufferStatus:1 compileShader:1 compressedTexImage2D:7 compressedTexSubImage2D:8 copyTexImage2D:8 copyTexSubImage2D:8 createShader:1 cullFace:1 deleteBuffer:1 deleteFramebuffer:1 deleteProgram:1 deleteRenderbuffer:1 deleteShader:1 deleteTexture:1 depthFunc:1 depthMask:1 depthRange:2 detachShader:2 disable:1 enable:1 framebufferRenderbuffer:4 framebufferTexture2D:5 frontFace:1 generateMipmap:1 getActiveAttrib:2 getActiveUniform:2 getAttachedShaders:1 getAttribLocation:2 getBufferParameter:2 getFramebufferAttachmentParameter:3 getParameter:1 getProgramInfoLog:1 getProgramParameter:2 getRenderbufferParameter:2 getShaderInfoLog:1 getShaderParameter:2 getShaderPrecisionFormat:2 getShaderSource:1 getTexParameter:2 getUniform:2 getUniformLocation:2 getVertexAttrib:2 getVertexAttribOffset:2 hint:2 isBuffer:1 isEnabled:1 isFramebuffer:1 isProgram:1 isRenderbuffer:1 isShader:1 isTexture:1 lineWidth:1 linkProgram:1 pixelStorei:2 polygonOffset:2 readPixels:7 renderbufferStorage:4 sampleCoverage:2 shaderSource:2 stencilFunc:3 stencilFuncSeparate:4 stencilMask:1 stencilMaskSeparate:2 stencilOp:3 stencilOpSeparate:4 texImage2D:6 texParameterf:3 texParameteri:3 texSubImage2D:7 useProgram:1 validateProgram:1 bindBuffer:2 bindFramebuffer:2 bindTexture:2 clear:1 clearColor:4 clearDepth:1 clearStencil:1 colorMask:4 disableVertexAttribArray:1 drawArrays:3 drawElements:4 enableVertexAttribArray:1 scissor:4 uniform1f:2 uniform1fv:2 uniform1i:2 uniform1iv:2 uniform2f:3 uniform2fv:2 uniform2i:3 uniform2iv:2 uniform3f:4 uniform3fv:2 uniform3i:4 uniform3iv:2 uniform4f:5 uniform4fv:2 uniform4i:5 uniform4iv:2 uniformMatrix2fv:3 uniformMatrix3fv:3 uniformMatrix4fv:3 vertexAttrib1f:2 vertexAttrib1fv:2 vertexAttrib2f:3 vertexAttrib2fv:2 vertexAttrib3f:4 vertexAttrib3fv:2 vertexAttrib4f:5 vertexAttrib4fv:2 vertexAttribPointer:6 viewport:4
 WebSocket close:0

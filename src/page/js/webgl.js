@@ -171,6 +171,9 @@ class WebGLRenderingContext {
   get canvas() { return this._c; }
   get drawingBufferWidth() { return this._dw; }
   get drawingBufferHeight() { return this._dh; }
+  // There is one space of colours here, and what is asked for besides it changes nothing.
+  get drawingBufferColorSpace() { return 'srgb'; } set drawingBufferColorSpace(v) { String(v); }
+  get unpackColorSpace() { return 'srgb'; } set unpackColorSpace(v) { String(v); }
   _dirty() {
     // It is shown with the next frame, and can be drawn in several goes until then. What goes elsewhere leaves it as it is.
     if (this._fb) return;

@@ -476,7 +476,7 @@ unsafe extern "C" fn prop(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw
 const ARGS: &str = include_str!("js/args.txt");
 /// Gives functions the `length` that `ARGS` has for them. After it is `!` for a class that only the browser makes
 /// something of, and `~` for a function that gives a promise even if it is called in the wrong way.
-unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw) -> bool {
+unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw, late: Option<Raw>) -> bool {
     use qjs::*;
     let own = |o: Raw, name: &str| {
         let k = JS_NewAtomLen(cx, name.as_ptr().cast(), name.len() as _);
@@ -491,12 +491,17 @@ unsafe fn lengths(cx: *mut qjs::JSContext, g: Raw) -> bool {
         d.value
     };
     let mut ok = true;
+    // For a class that comes later only its own line.
+    let of = late.map(|c| { let k = JS_GetPropertyStr(cx, c, c"name".as_ptr()); let t = JS_ToCString(cx, k); JS_FreeValue(cx, k); let r = if t.is_null() { String::new() } else { std::ffi::CStr::from_ptr(t).to_string_lossy().into_owned() }; JS_FreeCString(cx, t); r });
     for l in ARGS.lines() {
         let mut w = l.split(' ').map(|w| w.split_once(':').unwrap_or((w, "")));
         let number = |n: &str| n.trim_end_matches(['!', '~']).parse::<c_int>().ok();
         let Some((name, n)) = w.next() else { continue };
-        let c = own(g, name);
-        if JS_IsFunction(cx, c) {
+        if of.as_deref().is_some_and(|o| o != name) {
+            continue;
+        }
+        let c = late.map_or_else(|| own(g, name), |c| JS_DupValue(cx, c));
+        if JS_IsObject(c) {
             if let Some(n) = number(n) {
                 ok &= JS_SetFunctionLength(cx, c, n) >= 0;
             }
@@ -567,7 +572,7 @@ unsafe extern "C" fn listed(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut R
         first.insert(JS_ValueToAtom(cx, k));
         JS_FreeValue(cx, k);
     }
-    let (mut tab, mut len, mut ok) = (std::ptr::null_mut(), 0, lengths(cx, g));
+    let (mut tab, mut len, mut ok) = (std::ptr::null_mut(), 0, lengths(cx, g, None));
     if JS_GetOwnPropertyNames(cx, &mut tab, &mut len, g, JS_GPN_STRING_MASK as c_int) < 0 {
         (len, ok) = (0, false);
     }
@@ -592,6 +597,13 @@ unsafe extern "C" fn listed(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut R
             } else {
                 ok &= JS_DefineProperty(cx, g, k, JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED, (JS_PROP_HAS_ENUMERABLE | JS_PROP_ENUMERABLE) as c_int) >= 0;
             }
+        } else if JS_IsObject(d.value) {
+            // What only holds functions.
+            let name = JS_AtomToCStringLen(cx, std::ptr::null_mut(), k);
+            if !name.is_null() && matches!(std::ffi::CStr::from_ptr(name).to_bytes(), b"CSS" | b"WebAssembly") {
+                ok &= JS_GuardProperties(cx, d.value, JS_GUARD_ARGS) == 0;
+            }
+            JS_FreeCString(cx, name);
         }
         [d.value, d.getter, d.setter].into_iter().for_each(|v| JS_FreeValue(cx, v));
     }
@@ -605,7 +617,7 @@ unsafe extern "C" fn shaped(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut R
     use qjs::*;
     if n > 0 {
         let proto = JS_GetPropertyStr(cx, *v, c"prototype".as_ptr());
-        if JS_ListProperties(cx, *v, true) != 0 || JS_ListProperties(cx, proto, false) != 0 || JS_GuardProperties(cx, proto, JS_GUARD_THIS) != 0 {
+        if !lengths(cx, *v, Some(*v)) || JS_ListProperties(cx, *v, true) != 0 || JS_ListProperties(cx, proto, false) != 0 || JS_GuardProperties(cx, proto, JS_GUARD_THIS) != 0 {
             JS_FreeValue(cx, proto);
             return JS_ThrowOutOfMemory(cx);
         }

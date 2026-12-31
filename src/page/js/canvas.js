@@ -28,6 +28,7 @@ class TextMetrics {
   get actualBoundingBoxLeft() { return this._l - this._b[0]; } get actualBoundingBoxRight() { return this._b[2] - this._l; }
   get actualBoundingBoxAscent() { return -this._b[1] - this._d; } get actualBoundingBoxDescent() { return this._b[3] + this._d; }
   get fontBoundingBoxAscent() { return this._m[0][1] - this._d; } get fontBoundingBoxDescent() { return this._m[0][2] + this._d; }
+  get emHeightAscent() { return this._m[0][4] - this._d; } get emHeightDescent() { return this._m[0][5] + this._d; }
   get hangingBaseline() { return this._m[0][1] * 0.8 - this._d; } get alphabeticBaseline() { return 0 - this._d; } get ideographicBaseline() { return -this._m[0][2] - this._d; }
 }
 const cvLeft = (a, d) => a === 'center' ? 0.5 : a === 'right' || a === (d === 'rtl' ? 'start' : 'end') ? 1 : 0;
