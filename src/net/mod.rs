@@ -5,6 +5,7 @@ pub mod cookies;
 pub mod csp;
 mod h2;
 mod hpack;
+mod kem;
 pub mod labels;
 pub mod login;
 pub mod pieces;
@@ -2066,10 +2067,7 @@ fn read_response(net: &Net, req: &Request, c: &mut Conn, mut raw: Raw, clock: ti
 
 /// How to encrypt for servers that these roots vouch for, and the same only for HTTP/1.1.
 fn tls_for(roots: rustls::RootCertStore) -> [Arc<rustls::ClientConfig>; 2] {
-    // ring has no post-quantum key exchange; the alternative would bring in a large C library.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions().expect("tls versions").with_root_certificates(roots).with_no_client_auth();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(kem::provider())).with_safe_default_protocol_versions().expect("tls versions").with_root_certificates(roots).with_no_client_auth();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let tls1 = Arc::new(tls.clone());
     tls.alpn_protocols.insert(0, b"h2".to_vec());
@@ -2187,10 +2185,8 @@ fn webpki_verifier() -> Arc<rustls::client::WebPkiServerVerifier> {
     .clone()
 }
 
-#[allow(deprecated)]
 fn custom_tls(v: Arc<dyn ServerCertVerifier>, old: bool) -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(kem::provider()))
         .with_safe_default_protocol_versions()
         .expect("tls versions")
         .dangerous()
