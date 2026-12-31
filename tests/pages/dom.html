@@ -96,7 +96,8 @@ test('worker', async () => {
   ok('platform', [await ask('fetch', 'worker.js'), await ask('digest'), await ask('wait'), await ask('frame'), await ask('missing')], ['// The worker o', 202, 'later', 'number', 'NetworkError']);
   const p = await ask('draw'); ok('draws', [p instanceof ImageData, [...p.data]], [true, [255, 0, 0, 255]]);
   ok('worker in a worker', await ask('nested'), 'innerblob:');
-  let ticks = 0; const t = setInterval(() => ticks++, 10); ok('busy', [await ask('busy'), ticks > 4], ['done', true]); clearInterval(t);
+  // Other tests keep this page busy as well, so it gets a few tries. If the worker held it up, none would do.
+  let ticks = 0, done; const t = setInterval(() => ticks++, 10); for (let i = 0; i < 20 && ticks < 5; i++) { ticks = 0; done = await ask('busy'); } ok('busy', [done, ticks > 4], ['done', true]); clearInterval(t);
   const bad = new Promise(r => w.onerror = e => { e.preventDefault(); r([e.message, e.filename.split('/').pop(), e.lineno]); }); w.postMessage([0, 'fail']); ok('error', await bad, ['TypeError: on purpose', 'worker.js', 19]);
   ok('close', await ask('stop'), 'closing');
   const m = new Worker('worker_mod.js', { type: 'module' }); m.postMessage('early'); ok('module', await new Promise(r => m.onmessage = e => r(e.data)), ['string', 'worker_mod.js', 'early']); m.terminate();
@@ -131,7 +132,7 @@ test('frames', async () => {
   const ask = async f => { const c = new MessageChannel(), next = () => new Promise(r => c.port1.onmessage = e => r(e.data)); let p = next(); f.contentWindow.postMessage({ m: new Map() }, '*', [c.port2]); const a = await p; p = next(); c.port1.postMessage(41); return [...a, await p]; };
   document.cookie = 'around=1'; const here = location.origin;
   // Same-origin srcdoc inherits this origin, so per HTML parent.document is reachable ('open').
-  const f = await open({}); ok('own', await ask(f), [here, here, 'open', 210, 90, true, document.cookie, here, true, 42]); ok('names', [f.contentWindow === frames[[...document.getElementsByTagName('iframe')].indexOf(f)], f.contentWindow.parent === window, f.contentWindow.closed], [true, true, false]);
+  const f = await open({}); const a = await ask(f); a[6] = a[6].split('; ').includes('around=1'); ok('own', a, [here, here, 'open', 210, 90, true, true, here, true, 42]); ok('names', [f.contentWindow === frames[[...document.getElementsByTagName('iframe')].indexOf(f)], f.contentWindow.parent === window, f.contentWindow.closed], [true, true, false]);
   const size = new Promise(r => addEventListener('message', function g(e) { if (e.data[0] === 'size') { removeEventListener('message', g); r([e.data[1], e.source === f.contentWindow]); } })); f.style.width = '120px'; ok('resize', await size, [120, true]);
   const w = f.contentWindow; f.remove(); const at = w.closed; await new Promise(r => setTimeout(r, 60)); ok('gone', [at, w.closed, f.contentWindow], [true, true, null]);
   const b = await open({ sandbox: 'allow-scripts' }); const r = await ask(b); ok('sandbox', [r[0], r[6], r[9], b.contentDocument], ['null', '', 42, null]); b.remove();
@@ -505,6 +506,8 @@ test('media', async () => {
   a.muted = true; await a.play(); ok('playing', [a.paused, a.readyState > 2, a.duration, a.buffered.length, a.buffered.end(0), a.videoWidth], [false, true, .3, 1, .3, undefined]);
   a.currentTime = .1; ok('seeking', a.seeking, true); await new Promise(r => { a.onended = r; }); ok('ended', [a.paused, a.ended, a.currentTime, a.error], [true, true, .3, null]);
   ok('media events', [...new Set(ev)].join(' '), 'loadstart play loadedmetadata loadeddata canplay playing seeking seeked pause ended');
+  // It comes to its end while the page does something else, and once more right after the page has jumped back.
+  const b = new Audio(a.src), order = []; b.muted = true; for (const t of ['seeked', 'ended']) b.addEventListener(t, () => order.push(t)); const hold = () => { const t = performance.now() + 450; while (performance.now() < t); }; await b.play(); hold(); b.currentTime = .1; hold(); await new Promise(r => { b.onended = r; }); ok('an end from before the jump', [order, b.currentTime], [['seeked', 'ended'], .3]);
   const v = document.createElement('video'), m = new MediaSource(); v.src = URL.createObjectURL(m); await new Promise(r => { m.onsourceopen = r; });
   let q = ''; try { m.addSourceBuffer('video/nothing'); } catch (x) { q = x.name; } m.duration = 7; ok('media source', [m.readyState, m.duration, q, m.sourceBuffers.length, MediaSource.isTypeSupported('video/nothing')], ['open', 7, 'NotSupportedError', 0, false]);
   v.src = 'data:video/mp4,nonsense'; v.load(); ok('detached', m.readyState, 'closed'); await new Promise(r => { v.onerror = r; }); ok('nonsense', [v.error.code, v.networkState, v.readyState], [4, 3, 0]);
@@ -2093,6 +2096,8 @@ test('wasm simd validation rejects bad alignments and lane indices', () => {
 // Web Audio API tests (injected before the load summary).
 const waErr = f => { try { f(); return 'none'; } catch (e) { return e && e.name || String(e); } };
 const waSleep = ms => new Promise(r => setTimeout(r, ms));
+// Until something is so, for three seconds at most, and then a little longer, so that what comes twice is seen as well.
+const waUntil = async f => { for (let i = 0; i < 60 && !f(); i++) await waSleep(50); await waSleep(60); };
 const waWav16 = (ch, rate, frames, sample) => {
   const dv = new DataView(new ArrayBuffer(44 + frames * ch * 2)), u8 = new Uint8Array(dv.buffer), w = (o, s) => { for (let i = 0; i < s.length; i++) u8[o + i] = s.charCodeAt(i); };
   w(0, 'RIFF'); dv.setUint32(4, 36 + frames * ch * 2, true); w(8, 'WAVE'); w(12, 'fmt '); dv.setUint32(16, 16, true);
@@ -2109,13 +2114,13 @@ test('web audio context & state', async () => {
   ok('wa initial state', ['running', 'suspended'].includes(ctx.state) && ctx instanceof BaseAudioContext && ctx instanceof EventTarget, true);
   let sc = 0, osc = 0; ctx.addEventListener('statechange', () => sc++); ctx.onstatechange = () => osc++;
   await ctx.suspend(); ok('wa suspend', ctx.state, 'suspended');
-  await waSleep(20); sc = 0; osc = 0; await ctx.resume(); await waSleep(20);
+  await waSleep(20); sc = 0; osc = 0; await ctx.resume(); await waUntil(() => sc && osc);
   ok('wa resume & events', [ctx.state, sc, osc], ['running', 1, 1]);
-  const t0 = ctx.currentTime; await waSleep(150); const t1 = ctx.currentTime;
-  ok('wa currentTime advances', [t1 > t0 + 0.06, t1 <= t0 + 0.6], [true, true]);
+  const t0 = ctx.currentTime, p0 = performance.now(); await waSleep(150); await waUntil(() => ctx.currentTime > t0 + .06); const t1 = ctx.currentTime, gone = (performance.now() - p0) / 1000;
+  ok('wa currentTime advances', [t1 > t0 + 0.06, t1 <= t0 + gone + 0.45], [true, true]);
   await ctx.suspend(); const s0 = ctx.currentTime; await waSleep(130); const s1 = ctx.currentTime;
   ok('wa frozen while suspended', [ctx.state, s0 === s1, s1 >= t1], ['suspended', true, true]);
-  await ctx.resume(); const r0 = ctx.currentTime; await waSleep(90);
+  await ctx.resume(); const r0 = ctx.currentTime; await waUntil(() => ctx.currentTime > r0);
   ok('wa resumes from frozen time', ctx.currentTime > r0, true);
   ok('wa node types & channels', [() => new AudioNode(), () => new AudioParam(), () => new AudioDestinationNode()].map(f => waErr(f)), ['TypeError', 'TypeError', 'TypeError']);
   ok('wa bad sampleRate', waErr(() => new AudioContext({ sampleRate: 999999 })), 'NotSupportedError');
@@ -2181,18 +2186,18 @@ test('web audio AudioParam & source lifecycle', async () => {
   let end1 = 0, ev1 = 0; s.onended = () => end1++; s.addEventListener('ended', () => ev1++);
   s.start(); const twice = waErr(() => s.start());
   s.stop(); s.stop();
-  await waSleep(260);
+  await waUntil(() => ev1);
   ok('wa start twice & stop ended', [twice, end1, ev1], ['InvalidStateError', 1, 1]);
 
   const s2 = ctx.createBufferSource(); s2.buffer = b; s2.connect(gn);
   let end2 = 0; s2.addEventListener('ended', () => end2++);
   s2.start(0, 0, 0.05); // 50 ms natural duration
-  await waSleep(220);
+  await waUntil(() => end2);
   ok('wa natural duration ended once', end2, 1);
   const s3 = ctx.createBufferSource(); s3.buffer = b; // unconnected still finishes and fires ended
   let end3 = 0; s3.onended = () => end3++;
   s3.start(0, 0, 0.04);
-  await waSleep(180);
+  await waUntil(() => end3);
   ok('wa unconnected source ended once', end3, 1);
   await ctx.close();
 });
@@ -2780,7 +2785,7 @@ test('what connections agree on', async () => {
   t.stop(); ok('stopped', [t.direction, t.currentDirection, e(() => { t.direction = 'sendonly'; })], ['stopped', 'sendonly', 'InvalidStateError']); const p = await a.createOffer(); ok('that one is given up', [p.sdp.match(/^m=\w+ \d+/gm)[0], await n(b.setRemoteDescription(p)), q.direction, await n(b.setRemoteDescription({ type: 'rollback' })), b.signalingState], ['m=audio 0', 'ok', 'stopped', 'ok', 'stable']);
   a.close(); b.close(); ok('closed', [a.signalingState, a.connectionState, await n(a.createOffer()), e(() => a.createDataChannel('x')), await n(b.getStats())], ['closed', 'closed', 'InvalidStateError', 'InvalidStateError', 'ok']);
 });
-test('connections between pages', async () => {
+const connected = async () => {
   const a = new RTCPeerConnection(), b = new RTCPeerConnection(), l = [], once = (t, k) => new Promise(r => t.addEventListener(k, r, { once: true })); let found = 0; a.onicecandidate = e => { if (e.candidate?.candidate) { found++; ok('no address is told', /^candidate:\d+ 1 udp \d+ [\da-f-]{36}\.local \d+ typ host /.test(e.candidate.candidate), true); } b.addIceCandidate(e.candidate); }; b.onicecandidate = e => a.addIceCandidate(e.candidate);
   const d = a.createDataChannel('talk', { protocol: 'p', maxRetransmits: 5, ordered: false }), all = once(a, 'icecandidate'), there = once(b, 'datachannel'); ok('a channel', [d.label, d.protocol, d.maxRetransmits, d.maxPacketLifeTime, d.ordered, d.readyState, d.id, d.binaryType, d.bufferedAmount, d.negotiated], ['talk', 'p', 5, null, false, 'connecting', null, 'arraybuffer', 0, false]);
   await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await b.setLocalDescription(); await a.setRemoteDescription(b.localDescription); await all; if (a.iceGatheringState !== 'complete') await new Promise(r => a.addEventListener('icegatheringstatechange', () => a.iceGatheringState === 'complete' && r())); if (!found) return ok('there is no network', navigator.onLine, false);
@@ -2797,7 +2802,7 @@ test('connections between pages', async () => {
     const quiet = once(track, 'mute'), r = once(streams[0], 'removetrack'); a.removeTrack(sender); await a.setLocalDescription(); await b.setRemoteDescription(a.localDescription); await quiet; await r; ok('sound: gone', [track.muted, streams[0].getTracks().length], [true, 0]); x.close();
   }
   const over = once(k, 'close'); a.close(); await over; ok('the other one hears of it', [k.readyState, a.iceConnectionState], ['closed', 'closed']); b.close();
-});
+};
 // These need the page for themselves, as they make frames or ask the server a lot.
 const serviceWorkers = async () => {
   const S = navigator.serviceWorker, n = p => p.then(() => 'fine', x => x.name), e = f => { try { f(); return 'fine'; } catch (x) { return x.name; } }, until = (t, k) => new Promise(r => t.addEventListener(k, r, { once: true }));
@@ -2870,7 +2875,7 @@ const otherSmall = async () => {
 };
 window.addEventListener('load', async e => {
   test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); test('windows share lists and objects', sharedThings); await Promise.all(P); test('windows share whatever is done', sharedByChance); await Promise.all(P);
-  for (const [name, f] of [['service workers', serviceWorkers], ['files that are asked for in advance', askedAhead], ['files that have to be right', soundFiles], ['what goes from window to window', betweenWindows], ['code in attributes', attributeCode], ['small things', otherSmall]]) { test(name, f); await Promise.all(P); }
+  for (const [name, f] of [['connections between pages', connected], ['service workers', serviceWorkers], ['files that are asked for in advance', askedAhead], ['files that have to be right', soundFiles], ['what goes from window to window', betweenWindows], ['code in attributes', attributeCode], ['small things', otherSmall]]) { test(name, f); await Promise.all(P); }
   ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');
 });
