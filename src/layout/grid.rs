@@ -191,7 +191,7 @@ impl Lx<'_> {
         let flow_col = s.grid_flow_col;
         // "major" is the axis auto-placement advances along, "minor" the one it fills.
         let minor_n = if flow_col { nr + off_r } else { nc + off_c }.max(1);
-        let minor_n = wants.iter().map(|w| if flow_col { (w.2 .0.unwrap_or(0) + off_r as i32) as usize + w.2 .1 } else { (w.1 .0.unwrap_or(0) + off_c as i32) as usize + w.1 .1 }).fold(minor_n, usize::max);
+        let mut minor_n = wants.iter().map(|w| if flow_col { (w.2 .0.unwrap_or(0) + off_r as i32) as usize + w.2 .1 } else { (w.1 .0.unwrap_or(0) + off_c as i32) as usize + w.1 .1 }).fold(minor_n, usize::max);
         let mut occ: Vec<Vec<bool>> = vec![];
         let free = |occ: &Vec<Vec<bool>>, ma: usize, mi: usize, mas: usize, mis: usize| (ma..ma + mas).all(|a| occ.get(a).is_none_or(|r| r.iter().skip(mi).take(mis).all(|o| !o)));
         let mark = |occ: &mut Vec<Vec<bool>>, ma: usize, mi: usize, mas: usize, mis: usize| {
@@ -215,12 +215,18 @@ impl Lx<'_> {
                 out[i] = Some((a, m, ma.1, mi.1));
             }
         }
+        // Those that say only which line they are in go next to each other there, also past the last track that there is.
+        let mut ends = HashMap::<usize, usize>::default();
         for (i, w) in wants.iter().enumerate() {
             let ((ma, oa), (mi, _)) = split(w);
             if let (Some(a), None) = (ma.0, mi.0) {
-                let a = (a + oa as i32) as usize;
-                let sp = mi.1.min(minor_n);
-                let m = (0..=minor_n - sp).find(|&m| free(&occ, a, m, ma.1, sp)).unwrap_or(0);
+                let (a, sp) = ((a + oa as i32) as usize, mi.1);
+                let mut m = if s.grid_dense { 0 } else { ends.get(&a).copied().unwrap_or(0) };
+                while !free(&occ, a, m, ma.1, sp) {
+                    m += 1;
+                }
+                ends.insert(a, m + sp);
+                minor_n = minor_n.max(m + sp);
                 mark(&mut occ, a, m, ma.1, sp);
                 out[i] = Some((a, m, ma.1, sp));
             }
