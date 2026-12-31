@@ -556,8 +556,12 @@ wait(Promise.resolve(41)).then(v => later = v);
         Context::full(&rt).unwrap().with(|cx| {
             let l = RefCell::new(Scripts::default());
             l.borrow_mut().add("m", &mut loaded(&" ".repeat(MIN), "m"));
-            // Bytecode that cannot be loaded.
-            *l.borrow().0["m"].stage.lock().unwrap() = Stage::Done(Some(Arc::new(Code::New(vec![1, 2, 3]))));
+            // Bytecode that cannot be loaded. The other thread has to be done, or it would still change this.
+            let a = l.borrow().0["m"].clone();
+            while !matches!(*a.stage.lock().unwrap(), Stage::Done(_)) {
+                std::thread::yield_now();
+            }
+            *a.stage.lock().unwrap() = Stage::Done(Some(Arc::new(Code::New(vec![1, 2, 3]))));
             assert!(Scripts::module(&l, &cx, "m").is_none());
             assert!(!cx.has_exception());
         });
