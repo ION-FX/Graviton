@@ -167,7 +167,7 @@ pub const fn setter(name: &'static str, f: Setter) -> Entry {
 /// Gives `o` functions, which the engine makes when somebody asks for them.
 pub fn add(o: &rquickjs::Object, l: &'static [Entry]) -> Result<()> {
     // SAFETY: the list is static, as it is looked at later.
-    match unsafe { qjs::JS_SetPropertyFunctionList(o.ctx().as_raw().as_ptr(), o.as_raw(), l.as_ptr(), l.len() as c_int) } {
+    match unsafe { qjs::JS_SetBrowserFunctions(o.ctx().as_raw().as_ptr(), o.as_raw(), l.as_ptr(), l.len() as c_int) } {
         0 => Ok(()),
         _ => Err(Error::Exception),
     }

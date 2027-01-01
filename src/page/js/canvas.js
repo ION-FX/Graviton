@@ -9,16 +9,18 @@ class ImageData {
       const n = a.length / 4, w = b >>> 0, h = c === undefined ? n / w : c >>> 0;
       if (!n || n % 1) cvErr('InvalidStateError', 'The input data length is not a multiple of 4.');
       if (!w || h % 1 || w * h !== n) cvErr('IndexSizeError', 'The input data length does not fit the size.');
-      this.width = w; this.height = h; this.data = a;
+      this.width = w; this.height = h; this._data = a;
     } else {
       this.width = a >>> 0; this.height = b >>> 0;
       if (!this.width || !this.height) cvErr('IndexSizeError', 'The source width or height is zero.');
-      this.data = new Uint8ClampedArray(this.width * this.height * 4);
+      this._data = new Uint8ClampedArray(this.width * this.height * 4);
     }
+    // Loops ask for it again and again.
+    Object.defineProperty(this, 'data', { value: this._data, enumerable: true, configurable: true });
     this.colorSpace = 'srgb';
   }
 }
-kept(ImageData, 'width height colorSpace');
+kept(ImageData, 'width height data colorSpace');
 class TextMetrics {
   constructor(m, s, t) { hide(this, '_m', [m, s, t]); }
   // Where the ink is takes longer to find out than the width, and few want to know it.

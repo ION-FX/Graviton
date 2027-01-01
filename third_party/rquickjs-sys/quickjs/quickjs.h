@@ -1042,7 +1042,21 @@ JS_EXTERN JSValue JS_NewPlainOrder(JSContext *ctx, const uint8_t *places);
 /* graviton: Reflect.apply() and Reflect.construct() that count as calls of a page */
 JS_EXTERN JSValue JS_ApplyForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 JS_EXTERN JSValue JS_ConstructForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+/* and Reflect.get() and Reflect.has() for the handlers of proxies, see JS_KeepFirst() */
+JS_EXTERN JSValue JS_GetForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+JS_EXTERN JSValue JS_HasForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+JS_EXTERN JSValue JS_GetForAsker(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+JS_EXTERN JSValue JS_HasForAsker(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+/* graviton: see the comment there */
+JS_EXTERN int JS_SetScriptStart(JSContext *ctx, const char *filename, int line, int col, bool injected);
+/* graviton: whether any function runs now */
+JS_EXTERN bool JS_IsRunning(JSContext *ctx);
+/* graviton: from now on a page is at work, see the comment there */
+JS_EXTERN int JS_KeepFirst(JSContext *ctx, int count, JSValueConst *tab);
 JS_EXTERN int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard);
+JS_EXTERN void JS_SetErrorsQuiet(JSContext *ctx, bool quiet);
+JS_EXTERN void JS_SetPlaces(JSContext *ctx, JSValueConst func);
+JS_EXTERN void JS_GivePlaces(JSContext *ctx, JSValueConst obj, JSValueConst late);
 JS_EXTERN void JS_SetBrands(JSContext *ctx, JSValueConst a, JSValueConst b, JSValueConst c,
                             JSValueConst func);
 JS_EXTERN JSValue JS_InnerName(JSContext *ctx, JSValueConst name);
@@ -1401,6 +1415,13 @@ JS_EXTERN uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst ob
 JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
                                    int flags, JSSABTab *psab_tab);
 
+/* graviton: the local time zone at 't' (ms since 1970), for systems whose C library does not know enough of it. 'name'
+   writes what it is called in English and ASCII into 'buf', which has room for 'size' bytes with the 0 at its end.
+   'offset' gives the minutes that it is ahead of UTC. Both return false if they do not know. For the whole process. */
+typedef bool JSZoneNameFunc(double t, char *buf, size_t size);
+typedef bool JSZoneOffsetFunc(double t, int *minutes);
+JS_EXTERN void JS_SetZoneFunctions(JSZoneNameFunc *name, JSZoneOffsetFunc *offset);
+
 /* graviton: scripts keep their text for Function.prototype.toString(), and
    bytecode. Both are compressed by functions of the host: 'pack' returns the
    size of the result or 0 if it does not fit, 'unpack' whether it produced
@@ -1602,6 +1623,9 @@ typedef struct JSCFunctionListEntry {
 JS_EXTERN int JS_SetPropertyFunctionList(JSContext *ctx, JSValueConst obj,
                                           const JSCFunctionListEntry *tab,
                                           int len);
+/* graviton: JS_SetPropertyFunctionList() for functions of the browser, which are not in the stacks of errors */
+JS_EXTERN int JS_SetBrowserFunctions(JSContext *ctx, JSValueConst obj, const JSCFunctionListEntry *tab, int len);
+JS_EXTERN void JS_ShowOwnFrames(JSRuntime *rt);
 
 /* C module definition */
 

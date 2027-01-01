@@ -27,7 +27,7 @@ fn bytecode(text: &str, name: &str, module: bool, keep_text: bool) -> Option<Vec
     Context::full(&rt).ok()?.with(|cx| unsafe {
         if keep_text {
             // Otherwise it is a script of the browser itself: there is one copy for all pages.
-            set_packer(&cx);
+            set_helpers(&cx);
         }
         let c = cx.as_raw().as_ptr();
         let kind = if module { qjs::JS_EVAL_TYPE_MODULE } else { qjs::JS_EVAL_TYPE_GLOBAL };
@@ -262,9 +262,29 @@ unsafe extern "C" fn unpack(from: *const u8, n: usize, to: *mut u8, size: usize)
     crate::lz::unpack(std::slice::from_raw_parts(from, n), std::slice::from_raw_parts_mut(to, size)).is_some()
 }
 
-/// Lets the engine compress the texts it keeps for `toString`, and bytecode.
-pub fn set_packer(cx: &Ctx) {
-    unsafe { qjs::JS_SetSourcePacker(qjs::JS_GetRuntime(cx.as_raw().as_ptr()), Some(pack), Some(unpack)) }
+/// Lets the engine compress the texts it keeps for `toString`, and bytecode. On Windows it does not get to know much of
+/// the time zone without help.
+pub fn set_helpers(cx: &Ctx) {
+    unsafe {
+        let rt = qjs::JS_GetRuntime(cx.as_raw().as_ptr());
+        qjs::JS_SetSourcePacker(rt, Some(pack), Some(unpack));
+        #[cfg(windows)]
+        qjs::JS_SetZoneFunctions(Some(zone_name), Some(zone_offset));
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn zone_name(t: f64, to: *mut u8, size: usize) -> bool {
+    let name = crate::system::zone_of_user().and_then(|z| crate::system::zone_name(&z, t));
+    let Some(n) = name.filter(|n| n.is_ascii() && !n.is_empty() && n.len() < size) else { return false };
+    std::slice::from_raw_parts_mut(to, n.len()).copy_from_slice(n.as_bytes());
+    *to.add(n.len()) = 0;
+    true
+}
+#[cfg(windows)]
+unsafe extern "C" fn zone_offset(t: f64, to: *mut i32) -> bool {
+    let n = crate::system::zone_of_user().and_then(|z| crate::system::zone_offset(&z, t));
+    n.is_some_and(|n| { *to = n as i32; true })
 }
 
 /// Makes `f` answer `import()`; it gets the name of the script and the specifier.
@@ -377,7 +397,7 @@ add(Function('a','return a'), eval('(x)=>x'), Math.max, add.bind(null));
         let run = |ahead: bool, packed: bool| {
             let rt = Runtime::new().unwrap();
             Context::full(&rt).unwrap().with(|cx| {
-                set_packer(&cx);
+                set_helpers(&cx);
                 if ahead {
                     start(&cx, &bytecode(forms, "a.js", false, true).unwrap(), 0).unwrap().unwrap();
                 } else {
@@ -417,7 +437,7 @@ wait(Promise.resolve(41)).then(v => later = v);
 "#;
         let rt = Runtime::new().unwrap();
         Context::full(&rt).unwrap().with(|cx| {
-            set_packer(&cx);
+            set_helpers(&cx);
             let filler = "function no_one_calls_this() { return 'this' + 1 }\n".repeat(100);
             start(&cx, &bytecode(&format!("{T}{filler}"), "https://h/a.js", false, true).unwrap(), 0).unwrap().unwrap();
             let before = code_bytes(&cx);
@@ -442,7 +462,7 @@ wait(Promise.resolve(41)).then(v => later = v);
         let rt = Runtime::new().unwrap();
         let cx = Context::full(&rt).unwrap();
         cx.with(|cx| {
-            set_packer(&cx);
+            set_helpers(&cx);
             let many = format!("var f = [{}]; f.forEach(f => f())", (0..2000).map(|i| format!("() => {i} + 1")).collect::<Vec<_>>().join(","));
             start(&cx, &bytecode(&many, "a.js", false, true).unwrap(), 0).unwrap().unwrap();
             loose::<()>(&cx, &format!("var g = () => {{ /*{}*/ return 7 }}", "text ".repeat(300 << 10)));
@@ -472,7 +492,7 @@ wait(Promise.resolve(41)).then(v => later = v);
     fn templates_stay_the_same() {
         let rt = Runtime::new().unwrap();
         Context::full(&rt).unwrap().with(|cx| {
-            set_packer(&cx);
+            set_helpers(&cx);
             const T: &str = "function tag(s) { return s } function comp() { return { deep: { render: () => tag`<b>${1}</b>` } } } function plain() { return () => 1 } var a = comp(); plain();";
             start(&cx, &bytecode(T, "a.js", false, true).unwrap(), 0).unwrap().unwrap();
             for early in [true, false] {
@@ -491,7 +511,7 @@ wait(Promise.resolve(41)).then(v => later = v);
     fn texts_go_with_their_functions() {
         let rt = Runtime::new().unwrap();
         Context::full(&rt).unwrap().with(|cx| {
-            set_packer(&cx);
+            set_helpers(&cx);
             // Does not get smaller.
             let filler = format!("/*{}*/", (0..MIN as u32).map(|i| char::from(b'0' + (i.wrapping_mul(2654435761) >> 26) as u8)).collect::<String>());
             for i in 0..50 {
@@ -538,7 +558,7 @@ wait(Promise.resolve(41)).then(v => later = v);
         let rt = Runtime::new().unwrap();
         rt.set_loader(Names, Load(files.clone()));
         Context::full(&rt).unwrap().with(|cx| {
-            set_packer(&cx);
+            set_helpers(&cx);
             cx.globals().set("log", "").unwrap();
             let p = Module::import(&cx, files.0[0].0).and_then(|p| p.finish::<Value>());
             let why = p.err().map(|e| crate::page::js::error_text(&cx, e)).unwrap_or_default();

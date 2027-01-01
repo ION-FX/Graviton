@@ -157,7 +157,7 @@ const watch = (how, f) => {
 // The page's own address stands there as `inlineScript`, and that of a text that has been run as `injectedScript`.
 const trace = () => {
   const here = location.href.replace(/#.*$/, ''), l = [];
-  for (const s of (new Error().stack || '').split('\n')) { const m = /^\s*at (.*?) \((.*?)(:\d+:\d+)?\)$/.exec(s); if (m && !m[2].startsWith('graviton:')) l.push(`${/^</.test(m[1]) ? '' : m[1] + ' '}${m[2].split('#')[0] === here ? 'inlineScript' : m[2] === '<input>' ? 'injectedScript' : m[2]}${m[3] || ''}`); }
+  for (const s of (new Error().stack || '').split('\n')) { const m = /^\s*at (?:(.*?) \()?(.*?)(:\d+:\d+)?\)?$/.exec(s); if (m) l.push(`${!m[1] || /^</.test(m[1]) ? '' : m[1] + ' '}${m[2].split('#')[0] === here ? 'inlineScript' : m[2] === '<anonymous>' && m[3] ? 'injectedScript' : m[2]}${m[3] || ''}`); }
   return `stackDepth:${l.length}\t${l.join('\t')}`;
 };
 // Empties elements before the page gets to use them, above all scripts before they run.

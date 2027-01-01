@@ -1,7 +1,8 @@
 //! Pictures of one document: source selection, loading state and size-matched decoding.
 use super::moving::Motion;
 use super::Msg;
-use crate::css::cascade::{media_matches, Env};
+use crate::css::cascade::Env;
+use crate::css::media;
 use crate::css::parse::{split_comma, tokenize, trim};
 use crate::css::style::{cx_for, Style};
 use crate::css::values::length_px;
@@ -458,7 +459,7 @@ fn slot_width(sizes: Option<&str>, env: &Env) -> f32 {
     for q in split_comma(&tokenize(sizes.unwrap_or("100vw"))) {
         let q = trim(q);
         let Some((l, cond)) = q.split_last() else { continue };
-        if trim(cond).is_empty() || media_matches(cond, env) {
+        if trim(cond).is_empty() || media::matches(cond, env) {
             if let Some(v) = length_px(l, &cx) {
                 return v.max(1.);
             }
@@ -506,7 +507,7 @@ pub fn pick(d: &Dom, n: NodeId, env: &Env) -> Option<(String, f32)> {
             if s == n {
                 break;
             }
-            if d.tag(s) != "source" || !d.attr(s, "media").is_none_or(|m| media_matches(&tokenize(m), env)) {
+            if d.tag(s) != "source" || !d.attr(s, "media").is_none_or(|m| media::matches(&tokenize(m), env)) {
                 continue;
             }
             if !d.attr(s, "type").is_none_or(crate::css::values::shows) {

@@ -44,7 +44,7 @@ class MediaStream extends EventTarget {
   removeTrack(t) { need('MediaStream', 'removeTrack', arguments, 1); strHas('MediaStream', 'removeTrack', t); if (!this._ms.l.has(t)) return; strTake(this, t); strActive(this); }
   clone() { return new MediaStream([...this._ms.l].map(t => t.clone())); }
 }
-addHandlers(MediaStream.prototype, ['addtrack', 'removetrack', 'active', 'inactive']);
+addHandlers(MediaStream.prototype, ['addtrack', 'removetrack']);
 const strPut = (s, t) => { s._ms.l.add(t); t._mt.in.add(s._ms.ref); }, strTake = (s, t) => { s._ms.l.delete(t); t._mt.in.delete(s._ms.ref); };
 const MediaStreamTrackEvent = rtcEvent('MediaStreamTrackEvent', { track: [null, rtcSame] }, { track: MediaStreamTrack }); rtcShows(MediaStreamTrackEvent, '_rv', 'track');
 

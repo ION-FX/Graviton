@@ -63,6 +63,8 @@ pub struct Parser {
     fragment: bool,
     /// Whether templates can be the shadow trees of what they are in.
     shades: bool,
+    /// In standards mode without saying so.
+    modern: bool,
     /// Whether `<noscript>` is just text.
     pub scripting: bool,
     skip_lf: bool,
@@ -78,6 +80,14 @@ pub struct Parser {
     cr: bool,
     /// Whether to stop as soon as there is an `<html>`.
     root: bool,
+    /// Where the text of the last `<script>` begins: its line and column, from 1, or nothing if a script has written it.
+    script_at: Option<(i32, i32)>,
+    /// For that: up to where the text has been looked at, and the line and column there.
+    looked: (usize, i32, i32),
+    /// What scripts have written of the text that has not been looked at: where, and how much.
+    wrote: Vec<(usize, usize)>,
+    /// What is read now has been written by a script.
+    writing: bool,
     /// There was a `<plaintext>`: all that follows is its text, whenever it comes and whoever writes it.
     plain: bool,
 }
@@ -588,7 +598,7 @@ fn among(dom: &Dom, n: NodeId, l: &[&str]) -> bool {
 impl Parser {
     pub fn new(src: String) -> Parser {
         let mut cr = false;
-        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], written_with: HashMap::default(), mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, shades: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false, plain: false }
+        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], written_with: HashMap::default(), mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, shades: false, modern: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false, script_at: None, looked: (0, 1, 1), wrote: vec![], writing: false, plain: false }
     }
 
     /// How far it has got in the text that came from the server, or a bit less. After `<plaintext>`
@@ -599,6 +609,11 @@ impl Parser {
     /// The text is of a page, or a script trusts it as much.
     pub fn with_shades(mut self) -> Parser {
         self.shades = true;
+        self
+    }
+    /// A page without a doctype, which other pages need, as the text in `srcdoc`.
+    pub fn modern(mut self, on: bool) -> Parser {
+        self.modern = on;
         self
     }
     /// Stops once before anything is in the document.
@@ -669,9 +684,43 @@ impl Parser {
         let s = lines(s.into(), &mut false);
         let at = self.ins.max(self.pos);
         self.src.insert_str(at, &s);
+        match self.wrote.iter().position(|w| at <= w.0 + w.1) {
+            Some(i) => {
+                let inside = self.wrote[i].0 <= at;
+                if inside { self.wrote[i].1 += s.len() } else { self.wrote.insert(i, (at, s.len())) }
+                self.wrote[i + 1..].iter_mut().for_each(|w| w.0 += s.len());
+            }
+            None => self.wrote.push((at, s.len())),
+        }
         self.ins = at + s.len();
         self.written += s.len();
         self.seen = 0;
+    }
+    /// Where the text of the script that has just ended began in the page, if it was there from the start.
+    pub fn script_at(&self) -> Option<(i32, i32)> {
+        self.script_at
+    }
+    fn look(&mut self) {
+        let (mut from, mut line, mut col) = self.looked;
+        // Without what scripts have written. Columns count as strings of scripts do.
+        while from < self.pos {
+            let w = self.wrote.first().copied().filter(|w| w.0 < self.pos);
+            let to = w.map_or(self.pos, |w| w.0.max(from));
+            let t = &self.src[from..to];
+            line += t.matches('\n').count() as i32;
+            let (rest, old) = t.rfind('\n').map_or((t, col), |i| (&t[i + 1..], 1));
+            col = old + rest.encode_utf16().count() as i32;
+            from = to;
+            if let Some(w) = w {
+                from = (w.0 + w.1).min(self.pos).max(from);
+                if from == w.0 + w.1 {
+                    self.wrote.remove(0);
+                } else {
+                    self.wrote[0] = (from, w.0 + w.1 - from);
+                }
+            }
+        }
+        self.looked = (self.pos, line, col);
     }
     /// A script starts, which may write. Returns what `script_ends` wants to have.
     pub fn script_starts(&mut self) -> usize {
@@ -687,7 +736,9 @@ impl Parser {
     pub fn run_written(&mut self, dom: &mut Dom) -> Step {
         let rest = self.src.split_off(self.ins);
         let open = std::mem::replace(&mut self.open, true);
+        let was = std::mem::replace(&mut self.writing, true);
         let r = self.go_on(dom);
+        self.writing = was;
         // Text is only held back if there may be something else at the end of it.
         if matches!(r, Step::More) && !self.src[self.pos..].contains(['<', '&']) {
             let t = self.src[self.pos..].to_string();
@@ -1198,6 +1249,10 @@ impl Parser {
             Tok::Start { name, attrs, self_close } => {
                 let ns = dom.el(self.around()).unwrap().ns;
                 let el = self.insert_el(dom, &name, ns, attrs, false);
+                if name == "script" {
+                    self.look();
+                    self.script_at = (!self.writing).then_some((self.looked.1, self.looked.2));
+                }
                 if self_close {
                     self.stack.pop();
                     if name == "script" {
@@ -1233,6 +1288,10 @@ impl Parser {
 
     fn raw(&mut self, dom: &mut Dom, name: &str, attrs: Vec<(String, String)>, foster: bool) -> NodeId {
         let el = self.insert_el(dom, name, Ns::Html, attrs, foster);
+        if name == "script" {
+            self.look();
+            self.script_at = (!self.writing).then_some((self.looked.1, self.looked.2));
+        }
         let mut s = whole(self.raw_until(name));
         if matches!(name, "textarea" | "title") {
             s = decode_entities(&s, false);
@@ -1282,7 +1341,7 @@ impl Parser {
                     Tok::Text(_) if blank => return None,
                     _ => {}
                 }
-                dom.quirks = true;
+                dom.quirks = !self.modern;
                 self.mode = BeforeHtml;
                 self.html(dom, t, foster)
             }

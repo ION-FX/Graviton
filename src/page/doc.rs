@@ -6,7 +6,8 @@ use super::images::{self, Images};
 use super::serve::{self, Seat};
 use super::stage::{Drawn, Stage};
 use super::{Msg, Open, Part};
-use crate::css::cascade::{media_matches, Env, Sheet, Stylist};
+use crate::css::cascade::{Env, Sheet, Stylist};
+use crate::css::media;
 use crate::css::parse::{forget_sheets, linked_sheet, parse_sheet_at, tokenize, valid_rules, Import, Rule, Tok};
 use crate::css::style::*;
 use crate::css::values::{Image, Len, Rgba};
@@ -195,6 +196,8 @@ pub struct Doc {
     pub sheets_dirty: bool,
     /// How often the text of a `<style>` changed.
     pub style_texts: u32,
+    /// What scripts have made of the styles of some elements lately: the text that is in the attribute, and what it says.
+    pub written: HashMap<NodeId, (String, Vec<crate::css::parse::Decl>)>,
     /// Layout has to start over. Changes of single nodes go to `Dom::lay` instead.
     pub need_layout: bool,
     /// Fonts came or went since the last styling.
@@ -291,6 +294,8 @@ pub struct Doc {
     pub soon: Vec<(Rc<str>, &'static str)>,
     pub sheet_events: Vec<(NodeId, bool)>,
     pub scroll_events: Vec<NodeId>,
+    /// What has come to where it was to go.
+    pub scroll_ends: Vec<NodeId>,
     /// Running smooth scrolls: node → (from, to, start time).
     pub glides: HashMap<NodeId, ((f32, f32), (f32, f32), f64)>,
     pub layouts: u32,
@@ -377,6 +382,7 @@ impl Doc {
             scale,
             sheets_dirty: true,
             style_texts: 0,
+            written: HashMap::default(),
             need_layout: true,
             new_fonts: false,
             need_paint: true,
@@ -436,6 +442,7 @@ impl Doc {
             soon: vec![],
             sheet_events: vec![],
             scroll_events: vec![],
+            scroll_ends: vec![],
             glides: HashMap::default(),
             layouts: 0,
             finds: vec![],
@@ -904,7 +911,7 @@ impl Doc {
     }
     /// Whether anything changed since the last frame.
     pub fn wants_frame(&self) -> bool {
-        self.need_paint || self.need_layout || self.sheets_dirty || self.d.relayout || self.d.full_restyle || !self.d.moved.is_empty() || !self.d.dirty.is_empty() || !self.d.dirty_kids.is_empty() || !self.d.has_checks.is_empty() || !self.d.has_rows.is_empty() || !self.scroll_events.is_empty() || !self.st.events.is_empty()
+        self.need_paint || self.need_layout || self.sheets_dirty || self.d.relayout || self.d.full_restyle || !self.d.moved.is_empty() || !self.d.dirty.is_empty() || !self.d.dirty_kids.is_empty() || !self.d.has_checks.is_empty() || !self.d.has_rows.is_empty() || !self.scroll_events.is_empty() || !self.scroll_ends.is_empty() || !self.st.events.is_empty()
     }
     /// Stylesheets still loading: these hold back scripts and the first paint.
     pub fn sheets_pending(&self) -> bool {
@@ -1218,7 +1225,7 @@ impl Doc {
             return;
         }
         self.sources.insert(n, Source { url: u.to_string(), ..Default::default() });
-        if self.parsing && self.d.attr(n, "media").is_none_or(|m| media_matches(&tokenize(m), &self.st.env)) {
+        if self.parsing && self.d.attr(n, "media").is_none_or(|m| media::matches(&tokenize(m), &self.st.env)) {
             self.loose.remove(&n);
         } else {
             self.loose.insert(n);
@@ -1261,7 +1268,7 @@ impl Doc {
         let rel = low("rel");
         let has = |k: &str| rel.split_ascii_whitespace().any(|r| r == k);
         let (module, later, what, ty) = (has("modulepreload"), !has("preload"), low("as"), low("type"));
-        if !(module || has("preload") || has("prefetch")) || !a("media").is_none_or(|m| media_matches(&tokenize(m), &self.st.env)) {
+        if !(module || has("preload") || has("prefetch")) || !a("media").is_none_or(|m| media::matches(&tokenize(m), &self.st.env)) {
             return;
         }
         let shows = ty.is_empty() || match what.as_str() {
@@ -1524,7 +1531,7 @@ impl Doc {
     }
     fn push(&mut self, scope: NodeId, rules: Rc<Vec<Rule>>, media: Vec<Tok>, out: &mut Vec<Sheet>, depth: u32, at: NodeId) {
         if depth < 8 {
-            let on = media_matches(&media, &self.st.env);
+            let on = media::matches(&media, &self.st.env);
             for r in rules.iter() {
                 if on {
                     self.st.name_layers(r);
@@ -1918,16 +1925,10 @@ impl Doc {
         }
     }
 
-    /// Client rects as scripts see them. An element without a box has none, unless it is
-    /// `display: contents`; what is in a hidden one isn't looked at, there can be thousands.
+    /// Client rects as scripts see them. An element without a box has none, and that is also so for
+    /// `display: contents`, whatever is in it.
     pub fn rects(&self, n: NodeId) -> Vec<Rect> {
-        if self.l.box_of(n) != 0 {
-            return self.l.rects(&self.d, n);
-        }
-        if !self.st.styles.get(n as usize).is_some_and(|s| s.as_ref().is_some_and(|s| s.display == Display::Contents)) {
-            return vec![];
-        }
-        self.d.flat_children(n).into_iter().flat_map(|c| self.rects(c)).collect()
+        if self.l.box_of(n) != 0 { self.l.rects(&self.d, n) } else { vec![] }
     }
     pub fn bounding(&self, n: NodeId) -> Rect {
         Layout::union(&self.rects(n))
@@ -2011,6 +2012,9 @@ impl Doc {
             self.set_scroll(n, a.0 + (z.0 - a.0) * k, a.1 + (z.1 - a.1) * k);
             if t >= 1. {
                 self.glides.remove(&n);
+                if a != z {
+                    self.scrolled(n);
+                }
             }
         }
     }
@@ -2042,16 +2046,27 @@ impl Doc {
         let v = ((self.l.within(b, x, mx) * k).round() / k, (y.clamp(0., my) * k).round() / k);
         let old = self.l.scroll_of(&self.d, b);
         let Some(e) = self.d.el_mut(n) else { return false };
+        // It may have been further than there is something now.
+        let same = v == old && v == e.scroll;
         e.scroll = v;
-        if v == old {
+        if same {
             return false;
         }
         self.need_paint = true;
         if !self.scroll_events.contains(&n) {
             self.scroll_events.push(n);
         }
+        if !self.glides.contains_key(&n) && !(b == 0 && self.glides.contains_key(&0)) {
+            self.scrolled(n);
+        }
         self.load_visible();
         true
+    }
+    fn scrolled(&mut self, n: NodeId) {
+        let n = if n == 0 || self.scroll_box(n) == Some(0) { self.d.html() } else { n };
+        if !self.scroll_ends.contains(&n) {
+            self.scroll_ends.push(n);
+        }
     }
     pub fn scroll_to(&mut self, n: NodeId, x: f32, y: f32, smooth: bool) {
         let from = self.scroll(n);
@@ -2245,8 +2260,14 @@ pub fn split_rules(css: &str) -> Vec<String> {
         match b[i] {
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 cur.push_str(&css[st..i]);
+                let from = i;
                 i = css[i + 2..].find("*/").map_or(b.len(), |e| i + e + 4);
                 st = i;
+                // Two words do not become one.
+                let word = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'\\' | b'#' | b'@' | 0x80..));
+                if word(b[..from].last()) && word(b.get(i)) {
+                    cur.push_str("/**/");
+                }
                 continue;
             }
             q @ (b'"' | b'\'') => {

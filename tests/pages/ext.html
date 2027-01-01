@@ -24,7 +24,7 @@ addEventListener('load', () => {
   const d = document.documentElement.dataset, all = [];
   const add = (name, got, want) => { all[all.length] = { name, ok: got === want, got: String(got) }; };
   const wanted = {
-    world: 'undefined,extension,shared,{"a":1},DIV', expando: 'undefined', id: true, text: 'Hi you, there', manifest: 'Graviton checks', who: 'true,0,true,true', later: '{"word":"module","got":[1,null,"å"]}',
+    world: 'undefined,extension,shared,{"a":1},DIV', 'no texts as code': 'EvalError,EvalError,EvalError,EvalError', expando: 'undefined', id: true, text: 'Hi you, there', manifest: 'Graviton checks', who: 'true,0,true,true', later: '{"word":"module","got":[1,null,"å"]}',
     callback: 'undefined The message port closed before a response was received.', port: '{"name":"pipe","back":42}', storage: '{"k":{"deep":[1]},"other":"default"}', changed: 'sync{"newValue":1}', installed: 'install',
     'not here': 'undefined,undefined,undefined,undefined', module: 'module', 'closed tree': 'null,in,null', own: true,
     'own frame': 'hello true', channel: 'page heard news', worker: 42, database: '{"deep":[1]}',

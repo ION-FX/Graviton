@@ -119,6 +119,7 @@ pub(super) fn may_break(p: Option<char>, a: char, b: char, keep: bool) -> bool {
 }
 /// The distance from `x` to the next tab stop.
 fn to_stop(x: f32, tab: f32, n: f32) -> f32 {
+    let n = if n < 0. { 8. } else { n };
     let d = tab - x.rem_euclid(tab);
     // Less than half a space would be hard to see.
     if d < tab / n / 2. { d + tab } else { d }
@@ -352,7 +353,7 @@ impl Lx<'_> {
                                 }
                                 let g = self.fonts.shape(&set, st.font_size, if c == ' ' { &t[i..z] } else { " " });
                                 let w = Self::glyph_w(&g, st.letter_spacing) + st.word_spacing * g.len() as f32;
-                                let x = if c == '\t' { w * st.ink.tab_size } else { 0. };
+                                let x = if c != '\t' { 0. } else if st.ink.tab_size < 0. { -st.ink.tab_size } else { w * st.ink.tab_size };
                                 let lv = level(s as usize + i);
                                 let d = match out.last() {
                                     Some(p) if c == ' ' && p.k == TK::Word && p.b == b && (p.lv | lv) & 1 == 0 => self.fonts.kern(&set, st.font_size, p.g.last(), g.first()),

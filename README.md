@@ -94,6 +94,7 @@ cookies, history and the cache are kept in `~/.local/share/graviton`.
 `tools/release.sh` makes the program for the download page. It lets a first build count what runs
 while it works through the small site in `tests/train`, and builds again with these counts. The result
 needs about 5 % less processor time. It takes about ten minutes, gcc and `rustup component add llvm-tools`.
+`tools/build-windows.sh` does the same on Windows.
 `tools/publish.sh NOTES.md` signs that program and puts it on GitHub as a release.
 
 `tools/build-media.sh` builds the free decoders that come with the packages, on Linux and for Windows as well. A Graviton
@@ -356,7 +357,8 @@ interface (`--ui`), as `--headless` has no ad blocker.
 action prints what the current page spends memory on. `verify:` computes styles and
 layout of the page from scratch and lists where the step-by-step result was
 different; `check:` does the same for the pixels. `GRAVITON_LOG=net` lists
-every request, `GRAVITON_LOG=time` every step of 2 ms or more.
+every request, `GRAVITON_LOG=time` every step of 2 ms or more. With
+`GRAVITON_STACKS=1` the stacks of errors show the functions of the browser's own scripts.
 
 ## Helping
 

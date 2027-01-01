@@ -5,7 +5,7 @@ let idbAll = null;
 const idb = () => idbAll || (idbAll = idbMake());
 for (const k of 'IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRecord IDBRequest IDBTransaction IDBVersionChangeEvent indexedDB'.split(' ')) Object.defineProperty(G, k, {
   get() { const v = idb().all[k]; if (k !== 'indexedDB') hide(G, k, v); return v; },
-  set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: k === 'indexedDB', configurable: true,
+  set: k === 'indexedDB' ? undefined : v => { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: k === 'indexedDB', configurable: true,
 });
 // How things are stored that are no plain objects: a name and what belongs to it, and back again. These are on
 // the disks of users: a name and what comes with it never changes its meaning, only new names can come.
@@ -45,7 +45,6 @@ function idbUsage() {
 
 function idbMake() {
   const BACK = 1, ONCE = 2, VALUES = 4, ALL = 8, LOWER_OPEN = 16, UPPER_OPEN = 32;
-  const DOMStringList = listType('DOMStringList'); def(DOMStringList.prototype, { contains(s) { return Array.prototype.includes.call(this, `${s}`); } }); Object.defineProperty(DOMStringList.prototype, Symbol.toStringTag, { value: 'DOMStringList', configurable: true });
   if (!('DOMStringList' in G)) hide(G, 'DOMStringList', DOMStringList);
   const names = l => listOf(DOMStringList, [...l].sort());
   const err = (name, text) => new DOMException(text, name);

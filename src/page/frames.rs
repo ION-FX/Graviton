@@ -16,7 +16,7 @@ use crate::net::times::Note;
 use crate::net::url::Url;
 use crate::net::{net, Kind, Response, Verdict};
 use rquickjs::{Ctx, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -81,6 +81,11 @@ pub struct Within {
     pub csp: Arc<Live>,
     /// The place of that page among those that can have a service worker, or 0.
     pub seat: u32,
+    /// Its element has said already that the empty page is there, as it does so at once when a script puts it
+    /// into a page.
+    pub told: AtomicBool,
+    /// What the frame says of that page next is no news then.
+    pub known: AtomicBool,
 }
 impl Within {
     /// The site that a page of `site` in this frame is part of: the top one, or one in between
@@ -132,6 +137,7 @@ pub struct Kid {
     full: bool,
     /// What `sandbox` left it when it was made. Its pages are held to that for as long as it lives.
     allow: Option<Allow>,
+    within: Arc<Within>,
 }
 
 impl Drop for Kid {
@@ -150,6 +156,8 @@ pub struct Frames {
     /// So many of them were in use when scripts were asked last, and when that was.
     in_use: usize,
     asked: Option<Instant>,
+    /// Those that have no window yet, but have told that they are there, see `Within::told`.
+    pub told: HashSet<NodeId>,
     pub look: Look,
     /// The page is a frame that is out of sight itself.
     pub hidden: bool,
@@ -284,6 +292,10 @@ fn source(d: &Doc, n: NodeId) -> Option<Source> {
     }
     has_page(d, &u).then_some(Source::At(u))
 }
+/// Whether an element has a frame without a page of its own.
+pub fn empty(d: &Doc, n: NodeId) -> bool {
+    source(d, n) == Some(Source::Blank)
+}
 fn has_page(d: &Doc, u: &Url) -> bool {
     matches!(u.scheme.as_str(), "http" | "https" | "data" | "blob") || u.is_ext() || u.scheme == "file" && d.url.scheme == "file"
 }
@@ -323,6 +335,7 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
     shut(&mut d, n, matches!(v, Verdict::Block));
     let above: Vec<(u32, Url)> = std::iter::once((h.win, from.clone())).chain(h.within.iter().flat_map(|w| w.above.iter().cloned())).collect();
     let mut fr = h.frames.borrow_mut();
+    let told = fr.told.remove(&n) && src == Source::Blank;
     let bad = matches!(v, Verdict::Block | Verdict::Give(..)) || matches!(&src, Source::At(u) if above.iter().filter(|a| a.1.without_fragment() == u.without_fragment()).count() > 1);
     if bad || fr.kids.len() >= MAX || above.len() > DEEP {
         d.img_events.push((n, true));
@@ -338,8 +351,9 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
     let (r, z) = place(&d, n).unwrap_or((Rect::default(), 1.));
     let (win, gen, tx) = (NEXT.fetch_add(1, Ordering::Relaxed), d.gen, d.tx.clone());
     let ups = above.iter().map(|a| a.0).collect();
-    let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark: dark.into(), csp: d.csp.clone(), seat: d.seat.as_ref().map_or(0, |s| s.no) };
-    let cfg = Config { w: r.w / z, h: r.h / z, scale: d.scale, look: fr.look.clone(), visible: d.visible, screen: h.screen, outer: h.outer.get(), privileged: false, headless: h.headless, within: Some(Arc::new(w)), around: (0, 0), sessions: Default::default() };
+    let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark: dark.into(), csp: d.csp.clone(), seat: d.seat.as_ref().map_or(0, |s| s.no), told: told.into(), known: false.into() };
+    let w = Arc::new(w);
+    let cfg = Config { w: r.w / z, h: r.h / z, scale: d.scale, look: fr.look.clone(), visible: d.visible, screen: h.screen, outer: h.outer.get(), privileged: false, headless: h.headless, within: Some(w.clone()), around: (0, 0), sessions: Default::default() };
     let up = fr.held_up.clone();
     super::frame_doc::expect(win, ups, if let Source::At(u) = &src { u.is_http().then(|| u.origin()) } else { None });
     let handle = tab::spawn(cfg, Arc::new(move |ev| {
@@ -354,7 +368,7 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
     }
     handle.send(Cmd::Open(Box::new(o)));
     d.imgs.frames.insert(n, Arc::new(Bitmap::new(0, 0)));
-    fr.kids.insert(n, Kid { handle, win, referenced: false, size: (r.w / z, r.h / z, d.scale), seen: true, fresh: true, dark, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false, allow });
+    fr.kids.insert(n, Kid { handle, win, referenced: false, size: (r.w / z, r.h / z, d.scale), seen: true, fresh: true, dark, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false, allow, within: w });
     win
 }
 /// What `sandbox` on the element of a frame leaves it, and what this page is left itself.
@@ -490,8 +504,9 @@ pub fn look(h: &Host) {
             h.doc.borrow_mut().frame_news.push((n, new));
         } else if window(h, n) == 0 && new {
             // Empty frames are ready at once.
+            let told = h.frames.borrow_mut().told.remove(&n);
             let mut d = h.doc.borrow_mut();
-            if !d.img_events.contains(&(n, true)) {
+            if !told && !d.img_events.contains(&(n, true)) {
                 d.img_events.push((n, true));
             }
         }
@@ -602,7 +617,11 @@ pub fn news(cx: &Ctx, h: &Host, n: NodeId, win: u32, ev: Out) {
             }
         }
         Out::Loading(false) => {
-            kid(&mut |k| k.loading = false);
+            let mut known = false;
+            kid(&mut |k| (k.loading, known) = (false, k.within.known.swap(false, Ordering::SeqCst)));
+            if known {
+                return;
+            }
             h.arm();
             fire(cx, h, n as i64, "Event", "load", false, false, None);
         }
@@ -753,8 +772,8 @@ pub fn focus_moved(cx: &Ctx, h: &Host, from: NodeId, to: NodeId) {
     }
 }
 
-/// Lets a frame have what the pointer does in it. Returns whether one did.
-pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) -> bool {
+/// Lets a frame have what the pointer does in it, and where it was `before` that. Returns whether one did.
+pub fn mouse(cx: &Ctx, h: &Host, m: Mouse, before: &[Mouse]) -> bool {
     if h.frames.borrow().kids.is_empty() {
         return false;
     }
@@ -783,7 +802,9 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) -> bool {
         input::hover(cx, h, t);
     }
     let Some((r, k)) = place(&h.doc.borrow(), t) else { return true };
-    to(t, Mouse { x: (m.x - r.x) / k, y: (m.y - r.y) / k, ..m });
+    for m in before.iter().chain([&m]) {
+        to(t, Mouse { x: (m.x - r.x) / k, y: (m.y - r.y) / k, ..*m });
+    }
     if m.kind == MouseKind::Down {
         // After the frame has heard of it, as the focus only moves after `mousedown`.
         input::focus(cx, h, t, false, false);
@@ -840,7 +861,7 @@ mod tests {
     fn who_may_embed() {
         let u = |s: &str| Url::parse(s).unwrap();
         let ok = |head: (&str, &str), above: &[&str]| {
-            let w = Within { win: 1, above: above.iter().map(|a| (0, u(a))).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default(), seat: 0 };
+            let w = Within { win: 1, above: above.iter().map(|a| (0, u(a))).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default(), seat: 0, told: Default::default(), known: Default::default() };
             let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![(head.0.into(), head.1.into())], body: Default::default(), redirected: false, times: Default::default() };
             may_show(&r, &w)
         };
@@ -879,7 +900,7 @@ mod tests {
     }
     #[test]
     fn site_around() {
-        let w = |l: &[&str]| Within { win: 1, above: l.iter().map(|a| (0, Url::parse(a).unwrap())).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default(), seat: 0 };
+        let w = |l: &[&str]| Within { win: 1, above: l.iter().map(|a| (0, Url::parse(a).unwrap())).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default(), seat: 0, told: Default::default(), known: Default::default() };
         assert_eq!(&*w(&["https://b.org/", "https://a.org/"]).top_for("b.org"), "a.org");
         assert_eq!(&*w(&["https://x.a.org/", "https://a.org/"]).top_for("a.org"), "a.org");
         // The page around knows more than the one in the middle of the same site.

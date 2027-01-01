@@ -72,6 +72,8 @@ pub struct Ui {
     pub at: (f32, f32),
     /// The same place on the screen, see `Mouse`.
     on: (f32, f32),
+    /// Where it has been since the last event that told of it.
+    passed: Vec<Mouse>,
     over: NodeId,
     down: NodeId,
     buttons: u32,
@@ -189,6 +191,13 @@ struct Carry {
 }
 
 impl Ui {
+    /// The pointer was here, but there is something newer to tell already.
+    pub fn passed(&mut self, m: Mouse) {
+        // More than that comes together only if a page is busy for seconds.
+        if self.passed.len() < 10_000 {
+            self.passed.push(m);
+        }
+    }
     /// Everything that depends on the pointer is worked out and reported anew.
     pub fn look_again(&mut self, at: (f32, f32)) {
         self.at = at;
@@ -389,11 +398,32 @@ pub fn focus(cx: &Ctx, h: &Host, n: NodeId, scroll: bool, key: bool) {
     if target != 0 {
         h.ui.borrow_mut().start = target;
     }
+    let ev = |n: NodeId, t: &str, bubbles: bool, rel: NodeId| {
+        if n != 0 {
+            let o = Object::new(cx.clone()).unwrap();
+            let _ = o.set("relatedTarget", rel);
+            fire(cx, h, n as i64, "FocusEvent", t, bubbles, false, Some(o));
+        }
+    };
+    if old != 0 {
+        // As long as the old one hears that it is over, nothing has the focus.
+        {
+            let mut d = h.doc.borrow_mut();
+            d.d.touch_focus(old);
+            d.d.focus = 0;
+            d.need_paint = true;
+        }
+        ev(old, "blur", false, target);
+        ev(old, "focusout", true, target);
+        if h.doc.borrow().d.focus != 0 {
+            return;
+        }
+    }
+    // It may be gone by now.
+    let target = if target != 0 && focusable(&h.doc.borrow(), target) { target } else { 0 };
     {
         let mut d = h.doc.borrow_mut();
-        for x in [old, target] {
-            d.d.touch_focus(x);
-        }
+        d.d.touch_focus(target);
         (d.d.focus, d.d.key_focus) = (target, key || !d.d.by_mouse || target != 0 && is_text_input(&d.d, target));
         d.need_paint = true;
         d.caret_on = true;
@@ -414,15 +444,6 @@ pub fn focus(cx: &Ctx, h: &Host, n: NodeId, scroll: bool, key: bool) {
             d.select(p, p);
         }
     }
-    let ev = |n: NodeId, t: &str, bubbles: bool, rel: NodeId| {
-        if n != 0 {
-            let o = Object::new(cx.clone()).unwrap();
-            let _ = o.set("relatedTarget", rel);
-            fire(cx, h, n as i64, "FocusEvent", t, bubbles, false, Some(o));
-        }
-    };
-    ev(old, "blur", false, target);
-    ev(old, "focusout", true, target);
     frames::focus_moved(cx, h, old, target);
     if h.doc.borrow().d.focus == target {
         ev(target, "focus", false, old);
@@ -716,6 +737,7 @@ pub fn run_address(cx: &Ctx, h: &Host, href: &str) {
     let strict = h.doc.borrow().csp.strict() != 0;
     let code = if strict { super::js::call::<_, Option<String>>(cx, h, "addressText", (code,)).flatten() } else { Some(code) };
     if let Some(code) = code {
+        super::js::starts_at(cx, None, (1, 1), true);
         eval(cx, h, &code, "javascript:");
     }
 }
@@ -1020,7 +1042,8 @@ pub fn unlock_pointer(cx: &Ctx, h: &Host) {
 }
 
 /// Mouse events while locked go to the locked element, with a fixed `clientX`/`clientY` and real deltas.
-fn mouse_locked(cx: &Ctx, h: &Host, m: Mouse, n: NodeId) {
+fn mouse_locked(cx: &Ctx, h: &Host, m: Mouse, n: NodeId, passed: &[Mouse]) {
+    let (mut from, still) = (h.ui.borrow().last_raw, (h.ui.borrow().at, h.ui.borrow().on));
     {
         let mut u = h.ui.borrow_mut();
         if m.kind == MouseKind::Move {
@@ -1038,13 +1061,20 @@ fn mouse_locked(cx: &Ctx, h: &Host, m: Mouse, n: NodeId) {
     }
     match m.kind {
         MouseKind::Move => {
-            for (cls, ty) in [("PointerEvent", "pointermove"), ("MouseEvent", "mousemove")] {
-                if listens(h, ty) {
+            let k = h.doc.borrow().scale;
+            let round = |v: f32| (v * k).round() / k;
+            let all: Vec<[f32; 6]> = passed.iter().chain([&m]).map(|m| {
+                let by = locked_delta(from, (m.x, m.y));
+                from = (m.x, m.y);
+                [round(still.0 .0), round(still.0 .1), still.1 .0.round(), still.1 .1.round(), round(by.0), round(by.1)]
+            }).collect();
+            for (cls, ty) in [("PointerEvent", "pointerrawupdate"), ("PointerEvent", "pointermove"), ("MouseEvent", "mousemove")] {
+                if listens(h, ty) && (ty != "pointerrawupdate" || h.secure()) {
                     let p = props(cx, h, 0, m.mods, 0);
-                    if ty == "pointermove" {
-                        let _ = p.set("button", -1);
+                    if cls == "PointerEvent" {
+                        let _ = (p.set("button", -1), p.set("places", all.concat()));
                     }
-                    fire(cx, h, n as i64, cls, ty, true, true, Some(p));
+                    fire(cx, h, n as i64, cls, ty, true, ty != "pointerrawupdate", Some(p));
                 }
             }
         }
@@ -1076,6 +1106,7 @@ fn mouse_locked(cx: &Ctx, h: &Host, m: Mouse, n: NodeId) {
 
 pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) {
     h.arm();
+    let passed = std::mem::take(&mut h.ui.borrow_mut().passed);
     if m.kind == MouseKind::Down {
         h.doc.borrow_mut().d.by_mouse = true;
     }
@@ -1086,17 +1117,18 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) {
         } else if m.kind == MouseKind::Leave {
             return;
         } else {
-            return mouse_locked(cx, h, m, n);
+            return mouse_locked(cx, h, m, n, &passed);
         }
     }
     if m.kind == MouseKind::Leave {
-        frames::mouse(cx, h, m);
+        frames::mouse(cx, h, m, &[]);
         if h.ui.borrow().drag == Drag::None && h.ui.borrow().carry.is_none() {
             h.ui.borrow_mut().at = (-1., -1.);
             hover(cx, h, 0);
         }
         return;
     }
+    let from = h.ui.borrow().at;
     {
         let mut u = h.ui.borrow_mut();
         u.by = if m.kind == MouseKind::Move && u.at.0 >= 0. { (m.x - u.at.0, m.y - u.at.1) } else { (0., 0.) };
@@ -1111,7 +1143,7 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) {
     if h.ui.borrow().popup.is_some() && popup_mouse(cx, h, m) {
         return;
     }
-    if frames::mouse(cx, h, m) {
+    if frames::mouse(cx, h, m, &passed) {
         return;
     }
     if m.kind == MouseKind::Down {
@@ -1119,13 +1151,13 @@ pub fn mouse(cx: &Ctx, h: &Host, m: Mouse) {
         h.ui.borrow_mut().had = had;
     }
     match m.kind {
-        MouseKind::Move => mouse_move(cx, h, m),
+        MouseKind::Move => mouse_move(cx, h, m, from, &passed),
         MouseKind::Down => mouse_down(cx, h, m),
         _ => mouse_up(cx, h, m),
     }
 }
 
-fn mouse_move(cx: &Ctx, h: &Host, m: Mouse) {
+fn mouse_move(cx: &Ctx, h: &Host, m: Mouse, from: (f32, f32), passed: &[Mouse]) {
     let win = h.ui.borrow().win;
     if let Some((x, y)) = win {
         if (m.x - x).abs() + (m.y - y).abs() > 3. {
@@ -1162,16 +1194,29 @@ fn mouse_move(cx: &Ctx, h: &Host, m: Mouse) {
     }
     recapture(cx, h, m.mods);
     let t = target_at(h, m.x, m.y);
-    hover(cx, h, t);
-    let mute = h.ui.borrow().mute;
-    for (cls, ty) in [("PointerEvent", "pointermove"), ("MouseEvent", "mousemove")] {
-        if listens(h, ty) && !(mute && ty == "mousemove") {
+    let k = h.doc.borrow().scale;
+    let round = |v: f32| (v * k).round() / k;
+    let mut at = from;
+    let all: Vec<[f32; 6]> = passed.iter().chain([&m]).map(|m| {
+        let by = if at.0 >= 0. { (m.x - at.0, m.y - at.1) } else { (0., 0.) };
+        at = (m.x, m.y);
+        [round(m.x), round(m.y), m.on.0.round(), m.on.1.round(), round(by.0), round(by.1)]
+    }).collect();
+    let moved = |ty: &str| {
+        if listens(h, ty) {
             let p = props(cx, h, 0, m.mods, 0);
-            if ty == "pointermove" {
-                let _ = p.set("button", -1);
-            }
-            fire(cx, h, t as i64, cls, ty, true, true, Some(p));
+            let _ = (p.set("button", -1), p.set("places", all.concat()));
+            fire(cx, h, t as i64, "PointerEvent", ty, true, ty == "pointermove", Some(p));
         }
+    };
+    // This one does not wait for anything, so it also comes before what `hover` tells.
+    if h.secure() {
+        moved("pointerrawupdate");
+    }
+    hover(cx, h, t);
+    moved("pointermove");
+    if listens(h, "mousemove") && !h.ui.borrow().mute {
+        fire(cx, h, t as i64, "MouseEvent", "mousemove", true, true, Some(props(cx, h, 0, m.mods, 0)));
     }
     match drag {
         Drag::Text => {
@@ -1328,7 +1373,7 @@ fn mouse_down(cx: &Ctx, h: &Host, m: Mouse) {
     if let Some((b, v, t)) = bar {
         let grab = if t.contains(m.x, m.y) { if v { m.y - t.y } else { m.x - t.x } } else if v { t.h / 2. } else { t.w / 2. };
         h.ui.borrow_mut().drag = Drag::Bar(b, v, grab);
-        return mouse_move(cx, h, m);
+        return mouse_move(cx, h, m, (m.x, m.y), &[]);
     }
     let t = target_at(h, m.x, m.y);
     hover(cx, h, t);
@@ -1425,6 +1470,10 @@ fn mouse_down(cx: &Ctx, h: &Host, m: Mouse) {
     };
     if let Some(src) = src {
         h.ui.borrow_mut().carry = Some(Carry { src, from: (m.x, m.y), ..Default::default() });
+        return;
+    }
+    // Nothing begins in a box to tick or the like, as there is no text.
+    if tag == "input" && !is_text_input(&h.doc.borrow().d, t) {
         return;
     }
     // Pages can forbid that something gets selected.
@@ -2625,6 +2674,34 @@ mod tests {
         assert_eq!((around_in(&l, 4, 3, false), around_in(&l, 7, 3, false), around_in(&l, 7, 2, false), around_in(&l, 7, 2, true)), ((0, 6), (6, 12), (6, 8), (0, 12)));
         assert_eq!((word_step(&v, 5, true), word_step(&v, 0, false), word_step(&v, 5, false)), (3, 2, 7));
     }
+    /// A page that was busy hears of the pointer once, but of all the places that it was at. And what is to be ticked
+    /// is no text that somebody begins to select.
+    #[test]
+    fn nothing_of_the_pointer_is_lost() {
+        crate::page::worlds::tests::page("<body style='margin:0'><input type=checkbox style='position:absolute;left:100px;top:100px;width:20px;height:20px;margin:0'><p style='position:absolute;left:0;top:200px;margin:0'>text</p>", |js, said| {
+            js.cx.with(|cx| {
+                let h = &js.host;
+                let to = |kind, x: f32, y: f32| Mouse { kind, x, y, on: (x + 5., y + 50.), button: 0, mods: Mods::default() };
+                cx.eval::<(), _>("for (const t of ['pointerrawupdate', 'pointermove', 'mousemove', 'selectstart', 'click']) addEventListener(t, e => {
+                    const l = e.getCoalescedEvents ? e.getCoalescedEvents() : [], v = e => [e.clientX, e.clientY, e.screenX, e.screenY, e.movementX, e.movementY].join();
+                    console.log(e.type + ' ' + e.target.nodeName + (e.type === 'mousemove' ? ' ' + v(e) : '') + l.map(c => ' ' + v(c) + (c !== e && c.isTrusted && c instanceof PointerEvent && c.target === e.target && c.type === e.type && !c.bubbles && !c.getCoalescedEvents().length ? '' : '!')).join(''));
+                })").unwrap();
+                mouse(&cx, h, to(MouseKind::Move, 10., 10.));
+                h.ui.borrow_mut().passed(to(MouseKind::Move, 30., 11.));
+                h.ui.borrow_mut().passed(to(MouseKind::Move, 60., 80.));
+                mouse(&cx, h, to(MouseKind::Move, 105., 106.));
+                for (x, y) in [(105., 106.), (5., 205.)] {
+                    mouse(&cx, h, to(MouseKind::Down, x, y));
+                    mouse(&cx, h, to(MouseKind::Up, x, y));
+                }
+            });
+            let l = ["10,10,15,60,10,10", "30,11,35,61,20,1 60,80,65,130,30,69 105,106,110,156,45,26"];
+            let moved = |to: &str, l: &str, sum: &str| ["pointerrawupdate", "pointermove"].map(|t| format!("log: {t} {to} {l}")).into_iter().chain([format!("log: mousemove {to} {sum}")]).collect::<Vec<_>>();
+            let want = [moved("HTML", l[0], l[0]), moved("INPUT", l[1], "105,106,110,156,95,96"), vec!["log: click INPUT".into(), "log: selectstart P".into(), "log: click P".into()]].concat();
+            assert_eq!(said(), want);
+        });
+    }
+
     #[test]
     fn pointer_lock_deltas_and_codes() {
         assert_eq!(locked_delta((100., 200.), (130., 180.)), (30., -20.));

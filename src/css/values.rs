@@ -483,7 +483,15 @@ fn product(t: &[Tok], cx: &Cx) -> Option<Val> {
     acc
 }
 
+/// How many dots there are to a pixel, as in `2x`.
+pub fn density(t: &Tok, cx: &Cx) -> Option<f32> {
+    let v = val(t, cx)?;
+    (v.kind == Kind::Num).then(|| v.scalar()).flatten()
+}
 pub fn number(t: &Tok, cx: &Cx) -> Option<f32> {
+    if let Tok::Dim(..) = t {
+        return None;
+    }
     let v = val(t, cx)?;
     (v.kind == Kind::Num).then(|| v.scalar()).flatten()
 }
@@ -935,6 +943,8 @@ pub struct Gradient {
     pub stops: Vec<(Rgba, Option<Len>)>,
     pub repeat: bool,
     pub oklab: bool,
+    /// What is between the brackets, as a page reads it.
+    pub text: Rc<str>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Image {
@@ -1049,10 +1059,24 @@ fn first_gradient(a: &[Tok], cx: &Cx) -> Option<Gradient> {
         stops.push((color(c.first()?, cx)?, Some(Len::Pct(at))));
     }
     stops.sort_by(|a, b| a.1.as_ref().map_or(0., |l| l.px(1.)).total_cmp(&b.1.as_ref().map_or(0., |l| l.px(1.))));
-    (!stops.is_empty()).then_some(Gradient { kind, stops, repeat: false, oklab: false })
+    (!stops.is_empty()).then_some(Gradient { kind, stops, repeat: false, oklab: false, text: gradient_text(a, cx) })
 }
 
 /// With `old`, the words and angles of the days of `-webkit-linear-gradient(top, …)`.
+fn gradient_text(a: &[Tok], cx: &Cx) -> Rc<str> {
+    let parts = split_comma(a);
+    // From the top to the bottom is how it goes anyway.
+    let skip = parts.len() > 2 && matches!(trim(parts[0]), [Tok::Dim(180., u)] if &**u == "deg") || matches!(trim(parts[0]), [t, Tok::Ws, b] if t.is_ident("to") && b.is_ident("bottom"));
+    let one = |t: &Tok| match color(t, cx) {
+        Some(c) => c.to_css(),
+        None => match length(t, cx) {
+            Some(l) => l.to_css(),
+            None => super::parse::to_css(std::slice::from_ref(t)),
+        },
+    };
+    let l: Vec<String> = parts[skip as usize..].iter().map(|p| trim(p).iter().map(one).collect::<String>()).collect();
+    l.join(", ").into()
+}
 fn gradient(n: &str, a: &[Tok], repeat: bool, old: bool, cx: &Cx) -> Option<Gradient> {
     let mut parts = split_comma(a);
     // `center, circle cover` used to be what is `circle farthest-corner at center` now.
@@ -1215,7 +1239,7 @@ fn gradient(n: &str, a: &[Tok], repeat: bool, old: bool, cx: &Cx) -> Option<Grad
         let (a, b) = (stops.get(i.checked_sub(1)?)?.0, stops.get(i + 1)?.0);
         stops[i].0 = if oklab { mix_oklab(a, b, 0.5) } else { a.lerp(b, 0.5) };
     }
-    Some(Gradient { kind, stops, repeat, oklab })
+    Some(Gradient { kind, stops, repeat, oklab, text: gradient_text(a, cx) })
 }
 
 impl Gradient {
