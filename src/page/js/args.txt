@@ -23,6 +23,7 @@ CSS supports:1
 CSSConditionRule:0!
 CSSContainerRule:0!
 CSSCounterStyleRule:0!
+CSSFontFaceDescriptors:0!
 CSSFontFaceRule:0!
 CSSGroupingRule:0!
 CSSImportRule:0!
@@ -32,10 +33,13 @@ CSSLayerBlockRule:0!
 CSSLayerStatementRule:0!
 CSSMediaRule:0!
 CSSNamespaceRule:0!
+CSSNestedDeclarations:0!
+CSSPageDescriptors:0!
 CSSPageRule:0!
 CSSPropertyRule:0!
 CSSRule:0!
 CSSStyleDeclaration:0! setProperty:2
+CSSStyleProperties:0!
 CSSStyleRule:0!
 CSSStyleSheet:0 addRule:0 replace:~
 CSSSupportsRule:0!

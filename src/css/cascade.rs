@@ -160,6 +160,15 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// The names of all that have a value.
+    fn names(&self) -> Vec<String> {
+        let (mut seen, mut l, mut at) = (HashSet::default(), vec![], Some(self));
+        while let Some(s) = at {
+            l.extend(s.set.iter().filter(|(n, v)| seen.insert(**n) && v.is_some()).map(|(n, _)| n.as_str().to_string()));
+            at = s.up.as_deref();
+        }
+        l
+    }
     fn get(&self, n: &Atom) -> Option<&Rc<[Tok]>> {
         let mut s = self;
         loop {
@@ -1877,6 +1886,17 @@ impl Stylist {
         self.grow(d);
         let v = self.style_vars(d, id).1;
         self.lookup(&v, Atom::new(name)).map_or(String::new(), |t| to_css(&t))
+    }
+
+    /// The names of the variables that an element has, its own or from what is around it.
+    pub fn vars_of(&mut self, d: &Dom, id: NodeId) -> Vec<String> {
+        self.grow(d);
+        let v = self.style_vars(d, id).1;
+        let mut l: Vec<String> = v.inh.names();
+        l.extend(v.own.iter().flat_map(|o| o.keys()).map(|n| n.as_str().to_string()));
+        l.sort_unstable();
+        l.dedup();
+        l
     }
 
     // ---------------------------------------------------------------- animations

@@ -2,6 +2,7 @@
 pub mod ask;
 mod bind;
 pub mod canvas2d;
+mod decls;
 pub mod compile;
 pub mod caret;
 pub mod doc;
@@ -30,6 +31,7 @@ pub mod wish;
 pub mod popup;
 pub mod ports;
 pub mod rest;
+mod rules;
 pub mod rtc;
 pub mod stream;
 pub mod secret;

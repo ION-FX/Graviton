@@ -42,7 +42,8 @@ Changes to the C code are marked with `graviton:`:
 - `JS_SetPlaces` and `JS_GivePlaces` give plain objects something at the numbers 0, 1, 2 and so on without
   keeping it there, like the frames of a window or the words of a `DOMTokenList`. One object of a
   context can also be asked to add what is new before it says that it does not have a property: the
-  names of elements, which are variables of the window.
+  names of elements, which are variables of the window. `Object.preventExtensions` fails for all of them,
+  as what they have changes without being asked.
 - `Error.stackTraceLimit` and `Error.prepareStackTrace` are properties like all others, and
   `JS_SetErrorsQuiet` is for scripts of another origin.
 - Functions made in C keep their number whole. With 16 bits, a page that asked for more than 32 767 functions of a

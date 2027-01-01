@@ -55,8 +55,26 @@ fn blank(v: (bool, Option<f32>)) -> String {
     format!("{}{}", if v.0 { "auto " } else { "" }, v.1.map_or("none".into(), px))
 }
 
-pub fn known(p: &str) -> bool {
-    p.starts_with("--") || NAMES.binary_search(&p).is_ok() || SHORT.contains(&p) || super::props::NAMES.contains(&p) && !p.starts_with('-') || super::style::is_ignored(p) || super::kept::rule(p).is_some() || !super::kept::parts(p).is_empty() || p.starts_with("-webkit-") && !p.starts_with("-webkit-app-region-")
+/// Those of the names with a prefix that other browsers know, too, and that mean something here.
+const WEBKIT: &[&str] = &[
+    "align-content", "align-items", "align-self", "animation", "animation-delay", "animation-direction", "animation-duration", "animation-fill-mode", "animation-iteration-count", "animation-name", "animation-play-state",
+    "animation-timing-function", "app-region", "appearance", "backface-visibility", "background-clip", "background-origin", "background-size", "border-bottom-left-radius", "border-bottom-right-radius", "border-image",
+    "border-radius", "border-top-left-radius", "border-top-right-radius", "box-align", "box-direction", "box-flex", "box-ordinal-group", "box-orient", "box-pack", "box-shadow", "box-sizing", "clip-path", "column-break-after",
+    "column-break-before", "column-break-inside", "column-count", "column-gap", "column-rule", "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "columns", "filter", "flex", "flex-basis",
+    "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap", "font-feature-settings", "font-smoothing", "justify-content", "line-clamp", "locale", "margin-after", "margin-before", "margin-end", "margin-start", "mask",
+    "mask-clip", "mask-composite", "mask-image", "mask-origin", "mask-position", "mask-repeat", "mask-size", "opacity", "order", "padding-after", "padding-before", "padding-end", "padding-start", "perspective", "perspective-origin",
+    "print-color-adjust", "shape-outside", "tap-highlight-color", "text-fill-color", "text-size-adjust", "text-stroke", "text-stroke-color", "text-stroke-width", "transform", "transform-origin", "transform-style", "transition",
+    "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "user-select",
+];
+
+/// All names that styles have for scripts, in the order of the alphabet and those with a prefix last.
+pub fn names() -> Vec<String> {
+    let all = NAMES.iter().chain(SHORT).chain(super::props::NAMES).copied().chain(super::kept::names());
+    let mut l: Vec<String> = all.filter(|p| !p.starts_with('-')).map(String::from).collect();
+    l.sort_unstable();
+    l.dedup();
+    l.extend(WEBKIT.iter().map(|p| format!("-webkit-{p}")));
+    l
 }
 
 /// Used geometry of the element's box: border box size, padding, border, margin, insets.

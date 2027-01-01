@@ -784,14 +784,16 @@ pub fn plain_name(p: &str) -> &str {
         "margin-end" => return "margin-inline-end",
         "margin-before" => return "margin-block-start",
         "margin-after" => return "margin-block-end",
+        "padding-before" => return "padding-block-start",
+        "padding-after" => return "padding-block-end",
         "padding-start" => return "padding-inline-start",
         "padding-end" => return "padding-inline-end",
         _ => {}
     }
     let known = matches!(n.split('-').next(), Some("transform" | "transition" | "animation" | "filter" | "flex" | "align" | "justify" | "order" | "mask" | "perspective" | "backface" | "clip" | "opacity" | "user" | "appearance" | "columns" | "column" | "shape"))
-        || matches!(n, "box-shadow" | "box-sizing" | "background-size" | "background-clip" | "background-origin" | "text-size-adjust" | "print-color-adjust")
+        || matches!(n, "border-image" | "box-shadow" | "box-sizing" | "background-size" | "background-clip" | "background-origin" | "text-size-adjust" | "print-color-adjust")
         || n.starts_with("border-") && n.ends_with("radius");
-    if known && !n.starts_with("mask-box") { n } else { p }
+    if known && !n.starts_with("mask-box") && !n.starts_with("column-break") { n } else { p }
 }
 
 pub fn parse_decl(d: &[Tok]) -> Option<Decl> {
@@ -815,7 +817,7 @@ pub fn parse_decl(d: &[Tok]) -> Option<Decl> {
     if v.is_empty() && !custom {
         return None;
     }
-    let prop = if custom { Atom::new(name) } else { Atom::new(plain_name(&name.to_ascii_lowercase())) };
+    let prop = if custom { Atom::new(name) } else { Atom::new(match plain_name(&name.to_ascii_lowercase()) { "grid-gap" => "gap", "grid-row-gap" => "row-gap", "grid-column-gap" => "column-gap", p => p }) };
     Some(Decl { prop, value: v.into(), important, var: has_var(v) })
 }
 
@@ -876,7 +878,7 @@ pub fn valid_rules(mut l: Vec<String>, nested: bool) -> Vec<String> {
     l
 }
 /// What stands before the first `{` that is in neither quotes nor brackets.
-fn before_block(t: &str) -> Option<&str> {
+pub fn before_block(t: &str) -> Option<&str> {
     let (b, mut i, mut depth) = (t.as_bytes(), 0, 0);
     while i < b.len() {
         match b[i] {

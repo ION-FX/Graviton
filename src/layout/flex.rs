@@ -36,25 +36,51 @@ pub(super) fn distribute(a: Align, free: f32, n: usize, rev: bool) -> (f32, f32)
     }
 }
 
+/// What the names from before `flex` say about a box of that time, by the names of today, which mean nothing to it.
+pub(super) fn old_box(s: &Rc<Style>) -> Rc<Style> {
+    if s.display != Display::WebkitBox {
+        return s.clone();
+    }
+    let says = |p: &str| s.kept(p).map(|v| &v[..]);
+    let mut n = Style::clone(s);
+    n.flex_dir = match (matches!(says("-webkit-box-orient"), Some("vertical" | "block-axis")), says("-webkit-box-direction") == Some("reverse")) {
+        (false, false) => FlexDir::Row,
+        (false, true) => FlexDir::RowRev,
+        (true, false) => FlexDir::Col,
+        (true, true) => FlexDir::ColRev,
+    };
+    let side = |v: Option<&str>| match v {
+        Some("start") => Align::Start,
+        Some("end") => Align::End,
+        Some("center") => Align::Center,
+        Some("baseline") => Align::Baseline,
+        Some("justify") => Align::Between,
+        _ => Align::Normal,
+    };
+    (n.align_items, n.justify_content) = (side(says("-webkit-box-align")), side(says("-webkit-box-pack")));
+    Rc::new(n)
+}
+
 impl Lx<'_> {
     fn flex_items(&self, b: BoxId) -> Vec<BoxId> {
+        let old = self.b[b as usize].style.display == Display::WebkitBox;
         let mut v: Vec<BoxId> = self.b[b as usize].kids.iter().copied().filter(|&k| !self.is_abs(k)).collect();
-        v.sort_by_key(|&k| self.b[k as usize].style.order);
+        v.sort_by_key(|&k| {
+            let s = &self.b[k as usize].style;
+            if old { s.kept("-webkit-box-ordinal-group").and_then(|v| v.parse().ok()).unwrap_or(1) } else { s.order }
+        });
         v
     }
 
     /// (is row, reversed main axis, wrap)
     pub(super) fn flex_axes(&self, s: &Style) -> (bool, bool, Wrap) {
-        if s.display == Display::WebkitBox {
-            return (s.flex_dir == FlexDir::Row, s.flex_dir == FlexDir::Row && s.rtl, Wrap::No);
-        }
         let rev = matches!(s.flex_dir, FlexDir::RowRev | FlexDir::ColRev);
         let row = matches!(s.flex_dir, FlexDir::Row | FlexDir::RowRev);
-        (row, rev != (row && s.rtl), s.flex_wrap)
+        (row, rev != (row && s.rtl), if s.display == Display::WebkitBox { Wrap::No } else { s.flex_wrap })
     }
 
     pub(super) fn flex_intrinsic(&mut self, b: BoxId) -> (f32, f32) {
-        let s = self.b[b as usize].style.clone();
+        let s = old_box(&self.b[b as usize].style);
         let (row, _, wrap) = self.flex_axes(&s);
         let items = self.flex_items(b);
         let gap = s.col_gap.px(0.) * items.len().saturating_sub(1) as f32;
@@ -103,7 +129,8 @@ impl Lx<'_> {
     }
 
     pub(super) fn self_align(&self, k: BoxId, s: &Style) -> Align {
-        match super::grid::pick(self.b[k as usize].style.align_self, s.align_items) {
+        let own = if s.display == Display::WebkitBox { Align::Normal } else { self.b[k as usize].style.align_self };
+        match super::grid::pick(own, s.align_items) {
             Align::Normal => Align::Stretch,
             Align::Last => Align::Last,
             a => a.plain(),
@@ -111,7 +138,7 @@ impl Lx<'_> {
     }
 
     pub(super) fn layout_flex(&mut self, b: BoxId, iw: f32, ih: Option<f32>, cb_h: Option<f32>) -> f32 {
-        let s = self.b[b as usize].style.clone();
+        let s = old_box(&self.b[b as usize].style);
         let (row, rev, wrap) = self.flex_axes(&s);
         let (left, top) = (self.b[b as usize].bw[3] + self.b[b as usize].pad[3], self.b[b as usize].bw[0] + self.b[b as usize].pad[0]);
         let (gm, gc) = if row { (s.col_gap.px(iw), s.row_gap.px(ih.unwrap_or(0.))) } else { (s.row_gap.px(ih.unwrap_or(0.)), s.col_gap.px(iw)) };

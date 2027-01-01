@@ -196,6 +196,8 @@ pub struct Doc {
     pub sheets_dirty: bool,
     /// How often the text of a `<style>` changed.
     pub style_texts: u32,
+    /// What scripts have made of the styles of some elements lately: the text that is in the attribute, and what it says.
+    pub written: HashMap<NodeId, (String, Vec<crate::css::parse::Decl>)>,
     /// Layout has to start over. Changes of single nodes go to `Dom::lay` instead.
     pub need_layout: bool,
     /// Fonts came or went since the last styling.
@@ -380,6 +382,7 @@ impl Doc {
             scale,
             sheets_dirty: true,
             style_texts: 0,
+            written: HashMap::default(),
             need_layout: true,
             new_fonts: false,
             need_paint: true,
@@ -2257,8 +2260,14 @@ pub fn split_rules(css: &str) -> Vec<String> {
         match b[i] {
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 cur.push_str(&css[st..i]);
+                let from = i;
                 i = css[i + 2..].find("*/").map_or(b.len(), |e| i + e + 4);
                 st = i;
+                // Two words do not become one.
+                let word = |c: Option<&u8>| c.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'\\' | b'#' | b'@' | 0x80..));
+                if word(b[..from].last()) && word(b.get(i)) {
+                    cur.push_str("/**/");
+                }
                 continue;
             }
             q @ (b'"' | b'\'') => {

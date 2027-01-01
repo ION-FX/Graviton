@@ -656,7 +656,7 @@ fn attr_value(name: Atom, op: AttrOp, t: &[&Tok]) -> Option<Simple> {
     Some(Simple::Attr(name, Rc::new(AttrTest { op, v, ci })))
 }
 
-fn parse_nth(t: &[Tok]) -> Option<(i32, i32)> {
+pub fn parse_nth(t: &[Tok]) -> Option<(i32, i32)> {
     let s = super::parse::to_css(t).to_ascii_lowercase();
     let s = s.trim();
     // Numbers too large to count to are as good as the largest.

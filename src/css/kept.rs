@@ -206,6 +206,12 @@ const RULES: &[(&str, Use, bool, &str, &str)] = &[
     ("animation-play-state", Check, false, "", "[running|paused]#"),
     ("appearance", Also, false, "none", "none|auto|button|checkbox|listbox|menulist|menulist-button|meter|progress-bar|push-button|radio|searchfield|slider-horizontal|square-button|textarea|textfield"),
     ("background-clip", Check, false, "", "[<box>|text]#"),
+    // What boxes went by before there was `flex`.
+    ("-webkit-box-align", Keep, false, "stretch", "stretch|start|end|center|baseline"),
+    ("-webkit-box-direction", Keep, false, "normal", "normal|reverse"),
+    ("-webkit-box-ordinal-group", Keep, false, "1", "<count>"),
+    ("-webkit-box-orient", Keep, false, "horizontal", "horizontal|vertical|inline-axis|block-axis"),
+    ("-webkit-box-pack", Keep, false, "start", "start|end|center|justify"),
     ("-webkit-background-clip", Check, false, "", "[<box>|text]#"),
     ("background-origin", Check, false, "", "<box>#"),
     ("background-repeat", Check, false, "", "<tiles>#"),
@@ -373,9 +379,15 @@ const SHORTHANDS: &[(&str, bool, &[&str])] = &[
     ("scroll-padding-block", true, &["scroll-padding-top", "scroll-padding-bottom"]),
     ("scroll-padding-inline", true, &["scroll-padding-left", "scroll-padding-right"]),
     ("text-emphasis", false, &["text-emphasis-style", "text-emphasis-color"]),
+    ("-webkit-column-break-after", true, &["break-after"]),
+    ("-webkit-column-break-before", true, &["break-before"]),
+    ("-webkit-column-break-inside", true, &["break-inside"]),
     ("-webkit-print-color-adjust", true, &["print-color-adjust"]),
 ];
 
+pub fn names() -> impl Iterator<Item = &'static str> {
+    RULES.iter().map(|r| r.0).chain(SHORTHANDS.iter().map(|s| s.0))
+}
 /// The longhands that a shorthand of these sets.
 pub fn parts(p: &str) -> &'static [&'static str] {
     SHORTHANDS.iter().find(|s| s.0 == p).map_or(&[], |s| s.2)

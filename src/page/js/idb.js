@@ -45,7 +45,6 @@ function idbUsage() {
 
 function idbMake() {
   const BACK = 1, ONCE = 2, VALUES = 4, ALL = 8, LOWER_OPEN = 16, UPPER_OPEN = 32;
-  const DOMStringList = listType('DOMStringList'); def(DOMStringList.prototype, { contains(s) { return Array.prototype.includes.call(this, `${s}`); } }); Object.defineProperty(DOMStringList.prototype, Symbol.toStringTag, { value: 'DOMStringList', configurable: true });
   if (!('DOMStringList' in G)) hide(G, 'DOMStringList', DOMStringList);
   const names = l => listOf(DOMStringList, [...l].sort());
   const err = (name, text) => new DOMException(text, name);

@@ -12494,6 +12494,10 @@ int JS_PreventExtensions(JSContext *ctx, JSValueConst obj)
     p = JS_VALUE_GET_OBJ(obj);
     if (unlikely(p->class_id == JS_CLASS_PROXY))
         return js_proxy_preventExtensions(ctx, obj);
+    /* graviton: what is at numbers can change at any time. A page cannot stop
+       that, neither for lists nor for a window. */
+    if (js_is_api_list(p) || (p->is_exotic && p->class_id == JS_CLASS_OBJECT))
+        return false;
     if (is_typed_array(p->class_id)) {
         JSTypedArray *ta = p->u.typed_array;
         JSArrayBuffer *abuf = ta->buffer->u.array_buffer;

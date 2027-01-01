@@ -80,7 +80,7 @@ class FileReaderSync { readAsText(b, l = undefined) { return asText(blobNow(b), 
 // ---- `<input type=file>`
 // What is in it, for script and on the screen.
 const fileList = e => { if (!e._fl) hide(e, '_fl', listOf(FileList, [])); return e._fl; };
-function fileSet(e, l) { const old = fileList(e); if (l.length) hide(e, '_fl', l instanceof FileList ? l : listOf(FileList, l)); else { for (let i = 0; i < old.length; i++) delete old[i]; old.length = 0; } N.setValue(e[I], l.length > 1 ? `${l.length} files` : l.length ? l[0].name : ''); }
+function fileSet(e, l) { const old = fileList(e); if (l.length) hide(e, '_fl', l instanceof FileList ? l : listOf(FileList, [...l])); else old._l.length = 0; N.setValue(e[I], l.length > 1 ? `${l.length} files` : l.length ? l[0].name : ''); }
 // The one that the user is choosing files for. Also if it is in no document, it stays until then.
 let filePicking = null;
 function filePick(e) {

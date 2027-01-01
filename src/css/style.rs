@@ -797,7 +797,7 @@ pub fn is_inherited(p: &str) -> bool {
 pub fn is_ignored(p: &str) -> bool {
     matches!(
         p,
-        "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "-webkit-tap-highlight-color" | "-webkit-text-size-adjust" | "text-size-adjust" | "-webkit-box-pack" | "-webkit-box-align" | "-moz-appearance"
+        "-webkit-font-smoothing" | "-moz-osx-font-smoothing" | "-webkit-tap-highlight-color" | "-webkit-text-size-adjust" | "text-size-adjust" | "-moz-appearance"
     )
 }
 

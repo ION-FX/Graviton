@@ -10,10 +10,11 @@ use super::doc::{split_rules, Doc};
 use super::ext::{CHROME, CHROME_JS};
 use super::host::{Host, Nav};
 use super::compile::{self, Scripts};
-use super::{fetch, files, input, ports, storage, windows, worker, worlds, Msg, Out};
+use super::decls;
+use super::{fetch, files, input, ports, rules, storage, windows, worker, worlds, Msg, Out};
 use crate::css::media;
 use crate::css::computed;
-use crate::css::parse::{parse_decl, parse_decls, parse_sheet_at, plain_name, supports, to_css, tokenize, valid_rules, Decl, Rule, Tok};
+use crate::css::parse::{parse_decl, parse_decls, parse_sheet_at, plain_name, supports, to_css, tokenize, trim, valid_rules, Decl, Rule, Tok};
 use crate::css::select::{self, parse_selectors, Pseudo, Sels};
 use crate::css::style::*;
 use crate::css::values::{color, Cx, Easing, Rgba};
@@ -519,13 +520,13 @@ fn inline_decls(d: &Dom, n: NodeId) -> Vec<Decl> {
 }
 /// Writes a value like other browsers do, as scripts compare them: `rgb(255, 255, 255)` for
 /// `#fff`, `0px` for `0`, and a space after each comma.
-fn usual(d: &mut Decl) {
+pub(super) fn usual(d: &mut Decl) {
     fn spaced(t: &[Tok]) -> Option<Vec<Tok>> {
         let mut out: Option<Vec<Tok>> = None;
         for (i, x) in t.iter().enumerate() {
             let y = if let Tok::Func(n, a) = x { spaced(a).map(|a| Tok::Func(n.clone(), a.into())) } else { None };
             let slash = *x == Tok::Delim('/');
-            let gap = (*x == Tok::Comma || slash) && t.get(i + 1).is_some_and(|t| *t != Tok::Ws);
+            let gap = (*x == Tok::Comma || slash || matches!(x, Tok::Func(..)) && matches!(t.get(i + 1), Some(Tok::Func(..)))) && t.get(i + 1).is_some_and(|t| *t != Tok::Ws);
             let before = slash && i > 0 && t[i - 1] != Tok::Ws;
             if out.is_none() && (y.is_some() || gap || before) {
                 out = Some(t[..i].to_vec());
@@ -540,6 +541,13 @@ fn usual(d: &mut Decl) {
     }
     let p = d.prop.as_str();
     if d.var || p.starts_with("--") {
+        return;
+    }
+    if d.value.iter().any(|t| matches!(t, Tok::Func(..))) {
+        d.value = d.value.iter().map(within).collect();
+    }
+    if p == "grid-template-areas" {
+        d.value = d.value.iter().map(|t| if let Tok::Str(s) = t { Tok::Str(s.split_whitespace().collect::<Vec<_>>().join(" ").into()) } else { t.clone() }).collect();
         return;
     }
     if let Some(v) = crate::css::kept::rule(p).and_then(|r| r.text(&d.value, None)) {
@@ -564,8 +572,9 @@ fn usual(d: &mut Decl) {
             t => t.clone(),
         }).collect();
     }
-    let len = matches!(p, "grid-template-columns" | "grid-template-rows" | "width" | "height" | "top" | "right" | "bottom" | "left" | "inset" | "font-size" | "gap" | "row-gap" | "column-gap") || ["margin", "padding", "min-", "max-"].iter().any(|k| p.starts_with(k)) || p.starts_with("border-") && (p.ends_with("width") || p.ends_with("radius"));
+    let len = matches!(p, "grid-template-columns" | "grid-template-rows" | "width" | "height" | "top" | "right" | "bottom" | "left" | "inset" | "font-size" | "gap" | "row-gap" | "column-gap") || ["margin", "padding", "inset-", "scroll-", "min-", "max-"].iter().any(|k| p.starts_with(k)) || p.starts_with("border-") && (p.ends_with("width") || p.ends_with("radius"));
     let rgb = |t: &Tok| matches!(t, Tok::Hash(_) | Tok::HashNo(_)) || matches!(t, Tok::Func(n, a) if matches!(&**n, "rgb" | "rgba" | "hsl" | "hsla" | "hwb") && !a.iter().any(|t| t.is_ident("from")));
+    let len = len || matches!(p, "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "outline" | "outline-width" | "background" | "column-rule");
     let zero = |t: &Tok| len && *t == Tok::Num(0.);
     if d.value.iter().any(|t| zero(t) || rgb(t)) {
         let cx = Cx { em: 16., ch: 0.5, rem: 16., lh: 19., vw: 1280., vh: 800., cqw: 1280., zoom: 1., color: Rgba::BLACK, dark: false, binds: vec![] };
@@ -588,27 +597,79 @@ fn usual(d: &mut Decl) {
         }).collect();
     }
 }
+/// What is in the brackets of a function, with colors and lengths of nothing as they are outside of it.
+fn within(t: &Tok) -> Tok {
+    let Tok::Func(n, a) = t else { return t.clone() };
+    let name = n.to_ascii_lowercase();
+    if matches!(&name[..], "url" | "var" | "attr" | "env" | "calc" | "min" | "max" | "clamp" | "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "color" | "cubic-bezier" | "steps" | "counter" | "counters" | "image-set") {
+        return t.clone();
+    }
+    let long = name.starts_with("translate") || matches!(&name[..], "inset" | "polygon" | "circle" | "ellipse" | "rect" | "drop-shadow" | "perspective" | "blur");
+    let long = long || matches!(&name[..], "linear-gradient" | "repeating-linear-gradient" | "radial-gradient" | "repeating-radial-gradient");
+    let turn = name.starts_with("rotate") || name.starts_with("skew") || name == "hue-rotate";
+    let mut l: Vec<Tok> = a.iter().map(|t| match t {
+        Tok::Num(0.) if turn && !name.ends_with("3d") => Tok::Dim(0., "deg".into()),
+        Tok::Num(0.) if long => Tok::Dim(0., "px".into()),
+        Tok::Hash(_) | Tok::HashNo(_) | Tok::Func(..) => {
+            let mut d = Decl { prop: Atom::new("color"), value: [t.clone()].into(), important: false, var: false };
+            if matches!(t, Tok::Func(n, _) if !["rgb", "rgba", "hsl", "hsla", "hwb"].contains(&&*n.to_ascii_lowercase())) { within(t) } else { usual(&mut d); d.value.first().cloned().unwrap_or(Tok::Ws) }
+        }
+        t => t.clone(),
+    }).collect();
+    match &name[..] {
+        // How light it is, is a number.
+        "lab" | "lch" | "oklab" | "oklch" => if let Some(Tok::Pct(p)) = l.iter_mut().find(|t| **t != Tok::Ws) {
+            let v = if name.starts_with("ok") { *p / 100. } else { *p };
+            if let Some(t) = l.iter_mut().find(|t| **t != Tok::Ws) {
+                *t = Tok::Num((v as f64 * 1e6).round() / 1e6);
+            }
+        },
+        // That is where the center is anyway.
+        "radial-gradient" | "repeating-radial-gradient" => {
+            let end = l.iter().position(|t| *t == Tok::Comma).unwrap_or(l.len());
+            let w: Vec<Tok> = l[..end].iter().filter(|t| **t != Tok::Ws).cloned().collect();
+            let at = w.iter().position(|t| t.is_ident("at")).filter(|i| w[i + 1..].iter().all(|t| t.is_ident("center")));
+            let less: Vec<Tok> = w[..at.unwrap_or(w.len())].iter().filter(|t| !t.is_ident("ellipse") || w.len() > 3).cloned().collect();
+            if less.is_empty() && end < l.len() {
+                l = trim(&l[end + 1..]).to_vec();
+            } else if at.is_some() {
+                l.splice(..end, decls::spread(&less));
+            }
+        }
+        // Down is where it goes anyway.
+        "linear-gradient" | "repeating-linear-gradient" => {
+            let end = l.iter().position(|t| *t == Tok::Comma).unwrap_or(0);
+            let down = match trim(&l[..end]) {
+                [Tok::Dim(180., u)] => u.eq_ignore_ascii_case("deg"),
+                [to, Tok::Ws, b] => to.is_ident("to") && b.is_ident("bottom"),
+                _ => false,
+            };
+            if down {
+                l = trim(&l[end + 1..]).to_vec();
+            }
+        }
+        // With commas, whatever was there.
+        "rect" if !l.contains(&Tok::Comma) => {
+            l = l.into_iter().filter(|t| *t != Tok::Ws).enumerate().flat_map(|(i, t)| if i > 0 { vec![Tok::Comma, Tok::Ws, t] } else { vec![t] }).collect();
+        }
+        _ => {}
+    }
+    Tok::Func(n.clone(), l.into())
+}
 /// The words of a shorthand in the order that all browsers give them, and no more of them than it takes.
 fn short_as_can_be(d: &mut Decl) {
     let l: Vec<Tok> = d.value.iter().filter(|t| **t != Tok::Ws).cloned().collect();
-    let wide = matches!(&l[..], [Tok::Ident(w)] if matches!(&*w.to_ascii_lowercase(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
-    if wide || l.is_empty() {
+    if l.iter().any(decls::wide) || l.is_empty() {
         return;
     }
-    let spread = |l: &[Tok]| l.iter().enumerate().flat_map(|(i, t)| (i > 0).then_some(Tok::Ws).into_iter().chain([t.clone()])).collect::<Vec<Tok>>();
+    use decls::spread;
+    if let Some(v) = decls::order(d.prop.as_str(), &d.value) {
+        d.value = v.into();
+        return;
+    }
     match d.prop.as_str() {
         "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" if (2..=4).contains(&l.len()) && !l.iter().any(|t| matches!(t, Tok::Delim(_) | Tok::Comma)) => {
-            let mut l = l;
-            if l.len() == 4 && l[3] == l[1] {
-                l.pop();
-            }
-            if l.len() == 3 && l[2] == l[0] {
-                l.pop();
-            }
-            if l.len() == 2 && l[1] == l[0] {
-                l.pop();
-            }
-            d.value = spread(&l).into();
+            d.value = spread(&decls::fewest(l)).into();
         }
         "flex" if exact(&l) => {
             let base = Style::default();
@@ -640,19 +701,11 @@ fn short_as_can_be(d: &mut Decl) {
                 t => t.clone(),
             }).collect();
         }
-        "transition" => {
-            let parts: Vec<Vec<Tok>> = crate::css::parse::split_comma(&d.value).into_iter().map(|p| {
-                let w: Vec<Tok> = p.iter().filter(|t| **t != Tok::Ws).cloned().collect();
-                let less: Vec<Tok> = w.iter().filter(|t| !t.is_ident("all")).cloned().collect();
-                spread(if less.is_empty() { &w } else { &less })
-            }).collect();
-            d.value = parts.into_iter().enumerate().flat_map(|(i, p)| if i > 0 { vec![Tok::Comma, Tok::Ws] } else { vec![] }.into_iter().chain(p)).collect();
-        }
         _ => {}
     }
 }
 /// A style as other browsers write it, without what is not valid in it.
-fn style_text(s: &str) -> String {
+pub(super) fn style_text(s: &str) -> String {
     let mut l: Vec<Decl> = vec![];
     for mut d in parse_decls(&tokenize(s)).into_iter().filter(|d| d.var || supports_decl(d)) {
         if l.iter().any(|x| x.prop == d.prop && x.important && !d.important) {
@@ -662,9 +715,9 @@ fn style_text(s: &str) -> String {
         usual(&mut d);
         l.push(d);
     }
-    write_decls(&l)
+    write_decls(&decls::pack(l, false))
 }
-fn write_decls(l: &[Decl]) -> String {
+pub(super) fn write_decls(l: &[Decl]) -> String {
     let name = |p: &str| match p.strip_prefix("--").filter(|r| r.contains(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '-' && c != '_')) {
         Some(r) => r.chars().fold(String::from("--"), |s, c| match c {
             c if c.is_ascii_control() => s + &format!("\\{:x} ", c as u32),
@@ -676,7 +729,7 @@ fn write_decls(l: &[Decl]) -> String {
     l.iter().map(|d| format!("{}: {}{};", name(d.prop.as_str()), to_css(&d.value).trim(), if d.important { " !important" } else { "" })).collect::<Vec<_>>().join(" ")
 }
 /// Longhands whose value a shorthand sets, for reading `style.marginTop` after `margin: 1px`.
-fn covers(short: &str, long: &str) -> bool {
+pub(super) fn covers(short: &str, long: &str) -> bool {
     if short == long {
         return true;
     }
@@ -692,7 +745,7 @@ fn covers(short: &str, long: &str) -> bool {
         "place-self" => matches!(long, "align-self" | "justify-self"),
         "background-position" => matches!(long, "background-position-x" | "background-position-y"),
         "border-top" | "border-right" | "border-bottom" | "border-left" => long.starts_with(short) && !long.ends_with("radius"),
-        "border-width" | "border-style" | "border-color" => long.starts_with("border-") && long.ends_with(&short[6..]),
+        "border-width" | "border-style" | "border-color" => long.starts_with("border-") && !long.contains("-image-") && long.ends_with(&short[6..]),
         "border-radius" => long.starts_with("border-") && long.ends_with("-radius"),
         "overflow" => matches!(long, "overflow-x" | "overflow-y"),
         "flex" => matches!(long, "flex-grow" | "flex-shrink" | "flex-basis"),
@@ -706,7 +759,7 @@ fn covers(short: &str, long: &str) -> bool {
         "container" => matches!(long, "container-name" | "container-type"),
         "mask" => long.starts_with("mask-") && long != "mask-type",
         "columns" => matches!(long, "column-count" | "column-width"),
-        _ => crate::css::kept::parts(short).contains(&crate::css::kept::plain(long)),
+        _ => decls::parts(short).contains(&long) || crate::css::kept::parts(short).contains(&crate::css::kept::plain(long)),
     }
 }
 /// The words of a shorthand that are for `long`, if they stand there as they are: `2em` for the left side of
@@ -751,9 +804,12 @@ fn says<'a>(l: &'a [Decl], p: &str) -> Option<&'a Decl> {
 }
 /// The names that a shorthand stands for. Sides go around from the top.
 fn parts_of(s: &str) -> Vec<&'static str> {
+    if !decls::parts(s).is_empty() {
+        return decls::parts(s).to_vec();
+    }
     let mut parts: Vec<&'static str> = computed::NAMES.iter().copied().filter(|k| *k != s && covers(s, k)).collect();
-    if matches!(s, "margin" | "padding" | "inset" | "border" | "border-width" | "border-style" | "border-color") {
-        parts.sort_by_key(|k| (k.contains("-image-"), ["-width", "-style", "-color"].iter().position(|e| k.ends_with(e)), ["top", "right", "bottom", "left"].iter().position(|w| k.split('-').any(|p| p == *w))));
+    if s == "border" {
+        parts.sort_by_key(|k| (k.contains("-image-"), ["-source", "-slice", "-image-width", "-outset", "-repeat", "-width", "-style", "-color"].iter().position(|e| k.ends_with(e)), ["top", "right", "bottom", "left"].iter().position(|w| k.split('-').any(|p| p == *w))));
     }
     parts
 }
@@ -761,14 +817,16 @@ fn parts_of(s: &str) -> Vec<&'static str> {
 /// would be lost.
 fn style_names(d: &Dom, n: NodeId) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = vec![];
-    for x in inline_decls(d, n) {
+    let l = inline_decls(d, n);
+    for (i, x) in l.iter().enumerate() {
         let s = x.prop.as_str();
         let parts = parts_of(s);
         // The height of lines may be a number, which is as many times the size of the text.
         let lines = s == "font" && x.value.contains(&Tok::Delim('/'));
-        let whole = x.var || lines || parts.is_empty() || !exact(&x.value) && parts.iter().any(|k| words_for(&x, k).is_none());
+        let whole = x.var || lines || parts.is_empty() || !exact(&x.value) && parts.iter().any(|k| words_for(x, k).is_none());
         let new = if whole { vec![s] } else { parts };
-        if new[..] != [s] {
+        // If it has only become important, it was there before.
+        if new[..] != [s] && !l[..i].iter().any(|y| covers(y.prop.as_str(), s) && !y.important && x.important) {
             out.retain(|o| !new.contains(o));
         }
         // One of those from a shorthand that is set again keeps its place, as scripts change them while
@@ -805,8 +863,22 @@ fn style_get(d: &Dom, n: NodeId, p: &str) -> String {
 }
 fn style_set(h: &Host, n: NodeId, p: &str, v: &str, important: bool) -> bool {
     let mut d = h.doc.borrow_mut();
-    let mut l = inline_decls(&d.d, n);
-    let before = l.len();
+    // What was written here the last time does not have to be read again, as animations change one thing again and again.
+    let (old, mut l) = match d.written.remove(&n) {
+        Some((t, l)) if d.d.style(n) == Some(&t) => (Some(t), l),
+        _ => {
+            let mut l = inline_decls(&d.d, n);
+            l.iter_mut().for_each(usual);
+            (None, l)
+        }
+    };
+    let as_it_was = |d: &mut Doc, l: Vec<Decl>| {
+        if let Some(t) = old {
+            d.written.insert(n, (t, l));
+        }
+        false
+    };
+    let (before, mut same) = (l.len(), false);
     let (p, v) = (plain_name(p), v.trim());
     if v.is_empty() {
         l.retain(|x| !covers(p, x.prop.as_str()));
@@ -817,16 +889,13 @@ fn style_set(h: &Host, n: NodeId, p: &str, v: &str, important: bool) -> bool {
             let rest: Vec<Decl> = parts_of(s).iter().filter(|k| !covers(p, k)).filter_map(|k| Some(Decl { important, ..parse_decl(&tokenize(&format!("{k}:{}", style_get(&d.d, n, k))))? })).collect();
             drop(l.splice(i..=i, rest));
         } else if l.len() == before {
-            return false;
+            return as_it_was(&mut d, l);
         }
     } else {
         let mut t = tokenize(p);
         t.push(Tok::Colon);
         t.extend(tokenize(v));
-        let Some(mut x) = parse_decl(&t) else { return false };
-        if x.important || !supports_decl(&x) {
-            return false;
-        }
+        let Some(mut x) = parse_decl(&t).filter(|x| !x.important && supports_decl(x)) else { return as_it_was(&mut d, l) };
         x.important = important;
         usual(&mut x);
         match l.iter().position(|y| y.prop == x.prop) {
@@ -834,8 +903,10 @@ fn style_set(h: &Host, n: NodeId, p: &str, v: &str, important: bool) -> bool {
             Some(i) if !l[i + 1..].iter().any(|y| covers(p, y.prop.as_str()) || covers(y.prop.as_str(), p)) => {
                 // Setting the same value again is common in animation loops.
                 if l[i].value == x.value && l[i].important == x.important {
-                    return false;
+                    return as_it_was(&mut d, l);
                 }
+                // With another value of the same kind there is nothing new to put together.
+                same = l[i].important == x.important && ![&l[i], &x].iter().any(|x| x.var || x.value.iter().any(decls::wide));
                 l[i] = x;
             }
             _ => {
@@ -848,7 +919,15 @@ fn style_set(h: &Host, n: NodeId, p: &str, v: &str, important: bool) -> bool {
     if d.d.attr(n, "style").is_none() {
         h.s.borrow_mut().epoch += 1;
     }
-    d.d.set_attr(n, "style", &write_decls(&l));
+    if !same {
+        l = decls::pack(l, true);
+    }
+    let text = write_decls(&l);
+    d.d.set_attr(n, "style", &text);
+    if d.written.len() > 200 {
+        d.written.clear();
+    }
+    d.written.insert(n, (text, l));
     // Scripts may style as they like, and of what was not allowed there is nothing left in this.
     d.d.barred.remove(&n);
     true
@@ -2067,7 +2146,18 @@ fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         computed |n: u32, ps: T, p: T| computed_style(&mut h.doc.borrow_mut(), n, &ps.0, &p.0);
         // Those with a prefix come last.
         cssNames | | { let n = computed::NAMES; let i = n.iter().take_while(|p| p.starts_with('-')).count(); [&n[i..], &n[..i]].concat() };
-        cssKnown |p: T| computed::known(&p.0);
+        cssVars |n: u32| { let d = &mut *h.doc.borrow_mut(); if d.d.el(n).is_none() || !d.d.connected(n) { vec![] } else { d.flush_style(); d.st.vars_of(&d.d, n) } };
+        // See `rules.rs` for what `how` is.
+        ruleText |s: S, how: u32| rules::rule(&s.0, how.into());
+        ruleSel |s: S, how: u32| rules::selectors(&s.0, how.into());
+        inBlock |s: S, how: u32| { let mut l = rules::block(&s.0, how.into()); if how > 0 && style_text(&l[0][1..]).is_empty() { l[0] = ";".into(); } l };
+        keyText |s: S| rules::key(&s.0);
+        contText |s: S| rules::container(&tokenize(&s.0));
+        descText |s: S| rules::descriptors(&s.0);
+        // A name or a string as what it stands for.
+        wordOf |s: S| match tokenize(&s.0).first() { Some(Tok::Ident(n) | Tok::Str(n)) => n.to_string(), _ => String::new() };
+        // Those that scripts can ask a style for.
+        cssAll | | computed::names();
         cssSupports |s: T| supports(&tokenize(&s.0));
         cssRegister |n: T, s: T, i: bool, has: bool, v: T| { let d = &mut *h.doc.borrow_mut(); d.st.register(&mut d.d, &n.0, &s.0, i, has.then_some(&v.0)) as i32 };
         color |s: S| Nul(canvas2d::css_color(&s.0).map(|c| c.to_css()));

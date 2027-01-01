@@ -400,7 +400,11 @@ impl Lx<'_> {
     fn as_high(&self, b: BoxId) -> bool {
         let x = &self.b[b as usize];
         let p = &self.b[x.parent as usize];
-        self.seen_through(b) || p.kind == Kind::Flex && matches!(self.flex_axes(&p.style), (true, _, Wrap::No)) && self.self_align(b, &p.style) == Align::Stretch
+        if self.seen_through(b) || p.kind != Kind::Flex {
+            return self.seen_through(b);
+        }
+        let s = super::flex::old_box(&p.style);
+        matches!(self.flex_axes(&s), (true, _, Wrap::No)) && self.self_align(b, &s) == Align::Stretch
     }
     /// The same as `intrinsic` for a box whose border-box height may be known.
     pub(super) fn intrinsic_h(&mut self, b: BoxId, h: Option<f32>) -> (f32, f32) {

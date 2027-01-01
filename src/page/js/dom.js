@@ -587,8 +587,16 @@ function iface(name, base) {
   return named[name] = C;
 }
 function brand(name, o, base) { Object.setPrototypeOf(o, (named[name] || iface(name, base)).prototype); return o; }
-function listType(name) { const C = iface(name); def(C.prototype, { item(i) { return this[i] || null; } }); kept(C, 'length'); hide(C.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]); return C; }
-function listOf(C, a) { const l = Object.create(C.prototype); for (let i = 0; i < a.length; i++) l[i] = a[i]; l.length = a.length; return l; }
+// What is in such a list is `_l`, or what that says at the moment if it is a function.
+function listType(name) {
+  const C = iface(name); def(C.prototype, { item(i) { return this._at(i >>> 0) ?? null; }, get length() { return this._at(-1); } });
+  hide(C.prototype, '_at', function (i) { const l = typeof this._l === 'function' ? this._l() : this._l; return i < 0 ? l.length : l[i]; }); hide(C.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]); return C; }
+function listOf(C, a) { const l = Object.create(C.prototype); F.placed(l); hide(l, '_l', a); return l; }
+// The sheets of a document or what hangs below a shadow root.
+const sheetsOf = r => {
+  let at = -1, texts = -1, l;
+  return r._sl || hide(r, '_sl', listOf(StyleSheetList, () => { if (N.epoch() !== at || N.styleTexts() !== texts) { l = [...r.querySelectorAll('style,link[rel~=stylesheet]')].map(e => e.sheet).filter(Boolean); at = N.epoch(); texts = N.styleTexts(); } return l; }))._sl;
+};
 const StyleSheetList = listType('StyleSheetList'), CSSRuleList = listType('CSSRuleList'), FileList = listType('FileList'), DOMRectList = listType('DOMRectList'), DOMStringMap = iface('DOMStringMap'), ValidityState = iface('ValidityState');
 const mkList = N.list;
 /** One of a document's collections, always the same object: `document.forms.login`. */
@@ -599,13 +607,16 @@ function collected(d, sel, tag) {
 // `get` finds what is in the collection at the moment: a list with the prototype `proto`.
 // The one list of elements that `e` has under `k`, which is always up to date.
 const collect = (e, k, get) => e[k] ?? hide(e, k, live(HTMLCollection.prototype, () => N.list(get(), HTMLCollection.prototype)))[k];
-function live(proto, get) {
+// `tells`: also what the list itself has beyond its places. `call`: what a call of the collection gives.
+function live(proto, get, tells = false, call) {
   // `own`: whether a script gave it properties.
   let at = -1, own = false, l;
   const cur = () => { if (N.epoch() !== at) { l = get(); at = l === farLast ? -1 : N.epoch(); } return l; }, names = proto.namedItem;
   // Whether `k` is the number of a place, and what has the name `k`.
   const place = k => typeof k === 'string' && /^(0|[1-9]\d{0,9})$/.test(k), called = k => names && typeof k === 'string' && k && !(k in proto) && names.call(cur(), k) || null;
-  return new Proxy(Object.create(proto), {
+  let t; if (call === undefined) t = Object.create(proto); else { t = Object.setPrototypeOf(() => { }, proto); delete t.length; delete t.name; }
+  return new Proxy(t, {
+    apply(t, self, a) { return call(cur(), a); }, preventExtensions: () => false,
     get(t, k) {
       const v = cur()[k];
       if (own && Object.hasOwn(t, k) && !Object.hasOwn(l, k)) return t[k];
@@ -615,9 +626,9 @@ function live(proto, get) {
     has(t, k) { return k in cur() || there(t, k) || !!called(k); },
     deleteProperty(t, k) { return place(k) ? !Object.hasOwn(cur(), k) : !(Object.hasOwn(t, k) ? !Reflect.deleteProperty(t, k) : called(k)); },
     // The places, then the names, then what a script put there.
-    ownKeys(t) { const l = Object.keys(cur()); if (names) { const s = new Set(l); for (const e of cur()) { const i = e.id, n = e.namespaceURI === HTML_NS ? e.getAttribute('name') : ''; if (i) s.add(i); if (n) s.add(n); } return [...s, ...Reflect.ownKeys(t).filter(k => !s.has(k))]; } return own ? [...l, ...Reflect.ownKeys(t)] : l; },
+    ownKeys(t) { const l = tells ? Object.getOwnPropertyNames(cur()).filter(k => k !== 'length') : Object.keys(cur()); if (names) { const s = new Set(l); for (const e of cur()) { const i = e.id, n = e.namespaceURI === HTML_NS ? e.getAttribute('name') : ''; if (i) s.add(i); if (n) s.add(n); } return [...s, ...Reflect.ownKeys(t).filter(k => !s.has(k))]; } return own ? [...l, ...Reflect.ownKeys(t)] : l; },
     getOwnPropertyDescriptor(t, k) {
-      if (k !== 'length' && Object.hasOwn(cur(), k)) return { value: l[k], configurable: true, enumerable: true, writable: false };
+      if (k !== 'length' && Object.hasOwn(cur(), k)) return { value: l[k], configurable: true, enumerable: place(k), writable: false };
       if (own && Object.hasOwn(t, k)) return Reflect.getOwnPropertyDescriptor(t, k);
       const e = called(k); return e ? { value: e, configurable: true, enumerable: false, writable: false } : undefined;
     },
@@ -983,42 +994,40 @@ class DOMTokenList {
 for (const k of ['keys', 'entries', 'values', 'forEach', Symbol.iterator]) hide(DOMTokenList.prototype, k, Array.prototype[k]);
 
 const kebab = k => k === 'cssFloat' ? 'float' : k.startsWith('--') ? k : k.replace(/[A-Z]/g, c => '-' + c.toLowerCase()).replace(/^(webkit|moz|ms)-/, '-$1-');
-// The names of CSS properties by those that scripts use, or null.
-const cssNames = new Map();
-const cssName = k => { let p = cssNames.get(k); if (p === undefined) { p = kebab(k); if (!N.cssKnown(p)) p = null; if (cssNames.size < 1000) cssNames.set(k, p); } return p; };
-// Who has the style: an element, functions to get, set and list properties, whether it is
+// What a style has in its state: an element, functions to get, set and list properties, whether it is
 // only for reading, what to do after changes, and the rule.
-class CSSStyleDeclaration {}
+class CSSStyleDeclaration { _at(i) { const l = this[S].names(); return i < 0 ? l.length : l[i]; } }
+const noChange = () => { throw new DOMException('Styles that are computed cannot be changed.', 'NoModificationAllowedError'); };
+const cssPut = (t, p, v, i) => { const s = t[S]; if (s.ro) noChange(); s.set(p, v === null ? '' : String(v), i); };
 hide(CSSStyleDeclaration.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]);
 def(CSSStyleDeclaration.prototype, {
   getPropertyValue(p) { return this[S].get(String(p)); },
   getPropertyPriority(p) { const s = this[S]; return s.ro ? '' : N.stylePrio(s.e[I], String(p)); },
-  setProperty(p, v, pr) { const s = this[S], i = String(pr ?? '').toLowerCase(); if (!s.ro && (!i || i === 'important')) s.set(String(p), v === null ? '' : String(v), !!i); },
-  removeProperty(p) { const s = this[S], o = s.get(p = String(p)); if (!s.ro) s.set(p, '', false); return o; },
-  item(i) { return this[S].names()[i] || ''; },
+  setProperty(p, v, pr) { const s = this[S], i = String(pr ?? '').toLowerCase(); if (s.ro || !i || i === 'important') cssPut(this, String(p), v, !!i); },
+  removeProperty(p) { const s = this[S], o = s.get(p = String(p)); cssPut(this, p, '', false); return o; },
+  item(i) { return this[S].names()[i >>> 0] || ''; },
   get length() { return this[S].names().length; },
-  get cssText() { const s = this[S]; return s.ro ? '' : N.styleText(N.css(s.e[I])); },
-  set cssText(v) { const s = this[S]; if (s.ro) return; setAttr(s.e, 'style', N.styleText(v === null ? '' : '' + v), true); if (s.save) s.save(); },
+  get cssText() { const s = this[S]; return s.ro ? '' : cssWhole(this, N.css(s.e[I])); },
+  set cssText(v) { const s = this[S]; if (s.ro) noChange(); setAttr(s.e, 'style', cssWhole(this, v === null ? '' : '' + v), true); if (s.save) s.save(); },
   get parentRule() { return this[S].rule; },
 });
-const styleHandler = {
-  get(t, k) {
-    if (typeof k !== 'string') return seen(t, k);
-    const c = k.charCodeAt(0); if (c >= 48 && c <= 57) return t[S].names()[k];
-    const p = cssName(k);
-    return p !== null ? t[S].get(p) : seen(t, k);
-  },
-  set(t, k, v) {
-    const p = typeof k === 'string' ? cssName(k) : null, s = t[S];
-    if (p === null) t[k] = v; else if (!s.ro) s.set(p, v === null ? '' : String(v), false);
-    return true;
-  },
-  has(t, k) { return there(t, k) || (typeof k === 'string' && cssName(k) !== null); },
+class CSSStyleProperties extends CSSStyleDeclaration {}
+class CSSFontFaceDescriptors extends CSSStyleDeclaration {}
+class CSSPageDescriptors extends CSSStyleDeclaration {}
+const cssWhole = (t, v) => t instanceof CSSStyleProperties ? N.styleText(v) : N.descText(v);
+// Each property by all its names: `backgroundColor` and `background-color`, `webkitFilter`, `WebkitFilter` and `-webkit-filter`.
+const cssHas = (C, l) => {
+  const one = (k, p) => defineProperty(C.prototype, k, Object.getOwnPropertyDescriptor({ get [k]() { return this[S].get(p); }, set [k](v) { cssPut(this, p, v, false); } }, k));
+  for (const p of l) { const k = p === 'float' ? 'cssFloat' : p.replace(/-[a-z]/g, m => m[1].toUpperCase()); if (p[0] === '-') one('w' + k.slice(1), p); one(k, p); if (k !== p) one(p, p); }
 };
-function mkStyle(e, get, set, names, ro, save = null, rule = null) {
-  const t = Object.create(CSSStyleDeclaration.prototype);
-  t[S] = { e, get, set, names, ro, save, rule };
-  return new Proxy(t, styleHandler);
+if (!bare) {
+  cssHas(CSSStyleProperties, N.cssAll());
+  cssHas(CSSFontFaceDescriptors, 'font-family src font-style font-weight font-width font-stretch font-display unicode-range font-feature-settings font-variation-settings font-language-override ascent-override descent-override line-gap-override size-adjust'.split(' '));
+  cssHas(CSSPageDescriptors, 'size page-orientation margin margin-top margin-right margin-bottom margin-left'.split(' '));
+}
+function mkStyle(C, e, get, set, names, ro, save = null, rule = null) {
+  const t = Object.create(C.prototype); F.placed(t);
+  t[S] = { e, get, set, names, ro, save, rule }; return t;
 }
 const mkRect = r => new DOMRect(r[0], r[1], r[2], r[3]);
 class DOMRectReadOnly {
@@ -1132,7 +1141,7 @@ class Element extends Node {
       const html = N.ns(this[I]) === 0 && !N.inXml(this[I]);
       for (let i = 0; i < a.length; i += 2) { m[i / 2] = attrNode(this, a[i]); if (!(a[i] in m) && !(html && /[A-Z]/.test(a[i]))) hide(m, a[i], m[i / 2]); }
       return m;
-    });
+    }, true);
     hide(attrList, '_e', this); attrsOf = this; return attrList;
   }
   get slot() { return N.attr(this[I], 'slot') || ''; } set slot(v) { setAttr(this, 'slot', str(v)); }
@@ -1273,7 +1282,7 @@ class ShadowRoot extends DocumentFragment {
   get adoptedStyleSheets() { return adopted(this); }
   set adoptedStyleSheets(l) { setAdopted(this, l); }
   elementFromPoint(x, y) { return document.elementFromPoint.call(this, x, y); } elementsFromPoint(x, y) { return document.elementsFromPoint.call(this, x, y); }
-  get styleSheets() { return listOf(StyleSheetList, [...this.querySelectorAll('style,link[rel~=stylesheet]')].map(e => e.sheet).filter(Boolean)); }
+  get styleSheets() { return sheetsOf(this); }
 }
 // Scripts also push to the list.
 function adopted(root) {
@@ -1365,7 +1374,7 @@ const addHandlers = (proto, list) => { const node = proto instanceof Node; for (
 
 const putStyle = (id, p, v, i) => { if (away) return change('style', id, p, v, i); const l = askers(ATTRS, id, 'style'), o = l && N.attr(id, 'style'); if (N.styleSet(id, p, v, i) && l) attrNews(l, id, 'style', o); };
 const elemMixin = {
-  get style() { return this[ST] || (hide(this, ST, mkStyle(this, p => N.styleGet(this[I], p), (p, v, i) => putStyle(this[I], p, v, i), () => N.styleNames(this[I]), false)), this[ST]); },
+  get style() { return this[ST] || (hide(this, ST, mkStyle(CSSStyleProperties, this, p => N.styleGet(this[I], p), (p, v, i) => putStyle(this[I], p, v, i), () => N.styleNames(this[I]), false)), this[ST]); },
   set style(v) { setAttr(this, 'style', '' + v, true); },
   get dataset() {
     const e = this, k = p => 'data-' + p.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
@@ -1877,10 +1886,10 @@ class Document extends Node {
   get readyState() { return this === document ? N.ready() : 'complete'; } get compatMode() { return (ids(this) === N.doc ? N.quirks() : this.contentType === 'text/html' && !this.doctype) ? 'BackCompat' : 'CSS1Compat'; } get characterSet() { return ids(this) === N.doc ? N.charset() : 'UTF-8'; } get charset() { return this.characterSet; } get inputEncoding() { return this.characterSet; } get contentType() { return ids(this) === N.doc ? 'text/html' : N.docKind(this[I], false) || 'text/html'; } get lastModified() { return new Date().toLocaleString('en-US'); }
   get visibilityState() { return N.visible() ? 'visible' : 'hidden'; } get hidden() { return !N.visible(); } get prerendering() { return false; } get wasDiscarded() { return false; }
   get currentScript() { const id = N.curScript(); return id !== 0 && N.host(N.rootOf(id)) !== 0 ? null : wrap(id); } get defaultView() { return this === document ? G : null; } get scrollingElement() { return this.documentElement; }
-  get styleSheets() { return listOf(StyleSheetList, [...this.querySelectorAll('style,link[rel~=stylesheet]')].map(e => e.sheet).filter(Boolean)); }
+  get styleSheets() { return sheetsOf(this); }
   get adoptedStyleSheets() { return adopted(this); } set adoptedStyleSheets(l) { setAdopted(this, l); }
   // Counts as false and undefined, as the standard has it: scripts compare values with it.
-  get all() { if (!('_all' in this)) hide(this, '_all', N.undetectable(live(HTMLAllCollection.prototype, () => N.found(this[I], '*', HTMLAllCollection.prototype)))); return this._all; }
+  get all() { if (!('_all' in this)) hide(this, '_all', N.undetectable(live(HTMLAllCollection.prototype, () => N.found(this[I], '*', HTMLAllCollection.prototype), false, (l, a) => a.length && a[0] !== undefined ? l.item(a[0]) : null))); return this._all; }
   get forms() { return collected(this, 'form'); } get images() { return collected(this, 'img'); } get links() { return collected(this, 'a[href],area[href]'); } get scripts() { return collected(this, 'script'); } get embeds() { return collected(this, 'embed'); } get anchors() { return collected(this, 'a[name]'); }
   get fonts() { return fontSet; } get implementation() { ids(this); return this._impl || (hide(this, '_impl', hide(Object.create(DOMImplementation.prototype), '_d', this)), this._impl); } get designMode() { return 'off'; } set designMode(v) { } get dir() { return this.documentElement.dir; } set dir(v) { this.documentElement.dir = v; } get fullscreenElement() { return fsSeen(this); } set fullscreenElement(v) { } get webkitFullscreenElement() { return fsSeen(this); } get webkitCurrentFullScreenElement() { return fsSeen(this); } get webkitIsFullScreen() { return !!fsSeen(this); } get fullscreen() { return !!fsSeen(this); } set fullscreen(v) { } get fullscreenEnabled() { return this === document; } set fullscreenEnabled(v) { } get webkitFullscreenEnabled() { return this === document; } get pictureInPictureEnabled() { return false; } get pointerLockElement() { const id = this._plId || 0; return id && N.connected(id) ? wrap(id) : null; } get timeline() { return timeline; } get featurePolicy() { return this._fp ?? hide(this, '_fp', brand('FeaturePolicy', {}))._fp; }
   write(...a) { docWrite(this, a, false); } writeln(...a) { docWrite(this, a, true); }
@@ -2051,8 +2060,12 @@ const splitRules = (css, how = 0) => N.splitRules(css, how);
 const goodRule = (t, how, all) => { t = String(t); const l = splitRules((/\|(?!=)/.test(t) ? all().filter(r => /^@namespace/i.test(r)).join('') : '') + t, how); if (!l.length || splitRules(t, 2).length !== 1) throw new DOMException(`Failed to parse the rule '${t}'.`, 'SyntaxError'); return t; };
 // A rule is its text; changing one writes the text back into the sheet.
 class CSSRule {
-  get cssText() { return this._t; } set cssText(v) { } get parentStyleSheet() { return this._s; } get parentRule() { return this._p; } get type() { return this._ty; } get _ty() { return 0; }
-  _edit(t) { const p = this._p, old = this._t; this._t = t; if (p) { p._kids()[this._i] = t; p._save(); } else this._s._swap(this, old, t); }
+  get cssText() { return N.ruleText(this._t, this._within); } set cssText(v) { } get parentStyleSheet() { return this._p ? this._p.parentStyleSheet : this._s; } get parentRule() { return this._p; } get type() { return this._ty; } get _ty() { return 0; }
+  _edit(t) { const p = this._p, old = this._t; this._t = t; if (p) { p._kids()[this._i] = t; p._save(); } else if (this._s) this._s._swap(this, old, t); }
+  // What it is in, if that says something about its text: 1 for a rule with selectors, 2 for `@scope`, 3 for keyframes.
+  get _within() { for (let p = this._p; p; p = p._p) { if (p instanceof CSSStyleRule) return 1; if (p instanceof CSSScopeRule) return 2; } return 0; }
+  // Its declarations, and how to put others there.
+  _own() { return this._body; } _dress(s) { this._edit(`${this._pre} { ${s} }`); }
   get _pre() { const t = this._t, b = t.indexOf('{'); return (b < 0 ? t.replace(/;$/, '') : t.slice(0, b)).trim(); }
   get _body() { const t = this._t, b = t.indexOf('{'); return b < 0 ? '' : t.slice(b + 1, t.lastIndexOf('}')).trim(); }
   get _arg() { return this._pre.replace(/^@[\w-]+\s*/, ''); }
@@ -2062,41 +2075,53 @@ class CSSRule {
 const ruleStyle = { get style() {
   if (this._st) return this._st;
   // The names hold until something changes: loops ask for all of them each time.
-  let names = null; const e = document.createElement('i'), save = () => { names = null; this._edit(`${this._pre} { ${N.attr(e[I], 'style') || ''} }`); }; N.setCss(e[I], this._body);
-  const st = mkStyle(e, p => N.styleGet(e[I], p), (p, v, i) => { if (N.styleSet(e[I], p, v, i)) save(); }, () => names || (names = N.styleNames(e[I])), false, save, this);
+  let names = null; const e = document.createElement('i'), save = () => { names = null; this._dress(N.attr(e[I], 'style') || ''); }; N.setCss(e[I], this._own());
+  const C = this instanceof CSSFontFaceRule ? CSSFontFaceDescriptors : this instanceof CSSPageRule ? CSSPageDescriptors : CSSStyleProperties;
+  const st = mkStyle(C, e, p => N.styleGet(e[I], p), (p, v, i) => { if (N.styleSet(e[I], p, v, i)) save(); }, () => names || (names = N.styleNames(e[I])), false, save, this);
   hide(this, '_st', st); return st;
 }, set style(v) { this.style.cssText = v; } };
-class CSSStyleRule extends CSSRule { get _ty() { return 1; } get selectorText() { return this._pre; } set selectorText(v) { if (splitRules(v + '{}', 1).length === 1) this._edit(`${v} { ${this._body} }`); } }
-def(CSSStyleRule.prototype, ruleStyle);
 // What rules with others in them have, as texts in `_l` and as rules in `_c`.
 const rulesIn = r => r._c || (hide(r, '_c', listOf(CSSRuleList, r._kids().map((t, i) => r._mk(t, i)))), r._c);
-const saveRules = r => r._edit(`${r._pre} {\n${r._l.join('\n')}\n}`);
-const putRule = (r, t, i) => { const l = r._kids(); if (i > l.length) throw new DOMException('The index is larger than the maximum index.', 'IndexSizeError'); l.splice(i, 0, r._good(t)); hide(r, '_c', null); r._save(); };
-const dropRule = (r, i) => { const l = r._kids(); if (i >= l.length) throw new DOMException('The index is larger than the maximum index.', 'IndexSizeError'); l.splice(i, 1); hide(r, '_c', null); r._save(); };
+const saveRules = (r, s = '') => r._edit(`${r._pre} {\n${s}${s && !/;\s*$/.test(s) ? ';' : ''}${r._l.join('\n')}\n}`);
+// Whoever has the list sees what becomes of it, and the rules in it know where they are now.
+const moveRules = (r, i, n, ...l) => { const c = r._c; if (c) { for (const x of c._l.splice(i, n, ...l.map(t => r._mk(t, i)))) x._p = x._s = null; c._l.forEach((x, k) => { x._i = k; }); } r._save(); };
+const putRule = (r, t, i) => { const l = r._kids(); if (i > l.length) throw new DOMException('The index is larger than the maximum index.', 'IndexSizeError'); l.splice(i, 0, t = r._good(t)); moveRules(r, i, 0, t); };
+const dropRule = (r, i) => { const l = r._kids(); if (i >= l.length) throw new DOMException('The index is larger than the maximum index.', 'IndexSizeError'); l.splice(i, 1); moveRules(r, i, 1); };
 class CSSGroupingRule extends CSSRule {
-  _kids() { return this._l || (hide(this, '_l', splitRules(this._body, 1)), this._l); }
-  _save() { saveRules(this); } get cssRules() { return rulesIn(this); }
-  _mk(t, i) { return mkRule(t, this._s, this, i); } _good(t) { return goodRule(t, 1, () => []); }
+  // What the rules in it are in. Declarations next to them are a rule as well, but those of a rule with selectors are its `style`.
+  get _holds() { return this._within; }
+  _kids() { if (!this._l) { const l = N.inBlock(this._body, this._holds); if (this._styled || l[0].length === 1 || !this._holds) l.shift(); hide(this, '_l', l); } return this._l; }
+  _own() { return N.inBlock(this._body, this._holds)[0].slice(1); } _dress(s) { this._kids(); saveRules(this, s); }
+  _save() { saveRules(this, this._styled ? this._own() : ''); } get cssRules() { return rulesIn(this); }
+  _mk(t, i) { return mkRule(t, this._s, this, i); } _good(t) { t = String(t); if (this._holds) { const l = N.inBlock(t, this._holds); if (l.length === 1 && l[0].length > 1) return l[0]; } return goodRule(t, 1, () => []); }
   insertRule(t, i = 0) { putRule(this, t, i); return i; } deleteRule(i) { dropRule(this, i); }
 }
+class CSSStyleRule extends CSSGroupingRule {
+  get _ty() { return 1; } get _holds() { return 1; } get _styled() { return true; }
+  get selectorText() { return N.ruleSel(this._pre, this._within); } set selectorText(v) { if (splitRules(v + '{}', 1).length === 1) this._edit(`${v} { ${this._body} }`); }
+}
+def(CSSStyleRule.prototype, ruleStyle);
+class CSSNestedDeclarations extends CSSRule { _own() { return this._t.slice(1); } _dress(s) { this._edit(';' + s); } }
+def(CSSNestedDeclarations.prototype, ruleStyle);
 class CSSConditionRule extends CSSGroupingRule { get conditionText() { return this._arg; } }
 class CSSMediaRule extends CSSConditionRule { get _ty() { return 4; } get conditionText() { return this.media.mediaText; } get media() { return this._md || hide(this, '_md', mkMedia(() => this._arg, v => this._edit(`@media ${v} { ${this._body} }`)))._md; } set media(v) { this.media.mediaText = v; } }
 class CSSSupportsRule extends CSSConditionRule { get _ty() { return 12; } }
-class CSSContainerRule extends CSSConditionRule { get containerName() { return /^(?!not\b)[\w-]*/.exec(this._arg)[0]; } get containerQuery() { return this._arg.slice(this.containerName.length).trim(); } }
+class CSSContainerRule extends CSSConditionRule { get conditionText() { return N.contText(this._arg); } get containerName() { return /^(?!not\b)[\w-]*/.exec(this._arg)[0]; } get containerQuery() { return this.conditionText.slice(this.containerName.length).trim(); } }
 class CSSScopeRule extends CSSGroupingRule {
+  get _holds() { return 2; }
   // What is in the first round bracket of `t`, if it begins with one, and what comes after that.
   _in(t) { if (t[0] !== '(') return [null, t]; let n = 0, i = 0; do { n += t[i] === '(' ? 1 : t[i] === ')' ? -1 : 0; i++; } while (n && i < t.length); return [t.slice(1, i - 1).trim(), t.slice(i).trim()]; }
   get start() { return this._in(this._arg)[0]; } get end() { const m = /^to\s*(?=\()/i.exec(this._in(this._arg)[1]); return m ? this._in(this._in(this._arg)[1].slice(m[0].length))[0] : null; }
 }
 class CSSLayerBlockRule extends CSSGroupingRule { get name() { return this._arg; } }
 class CSSLayerStatementRule extends CSSRule { get nameList() { return this._arg.split(',').map(n => n.trim()); } }
-class CSSKeyframeRule extends CSSRule { get _ty() { return 8; } get keyText() { return this._pre; } set keyText(v) { this._edit(`${v} { ${this._body} }`); } }
+class CSSKeyframeRule extends CSSRule { get _ty() { return 8; } get _within() { return 3; } get keyText() { return N.keyText(this._pre); } set keyText(v) { v = N.keyText(String(v)); if (!/^[\d.]+%(, [\d.]+%)*$/.test(v)) throw new DOMException('This is not when a keyframe can be.', 'SyntaxError'); this._edit(`${v} { ${this._body} }`); } }
 def(CSSKeyframeRule.prototype, ruleStyle);
 class CSSKeyframesRule extends CSSRule {
   _save() { saveRules(this); } get cssRules() { return rulesIn(this); }
-  get _ty() { return 7; } get name() { return this._arg; } set name(v) { this._edit(`@keyframes ${v} { ${this._body} }`); } get length() { return this._kids().length; }
+  get _ty() { return 7; } get name() { return N.wordOf(this._arg); } set name(v) { this._edit(`@keyframes ${CSS.escape(v)} { ${this._body} }`); } get length() { return this._kids().length; }
   _mk(t, i) { return newRule(CSSKeyframeRule, t, this._s, this, i); } _good(t) { return String(t); } _kids() { return this._l || (hide(this, '_l', splitRules(this._body, 2)), this._l); }
-  _at(i) { return i < 0 ? this.length : this.cssRules[i]; } _no(k) { k = k.replace(/\s/g, ''); return [...this.cssRules].findLastIndex(r => r.keyText.replace(/\s/g, '') === k); }
+  _at(i) { return i < 0 ? this.length : this.cssRules[i]; } _no(k) { k = N.keyText(k); return [...this.cssRules].findLastIndex(r => r.keyText === k); }
   findRule(k) { return this.cssRules[this._no(k)] || null; } appendRule(t) { putRule(this, t, this.length); } deleteRule(k) { const i = this._no(String(k)); if (i >= 0) dropRule(this, i); }
 }
 hide(CSSKeyframesRule.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]);
@@ -2104,7 +2129,7 @@ class CSSFontFaceRule extends CSSRule { get _ty() { return 5; } }
 def(CSSFontFaceRule.prototype, ruleStyle);
 class CSSImportRule extends CSSRule { get _ty() { return 3; } get href() { const m = /^(?:url\(\s*)?["']?([^"')\s]*)/.exec(this._arg); return m ? m[1] : ''; } get media() { return mkMedia(() => this._arg.replace(/^(?:url\([^)]*\)|"[^"]*"|'[^']*')\s*/, ''), () => { }); } set media(v) { } get styleSheet() { return null; } }
 class CSSPropertyRule extends CSSRule { get name() { return this._arg; } get syntax() { return (this._d('syntax') || '').replace(/^["']|["']$/g, ''); } get inherits() { return this._d('inherits') === 'true'; } get initialValue() { return this._d('initial-value'); } }
-class CSSPageRule extends CSSGroupingRule { _kids() { return this._l || hide(this, '_l', super._kids().filter(t => t[0] === '@'))._l; } get _ty() { return 6; } get selectorText() { return this._arg; } set selectorText(v) { this._edit(`@page ${v} { ${this._body} }`); } }
+class CSSPageRule extends CSSGroupingRule { get _styled() { return true; } _kids() { return this._l || hide(this, '_l', super._kids().filter(t => t[0] === '@'))._l; } get _ty() { return 6; } get selectorText() { return this._arg; } set selectorText(v) { this._edit(`@page ${v} { ${this._body} }`); } }
 def(CSSPageRule.prototype, ruleStyle);
 class CSSNamespaceRule extends CSSRule { get _ty() { return 10; } get prefix() { const m = /^([\w-]+)\s+(?:url\(|["'])/.exec(this._arg); return m && m[1] !== 'url' ? m[1] : ''; } get namespaceURI() { const m = /(?:url\(\s*)?["']?([^"')\s]*)["']?\s*\)?$/.exec(this._arg); return m ? m[1] : ''; } }
 class CSSCounterStyleRule extends CSSRule {
@@ -2116,7 +2141,7 @@ for (const k of ['system', 'symbols', 'additiveSymbols', 'negative', 'prefix', '
 const atRules = { page: CSSPageRule, namespace: CSSNamespaceRule, 'counter-style': CSSCounterStyleRule, media: CSSMediaRule, supports: CSSSupportsRule, container: CSSContainerRule, scope: CSSScopeRule, keyframes: CSSKeyframesRule, '-webkit-keyframes': CSSKeyframesRule, 'font-face': CSSFontFaceRule, import: CSSImportRule, property: CSSPropertyRule };
 function newRule(C, t, s, p, i) { const r = Object.create(C.prototype); if (C === CSSKeyframesRule) F.placed(r); hide(r, '_t', t); hide(r, '_s', s); hide(r, '_p', p); hide(r, '_i', i); return r; }
 function mkRule(t, s, p, i) {
-  let C = CSSStyleRule;
+  let C = t[0] === ';' ? CSSNestedDeclarations : CSSStyleRule;
   if (t[0] === '@') { const n = /^@([\w-]*)/.exec(t)[1].toLowerCase(); C = n === 'layer' ? t.includes('{') ? CSSLayerBlockRule : CSSLayerStatementRule : atRules[n] || CSSRule; }
   return newRule(C, t, s, p, i);
 }
@@ -2145,10 +2170,9 @@ class CSSStyleSheet {
   // The rules hold until the running script ends or changes the text, so that a loop over them doesn't build them anew each time.
   _known() { return this._r && this._g === N.styleTexts() ? this._r : null; }
   _put(i, n, ...l) {
-    i >>>= 0; const r = this._known(), c = this._c; if (!r) { this._r = this._c = null; return; }
-    r.splice(i, n, ...l.map(t => mkRule(t, this, null, i)));
+    i >>>= 0; const r = this._known(); if (!r) { this._r = this._c = null; return; }
     // Whoever has the list sees what becomes of it.
-    if (c) { for (let k = c.length; k > r.length; k--) delete c[k - 1]; for (let k = i; k < r.length; k++) c[k] = r[k]; c.length = r.length; }
+    for (const x of r.splice(i, n, ...l.map(t => mkRule(t, this, null, i)))) x._s = null;
   }
   get cssRules() {
     this._open("read the 'cssRules' property from");
@@ -2168,11 +2192,13 @@ class CSSStyleSheet {
   replaceSync(t) { this._r = this._c = null; this._l = splitRules(String(t)); this._push(); } replace(t) { this.replaceSync(t); return Promise.resolve(this); }
 }
 const CSS = { escape(s) { s = String(s); let o = ''; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); if (c === 0) o += '\ufffd'; else if (c < 32 || c === 127 || (i === 0 && c >= 48 && c <= 57) || (i === 1 && c >= 48 && c <= 57 && s[0] === '-')) o += '\\' + c.toString(16) + ' '; else if (c >= 128 || c === 45 && s.length > 1 || c === 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) o += s[i]; else o += '\\' + s[i]; } return o; }, supports(a, b) { return b === undefined ? N.cssSupports(String(a)) || N.cssSupports(`(${a})`) : N.cssSupports(`(${a}:${b})`); }, px: v => ({ value: v, unit: 'px', toString: () => v + 'px' }), registerProperty(d) { if (d === null || typeof d !== 'object') throw new TypeError("Failed to execute 'registerProperty' on 'CSS': The provided value is not of type 'PropertyDefinition'."); const { inherits, initialValue, name, syntax = '*' } = d; if (inherits === undefined || name === undefined) throw new TypeError(`Failed to execute 'registerProperty' on 'CSS': Failed to read the '${inherits === undefined ? 'inherits' : 'name'}' property from 'PropertyDefinition': Required member is undefined.`); const n = String(name); if (!/^--./.test(n)) throw new DOMException('Custom property names must start with \'--\'.', 'SyntaxError'); const r = N.cssRegister(n, String(syntax), !!inherits, initialValue !== undefined, initialValue === undefined ? '' : String(initialValue)); if (r) throw new DOMException(r === 2 ? 'The name provided has already been registered.' : 'The initial value provided does not parse for the given syntax.', r === 2 ? 'InvalidModificationError' : 'SyntaxError'); }, highlights };
-const nothing = () => { }, allNames = () => N.cssNames();
+let cssListed; const nothing = () => { };
+// All names, and after them those of the variables that the element has.
+function allNames(id) { let at = -1, texts = -1, l; return () => { if (N.epoch() !== at || N.styleTexts() !== texts) { const own = N.cssVars(id); l = cssListed || (cssListed = N.cssNames()); if (own.length) l = [...l, ...own]; at = N.epoch(); texts = N.styleTexts(); } return l; }; }
 function getComputedStyle(e, ps) {
   const to = foreign(e); if (to) return brVal(brAsk(to.win, { op: 'call', t: 'win', k: 'getComputedStyle', args: [brPack(e, to.win), ps] }));
   const id = ids(e); ps = ps ? String(ps) : '';
-  return mkStyle(e, p => N.computed(id, ps, p), nothing, allNames, true);
+  return mkStyle(CSSStyleProperties, e, p => N.computed(id, ps, p), nothing, allNames(id), true);
 }
 class FontFace {
   constructor(f, s, d) {
@@ -3229,7 +3255,7 @@ let again;
 const goal = v => { try { return new URL(String(v), document.baseURI).href; } catch { throw new DOMException(`'${v}' is not a valid URL.`, 'SyntaxError'); } };
 const goTo = (v, r) => { const u = goal(v); if (/^javascript:/i.test(u)) runAddress(u); else N.navigate(u, r, 'GET', '', null, ''); };
 const runAddress = u => soon(() => N.address(u));
-const DOMStringList = listType('DOMStringList'); def(DOMStringList.prototype, { item(i) { return this[i] ?? null; }, contains(s) { return Array.prototype.includes.call(this, String(s)); } });
+const DOMStringList = listType('DOMStringList'); def(DOMStringList.prototype, { contains(s) { return Array.prototype.includes.call(this, String(s)); } });
 const one = k => { throw new TypeError(`Failed to execute '${k}' on 'Location': 1 argument required, but only 0 present.`); };
 const locDesc = {
   get href() { return N.href(); }, set href(v) { goTo(v, false); },
@@ -3273,7 +3299,7 @@ const performance = assignTo(new EventTarget(), { now: () => N.now(), mark(n, o)
   if (dict && Object.keys(a).length) { if (b !== undefined) no('If a non-empty PerformanceMeasureOptions object was passed, |end_mark| must not be passed.'); if (a.start === undefined && a.end === undefined) no("If a non-empty PerformanceMeasureOptions object was passed, at least one of its 'start' or 'end' properties must be present."); if (a.start !== undefined && a.end !== undefined && a.duration !== undefined) no("If a non-empty PerformanceMeasureOptions object was passed, it must not have all of its 'start', 'duration', and 'end' properties defined"); }
   const at = x => { if (typeof x === 'number' && dict) { if (!(x >= 0)) no('A time stamp cannot be negative.'); return x; } const m = marks.findLast(m => m.name === String(x) && m.entryType === 'mark'); if (m) return m.startTime; if (!bare && x in performance.timing) { const t = performance.timing[x]; if (!t) no(`'${x}' is empty: either the event hasn't happened yet, or it would provide cross-origin timing information.`, 'InvalidAccessError'); return t - performance.timing.navigationStart; } throw new DOMException(`Failed to execute 'measure' on 'Performance': The mark '${x}' does not exist.`, 'SyntaxError'); };
   const e = o.end != null ? at(o.end) : o.start != null && o.duration != null ? at(o.start) + o.duration : N.now(), s = o.start != null ? at(o.start) : o.duration != null ? e - o.duration : 0, m = Object.create(PerformanceMeasure.prototype); hide(m, '_e', { name: String(n), entryType: 'measure', startTime: s, duration: e - s, detail: structuredClone(o.detail ?? null) }); return noted(m);
-}, clearMarks(n) { marks = marks.filter(m => m.entryType !== 'mark' || n !== undefined && m.name !== n); }, clearMeasures(n) { marks = marks.filter(m => m.entryType !== 'measure' || n !== undefined && m.name !== n); }, clearResourceTimings() { look(); files = []; arm(); }, setResourceTimingBufferSize(n) { look(); room = n >>> 0; arm(); }, getEntries: () => allEntries().sort(byStart), getEntriesByName(n, t) { return ofName(allEntries(), n, t).sort(byStart); }, getEntriesByType(t) { return ofType(allEntries(), t).sort(byStart); }, toJSON() { return bare ? { timeOrigin: performance.timeOrigin } : { timeOrigin: performance.timeOrigin, timing: performance.timing, navigation: performance.navigation, eventCounts: Object.fromEntries(counts), interactionCount: acts }; } });
+}, clearMarks(n) { marks = marks.filter(m => m.entryType !== 'mark' || n !== undefined && m.name !== n); }, clearMeasures(n) { marks = marks.filter(m => m.entryType !== 'measure' || n !== undefined && m.name !== n); }, clearResourceTimings() { look(); files = []; arm(); }, setResourceTimingBufferSize(n) { look(); room = n >>> 0; arm(); }, getEntries: () => allEntries().sort(byStart), getEntriesByName(n, t) { return ofName(allEntries(), n, t).sort(byStart); }, getEntriesByType(t) { return ofType(allEntries(), t).sort(byStart); }, toJSON() { return bare ? { timeOrigin: performance.timeOrigin } : { timeOrigin: performance.timeOrigin, timing: performance.timing, navigation: performance.navigation, interactionCount: acts }; } });
 prop(performance, 'timeOrigin', () => N.born());
 if (!bare) { performance.eventCounts = eventCounts; prop(performance, 'interactionCount', () => acts); }
 // The same as `visit` by the clock on the wall. 0 stays that where it means that something has not happened.
@@ -3881,7 +3907,7 @@ delete G.SharedArrayBuffer;
 delete G.InternalError; delete G[Symbol.toStringTag];
 const plainText = m => String(m).replace(/\r\n?/g, '\n');
 hide(G, 'WebAssembly', WebAssembly);
-const own = { Notification, PermissionStatus, ...(bare ? {} : { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCIceCandidatePair, RTCPeerConnectionIceEvent, RTCPeerConnectionIceErrorEvent, RTCCertificate, RTCIceTransport, RTCDtlsTransport, RTCSctpTransport, RTCDataChannel, RTCDataChannelEvent, RTCError, RTCErrorEvent, RTCStatsReport, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCTrackEvent, RTCDTMFSender, RTCDTMFToneChangeEvent, MediaStream, MediaStreamTrack, MediaStreamTrackEvent, OverconstrainedError, SpeechSynthesis, SpeechSynthesisUtterance, SpeechSynthesisVoice, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, speechSynthesis, Credential, CredentialsContainer, PublicKeyCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse }), FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream, ...bare ? { FileSystemSyncAccessHandle } : null, ...N.srvRun() ? srvTypes : bare ? { ServiceWorkerRegistration, NavigationPreloadManager } : { ServiceWorker, ServiceWorkerContainer, ServiceWorkerRegistration, NavigationPreloadManager }, trustedTypes, TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, XPathEvaluator, XPathExpression, XPathResult, EventTarget, SVGTextContentElement, Node, Element, HTMLElement, HTMLUnknownElement, CharacterData, Text, CDATASection, ProcessingInstruction, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument, XMLDocument, Attr, NamedNodeMap, NodeList, HTMLCollection, HTMLAllCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, StyleSheet, MediaList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSScopeRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSImportRule, CSSPropertyRule, CSSPageRule, CSSNamespaceRule, CSSCounterStyleRule, CSS, HTMLOptionsCollection, HTMLFormControlsCollection, RadioNodeList, MathMLElement, FormDataEvent, SVGRect: DOMRect, SVGPoint: DOMPoint, SVGMatrix: DOMMatrix, DOMRect, DOMRectReadOnly, DOMPoint, DOMPointReadOnly, DOMQuad, DOMMatrix, DOMMatrixReadOnly, SVGTextPositioningElement, WebKitCSSMatrix: DOMMatrix, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, SVGPathElement, SVGUseElement,
+const own = { Notification, PermissionStatus, ...(bare ? {} : { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCIceCandidatePair, RTCPeerConnectionIceEvent, RTCPeerConnectionIceErrorEvent, RTCCertificate, RTCIceTransport, RTCDtlsTransport, RTCSctpTransport, RTCDataChannel, RTCDataChannelEvent, RTCError, RTCErrorEvent, RTCStatsReport, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCTrackEvent, RTCDTMFSender, RTCDTMFToneChangeEvent, MediaStream, MediaStreamTrack, MediaStreamTrackEvent, OverconstrainedError, SpeechSynthesis, SpeechSynthesisUtterance, SpeechSynthesisVoice, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, speechSynthesis, Credential, CredentialsContainer, PublicKeyCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse }), FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream, ...bare ? { FileSystemSyncAccessHandle } : null, ...N.srvRun() ? srvTypes : bare ? { ServiceWorkerRegistration, NavigationPreloadManager } : { ServiceWorker, ServiceWorkerContainer, ServiceWorkerRegistration, NavigationPreloadManager }, trustedTypes, TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, XPathEvaluator, XPathExpression, XPathResult, EventTarget, SVGTextContentElement, Node, Element, HTMLElement, HTMLUnknownElement, CharacterData, Text, CDATASection, ProcessingInstruction, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument, XMLDocument, Attr, NamedNodeMap, NodeList, HTMLCollection, HTMLAllCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleProperties, CSSFontFaceDescriptors, CSSPageDescriptors, CSSNestedDeclarations, CSSStyleSheet, StyleSheet, MediaList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSScopeRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSImportRule, CSSPropertyRule, CSSPageRule, CSSNamespaceRule, CSSCounterStyleRule, CSS, HTMLOptionsCollection, HTMLFormControlsCollection, RadioNodeList, MathMLElement, FormDataEvent, SVGRect: DOMRect, SVGPoint: DOMPoint, SVGMatrix: DOMMatrix, DOMRect, DOMRectReadOnly, DOMPoint, DOMPointReadOnly, DOMQuad, DOMMatrix, DOMMatrixReadOnly, SVGTextPositioningElement, WebKitCSSMatrix: DOMMatrix, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, SVGPathElement, SVGUseElement,
   Cache, CacheStorage, caches, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry, PerformanceObserver, PerformanceObserverEntryList, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceEventTiming, PerformancePaintTiming, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceLongTaskTiming, PerformanceServerTiming, VisibilityStateEntry, ReportingObserver, AbstractRange, Highlight, HighlightRegistry, StaticRange, Range, Selection, TreeWalker, NodeIterator, NodeFilter, DOMImplementation, DOMParser, XMLSerializer, DOMException, AbortController, AbortSignal, TextEncoder, TextDecoder, TextDecoderStream, btoa, atob, URL, webkitURL: URL, URLSearchParams, Blob, File, FileReader, FormData, Headers, Request, Response, fetch, XMLHttpRequest, XMLHttpRequestUpload, XMLHttpRequestEventTarget, ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, TextEncoderStream, CompressionStream, DecompressionStream, CountQueuingStrategy, ByteLengthQueuingStrategy, structuredClone, MessagePort, MessageChannel, BroadcastChannel, WebSocket, EventSource, Worker,
   setTimeout: pageTimeout, setInterval: pageInterval, clearTimeout, clearInterval(id) { clearTimeout(id); }, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback(id) { clearTimeout(id); }, Window, Location, History, Navigator, Screen, Storage, Crypto, SubtleCrypto, CustomElementRegistry, MediaQueryList, FontFace, FontFaceSet, Animation: Animation_, AnimationEffect, CSSAnimation, CSSTransition, KeyframeEffect, AnimationTimeline, DocumentTimeline, console, navigator, clientInformation: navigator, history, screen, performance, crypto, customElements: new CustomElementRegistry(), localStorage: store(true), sessionStorage: store(false), getComputedStyle,
   window: G, self: G, frames: G, parent: N.above.length ? windowOf(N.above[0]) : G, top: N.above.length ? windowOf(N.above[N.above.length - 1]) : G, frameElement: null, closed: false, name: N.frameName, status: '', isSecureContext: N.secure(), origin: N.origin(), crossOriginIsolated: false, external: brand('External', { AddSearchProvider() { }, IsSearchProviderInstalled() { } }), scheduler: brand('Scheduler', { postTask: (f, o) => new Promise((ok, no) => { const g = () => { try { ok(f()); } catch (e) { no(e); } }, t = o && o.delay; t > 0 ? setTimeout(g, t) : soon(g); }), yield: () => new Promise(soon) }),
