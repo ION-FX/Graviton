@@ -55,7 +55,7 @@ test('style', () => {
   const r = box.getBoundingClientRect(); ok('rect', [r.left, r.top, r.width, r.height], [18, 8, 132, 52]);
   ok('metrics', [box.offsetWidth, box.offsetHeight, box.clientWidth, box.offsetLeft, box.offsetTop, box.offsetParent === document.body], [132, 52, 130, 18, 8, true]);
   box.style.width = '200px'; ok('reflow', [box.offsetWidth, box.getAttribute('style')], [212, 'width: 200px;']);
-  box.style.cssText = 'margin: 1px 2px; color: red'; ok('shorthand', [box.style.marginLeft, box.style.color, [...box.style]], ['2px', 'red', ['margin-bottom', 'margin-left', 'margin-right', 'margin-top', 'color']]);
+  box.style.cssText = 'margin: 1px 2px; color: red'; ok('shorthand', [box.style.marginLeft, box.style.color, [...box.style]], ['2px', 'red', ['margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'color']]);
   box.style.setProperty('--z', '5px'); ok('custom', [box.style.getPropertyValue('--z'), getComputedStyle(box).getPropertyValue('--z')], ['5px', '5px']);
   box.style.width = 'nonsense'; ok('invalid ignored', box.style.width, ''); box.removeAttribute('style');
   const a = getComputedStyle($('#abs')); ok('abs', [a.left, a.top, a.right], ['30px', '200px', innerWidth - 80 + 'px']);
@@ -731,7 +731,7 @@ test('what style sheets say', () => {
   const top = () => getComputedStyle(t).top, n = new CSSStyleSheet(), l = []; e.textContent = '.a1{top:1px}'; l.push(top()); e.append('.a1{top:2px}'); l.push(top()); e.sheet.insertRule('.a1{top:3px}', 2); l.push(top()); e.sheet.disabled = true; l.push(top()); e.textContent = '.a1{top:4px}'; l.push(top(), e.sheet.cssRules.length);
   n.replaceSync('.a1{top:5px}'); document.adoptedStyleSheets.push(n); l.push(top()); document.adoptedStyleSheets = []; l.push(top()); ok('sheets that change', l, ['1px', '2px', '3px', 'auto', '4px', 1, '5px', '4px']); e.remove();
   const s = t.style; s.marginLeft = '5px'; s.margin = '1px'; s.marginLeft = '5px'; s.margin = '2px'; s.colorScheme = 'dark'; s.webkitTransform = 'scale(2)'; ok('order and names', [s.marginLeft, s.transform, t.getAttribute('style')], ['2px', 'scale(2)', 'margin: 2px; color-scheme: dark; transform: scale(2);']);
-  s.cssText = 'padding:1px;color:#fff;top:0'; const was = [s.color, s.top]; s.paddingTop = ''; s.top = undefined; ok('values and parts', [...was, t.getAttribute('style')], ['rgb(255, 255, 255)', '0px', 'padding-bottom: 1px; padding-left: 1px; padding-right: 1px; color: rgb(255, 255, 255); top: 0px;']);
+  s.cssText = 'padding:1px;color:#fff;top:0'; const was = [s.color, s.top]; s.paddingTop = ''; s.top = undefined; ok('values and parts', [...was, t.getAttribute('style')], ['rgb(255, 255, 255)', '0px', 'padding-right: 1px; padding-bottom: 1px; padding-left: 1px; color: rgb(255, 255, 255); top: 0px;']);
   ok('supports', [CSS.supports('display:grid'), CSS.supports('(display:grid)'), CSS.supports('display:bogus'), CSS.supports('font', '-apple-system-body')], [true, true, false, false]); w.remove();
 });
 test('streams', async () => {
@@ -771,14 +771,14 @@ test('last match', () => {
 });
 test('parts of shorthands', () => {
   const s = document.createElement('i').style, all = t => { s.cssText = t; return [...s].map(n => n + ': ' + s.getPropertyValue(n) + (s.getPropertyPriority(n) && '!')).join('; '); };
-  ok('sides', all('padding: 1em 2px 3% !important'), 'padding-bottom: 3%!; padding-left: 2px!; padding-right: 2px!; padding-top: 1em!');
-  ok('later ones win', all('margin-left: 5px; margin: 0'), 'margin-bottom: 0px; margin-left: 0px; margin-right: 0px; margin-top: 0px');
+  ok('sides', all('padding: 1em 2px 3% !important'), 'padding-top: 1em!; padding-right: 2px!; padding-bottom: 3%!; padding-left: 2px!');
+  ok('later ones win', all('margin-left: 5px; margin: 0'), 'margin-top: 0px; margin-right: 0px; margin-bottom: 0px; margin-left: 0px');
   ok('unless important', all('overflow-x: hidden !important; overflow: auto'), 'overflow-x: hidden!; overflow-y: auto');
   ok('words for all', all('gap: inherit'), 'column-gap: inherit; row-gap: inherit');
   s.cssText = 'background: #fff'; ok('background', [s.backgroundColor, s.backgroundImage, [...s].includes('background'), s.background], ['rgb(255, 255, 255)', 'none', false, 'rgb(255, 255, 255)']);
-  s.cssText = 'border: 1px solid'; ok('no color', [s.borderTopColor, s.borderTopStyle, s.length], ['currentcolor', 'solid', 12]);
+  s.cssText = 'border: 1px solid'; ok('no color', [s.borderTopColor, s.borderTopStyle, s.length], ['currentcolor', 'solid', 17]);
   // Nothing gets lost of what depends on something else.
-  ok('whole', [all('outline: 1em solid red'), all('background: var(--x)'), all('font: 12px/1.5 serif')], ['outline: 1em solid red', 'background: var(--x)', 'font: 12px / 1.5 serif']);
+  ok('whole', [all('outline: 1em solid red'), all('background: var(--x)'), all('font: 12px/1.5 serif')], ['outline: red solid 1em', 'background: var(--x)', 'font: 12px / 1.5 serif']);
 });
 test('linked sheets', async () => {
   const d = document.createElement('div'), here = new URL('linked.css', location.href).href; d.id = 'linked'; document.body.append(d);
@@ -2948,9 +2948,45 @@ const ownScripts = async () => {
   ok('own scripts: numbers', [Math.sin(1e300), Math.cos(0.5), Math.tan(-1e300), Math.exp(1), Math.pow(10, 308), Math.sinh(1), Math.expm1(1e-10), Math.cbrt(2), Math.atanh(0.5), Math.log10(2)].map(String), ['-0.8178819121159085', '0.8775825618903728', '-1.4214488238747245', '2.718281828459045', '1e+308', '1.1752011936438014', '1.00000000005e-10', '1.2599210498948732', '0.5493061443340548', '0.3010299956639812']);
   ok('own scripts: media queries', ['(MIN-width:400PX)', 'not  all and (width>=10px)', '(400px<=width<=700px) and (hover)', 'nonsense nonsense', 'screen,(x:y)'].map(q => matchMedia(q).media), ['(min-width: 400px)', 'not all and (width >= 10px)', '(400px <= width <= 700px) and (hover)', 'not all', 'screen, (x:y)']);
 };
+// What Firefox and Chrome agree on.
+const asOthers = async () => {
+  const wait = ms => new Promise(r => setTimeout(r, ms)), svg = (t, a = {}) => { const e = document.createElementNS('http://www.w3.org/2000/svg', t); for (const k in a) e.setAttribute(k, a[k]); return e; }, e = el('div'), st = e.style, cs = getComputedStyle(e); document.body.append(e);
+  // What a style knows, and what it refuses.
+  const says = (p, v) => { st.cssText = ''; st.setProperty(p, v); return [st.getPropertyValue(p), cs.getPropertyValue(p), st.length]; };
+  ok('as others: values', [['margin', '1px 2px 1px 2px'], ['flex', '1'], ['flex', 'none'], ['transition', 'all .3s ease-in-out'], ['border-radius', '10px / 5px 2px'], ['filter', 'drop-shadow(1px 2px 3px red)'], ['place-items', 'center'], ['container', 'a / inline-size'], ['text-decoration', 'underline wavy red'], ['appearance', 'button'], ['color', 'hwb(120 10% 10%)'], ['scroll-margin', '1px']].map(x => says(...x).join(' | ')),
+    ['1px 2px | 1px 2px | 4', '1 1 0% | 1 1 0% | 3', '0 0 auto | 0 0 auto | 3', '0.3s ease-in-out | 0.3s ease-in-out | 5', '10px / 5px 2px | 10px / 5px 2px | 4', 'drop-shadow(red 1px 2px 3px) | drop-shadow(rgb(255, 0, 0) 1px 2px 3px) | 1', 'center | center | 2', 'a / inline-size | a / inline-size | 2', 'underline wavy red | underline wavy rgb(255, 0, 0) | 4', 'button | button | 1', 'rgb(26, 230, 26) | rgb(26, 230, 26) | 1', '1px | 1px | 4']);
+  ok('as others: refused', ['touch-action: nonsense', 'scroll-snap-type: 5', 'resize: 1px', 'hyphens: maybe', 'caret-color: 1px', 'position: -webkit-sticky', 'line-clamp: 2', 'column-rule-style: 3px', 'user-select: some'].filter(d => CSS.supports(...d.split(': '))), []); st.cssText = '';
+  ok('as others: tags', ['acronym', 'nobr', 'strike', 'rb', 'blink'].map(t => document.createElement(t).constructor.name), ['HTMLElement', 'HTMLElement', 'HTMLElement', 'HTMLElement', 'HTMLUnknownElement']);
+  const host = el('div'); host.style.cssText = 'position:absolute;width:800px'; document.body.append(host); const look = (t, ...p) => { const x = document.createElement(t); host.append(x); const s = getComputedStyle(x), r = x.getBoundingClientRect(), l = [...p.map(k => s.getPropertyValue(k)), r.width]; x.remove(); return l.join(); };
+  ok('as others: base styles', [look('img', 'display'), look('canvas', 'display'), look('thead', 'display'), look('colgroup', 'display'), look('table'), look('meter'), look('marquee'), look('textarea', 'resize', 'overflow-wrap').replace(/,[\d.]+$/, ''), look('optgroup', 'font-weight').slice(0, 3)], ['inline,0', 'inline,300', 'table-header-group,0', 'table-column-group,0', '0', '80', '800', 'both,break-word', '700']);
+  // SVG
+  const s = svg('svg', { width: 100, height: 50, viewBox: '0 0 200 100', preserveAspectRatio: 'xMinYMax slice' }), r = svg('rect', { x: '10', y: '5', width: '20', height: '10' }), f = svg('feGaussianBlur', { stdDeviation: '2 3', in: 'SourceAlpha' }), a = svg('a', { href: '#q', class: 'k' }); s.append(r, a); document.body.append(s);
+  ok('as others: svg', [s.viewBox.constructor.name, s.viewBox.baseVal.width, s.preserveAspectRatio.baseVal.align, s.preserveAspectRatio.baseVal.meetOrSlice, r.x.constructor.name, r.x === r.x, r.width.baseVal.valueAsString, r.getTotalLength(), r.isPointInFill(new DOMPoint(12, 7)), f.stdDeviationX.baseVal, f.stdDeviationY.baseVal, f.in1.baseVal, a.href.baseVal, a.className.constructor.name, a.className.baseVal, SVGUnitTypes.SVG_UNIT_TYPE_OBJECTBOUNDINGBOX, f.constructor.name],
+    ['SVGAnimatedRect', 200, 8, 2, 'SVGAnimatedLength', true, '20', 60, true, 2, 3, 'SourceAlpha', '#q', 'SVGAnimatedString', 'k', 2, 'SVGFEGaussianBlurElement']);
+  const t = r.transform.baseVal, m = s.createSVGTransform(); m.setTranslate(3, 4); t.appendItem(m); r.x.baseVal.value = 42; ok('as others: svg writes', [r.getAttribute('transform'), r.getAttribute('x'), t.numberOfItems], [navigator.userAgent.includes('Firefox') ? 'translate(3, 4)' : 'translate(3 4)', '42', 1]); s.remove();
+  // Events that need something, and those that nobody can make.
+  const fails = f => { try { f(); return 'no'; } catch (e) { return e.name; } };
+  ok('as others: events', [fails(() => new FormDataEvent('x')), fails(() => new PromiseRejectionEvent('x')), fails(() => new BeforeUnloadEvent('x')), new ErrorEvent('x').error, new PointerEvent('x').pointerType, new ToggleEvent('x').source, new WheelEvent('x').deltaMode, fails(() => el('div').attachInternals())], ['TypeError', 'TypeError', 'TypeError', null, '', null, 0, 'NotSupportedError']);
+  // An empty frame is there at once.
+  const o = [], x = document.createElement('iframe'); x.onload = () => o.push('load'); document.body.append(x); o.push('put in', x.contentDocument.readyState, x.contentDocument.compatMode); await wait(60); ok('as others: empty frame', o, ['load', 'put in', 'complete', 'BackCompat']); x.remove();
+  // Animations from styles are objects, too.
+  const y = el('div'), yt = y.style, ys = getComputedStyle(y); document.body.append(y); ys.width;
+  const sheet = el('style', '@keyframes others { from { opacity: .2 } to { opacity: .6 } }'); document.head.append(sheet); const got = []; for (const k of ['animationstart', 'animationend', 'transitionrun', 'transitionend', 'animationcancel']) y.addEventListener(k, v => got.push([k, v.animation.constructor.name, v.animation.animationName ?? v.animation.transitionProperty, v.animation.playState].join()));
+  yt.animation = 'others 60ms linear'; const [an] = y.getAnimations(); ok('as others: animation', [an instanceof CSSAnimation, an === y.getAnimations()[0], an.animationName, an.effect.getTiming().duration, an.effect.getKeyframes().map(k => k.opacity), document.getAnimations().includes(an)], [true, true, 'others', 60, ['0.2', '0.6'], true]);
+  await an.finished; await wait(40); yt.cssText = 'width: 10px; transition: width 50ms'; ys.width; yt.width = '20px'; const [tr] = y.getAnimations(); ok('as others: transition', [tr instanceof CSSTransition, tr.transitionProperty, tr.playState], [true, 'width', 'running']); await tr.finished; await wait(40);
+  yt.cssText = 'animation: others 9s'; const [long] = y.getAnimations(); await wait(40); long.cancel(); await wait(40); ok('as others: animation cancelled', [y.getAnimations().length, ys.opacity, long.playState], [0, '1', 'idle']);
+  ok('as others: events of animations', got, ['animationstart,CSSAnimation,others,running', 'animationend,CSSAnimation,others,finished', 'transitionrun,CSSTransition,width,running', 'transitionend,CSSTransition,width,finished', 'animationstart,CSSAnimation,others,running', 'animationcancel,CSSAnimation,others,idle']);
+  yt.cssText = ''; ys.opacity; yt.cssText = 'animation: others 9s'; const [held] = y.getAnimations(); await held.ready; held.pause(); held.currentTime = 4500; ok('as others: animation held', [Math.round(ys.opacity * 100), held.playState], [52, 'paused']); y.remove(); sheet.remove();
+  // Scrolling tells when it is over.
+  const box = el('div', '<p style="height:900px">'); box.style.cssText = 'height:50px;overflow:auto'; document.body.append(box); const sc = []; box.onscroll = () => sc.push('scroll'); box.onscrollend = () => sc.push('scrollend'); box.scrollTop = 30; await wait(150); ok('as others: scrolling', sc, ['scroll', 'scrollend']); box.remove();
+  // While one loses the focus, no one has it.
+  const i1 = el('input'), i2 = el('input'), foc = []; document.body.append(i1, i2); for (const k of ['focus', 'blur', 'focusin', 'focusout']) for (const i of [i1, i2]) i.addEventListener(k, () => foc.push([k, i === i1 ? 1 : 2, [i1, i2].indexOf(document.activeElement) + 1].join(''))); i1.focus(); i2.focus(); i2.blur(); ok('as others: focus', foc, ['focus11', 'focusin11', 'blur10', 'focusout10', 'focus22', 'focusin22', 'blur20', 'focusout20']); i1.remove(); i2.remove();
+  ok('as others: fonts', [await document.fonts.ready === document.fonts, document.fonts.ready === document.fonts.ready, new FontFace('a', 'url(b)').ascentOverride, DOMPoint.fromPoint({ x: 1 }).constructor.name, DOMMatrix.fromMatrix().constructor.name, DOMRect.fromRect({ x: 1 }).constructor.name], [true, true, 'normal', 'DOMPoint', 'DOMMatrix', 'DOMRect']);
+  e.remove(); host.remove();
+};
 window.addEventListener('load', async e => {
   test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); test('windows share lists and objects', sharedThings); await Promise.all(P); test('windows share whatever is done', sharedByChance); await Promise.all(P);
-  for (const [name, f] of [['connections between pages', connected], ['service workers', serviceWorkers], ['files that are asked for in advance', askedAhead], ['files that have to be right', soundFiles], ['what goes from window to window', betweenWindows], ['code in attributes', attributeCode], ['scripts of the browser', ownScripts], ['small things', otherSmall]]) { test(name, f); await Promise.all(P); }
+  for (const [name, f] of [['as other browsers', asOthers], ['connections between pages', connected], ['service workers', serviceWorkers], ['files that are asked for in advance', askedAhead], ['files that have to be right', soundFiles], ['what goes from window to window', betweenWindows], ['code in attributes', attributeCode], ['scripts of the browser', ownScripts], ['small things', otherSmall]]) { test(name, f); await Promise.all(P); }
   ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');
 });

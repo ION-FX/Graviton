@@ -292,6 +292,8 @@ pub struct Doc {
     pub soon: Vec<(Rc<str>, &'static str)>,
     pub sheet_events: Vec<(NodeId, bool)>,
     pub scroll_events: Vec<NodeId>,
+    /// What has come to where it was to go.
+    pub scroll_ends: Vec<NodeId>,
     /// Running smooth scrolls: node → (from, to, start time).
     pub glides: HashMap<NodeId, ((f32, f32), (f32, f32), f64)>,
     pub layouts: u32,
@@ -437,6 +439,7 @@ impl Doc {
             soon: vec![],
             sheet_events: vec![],
             scroll_events: vec![],
+            scroll_ends: vec![],
             glides: HashMap::default(),
             layouts: 0,
             finds: vec![],
@@ -905,7 +908,7 @@ impl Doc {
     }
     /// Whether anything changed since the last frame.
     pub fn wants_frame(&self) -> bool {
-        self.need_paint || self.need_layout || self.sheets_dirty || self.d.relayout || self.d.full_restyle || !self.d.moved.is_empty() || !self.d.dirty.is_empty() || !self.d.dirty_kids.is_empty() || !self.d.has_checks.is_empty() || !self.d.has_rows.is_empty() || !self.scroll_events.is_empty() || !self.st.events.is_empty()
+        self.need_paint || self.need_layout || self.sheets_dirty || self.d.relayout || self.d.full_restyle || !self.d.moved.is_empty() || !self.d.dirty.is_empty() || !self.d.dirty_kids.is_empty() || !self.d.has_checks.is_empty() || !self.d.has_rows.is_empty() || !self.scroll_events.is_empty() || !self.scroll_ends.is_empty() || !self.st.events.is_empty()
     }
     /// Stylesheets still loading: these hold back scripts and the first paint.
     pub fn sheets_pending(&self) -> bool {
@@ -1919,16 +1922,10 @@ impl Doc {
         }
     }
 
-    /// Client rects as scripts see them. An element without a box has none, unless it is
-    /// `display: contents`; what is in a hidden one isn't looked at, there can be thousands.
+    /// Client rects as scripts see them. An element without a box has none, and that is also so for
+    /// `display: contents`, whatever is in it.
     pub fn rects(&self, n: NodeId) -> Vec<Rect> {
-        if self.l.box_of(n) != 0 {
-            return self.l.rects(&self.d, n);
-        }
-        if !self.st.styles.get(n as usize).is_some_and(|s| s.as_ref().is_some_and(|s| s.display == Display::Contents)) {
-            return vec![];
-        }
-        self.d.flat_children(n).into_iter().flat_map(|c| self.rects(c)).collect()
+        if self.l.box_of(n) != 0 { self.l.rects(&self.d, n) } else { vec![] }
     }
     pub fn bounding(&self, n: NodeId) -> Rect {
         Layout::union(&self.rects(n))
@@ -2012,6 +2009,9 @@ impl Doc {
             self.set_scroll(n, a.0 + (z.0 - a.0) * k, a.1 + (z.1 - a.1) * k);
             if t >= 1. {
                 self.glides.remove(&n);
+                if a != z {
+                    self.scrolled(n);
+                }
             }
         }
     }
@@ -2043,16 +2043,27 @@ impl Doc {
         let v = ((self.l.within(b, x, mx) * k).round() / k, (y.clamp(0., my) * k).round() / k);
         let old = self.l.scroll_of(&self.d, b);
         let Some(e) = self.d.el_mut(n) else { return false };
+        // It may have been further than there is something now.
+        let same = v == old && v == e.scroll;
         e.scroll = v;
-        if v == old {
+        if same {
             return false;
         }
         self.need_paint = true;
         if !self.scroll_events.contains(&n) {
             self.scroll_events.push(n);
         }
+        if !self.glides.contains_key(&n) && !(b == 0 && self.glides.contains_key(&0)) {
+            self.scrolled(n);
+        }
         self.load_visible();
         true
+    }
+    fn scrolled(&mut self, n: NodeId) {
+        let n = if n == 0 || self.scroll_box(n) == Some(0) { self.d.html() } else { n };
+        if !self.scroll_ends.contains(&n) {
+            self.scroll_ends.push(n);
+        }
     }
     pub fn scroll_to(&mut self, n: NodeId, x: f32, y: f32, smooth: bool) {
         let from = self.scroll(n);

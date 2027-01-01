@@ -236,6 +236,8 @@ struct Registered {
 }
 
 struct Run {
+    /// By which scripts know it, as with `KfRun`.
+    no: u32,
     prop: Atom,
     from: Rc<Style>,
     /// Where it turns back to if the change is undone, and how much of the time that takes.
@@ -255,6 +257,10 @@ struct Frame {
     ease: Option<Easing>,
 }
 struct KfRun {
+    no: u32,
+    /// What a script has made of it: it is over for good, or it stands still or goes on whatever the style says.
+    off: bool,
+    still: Option<bool>,
     /// Non-zero for animations created by `element.animate()`.
     id: u32,
     anim: Animation,
@@ -270,7 +276,7 @@ struct KfRun {
 impl KfRun {
     fn cancelled(&self, key: Key, now: f64, ev: &mut Vec<AnimEvent>) {
         if self.id == 0 && self.round >= 0 && !self.done {
-            ev.push(event(key, "animationcancel", self.anim.name, (self.held.unwrap_or(now) - self.start) as f32 - self.anim.delay, 0));
+            ev.push(AnimEvent { no: self.no, ..event(key, "animationcancel", self.anim.name, (self.held.unwrap_or(now) - self.start) as f32 - self.anim.delay, 0) });
         }
     }
     /// How long until there is something new to see.
@@ -305,6 +311,22 @@ pub struct AnimEvent {
     pub name: String,
     pub elapsed: f32,
     pub id: u32,
+    /// The same as in `StyleAnim`, or 0.
+    pub no: u32,
+}
+/// An animation or a transition that the style of an element has started.
+pub struct StyleAnim {
+    pub no: u32,
+    pub node: NodeId,
+    pub pseudo: Option<Pseudo>,
+    pub transition: bool,
+    pub name: String,
+    pub start: f64,
+    pub held: Option<f64>,
+    pub done: bool,
+    pub how: Animation,
+    /// Where in it which properties have which values.
+    pub frames: Vec<(f32, &'static str, String)>,
 }
 
 /// Nodes whose styles changed, with bits for `Dom::lay`.
@@ -1862,7 +1884,7 @@ impl Stylist {
     /// Ends whatever moves there before its time.
     fn stop(&mut self, key: Key) {
         if let Some(na) = self.anims.remove(&key) {
-            na.runs.iter().for_each(|r| self.events.push(event(key, "transitioncancel", r.prop, (self.now - r.start) as f32 - r.delay, 0)));
+            na.runs.iter().for_each(|r| self.events.push(AnimEvent { no: r.no, ..event(key, "transitioncancel", r.prop, (self.now - r.start) as f32 - r.delay, 0) }));
             na.kfs.iter().for_each(|k| k.cancelled(key, self.now, &mut self.events));
         }
     }
@@ -1888,7 +1910,7 @@ impl Stylist {
             let stays = |r: &Run| !na.base.differs(&new, r.prop.as_str()) && (new.transition.is_empty() || new.transition.iter().any(|t| covers(t, r.prop)));
             let (runs, gone): (Vec<Run>, Vec<Run>) = std::mem::take(&mut na.runs).into_iter().partition(stays);
             na.runs = runs;
-            gone.iter().for_each(|r| ev.push(event(key, "transitioncancel", r.prop, (now - r.start) as f32 - r.delay, 0)));
+            gone.iter().for_each(|r| ev.push(AnimEvent { no: r.no, ..event(key, "transitioncancel", r.prop, (now - r.start) as f32 - r.delay, 0) }));
             if let Some(cur) = old.filter(|o| o.display != Display::None && !self.env.reduced_motion) {
                 for tr in new.transition.iter() {
                     let one = [tr.prop.as_str()];
@@ -1907,7 +1929,7 @@ impl Stylist {
                             if tr.dur + tr.delay <= 0. || !cur.differs(&new, p) || !cur.mixes(&new, p) {
                                 continue;
                             }
-                            let mut run = Run { prop: a, from: cur.clone(), back: cur.clone(), part: 1., on: false, start: now, dur: tr.dur, delay: tr.delay, ease: tr.ease.clone() };
+                            let mut run = Run { no: run_no(), prop: a, from: cur.clone(), back: cur.clone(), part: 1., on: false, start: now, dur: tr.dur, delay: tr.delay, ease: tr.ease.clone() };
                             if let Some(o) = gone.iter().find(|r| r.prop == a && !r.back.differs(&new, p)) {
                                 // Halfway there and back again: the way back is not longer.
                                 let t = ((now - o.start) as f32 - o.delay) / o.dur.max(1e-6);
@@ -1917,7 +1939,7 @@ impl Stylist {
                                 run.dur *= run.part;
                                 run.delay *= if run.delay < 0. { run.part } else { 1. };
                             }
-                            ev.push(event(key, "transitionrun", a, (-run.delay).clamp(0., run.dur), 0));
+                            ev.push(AnimEvent { no: run.no, ..event(key, "transitionrun", a, (-run.delay).clamp(0., run.dur), 0) });
                             na.runs.push(run);
                         }
                     }
@@ -1939,8 +1961,9 @@ impl Stylist {
         let mut fixed = None;
         for (id, a, k) in want {
             let prev = na.kfs.iter().position(|r| r.id == id && r.anim.name == a.name).map(|i| na.kfs.remove(i));
-            let (start, done, round) = prev.as_ref().map_or((now, false, -1), |p| (p.start + p.held.filter(|_| !a.paused).map_or(0., |h| now - h), p.done, p.round));
-            let held = a.paused.then(|| prev.as_ref().and_then(|p| p.held).unwrap_or(now));
+            let (start, done, round) = prev.as_ref().map_or((now, false, -1), |p| (p.start + p.held.filter(|_| !p.still.unwrap_or(a.paused)).map_or(0., |h| now - h), p.done, p.round));
+            let (no, off, still) = prev.as_ref().map_or_else(|| (run_no(), false, None), |p| (p.no, p.off, p.still));
+            let held = still.unwrap_or(a.paused).then(|| prev.as_ref().and_then(|p| p.held).unwrap_or(now));
             let frames = match prev {
                 Some(p) if !rebuild && Rc::ptr_eq(&p.src, &k) => p.frames,
                 _ => {
@@ -1950,7 +1973,7 @@ impl Stylist {
                     l
                 }
             };
-            kfs.push(KfRun { id, anim: a, start, held, src: k, frames, done, round });
+            kfs.push(KfRun { no, off, still, id, anim: a, start, held, src: k, frames, done, round });
         }
         na.kfs.iter().for_each(|k| k.cancelled(key, now, &mut ev));
         na.kfs = kfs;
@@ -1995,13 +2018,65 @@ impl Stylist {
     }
 
     pub fn animating(&self) -> bool {
-        self.anims.values().any(|a| !a.runs.is_empty() || a.kfs.iter().any(|k| !k.done && !k.anim.paused))
+        self.anims.values().any(|a| !a.runs.is_empty() || a.kfs.iter().any(|k| !k.done && k.held.is_none()))
     }
 
     /// How long the caller may wait before the next animation frame is worth drawing.
     pub fn frame_interval(&self) -> f64 {
-        let next = |a: &NodeAnim| if a.runs.is_empty() { a.kfs.iter().filter(|k| !k.done && !k.anim.paused).map(|k| k.next(self.now)).fold(0.25, f64::min) } else { 0. };
+        let next = |a: &NodeAnim| if a.runs.is_empty() { a.kfs.iter().filter(|k| !k.done && k.held.is_none()).map(|k| k.next(self.now)).fold(0.25, f64::min) } else { 0. };
         self.anims.values().map(next).fold(0.25, f64::min).max(1. / 60.)
+    }
+
+    /// What the styles of elements have started and what is not over, as far as `ok` says. The ends of animations that
+    /// stay as they are at the end count, too.
+    pub fn style_anims(&self, ok: impl Fn(NodeId) -> bool) -> Vec<StyleAnim> {
+        let shown = |s: &Style, p: Atom| super::computed::value(s, p.as_str(), None);
+        let mut keys: Vec<&Key> = self.anims.keys().filter(|k| ok(k.0)).collect();
+        keys.sort_by_key(|k| (k.0, k.1.map_or(0, |p| p as u8 + 1)));
+        let mut out = vec![];
+        for key in keys {
+            let na = &self.anims[key];
+            for r in &na.runs {
+                let how = Animation { name: r.prop, dur: r.dur, delay: r.delay, ease: r.ease.clone(), count: 1., reverse: false, alternate: false, fill_fwd: false, fill_back: true, paused: false };
+                let frames = vec![(0., r.prop.as_str(), shown(&r.from, r.prop)), (1., r.prop.as_str(), shown(&na.base, r.prop))];
+                out.push(StyleAnim { no: r.no, node: key.0, pseudo: key.1, transition: true, name: r.prop.as_str().into(), start: r.start, held: None, done: false, how, frames });
+            }
+            for k in na.kfs.iter().filter(|k| k.id == 0 && !k.off && (!k.done || k.anim.fill_fwd)) {
+                let frames = k.frames.iter().flat_map(|f| f.props.iter().map(|&p| (f.at, p.as_str(), shown(&f.style, p)))).collect();
+                out.push(StyleAnim { no: k.no, node: key.0, pseudo: key.1, transition: false, name: k.anim.name.as_str().into(), start: k.start, held: k.held, done: k.done, how: k.anim.clone(), frames });
+            }
+        }
+        out
+    }
+    /// A script stops, holds (1) or starts (2) one of them, and puts it where it is `at` seconds from its beginning.
+    /// Returns where its time begins now.
+    pub fn steer(&mut self, d: &mut Dom, no: u32, what: u32, at: f64) -> f64 {
+        let now = self.now;
+        for (key, na) in &mut self.anims {
+            if let Some(i) = na.runs.iter().position(|r| r.no == no) {
+                let r = &mut na.runs[i];
+                if what == 0 {
+                    self.events.push(AnimEvent { no, ..event(*key, "transitioncancel", r.prop, (now - r.start) as f32 - r.delay, 0) });
+                    na.runs.remove(i);
+                } else {
+                    r.start = now - at;
+                }
+                d.touch(key.0);
+                return now - at;
+            }
+            if let Some(k) = na.kfs.iter_mut().find(|k| k.no == no && k.id == 0) {
+                if what == 0 {
+                    k.cancelled(*key, now, &mut self.events);
+                    (k.off, k.done) = (true, true);
+                } else {
+                    (k.start, k.held, k.still) = (now - at, (what == 1).then_some(now), Some(what == 1));
+                    k.done &= at as f32 - k.anim.delay >= k.anim.dur * k.anim.count;
+                }
+                d.touch(key.0);
+                return now - at;
+            }
+        }
+        now
     }
 
     /// Advances running animations to `now`.
@@ -2062,15 +2137,19 @@ fn expand(p: Atom) -> Vec<Atom> {
     if l.is_empty() && !p.as_str().starts_with("animation") { vec![p] } else { l.iter().map(|s| Atom::new(s)).collect() }
 }
 
+fn run_no() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 fn event(key: Key, kind: &'static str, name: Atom, elapsed: f32, id: u32) -> AnimEvent {
-    AnimEvent { node: key.0, pseudo: key.1, kind, name: name.as_str().into(), elapsed: elapsed.max(0.), id }
+    AnimEvent { node: key.0, pseudo: key.1, kind, name: name.as_str().into(), elapsed: elapsed.max(0.), id, no: 0 }
 }
 
 fn sample(na: &mut NodeAnim, now: f64, key: Key, ev: &mut Vec<AnimEvent>) -> Rc<Style> {
     let base = na.base.clone();
     let mut s = (*base).clone();
     let mut touched = false;
-    for k in &mut na.kfs {
+    for k in na.kfs.iter_mut().filter(|k| !k.off) {
         let a = &k.anim;
         let t = (k.held.unwrap_or(now) - k.start) as f32 - a.delay;
         if t < 0. && !a.fill_back {
@@ -2080,7 +2159,7 @@ fn sample(na: &mut NodeAnim, now: f64, key: Key, ev: &mut Vec<AnimEvent>) -> Rc<
         let mut tell = |kind: &'static str, elapsed: f32| {
             // Those of scripts have events of their own.
             if k.id == 0 || kind == "animationend" {
-                ev.push(event(key, kind, a.name, elapsed, k.id));
+                ev.push(AnimEvent { no: k.no, ..event(key, kind, a.name, elapsed, k.id) });
             }
         };
         if t >= 0. && !k.done {
@@ -2131,10 +2210,10 @@ fn sample(na: &mut NodeAnim, now: f64, key: Key, ev: &mut Vec<AnimEvent>) -> Rc<
     na.runs.retain_mut(|r| {
         let t = (now - r.start) as f32 - r.delay;
         if t >= 0. && !std::mem::replace(&mut r.on, true) {
-            ev.push(event(key, "transitionstart", r.prop, (-r.delay).clamp(0., r.dur), 0));
+            ev.push(AnimEvent { no: r.no, ..event(key, "transitionstart", r.prop, (-r.delay).clamp(0., r.dur), 0) });
         }
         if t >= r.dur {
-            ev.push(event(key, "transitionend", r.prop, r.dur, 0));
+            ev.push(AnimEvent { no: r.no, ..event(key, "transitionend", r.prop, r.dur, 0) });
             return false;
         }
         let e = if t <= 0. { 0. } else { r.ease.at(t / r.dur) };

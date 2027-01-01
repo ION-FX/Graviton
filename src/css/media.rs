@@ -1,7 +1,7 @@
 //! Media queries: which ones apply, and how they read.
 use super::cascade::Env;
 use super::parse::{name_css, split_comma, to_css, trim, Tok};
-use super::values::{length_px, num, number, Cx, Rgba};
+use super::values::{density, length_px, num, number, Cx, Rgba};
 use std::cmp::Ordering::*;
 use std::fmt::Write;
 
@@ -129,7 +129,7 @@ fn amount_of(t: &[&Tok], k: Kind, cx: &Cx) -> Option<(f32, String)> {
     };
     Some(match (k, t) {
         (Kind::Length, [t]) => (length_px(t, cx)?, text(t)),
-        (Kind::Density, [t @ (Tok::Dim(..) | Tok::Func(..))]) => (number(t, cx)?, text(t)),
+        (Kind::Density, [t @ (Tok::Dim(..) | Tok::Func(..))]) => (density(t, cx)?, text(t)),
         (Kind::Plain, [t]) => (plain(t)?, text(t)),
         (Kind::Whole, [t]) => (plain(t).filter(|n| n.fract() == 0.)?, text(t)),
         (Kind::Ratio, [a, r @ ..]) => {

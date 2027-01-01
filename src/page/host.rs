@@ -1240,7 +1240,10 @@ impl Host {
             return false;
         }
         self.empty();
-        self.doc.borrow_mut().early = None;
+        {
+            let mut d = self.doc.borrow_mut();
+            (d.early, d.d.quirks) = (None, false);
+        }
         let mut s = self.s.borrow_mut();
         (s.parser, s.ready, s.written, s.opened) = (Some(Parser::new(String::new()).with_shades().open()), 0, true, true);
         true
@@ -1398,6 +1401,13 @@ impl Host {
         // Whoever puts a script into the page, it is one of the page.
         let cx = &self.worlds.at(cx, 0);
         for (n, by) in l {
+            if self.doc.borrow().d.tag(n) == "iframe" {
+                if self.doc.borrow().d.connected(n) && super::frames::empty(&self.doc.borrow(), n) {
+                    self.frames.borrow_mut().told.insert(n);
+                    call::<_, ()>(cx, self, "framed", (n,));
+                }
+                continue;
+            }
             let text = match self.trusted_text(cx, n, by) {
                 Ok(t) => t,
                 Err(()) => continue,
@@ -1639,6 +1649,9 @@ impl Host {
                 self.go_to_fragment();
                 self.s.borrow_mut().fragment = false;
                 self.ext.borrow_mut().reach(At::Idle);
+                if let Some(w) = self.within.as_ref().filter(|w| w.told.swap(false, Ordering::SeqCst)) {
+                    w.known.store(!self.s.borrow().opened && self.doc.borrow().url.to_string() == "about:blank", Ordering::SeqCst);
+                }
                 self.send(Out::Loading(false));
                 continue;
             }

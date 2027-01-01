@@ -63,6 +63,8 @@ pub struct Parser {
     fragment: bool,
     /// Whether templates can be the shadow trees of what they are in.
     shades: bool,
+    /// In standards mode without saying so.
+    modern: bool,
     /// Whether `<noscript>` is just text.
     pub scripting: bool,
     skip_lf: bool,
@@ -596,7 +598,7 @@ fn among(dom: &Dom, n: NodeId, l: &[&str]) -> bool {
 impl Parser {
     pub fn new(src: String) -> Parser {
         let mut cr = false;
-        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], written_with: HashMap::default(), mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, shades: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false, script_at: None, looked: (0, 1, 1), wrote: vec![], writing: false, plain: false }
+        Parser { src: lines(src, &mut cr), cr, pos: 0, stack: vec![], fmt: vec![], written_with: HashMap::default(), mode: Mode::Initial, inner: vec![], head: 0, form: 0, ctx: 0, fragment: false, shades: false, modern: false, scripting: true, skip_lf: false, open: false, seen: 0, written: 0, ins: 0, root: false, script_at: None, looked: (0, 1, 1), wrote: vec![], writing: false, plain: false }
     }
 
     /// How far it has got in the text that came from the server, or a bit less. After `<plaintext>`
@@ -607,6 +609,11 @@ impl Parser {
     /// The text is of a page, or a script trusts it as much.
     pub fn with_shades(mut self) -> Parser {
         self.shades = true;
+        self
+    }
+    /// A page without a doctype, which other pages need, as the text in `srcdoc`.
+    pub fn modern(mut self, on: bool) -> Parser {
+        self.modern = on;
         self
     }
     /// Stops once before anything is in the document.
@@ -1334,7 +1341,7 @@ impl Parser {
                     Tok::Text(_) if blank => return None,
                     _ => {}
                 }
-                dom.quirks = true;
+                dom.quirks = !self.modern;
                 self.mode = BeforeHtml;
                 self.html(dom, t, foster)
             }

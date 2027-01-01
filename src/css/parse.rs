@@ -1182,6 +1182,11 @@ pub fn supports(t: &[Tok]) -> bool {
             }
         }
         Tok::Func(n, a) if &**n == "selector" => supported(a),
+        Tok::Func(n, a) if n.starts_with("font-") => matches!(trim(a), [Tok::Ident(w)] if match &**n {
+            "font-tech" => ["features-opentype", "variations"].iter().any(|k| w.eq_ignore_ascii_case(k)),
+            "font-format" => ["opentype", "truetype", "woff", "woff2"].iter().any(|k| w.eq_ignore_ascii_case(k)),
+            _ => false,
+        }),
         _ => false,
     };
     let mut acc = one(&t[0]);

@@ -255,7 +255,7 @@ const HTMLMediaElement = html('HTMLMediaElement', '', { autoplay: 'b', loop: 'b'
     if (want.length !== l._l.length || want.some((t, i) => t !== l._l[i])) { [...l._l].forEach(t => cutTrack(l, t)); want.forEach(t => addTrack(l, t)); }
     return l;
   },
-  addTextTrack(k, l = '', g = '') { const t = new TextTrack(String(k), String(l), String(g)); addTrack(this.textTracks, t); return t; },
+  addTextTrack(k, l = '', g = '') { const t = new TextTrack(String(k), String(l), String(g)); const list = this.textTracks; addTrack(list, t); mTask(() => deliver(list, new TrackEvent('addtrack', { track: t }))); return t; },
   play() {
     const m = med(this); mSync(this);
     if (m.err && m.err.code === 4 || m.none && m.net === 3) return Promise.reject(new DOMException(m.err ? m.err.message : 'The element has no supported sources.', 'NotSupportedError'));

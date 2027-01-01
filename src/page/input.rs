@@ -398,11 +398,32 @@ pub fn focus(cx: &Ctx, h: &Host, n: NodeId, scroll: bool, key: bool) {
     if target != 0 {
         h.ui.borrow_mut().start = target;
     }
+    let ev = |n: NodeId, t: &str, bubbles: bool, rel: NodeId| {
+        if n != 0 {
+            let o = Object::new(cx.clone()).unwrap();
+            let _ = o.set("relatedTarget", rel);
+            fire(cx, h, n as i64, "FocusEvent", t, bubbles, false, Some(o));
+        }
+    };
+    if old != 0 {
+        // As long as the old one hears that it is over, nothing has the focus.
+        {
+            let mut d = h.doc.borrow_mut();
+            d.d.touch_focus(old);
+            d.d.focus = 0;
+            d.need_paint = true;
+        }
+        ev(old, "blur", false, target);
+        ev(old, "focusout", true, target);
+        if h.doc.borrow().d.focus != 0 {
+            return;
+        }
+    }
+    // It may be gone by now.
+    let target = if target != 0 && focusable(&h.doc.borrow(), target) { target } else { 0 };
     {
         let mut d = h.doc.borrow_mut();
-        for x in [old, target] {
-            d.d.touch_focus(x);
-        }
+        d.d.touch_focus(target);
         (d.d.focus, d.d.key_focus) = (target, key || !d.d.by_mouse || target != 0 && is_text_input(&d.d, target));
         d.need_paint = true;
         d.caret_on = true;
@@ -423,15 +444,6 @@ pub fn focus(cx: &Ctx, h: &Host, n: NodeId, scroll: bool, key: bool) {
             d.select(p, p);
         }
     }
-    let ev = |n: NodeId, t: &str, bubbles: bool, rel: NodeId| {
-        if n != 0 {
-            let o = Object::new(cx.clone()).unwrap();
-            let _ = o.set("relatedTarget", rel);
-            fire(cx, h, n as i64, "FocusEvent", t, bubbles, false, Some(o));
-        }
-    };
-    ev(old, "blur", false, target);
-    ev(old, "focusout", true, target);
     frames::focus_moved(cx, h, old, target);
     if h.doc.borrow().d.focus == target {
         ev(target, "focus", false, old);

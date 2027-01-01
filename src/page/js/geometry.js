@@ -8,7 +8,7 @@ class DOMPointReadOnly {
   matrixTransform(m) { m = matrixOf(m)._m; const [x, y, z, w] = this._v, at = i => m[i] * x + m[i + 4] * y + m[i + 8] * z + m[i + 12] * w; return new DOMPoint(at(0), at(1), at(2), at(3)); }
   toJSON() { const [x, y, z, w] = this._v; return { x, y, z, w }; }
 }
-class DOMPoint extends DOMPointReadOnly { }
+class DOMPoint extends DOMPointReadOnly { static fromPoint(p = undefined) { return Reflect.apply(super.fromPoint, this, [p]); } }
 ['x', 'y', 'z', 'w'].forEach((k, i) => { const get = Object.getOwnPropertyDescriptor({ get [k]() { return this._v[i]; } }, k).get; prop(DOMPointReadOnly.prototype, k, get); prop(DOMPoint.prototype, k, get, function (v) { this._v[i] = +v; anew(this); }); });
 // Something that may be a part of a list of SVG has changed.
 const anew = x => { const l = x._in; if (l) l._anew(x); };
@@ -96,6 +96,7 @@ const isFlat = m => m.every((v, i) => i === 0 || i === 1 || i === 4 || i === 5 |
 const matrixOf = m => m instanceof DOMMatrixReadOnly ? m : DOMMatrixReadOnly.fromMatrix(m);
 const onto = (t, m, flat = true) => { t._m = times(t._m, m); t._2 &&= flat; return t; };
 class DOMMatrix extends DOMMatrixReadOnly {
+  static fromMatrix(o = undefined) { return Reflect.apply(super.fromMatrix, this, [o]); } static fromFloat32Array(a) { return new this(a); } static fromFloat64Array(a) { return new this(a); }
   multiplySelf(o) { o = matrixOf(o); return onto(this, o._m, o._2); }
   preMultiplySelf(o) { o = matrixOf(o); this._m = times(o._m, this._m); this._2 &&= o._2; return this; }
   translateSelf(x = 0, y = 0, z = 0) { return onto(this, shifted(+x, +y, +z), !+z); }
@@ -123,7 +124,7 @@ const viewOf = (e, axis) => { const s = e.ownerSVGElement ?? e, b = s.viewBox.ba
 // How wide a drawing is itself is a part of what is around it, so that comes from what there is to see of it.
 const wide = (e, k) => { const n = parseFloat(N.attr(e[I], k) ?? 100); return n ? e.getBoundingClientRect()[k] / n : 0; };
 const perUnit = ([e, k, axis], u) => u === 2 ? e instanceof SVGSVGElement && !e.ownerSVGElement && (k === 'width' || k === 'height') ? wide(e, k) : viewOf(e, axis) / 100 : u === 3 || u === 4 ? (parseFloat(getComputedStyle(e).fontSize) || 16) * (u === 4 ? .5 : 1) : LENGTHS[UNITS[u]] || 1;
-const lengthIn = ([e, k,, d]) => { const m = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)\s*$/i.exec(N.attr(e[I], k) ?? d); const u = m ? m[2] ? UNITS.indexOf(m[2].toLowerCase()) : 1 : 0; return u > 0 ? [+m[1], u] : [0, 1]; };
+const lengthIn = ([e, k,, d]) => { const m = /^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)(%|[a-z]*)\s*$/i.exec((k ? N.attr(e[I], k) : null) ?? (typeof d === 'function' ? d(e) : d)); const u = m ? m[2] ? UNITS.indexOf(m[2].toLowerCase()) : 1 : 0; return u > 0 ? [+m[1], u] : [0, 1]; };
 def(SVGLength.prototype, {
   get unitType() { return lengthIn(this._a)[1]; },
   get value() { const [v, u] = lengthIn(this._a); return v * perUnit(this._a, u); }, set value(v) { const u = this.unitType; this.valueInSpecifiedUnits = v / (perUnit(this._a, u) || 1); },
@@ -135,7 +136,7 @@ def(SVGLength.prototype, {
 const svgBoth = (n, make) => { const C = iface(n); prop(C.prototype, 'baseVal', function () { return make(this._a); }); prop(C.prototype, 'animVal', function () { return make(this._a); }); return C; };
 const made1 = (C, a) => hide(Object.create(C.prototype), '_a', a);
 const SVGAnimatedLength = svgBoth('SVGAnimatedLength', a => made1(SVGLength, a));
-const svgLengths = (C, l) => { for (const w of l.split(' ')) { const [k, axis, d = '0'] = w.split(':'); prop(C.prototype, k, Object.getOwnPropertyDescriptor({ get [k]() { return made1(SVGAnimatedLength, [this, k, axis, d]); } }, k).get); } };
+const svgLengths = (C, l) => { for (const w of l.split(' ')) { const [k, axis, d = '0'] = w.split(':'), s = F.inner(k + ' of SVG'); prop(C.prototype, k, Object.getOwnPropertyDescriptor({ get [k]() { return this[s] === undefined ? (hide(this, s, made1(SVGAnimatedLength, [this, k, axis, d])), this[s]) : this[s]; } }, k).get); } };
 
 // The list in an attribute. What a script holds of it writes the attribute anew when it changes; `_l` are the parts, as long
 // as the attribute is the one that they were read from.

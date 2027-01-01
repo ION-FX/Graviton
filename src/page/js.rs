@@ -45,6 +45,7 @@ const IDB_JS: &str = include_str!("js/idb.js");
 const FILES_JS: &str = include_str!("js/files.js");
 const WINDOWS_JS: &str = include_str!("js/windows.js");
 const GEOMETRY_JS: &str = include_str!("js/geometry.js");
+const SVG_JS: &str = include_str!("js/svg.js");
 const SHAPE_JS: &str = include_str!("js/shape.js");
 const MOVES_JS: &str = include_str!("js/moves.js");
 const TRUSTED_JS: &str = include_str!("js/trusted.js");
@@ -65,7 +66,7 @@ static SCRIPTLETS: Own = OnceLock::new();
 static HIDE: Own = OnceLock::new();
 type Own = OnceLock<Option<crate::net::cache::Code>>;
 /// The parts of the browser's own script, where `dom.js` has lines with their names.
-const PARTS: [(&str, &str); 23] = [
+const PARTS: [(&str, &str); 24] = [
     ("__SERVE__", SERVE_JS),
     ("__CACHE__", CACHE_JS),
     ("__PASSKEY__", PASSKEY_JS),
@@ -86,6 +87,7 @@ const PARTS: [(&str, &str); 23] = [
     ("__FILES__", FILES_JS),
     ("__WINDOWS__", WINDOWS_JS),
     ("__GEOMETRY__", GEOMETRY_JS),
+    ("__SVG__", SVG_JS),
     ("__SHAPE__", SHAPE_JS),
     ("__MOVES__", MOVES_JS),
     ("__SHARED__", SHARED_JS),
@@ -540,8 +542,30 @@ fn usual(d: &mut Decl) {
     if d.var || p.starts_with("--") {
         return;
     }
-    let len = matches!(p, "width" | "height" | "top" | "right" | "bottom" | "left" | "inset" | "font-size" | "gap" | "row-gap" | "column-gap") || ["margin", "padding", "min-", "max-"].iter().any(|k| p.starts_with(k)) || p.starts_with("border-") && (p.ends_with("width") || p.ends_with("radius"));
-    let rgb = |t: &Tok| matches!(t, Tok::Hash(_) | Tok::HashNo(_)) || matches!(t, Tok::Func(n, a) if matches!(&**n, "rgb" | "rgba" | "hsl" | "hsla") && !a.iter().any(|t| t.is_ident("from")));
+    if let Some(v) = crate::css::kept::rule(p).and_then(|r| r.text(&d.value, None)) {
+        d.value = tokenize(&v).into();
+        return;
+    }
+    if p == "display" {
+        let w: Vec<&Tok> = d.value.iter().filter(|t| **t != Tok::Ws).collect();
+        if let Some(k) = crate::css::style::display_word(&w) {
+            d.value = [Tok::Ident(k.into())].into();
+            return;
+        }
+    }
+    let sum = |t: &Tok| matches!(t, Tok::Func(n, _) if n.eq_ignore_ascii_case("calc"));
+    if d.value.iter().any(sum) {
+        d.value = d.value.iter().map(|t| if sum(t) { tokenize(&crate::css::kept::calc(t)).pop().unwrap_or_else(|| t.clone()) } else { t.clone() }).collect();
+    }
+    if matches!(p, "transform" | "-webkit-transform") {
+        let end = |n: &str| ["X", "Y", "Z"].into_iter().find(|k| ["translate", "scale", "rotate", "skew"].iter().any(|f| n.strip_prefix(f).is_some_and(|e| e.eq_ignore_ascii_case(k))));
+        d.value = d.value.iter().map(|t| match t {
+            Tok::Func(n, a) if end(n).is_some() => Tok::Func(format!("{}{}", &n[..n.len() - 1], end(n).unwrap_or_default()).into(), a.clone()),
+            t => t.clone(),
+        }).collect();
+    }
+    let len = matches!(p, "grid-template-columns" | "grid-template-rows" | "width" | "height" | "top" | "right" | "bottom" | "left" | "inset" | "font-size" | "gap" | "row-gap" | "column-gap") || ["margin", "padding", "min-", "max-"].iter().any(|k| p.starts_with(k)) || p.starts_with("border-") && (p.ends_with("width") || p.ends_with("radius"));
+    let rgb = |t: &Tok| matches!(t, Tok::Hash(_) | Tok::HashNo(_)) || matches!(t, Tok::Func(n, a) if matches!(&**n, "rgb" | "rgba" | "hsl" | "hsla" | "hwb") && !a.iter().any(|t| t.is_ident("from")));
     let zero = |t: &Tok| len && *t == Tok::Num(0.);
     if d.value.iter().any(|t| zero(t) || rgb(t)) {
         let cx = Cx { em: 16., ch: 0.5, rem: 16., lh: 19., vw: 1280., vh: 800., cqw: 1280., zoom: 1., color: Rgba::BLACK, dark: false, binds: vec![] };
@@ -554,6 +578,7 @@ fn usual(d: &mut Decl) {
     if let Some(v) = spaced(&d.value) {
         d.value = v.into();
     }
+    short_as_can_be(d);
     // The case of letters only matters in names that a page has made up.
     let big = |t: &Tok| matches!(t, Tok::Ident(i) if i.bytes().any(|c| c.is_ascii_uppercase()));
     if d.value.iter().any(big) && !["font", "animation", "grid", "counter", "contain", "list-style", "will-change", "view-transition"].iter().any(|k| p.starts_with(k)) {
@@ -561,6 +586,69 @@ fn usual(d: &mut Decl) {
             Tok::Ident(i) => Tok::Ident(i.to_ascii_lowercase().into()),
             t => t.clone(),
         }).collect();
+    }
+}
+/// The words of a shorthand in the order that all browsers give them, and no more of them than it takes.
+fn short_as_can_be(d: &mut Decl) {
+    let l: Vec<Tok> = d.value.iter().filter(|t| **t != Tok::Ws).cloned().collect();
+    let wide = matches!(&l[..], [Tok::Ident(w)] if matches!(&*w.to_ascii_lowercase(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
+    if wide || l.is_empty() {
+        return;
+    }
+    let spread = |l: &[Tok]| l.iter().enumerate().flat_map(|(i, t)| (i > 0).then_some(Tok::Ws).into_iter().chain([t.clone()])).collect::<Vec<Tok>>();
+    match d.prop.as_str() {
+        "margin" | "padding" | "inset" | "border-width" | "border-style" | "border-color" if (2..=4).contains(&l.len()) && !l.iter().any(|t| matches!(t, Tok::Delim(_) | Tok::Comma)) => {
+            let mut l = l;
+            if l.len() == 4 && l[3] == l[1] {
+                l.pop();
+            }
+            if l.len() == 3 && l[2] == l[0] {
+                l.pop();
+            }
+            if l.len() == 2 && l[1] == l[0] {
+                l.pop();
+            }
+            d.value = spread(&l).into();
+        }
+        "flex" if exact(&l) => {
+            let base = Style::default();
+            let mut s = base.clone();
+            if s.set(d.prop, &d.value, &base, &cx_for(&base, 16., 1280., 800., false)) {
+                d.value = tokenize(&computed::value(&s, "flex", None)).into();
+            }
+        }
+        "outline" if l.len() > 1 => {
+            let rank = |t: &Tok| match t {
+                Tok::Ident(w) if ["thin", "medium", "thick"].iter().any(|k| w.eq_ignore_ascii_case(k)) => 2,
+                Tok::Ident(w) if ["auto", "none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset"].iter().any(|k| w.eq_ignore_ascii_case(k)) => 1,
+                Tok::Num(_) | Tok::Dim(..) => 2,
+                Tok::Func(n, _) if matches!(&**n, "calc" | "min" | "max" | "clamp") => 2,
+                _ => 0,
+            };
+            let mut l = l;
+            l.sort_by_key(rank);
+            d.value = spread(&l).into();
+        }
+        "filter" | "backdrop-filter" => {
+            let size = |t: &Tok| matches!(t, Tok::Num(_) | Tok::Dim(..)) || matches!(t, Tok::Func(n, _) if matches!(&**n, "calc" | "min" | "max" | "clamp"));
+            d.value = d.value.iter().map(|t| match t {
+                Tok::Func(n, a) if n.eq_ignore_ascii_case("drop-shadow") => {
+                    let mut w: Vec<Tok> = a.iter().filter(|t| **t != Tok::Ws).cloned().collect();
+                    w.sort_by_key(size);
+                    Tok::Func(n.clone(), spread(&w).into())
+                }
+                t => t.clone(),
+            }).collect();
+        }
+        "transition" => {
+            let parts: Vec<Vec<Tok>> = crate::css::parse::split_comma(&d.value).into_iter().map(|p| {
+                let w: Vec<Tok> = p.iter().filter(|t| **t != Tok::Ws).cloned().collect();
+                let less: Vec<Tok> = w.iter().filter(|t| !t.is_ident("all")).cloned().collect();
+                spread(if less.is_empty() { &w } else { &less })
+            }).collect();
+            d.value = parts.into_iter().enumerate().flat_map(|(i, p)| if i > 0 { vec![Tok::Comma, Tok::Ws] } else { vec![] }.into_iter().chain(p)).collect();
+        }
+        _ => {}
     }
 }
 /// A style as other browsers write it, without what is not valid in it.
@@ -592,9 +680,17 @@ fn covers(short: &str, long: &str) -> bool {
     if short == long {
         return true;
     }
+    // Names that go by the direction of a text are only for shorthands that do so, too.
+    if matches!(short, "margin" | "padding" | "border" | "border-width" | "border-style" | "border-color" | "border-radius" | "scroll-margin" | "scroll-padding") && (long.contains("-block") || long.contains("-inline") || long.contains("-start-") || long.contains("-end-")) {
+        return false;
+    }
     match short {
         "font" if long == "line-height" => true,
-        "margin" | "padding" | "border" | "background" | "font" | "outline" | "transition" | "animation" | "text-decoration" | "list-style" => long.starts_with(short) && long.as_bytes().get(short.len()) == Some(&b'-') && !long.ends_with("-radius") && !matches!(long, "border-collapse" | "border-spacing" | "outline-offset"),
+        "margin" | "padding" | "border" | "background" | "font" | "outline" | "transition" | "animation" | "text-decoration" | "list-style" => long.starts_with(short) && long.as_bytes().get(short.len()) == Some(&b'-') && !long.ends_with("-radius") && !matches!(long, "border-collapse" | "border-spacing" | "outline-offset" | "text-decoration-skip-ink"),
+        "place-items" => matches!(long, "align-items" | "justify-items"),
+        "place-content" => matches!(long, "align-content" | "justify-content"),
+        "place-self" => matches!(long, "align-self" | "justify-self"),
+        "background-position" => matches!(long, "background-position-x" | "background-position-y"),
         "border-top" | "border-right" | "border-bottom" | "border-left" => long.starts_with(short) && !long.ends_with("radius"),
         "border-width" | "border-style" | "border-color" => long.starts_with("border-") && long.ends_with(&short[6..]),
         "border-radius" => long.starts_with("border-") && long.ends_with("-radius"),
@@ -604,7 +700,13 @@ fn covers(short: &str, long: &str) -> bool {
         "gap" => matches!(long, "row-gap" | "column-gap"),
         "inset" => matches!(long, "top" | "right" | "bottom" | "left"),
         "grid-area" => matches!(long, "grid-row-start" | "grid-row-end" | "grid-column-start" | "grid-column-end"),
-        _ => false,
+        "grid-row" | "grid-column" => long.strip_prefix(short).is_some_and(|e| e == "-start" || e == "-end"),
+        "white-space" => matches!(long, "white-space-collapse" | "text-wrap-mode"),
+        "text-wrap" => matches!(long, "text-wrap-mode" | "text-wrap-style"),
+        "container" => matches!(long, "container-name" | "container-type"),
+        "mask" => long.starts_with("mask-") && long != "mask-type",
+        "columns" => matches!(long, "column-count" | "column-width"),
+        _ => crate::css::kept::parts(short).contains(&crate::css::kept::plain(long)),
     }
 }
 /// The words of a shorthand that are for `long`, if they stand there as they are: `2em` for the left side of
@@ -647,13 +749,21 @@ fn says<'a>(l: &'a [Decl], p: &str) -> Option<&'a Decl> {
     let last = on.next()?;
     if last.important { Some(last) } else { on.find(|x| x.important).or(Some(last)) }
 }
+/// The names that a shorthand stands for. Sides go around from the top.
+fn parts_of(s: &str) -> Vec<&'static str> {
+    let mut parts: Vec<&'static str> = computed::NAMES.iter().copied().filter(|k| *k != s && covers(s, k)).collect();
+    if matches!(s, "margin" | "padding" | "inset" | "border" | "border-width" | "border-style" | "border-color") {
+        parts.sort_by_key(|k| (k.contains("-image-"), ["-width", "-style", "-color"].iter().position(|e| k.ends_with(e)), ["top", "right", "bottom", "left"].iter().position(|w| k.split('-').any(|p| p == *w))));
+    }
+    parts
+}
 /// The names of what a style says. For a shorthand these are its parts, as in other browsers, unless something of it
 /// would be lost.
 fn style_names(d: &Dom, n: NodeId) -> Vec<&'static str> {
     let mut out: Vec<&'static str> = vec![];
     for x in inline_decls(d, n) {
         let s = x.prop.as_str();
-        let parts: Vec<&'static str> = computed::NAMES.iter().copied().filter(|k| *k != s && covers(s, k)).collect();
+        let parts = parts_of(s);
         // The height of lines may be a number, which is as many times the size of the text.
         let lines = s == "font" && x.value.contains(&Tok::Delim('/'));
         let whole = x.var || lines || parts.is_empty() || !exact(&x.value) && parts.iter().any(|k| words_for(&x, k).is_none());
@@ -704,7 +814,7 @@ fn style_set(h: &Host, n: NodeId, p: &str, v: &str, important: bool) -> bool {
         let short = l.iter().rposition(|x| !x.var && covers(x.prop.as_str(), p));
         if let Some(i) = short {
             let (s, important) = (l[i].prop.as_str(), l[i].important);
-            let rest: Vec<Decl> = computed::NAMES.iter().filter(|k| covers(s, k) && !covers(p, k)).filter_map(|k| Some(Decl { important, ..parse_decl(&tokenize(&format!("{k}:{}", style_get(&d.d, n, k))))? })).collect();
+            let rest: Vec<Decl> = parts_of(s).iter().filter(|k| !covers(p, k)).filter_map(|k| Some(Decl { important, ..parse_decl(&tokenize(&format!("{k}:{}", style_get(&d.d, n, k))))? })).collect();
             drop(l.splice(i..=i, rest));
         } else if l.len() == before {
             return false;
@@ -868,7 +978,7 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
         return d.st.var_of(&d.d, n, p).trim().to_string();
     }
     let p = plain_name(p);
-    let geo = matches!(p, "grid-template-columns" | "grid-template-rows" | "width" | "height" | "inline-size" | "block-size" | "top" | "right" | "bottom" | "left" | "inset" | "transform" | "transform-origin") || p.starts_with("margin") || p.starts_with("padding");
+    let geo = matches!(p, "grid-template-columns" | "grid-template-rows" | "width" | "height" | "inline-size" | "block-size" | "top" | "right" | "bottom" | "left" | "inset" | "transform" | "transform-origin" | "perspective-origin") || p.starts_with("margin") || p.starts_with("padding");
     if geo { d.flush() } else { d.flush_style() }
     let ps = match pseudo.trim_start_matches(':') {
         "" => None,
@@ -922,9 +1032,28 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
             [t.or(bo.map(|x| -x)).unwrap_or(0.), r.or(l.map(|x| -x)).unwrap_or(0.), bo.or(t.map(|x| -x)).unwrap_or(0.), l.or(r.map(|x| -x)).unwrap_or(0.)]
         };
         let grid = d.l.grids.get(&b).filter(|_| matches!(own.display, Display::Grid | Display::InlineGrid)).cloned();
-        computed::Used { w: e.w, h: e.h, pad: e.pad, bw: e.bw, m: d.l.margins(b), inset, grid }
+        computed::Used { w: e.w, h: e.h, pad: e.pad, bw: e.bw, m: d.l.margins(b), inset, grid, line: matches!(e.kind, crate::layout::Kind::Inline) }
     });
-    computed::value(&own, p, used.as_ref())
+    let v = computed::value(&own, p, used.as_ref());
+    if p == "content" && v == "none" {
+        // That is only different where there is something before or after an element.
+        return "normal".into();
+    }
+    whole_urls(d, v)
+}
+/// Addresses in a value as they are without the page that it belongs to.
+fn whole_urls(d: &Doc, v: String) -> String {
+    if !v.contains("url(\"") {
+        return v;
+    }
+    let mut it = v.split("url(\"");
+    let mut out = it.next().unwrap_or_default().to_string();
+    for p in it {
+        let (u, rest) = p.split_once('"').unwrap_or((p, ""));
+        let u = if u.starts_with('#') || u.is_empty() { None } else { d.resolve(u) }.map_or(u.to_string(), |u| u.to_string());
+        out += &format!("url(\"{u}\"{rest}");
+    }
+    out
 }
 
 fn inner_text(d: &mut Doc, n: NodeId) -> String {
@@ -1061,7 +1190,13 @@ pub fn after_insert(h: &Host, l: &[NodeId]) -> u32 {
                         s.inserted.push((n, bind::world()));
                         flags |= 1;
                     }
-                    "img" | "video" | "audio" | "iframe" | "object" | "embed" | "input" | "source" | "style" | "link" | "base" | "meta" => d.discover_one(n),
+                    "img" | "video" | "audio" | "iframe" | "object" | "embed" | "input" | "source" | "style" | "link" | "base" | "meta" => {
+                        d.discover_one(n);
+                        if tag.as_str() == "iframe" && !h.privileged && super::frames::empty(&d, n) {
+                            s.inserted.push((n, bind::world()));
+                            flags |= 1;
+                        }
+                    }
                     t if any_custom && t.contains('-') => flags |= 2,
                     _ => {}
                 }
@@ -1124,7 +1259,9 @@ fn path_len(p: &str, at: f64) -> Vec<f64> {
     let poly = Path::parse(p).flatten(&Mat::ID);
     let (mut len, mut pt) = (0f64, None);
     for q in &poly {
-        for w in q.0.windows(2) {
+        // The way back to where a closed one began is a part of it.
+        let back = match (q.0.first(), q.0.last()) { (Some(a), Some(z)) if q.1 && a != z => vec![*z, *a], _ => vec![] };
+        for w in q.0.windows(2).chain(back.windows(2)) {
             let l = ((w[1].0 - w[0].0) as f64).hypot((w[1].1 - w[0].1) as f64);
             if pt.is_none() && at >= 0. && len + l >= at {
                 let k = if l > 0. { ((at - len) / l) as f32 } else { 0. };
@@ -1133,7 +1270,7 @@ fn path_len(p: &str, at: f64) -> Vec<f64> {
             len += l;
         }
     }
-    let p = pt.or(poly.last().and_then(|q| q.0.last().copied())).unwrap_or((0., 0.));
+    let p = pt.or(poly.last().and_then(|q| if q.1 { q.0.first() } else { q.0.last() }.copied())).unwrap_or((0., 0.));
     vec![len, p.0 as f64, p.1 as f64]
 }
 
@@ -1928,7 +2065,8 @@ fn geometry<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
 fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<()> {
     prims! { o, cx, h;
         computed |n: u32, ps: T, p: T| computed_style(&mut h.doc.borrow_mut(), n, &ps.0, &p.0);
-        cssNames | | computed::NAMES.to_vec();
+        // Those with a prefix come last.
+        cssNames | | { let n = computed::NAMES; let i = n.iter().take_while(|p| p.starts_with('-')).count(); [&n[i..], &n[..i]].concat() };
         cssKnown |p: T| computed::known(&p.0);
         cssSupports |s: T| supports(&tokenize(&s.0));
         cssRegister |n: T, s: T, i: bool, has: bool, v: T| { let d = &mut *h.doc.borrow_mut(); d.st.register(&mut d.d, &n.0, &s.0, i, has.then_some(&v.0)) as i32 };
@@ -1996,6 +2134,21 @@ fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
             }
             d.d.touch(n);
         };
+        // `0` is for the whole page, and `deep` for what is in the element as well.
+        styleAnims |n: u32, deep: bool| {
+            let mut d = h.doc.borrow_mut();
+            d.flush_style();
+            let d = &*d;
+            let l = d.st.style_anims(|e| n == 0 && d.d.connected(e) || n == e || deep && d.d.contains(n, e));
+            l.into_iter().map(|a| {
+                let way = match (a.how.reverse, a.how.alternate) { (false, false) => "normal", (true, false) => "reverse", (false, _) => "alternate", _ => "alternate-reverse" };
+                let fill = match (a.how.fill_fwd, a.how.fill_back) { (true, true) => "both", (true, _) => "forwards", (_, true) => "backwards", _ => "none" };
+                let ps = a.pseudo.map_or(String::new(), |p| format!("::{}", format!("{p:?}").to_lowercase()));
+                let head = [a.no.to_string(), a.node.to_string(), ps, a.transition.to_string(), a.name, a.start.to_string(), a.held.map_or(String::new(), |h| h.to_string()), a.done.to_string(), a.how.dur.to_string(), a.how.delay.to_string(), if a.how.count.is_finite() { a.how.count.to_string() } else { "Infinity".into() }, way.into(), fill.into(), computed::ease(&a.how.ease)];
+                head.into_iter().chain(a.frames.into_iter().flat_map(|f| [f.0.to_string(), f.1.to_string(), f.2])).collect::<Vec<String>>()
+            }).collect::<Vec<_>>()
+        };
+        steerAnim |no: u32, what: u32, at: f64| { let d = &mut *h.doc.borrow_mut(); d.st.steer(&mut d.d, no, what, at) };
         fontsBusy |look: bool| { let mut d = h.doc.borrow_mut(); if look { d.flush(); } d.fonts_busy() };
         fontFaces |f: S, t: S, ask: bool| h.doc.borrow_mut().font_faces(&f.0, &t.0, ask);
         isFont |b: Buf| crate::gfx::woff::to_sfnt(&b.0).is_some();

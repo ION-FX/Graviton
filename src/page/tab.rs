@@ -188,6 +188,8 @@ pub struct Page {
     first: bool,
     since: Instant,
     painted: bool,
+    /// Whether fonts were on their way at the last look.
+    fonts: bool,
     title: String,
     icon: Option<String>,
     /// Scroll position to restore once the page is tall enough.
@@ -404,7 +406,7 @@ impl Page {
     fn new(js: Js, doc: u32) -> Page {
         let host = js.host.clone();
         let foreign = !host.part().is_empty();
-        Page { js, host, doc, first: false, since: Instant::now(), painted: false, title: "\0".into(), icon: None, restore: None, media: false, resized: false, loaded: None, warned: false.into(), objects: false.into(), foreign, swept: Instant::now(), kept: 0, nodes: 0, sweeping: Duration::ZERO, tidy: false, packing: false, unpacked: (0, Instant::now()) }
+        Page { js, host, doc, first: false, since: Instant::now(), painted: false, fonts: false, title: "\0".into(), icon: None, restore: None, media: false, resized: false, loaded: None, warned: false.into(), objects: false.into(), foreign, swept: Instant::now(), kept: 0, nodes: 0, sweeping: Duration::ZERO, tidy: false, packing: false, unpacked: (0, Instant::now()) }
     }
     /// Puts another document in the place of the empty one, in the same window.
     fn turn(self, d: Doc) -> Js {
@@ -731,6 +733,18 @@ impl Tab {
             }
         }
         self.films();
+        if let Some(p) = &mut self.page {
+            let busy = p.host.doc.borrow().fonts_busy();
+            if busy != p.fonts {
+                p.fonts = busy;
+                let h = &p.host;
+                p.js.cx.with(|cx| {
+                    h.arm();
+                    h.worlds.each(&cx, |cx| _ = call::<_, ()>(cx, h, "fonts", (busy,)));
+                    js::checkpoint(&cx, h);
+                });
+            }
+        }
         if let Some(p) = &self.page {
             frames::look(&p.host);
             if p.host.frames.borrow().crowded() {
@@ -1094,11 +1108,11 @@ impl Tab {
     fn frame_events(cx: &Ctx, h: &Host, media: bool, resized: bool) {
         h.arm();
         let now = h.now();
-        let (scrolls, anims) = {
+        let (scrolls, ends, anims) = {
             let mut d = h.doc.borrow_mut();
             d.flush_style();
             d.tick(now / 1000.);
-            (std::mem::take(&mut d.scroll_events), std::mem::take(&mut d.st.events))
+            (std::mem::take(&mut d.scroll_events), std::mem::take(&mut d.scroll_ends), std::mem::take(&mut d.st.events))
         };
         if resized {
             fire(cx, h, -1, "UIEvent", "resize", false, false, None);
@@ -1114,25 +1128,26 @@ impl Tab {
             call::<_, ()>(cx, h, "fullLost", ());
         }
         let moved = !scrolls.is_empty();
-        for n in scrolls {
+        for (n, what) in scrolls.into_iter().map(|n| (n, "scroll")).chain(ends.into_iter().map(|n| (n, "scrollend"))) {
             let (root, doc) = {
                 let d = h.doc.borrow();
                 (n == d.d.html(), d.d.root)
             };
-            fire(cx, h, if root { doc } else { n } as i64, "Event", "scroll", root, false, None);
+            fire(cx, h, if root { doc } else { n } as i64, "Event", what, root, false, None);
         }
         for e in anims {
             if h.doc.borrow().d.el(e.node).is_none() {
                 continue;
             }
             if e.id == 0 {
-                if !e.kind.ends_with("end") && !h.s.borrow().listens.contains(e.kind) {
+                if !e.kind.ends_with("end") && !e.kind.ends_with("cancel") && !h.s.borrow().listens.contains(e.kind) {
                     continue;
                 }
                 let o = rquickjs::Object::new(cx.clone()).unwrap();
                 let tr = e.kind.starts_with("transition");
                 let _ = o.set(if tr { "propertyName" } else { "animationName" }, e.name.as_str());
                 let _ = o.set("elapsedTime", e.elapsed);
+                let _ = o.set("no", e.no);
                 let _ = o.set("pseudoElement", e.pseudo.map_or(String::new(), |p| format!("::{}", format!("{p:?}").to_lowercase())));
                 fire(cx, h, e.node as i64, if tr { "TransitionEvent" } else { "AnimationEvent" }, e.kind, true, false, Some(o));
             } else {
@@ -1735,12 +1750,11 @@ impl Tab {
             return self.jump(u, how);
         }
         let referrer = if !from.is_http() || from.scheme == "https" && u.scheme == "http" { String::new() } else if from.origin() == u.origin() { from.without_fragment().to_string() } else { format!("{}/", from.origin()) };
-        // Such a text is in standards mode without saying so.
         let Some((text, base)) = text else {
             self.note = note;
             return self.start(u, how, nav.post, referrer, Some(from), Kept::Fresh, (nav.rules, nav.form));
         };
-        let r = Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(format!("<!doctype html>{text}").into_bytes()), redirected: false, times: Default::default() };
+        let r = Response { url: u.clone(), status: 200, status_text: "OK".into(), headers: vec![("content-type".into(), "text/html;charset=utf-8".into())], body: Arc::new(text.into_bytes()), redirected: false, times: Default::default() };
         self.start(u, how, None, referrer, Some(from), Kept::Fresh, (nav.rules, false));
         if let Some(l) = &mut self.load {
             // Not the empty page that `start` has found.
@@ -2441,7 +2455,7 @@ impl Tab {
         host.doc.borrow_mut().t0 = l.tally.zero;
         host.allow.set(allow);
         {
-            let (mut s, mut parser) = (host.s.borrow_mut(), Parser::new(src).with_shades());
+            let (mut s, mut parser) = (host.s.borrow_mut(), Parser::new(src).with_shades().modern(r.url.scheme == "about" && r.url.path == "srcdoc"));
             if ext.early() {
                 parser = parser.root_first();
             }

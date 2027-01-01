@@ -221,7 +221,7 @@ impl Lx<'_> {
 
     pub(super) fn table_intrinsic(&mut self, b: BoxId) -> (f32, f32) {
         let t = self.table_grid(b);
-        let gaps = self.spacing(b).0 * (t.nc + 1) as f32 + t.side.0 + t.side.1;
+        let gaps = if t.nc == 0 { 0. } else { self.spacing(b).0 * (t.nc + 1) as f32 } + t.side.0 + t.side.1;
         let mut v = self.table_cols(b, &t);
         let mut mx = v.iter().map(|c| match &c.2 { Some(Len::Px(w)) => w.max(c.0), _ => c.1 }).sum::<f32>();
         // Columns in percent make the table so wide that all contents fit their shares.

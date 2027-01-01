@@ -722,7 +722,7 @@ impl<'a> Painter<'a> {
                             }
                             let r = Rect::new(fx, fy, f.w, f.h);
                             self.decor_at(f.b, &s, &r, bw, (*first, *last));
-                            if s.outline_w > 0. {
+                            if s.outlined() > 0. {
                                 self.outline_at(&s, &r);
                             }
                         }
@@ -1459,7 +1459,7 @@ impl<'a> Painter<'a> {
 
     fn outline(&mut self, b: BoxId, x: f32, y: f32) {
         let e = &self.l.b[b as usize];
-        if e.style.outline_w > 0. && e.style.visible {
+        if e.style.outlined() > 0. && e.style.visible {
             let s = e.style.clone();
             self.outline_at(&s, &Rect::new(x, y, e.w, e.h));
         }
