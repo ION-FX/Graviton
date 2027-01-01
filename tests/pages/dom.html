@@ -2995,6 +2995,8 @@ const asOthers = async () => {
   ok('as others: events', [fails(() => new FormDataEvent('x')), fails(() => new PromiseRejectionEvent('x')), fails(() => new BeforeUnloadEvent('x')), new ErrorEvent('x').error, new PointerEvent('x').pointerType, new ToggleEvent('x').source, new WheelEvent('x').deltaMode, fails(() => el('div').attachInternals())], ['TypeError', 'TypeError', 'TypeError', null, '', null, 0, 'NotSupportedError']);
   // An empty frame is there at once.
   const o = [], x = document.createElement('iframe'); x.onload = () => o.push('load'); document.body.append(x); o.push('put in', x.contentDocument.readyState, x.contentDocument.compatMode); await wait(60); ok('as others: empty frame', o, ['load', 'put in', 'complete', 'BackCompat']); x.remove();
+  // In a frame of their own, as others look at the frames of this page meanwhile.
+  const inner = await loadedFrame({ srcdoc: runs }); ok('as others: every empty frame', await runIn(inner, 'const l = new Set(); for (let i = 0; i < 40; i++) { const f = document.createElement("iframe"); document.body.append(f); l.add(f.contentDocument.readyState); f.remove(); } return [...l].join()'), 'complete'); inner.remove();
   // Animations from styles are objects, too.
   const y = el('div'), yt = y.style, ys = getComputedStyle(y); document.body.append(y); ys.width;
   const sheet = el('style', '@keyframes others { from { opacity: .2 } to { opacity: .6 } }'); document.head.append(sheet); const got = []; for (const k of ['animationstart', 'animationend', 'transitionrun', 'transitionend', 'animationcancel']) y.addEventListener(k, v => got.push([k, v.animation.constructor.name, v.animation.animationName ?? v.animation.transitionProperty, v.animation.playState].join()));

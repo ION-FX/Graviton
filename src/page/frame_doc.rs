@@ -413,6 +413,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_empty_page_is_complete_from_the_start() {
+        super::super::worlds::tests::page("", |js, _| {
+            let says = |ready, blank, opened| {
+                { let mut s = js.host.s.borrow_mut(); (s.ready, s.blank, s.opened) = (ready, blank, opened); }
+                super::super::worlds::tests::eval(js, "", "document.readyState")
+            };
+            assert_eq!([says(0, true, false), says(1, true, false), says(3, true, false)], ["complete"; 3]);
+            // Until a script writes one of its own there.
+            assert_eq!([says(0, true, true), says(1, true, true), says(0, false, false), says(3, false, false)], ["loading", "interactive", "loading", "complete"]);
+        });
+    }
+    #[test]
     fn bridge_origins() {
         assert!(same_origin("https://a.test", "https://a.test"));
         assert!(!same_origin("null", "null") && !same_origin("https://a.test", "http://a.test"));

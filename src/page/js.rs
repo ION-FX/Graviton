@@ -1897,7 +1897,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         openDoc | | h.open();
         closeDoc | | h.close_text();
         quirks | | h.doc.borrow().d.quirks;
-        ready | | ["loading", "interactive", "interactive", "complete"][h.s.borrow().ready as usize];
+        ready | | h.ready_state();
         listens |c: Ctx<'js>, t: S| {
             h.worlds.listens(&c, &t.0);
             if t.0 == "storage" && h.worker.is_none() && h.origin() != "null" {

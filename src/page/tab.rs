@@ -2455,12 +2455,13 @@ impl Tab {
         host.doc.borrow_mut().t0 = l.tally.zero;
         host.allow.set(allow);
         {
+            let blank = !failed && src.is_empty() && r.url.to_string() == "about:blank";
             let (mut s, mut parser) = (host.s.borrow_mut(), Parser::new(src).with_shades().modern(r.url.scheme == "about" && r.url.path == "srcdoc"));
             if ext.early() {
                 parser = parser.root_first();
             }
             *host.ext.borrow_mut() = ext;
-            s.parser = Some(if open { parser.open() } else { parser });
+            (s.parser, s.blank) = (Some(if open { parser.open() } else { parser }), blank);
             s.fragment = !matches!(l.how, How::To(_)) && r.url.fragment.is_some();
         }
         {
