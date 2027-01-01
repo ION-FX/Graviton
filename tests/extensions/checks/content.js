@@ -8,6 +8,7 @@
     if (m.ask === 'height') answer({ height: document.querySelector('#styled').offsetHeight });
   });
   await is('world', () => [typeof secret, mine, libraries(), JSON.stringify({ a: 1 }), document.querySelector('#styled').tagName].join());
+  await is('no texts as code', () => [() => setTimeout('self.textRan = 1'), () => setInterval('self.textRan = 1'), () => eval('1'), () => new Function('1')].map(f => { try { f(); return 'ran'; } catch (e) { return e.name; } }).join());
   await is('expando', () => typeof document.querySelector('#styled').fromPage);
   await is('id', () => chrome.runtime.getURL('x').startsWith(`chrome-extension://${chrome.runtime.id}/`));
   await is('text', () => chrome.i18n.getMessage('hi', ['you', 'there']));

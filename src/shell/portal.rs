@@ -357,14 +357,15 @@ fn notices_over(mut bus: Bus, mut s: UnixStream) -> Result<()> {
     // What the service calls them, and what the browser does.
     let mut there: Vec<(u64, u16)> = vec![];
     let mut early: Vec<Msg> = vec![];
-    let mut tell = { let mut s = s.try_clone()?; move |no: u16, what: u8| s.write_all(&[no as u8, (no >> 8) as u8, what]) };
+    // If this does not arrive, the browser is gone. The next look at the line says so, and then all of them are taken away.
+    let mut tell = { let mut s = s.try_clone()?; move |no: u16, what: u8| drop(s.write_all(&[no as u8, (no >> 8) as u8, what])) };
     loop {
         for m in early.drain(..) {
             let id = m.body.first().and_then(|v| if let Val::Num(n) = v { Some(*n) } else { None });
             let Some(i) = there.iter().position(|t| Some(t.0) == id) else { continue };
             match m.field(3).map_or("", |v| v.str()) {
-                "ActionInvoked" => tell(there[i].1, 1)?,
-                "NotificationClosed" => tell(there.swap_remove(i).1, 2)?,
+                "ActionInvoked" => tell(there[i].1, 1),
+                "NotificationClosed" => tell(there.swap_remove(i).1, 2),
                 _ => {}
             }
         }
@@ -426,9 +427,9 @@ fn notices_over(mut bus: Bus, mut s: UnixStream) -> Result<()> {
         match bus.answer(q, until(), |m| early.push(m)).ok().and_then(|b| if let Some(Val::Num(id)) = b.first() { Some(*id) } else { None }) {
             Some(id) => {
                 there.push((id, no));
-                tell(no, 0)?;
+                tell(no, 0);
             }
-            None => tell(no, 3)?,
+            None => tell(no, 3),
         }
     }
 }
@@ -532,6 +533,7 @@ mod tests {
             while d.b.len() < 16 {
                 let mut b = [0; 4096];
                 let n = d.s.read(&mut b).unwrap();
+                assert!(n > 0, "no {name}: the other side has ended");
                 d.b.extend(&b[..n]);
             }
             let no = u32::from_le_bytes(d.b[8..12].try_into().unwrap());
@@ -619,8 +621,9 @@ mod tests {
         assert_eq!(call(&mut d, "CloseNotification").1.body, [Val::Num(78)]);
         show(3, Some(Notice::default()));
         let (no, _) = call(&mut d, "Notify");
-        say(&mut d, Some(no), "", "u", id(79));
+        // The browser ends before the service has said how it calls this one, which has to go away too.
         drop((r, browser));
+        say(&mut d, Some(no), "", "u", id(79));
         assert_eq!(call(&mut d, "CloseNotification").1.body, [Val::Num(79)]);
         t.join().unwrap().unwrap();
     }

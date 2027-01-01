@@ -25,9 +25,12 @@ pub const JS_EVAL_FLAG_NO_RESOLVE: u32 = 256;
 /// The bytecode outlives the runtime, so that it does not have to be copied.
 pub const JS_READ_OBJ_STATIC: u32 = 1 << 4;
 pub const JS_READ_OBJ_INNER_NAMES: u32 = 1 << 5;
+pub type JSZoneNameFunc = Option<unsafe extern "C" fn(t: f64, buf: *mut u8, size: usize) -> bool>;
+pub type JSZoneOffsetFunc = Option<unsafe extern "C" fn(t: f64, minutes: *mut i32) -> bool>;
 pub type JSSourcePackFunc = Option<unsafe extern "C" fn(from: *const u8, from_len: usize, to: *mut u8, size: usize) -> usize>;
 pub type JSSourceUnpackFunc = Option<unsafe extern "C" fn(from: *const u8, from_len: usize, to: *mut u8, len: usize) -> bool>;
 extern "C" {
+    pub fn JS_SetZoneFunctions(name: JSZoneNameFunc, offset: JSZoneOffsetFunc);
     pub fn JS_SetSourcePacker(rt: *mut JSRuntime, pack: JSSourcePackFunc, unpack: JSSourceUnpackFunc);
     pub fn JS_PackSources(rt: *mut JSRuntime, max: usize) -> bool;
     pub fn JS_GetUnpackedSize(rt: *mut JSRuntime) -> usize;
@@ -49,8 +52,20 @@ extern "C" {
     pub fn JS_SetEvalFunction(ctx: *mut JSContext, func: JSValue);
     pub fn JS_ListProperties(ctx: *mut JSContext, obj: JSValue, ctor: bool) -> c_int;
     pub fn JS_GuardProperties(ctx: *mut JSContext, obj: JSValue, guard: c_int) -> c_int;
+    pub fn JS_SetErrorsQuiet(ctx: *mut JSContext, quiet: bool);
+    pub fn JS_SetPlaces(ctx: *mut JSContext, func: JSValue);
+    pub fn JS_GivePlaces(ctx: *mut JSContext, obj: JSValue, late: JSValue);
     pub fn JS_ApplyForPage(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
     pub fn JS_ConstructForPage(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_GetForPage(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_HasForPage(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_GetForAsker(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_HasForAsker(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_SetBrowserFunctions(ctx: *mut JSContext, obj: JSValue, tab: *const JSCFunctionListEntry, len: c_int) -> c_int;
+    pub fn JS_ShowOwnFrames(rt: *mut JSRuntime);
+    pub fn JS_SetScriptStart(ctx: *mut JSContext, filename: *const ::core::ffi::c_char, line: c_int, col: c_int, injected: bool) -> c_int;
+    pub fn JS_IsRunning(ctx: *mut JSContext) -> bool;
+    pub fn JS_KeepFirst(ctx: *mut JSContext, count: c_int, tab: *mut JSValue) -> c_int;
     pub fn JS_SetFunctionCalls(func: JSValue, how: c_int);
     pub fn JS_IsOwnProxy(ctx: *mut JSContext, val: JSValue) -> bool;
     pub fn JS_PropertyKinds(ctx: *mut JSContext, obj: JSValue) -> c_int;

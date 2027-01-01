@@ -37,6 +37,15 @@ Changes to the C code are marked with `graviton:`:
   that are in another window by now and whose calls go to a function of the browser instead, and
   `JS_SetFunctionCalls` which ones only the browser constructs or answer with a rejected promise. Accessors
   are called `get x` and `set x`, whatever they were made of.
+  Each class gets functions of its own: one that an earlier class has as well is copied
+  (`js_own_function`), as no two classes of a browser have the same function.
+- `JS_SetPlaces` and `JS_GivePlaces` give plain objects something at the numbers 0, 1, 2 and so on without
+  keeping it there, like the frames of a window or the words of a `DOMTokenList`. One object of a
+  context can also be asked to add what is new before it says that it does not have a property: the
+  names of elements, which are variables of the window. `Object.preventExtensions` fails for all of them,
+  as what they have changes without being asked.
+- `Error.stackTraceLimit` and `Error.prepareStackTrace` are properties like all others, and
+  `JS_SetErrorsQuiet` is for scripts of another origin.
 - Functions made in C keep their number whole. With 16 bits, a page that asked for more than 32 767 functions of a
   frame got others instead of them.
 - `for (k in o)` ends when `o` cannot be made an object, for example for want of memory, instead of reading through nothing.
@@ -100,7 +109,14 @@ Changes to the C code are marked with `graviton:`:
   is compiled, does not crash.
 - Strings of one ASCII character exist once per runtime.
 - `sort` with a function gives the order that Chrome gives, also if the function never returns 1 or 0.
-- Dates as text end in the name of the time zone (`js_zone_name`).
+- Dates as text end in the name of the time zone (`js_zone_name`). On Windows it comes from the host, and so does the
+  offset before 2010 (`JS_SetZoneFunctions`): Windows itself has names in the user's language and the rules of the last years.
+- A local time that comes twice when the clocks are changed is the first one, and one that is left out counts from before.
+- A negative number that is no integer of 32 bits is compared with a negative BigInt the right way round.
+- A comparison or a copy of a value does the jump behind it at once, `===` knows without a call that `undefined`, `null`
+  and booleans only equal themselves, and the functions behind the operators try numbers of any size first.
+- Clang keeps what every opcode needs in registers (`KEEP_IN_REGISTERS`), whatever was counted.
+- `build.rs` also counts with Clang which parts run often (`GRAVITON_JS_COUNT`), not only with GCC.
 - `for await` does not close an iterator that has failed (`js_for_await_of_next`).
 - An asynchronous generator that has ended answers all requests that wait, not only the next one.
 - Outside of `[ ]` the flag `v` of a regular expression forbids nothing more than `u`.
@@ -119,6 +135,19 @@ Changes to the C code are marked with `graviton:`:
   nothing about it, and on a proxy of the browser itself (`js_is_own_proxy`) whatever that took.
 - A getter or setter that the `getOwnPropertyDescriptor` of a `Proxy` tells of is one for whoever asks; it was a
   property with the value `undefined`. What it says of a property of the target that can no longer change has to be true.
+- `Math` has the functions beyond the roots from fdlibm (`quickjs/fdmath.h`), as Firefox and Chrome do, so that the last
+  digits are the same on all systems. `build.rs` forbids the compiler to join a multiplication and an addition.
+- What a page changes in the objects that were there before it (`JS_KeepFirst`) is only there for the page. The scripts of
+  the browser find what was there first (`js_sees_first`), also by way of native functions and after an `await`. The first
+  value is put aside when it is changed (`js_keep_first`), so that nothing is slower before that. `JS_GetForPage`,
+  `JS_GetForAsker` and the like are for the handlers of proxies, which have to answer as the page sees it.
+- The `stack` of an error shows no functions of the browser's own scripts, nor its native ones
+  (`js_is_hidden_file`, `js_hides_native`, `JS_SetBrowserFunctions`). With the environment variable `GRAVITON_STACKS` it does.
+  Functions without a name, `eval` and native functions read as in Chrome there.
+- A call is where the last name before it is, or `new`, or the `(` if there is no such name, and not where its arguments end.
+- A script can begin at any line and column of a file, and one that a script has made is called `<anonymous>` in a
+  `stack` (`JS_SetScriptStart`).
+- `JS_IsRunning` says whether any function runs, for the host to know when promises are to be told.
 
 `tests/props.js` checks that none of these shortcuts can be noticed.
 

@@ -591,6 +591,15 @@ mod tests {
             "early,pagehide,load,own,late", "late,undefined,undefined,/late",
         ]);
     }
+    /// A page is not opened within itself over and over, but scripts find an empty window there as well.
+    #[test]
+    fn frames_without_a_page() {
+        let (l, _) = under("", "<body><script>
+            const f = document.createElement('iframe'); f.src = '/page'; document.body.append(f);
+            if (parent !== self) { const w = f.contentWindow, d = w.document; say([d === w.document, d.location.href, d.location === w.location, Object.keys(d), d.defaultView === w, d.readyState, document.location === location].join()).then(() => say('end')); }
+        </script>");
+        assert_eq!(l, ["true,about:blank,true,location,true,complete,true"]);
+    }
     /// Lists and objects that windows share stay the same while a page comes into a window that has been used before. If it
     /// is of another origin, those of the empty page are left to whoever has them, and nobody else can change them.
     #[test]

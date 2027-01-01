@@ -64,7 +64,7 @@ class WasmInstance {
   }
 }
 const wasmFetched = async r => { r = await r; if (!(r instanceof Response)) throw new TypeError('An argument must be provided, which must be a Response or Promise<Response> object'); if (!r.ok) throw new TypeError('HTTP status code is not ok'); if ((r.headers.get('content-type') || '').split(';')[0].trim().toLowerCase() !== 'application/wasm') throw new TypeError("Incorrect response MIME type. Expected 'application/wasm'."); return r.arrayBuffer(); };
-const WebAssembly = {}; hide(WebAssembly, Symbol.toStringTag, 'WebAssembly');
+const WebAssembly = {}; Object.defineProperty(WebAssembly, Symbol.toStringTag, { value: 'WebAssembly', configurable: true });
 for (const [n, C] of Object.entries({ Module: WasmModule, Instance: WasmInstance, Memory: WasmMemory, Table: WasmTable, Global: WasmGlobal, ...wasmErrors })) { Object.defineProperty(C, 'name', { value: n, configurable: true }); hide(WebAssembly, n, C); if (!(n in wasmErrors)) F.shaped(C); if (!wasmErrors[n]) Object.defineProperty(C.prototype, Symbol.toStringTag, { value: 'WebAssembly.' + n, configurable: true }); }
 const wasmMade = async (m, i) => new WasmInstance(m, i);
 for (const [k, f] of Object.entries({

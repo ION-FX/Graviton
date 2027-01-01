@@ -57,7 +57,7 @@ const farCall = (w, f, args) => { const n = farName(w, f); return farAsk(w, n[0]
 // node of this window.
 function farAsk(w, k, how, ...args) {
   const to = w !== null && (typeof w === 'object' || typeof w === 'function') ? w[TO] : undefined;
-  if (to === undefined) throw how === 3 ? noNode() : new TypeError('Illegal invocation');
+  if (to === undefined) { if (how === 3) throw noNode(); if (how !== 1 && w != null && w[AN] !== undefined && k in attrParts) return attrParts[k](w, args[0]); throw new TypeError('Illegal invocation'); }
   if (how === 3) return true;
   if (to.ev !== undefined) { const s = to.ev; if (how === 0 && ('$' + k in s || k === 'type' || k === 'isTrusted')) return k === 'type' ? s.type : k === 'isTrusted' ? s.trusted : s['$' + k]; }
   if (how === 0) return k === 'classList' && w[CL] || k === 'style' && w[ST] || brGetProp(to.st, to.t, k);

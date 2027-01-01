@@ -56,8 +56,8 @@ const GLC = {
 };
 const glConstDesc = v => ({ value: v, writable: false, enumerable: true, configurable: false });
 function glInterface(name, base) {
-  const C = { [name]: class extends (base || Object) { constructor() { throw new TypeError('Illegal constructor'); } } }[name];
-  Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
+  const C = base ? class extends base { constructor() { throw new TypeError('Illegal constructor'); } } : class { constructor() { throw new TypeError('Illegal constructor'); } };
+  Object.defineProperty(C, 'name', { value: name, configurable: true }); Object.defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   return C;
 }
 const WebGLObject = glInterface('WebGLObject');
@@ -1228,7 +1228,7 @@ for (const k of Object.getOwnPropertyNames(WebGLRenderingContext.prototype)) {
   if (['constructor', 'isContextLost', 'getError', 'getContextAttributes', 'getSupportedExtensions', 'getExtension'].includes(k)) continue;
   const d = Object.getOwnPropertyDescriptor(WebGLRenderingContext.prototype, k);
   if (d && typeof d.value === 'function') {
-    Object.defineProperty(WebGLRenderingContext.prototype, k, { ...d, value: function (...a) { if (this._lost) return k === 'getAttribLocation' ? -1 : a[1] === 0x91B1 && /^get(Shader|Program)Parameter$/.test(k) ? true : k === 'checkFramebufferStatus' ? 0x8CDD : /^is[A-Z]/.test(k) ? false : /^(get|create)[A-Z]/.test(k) ? null : undefined; return d.value.apply(this, a); } });
+    Object.defineProperty(WebGLRenderingContext.prototype, k, { ...d, value: { [k](...a) { if (this._lost) return k === 'getAttribLocation' ? -1 : a[1] === 0x91B1 && /^get(Shader|Program)Parameter$/.test(k) ? true : k === 'checkFramebufferStatus' ? 0x8CDD : /^is[A-Z]/.test(k) ? false : /^(get|create)[A-Z]/.test(k) ? null : undefined; return d.value.apply(this, a); } }[k] });
   }
 }
 
@@ -1647,3 +1647,4 @@ function createWebGL2Context(el, id, attrsIn, w, h) {
 }
 
 def(G, { WebGL2RenderingContext, WebGLVertexArrayObject, WebGLSampler, WebGLQuery, WebGLSync, WebGLTransformFeedback });
+Object.defineProperty(WebGL2RenderingContext.prototype.getParameter, 'name', { value: 'getParameter', configurable: true });

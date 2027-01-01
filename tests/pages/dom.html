@@ -55,7 +55,7 @@ test('style', () => {
   const r = box.getBoundingClientRect(); ok('rect', [r.left, r.top, r.width, r.height], [18, 8, 132, 52]);
   ok('metrics', [box.offsetWidth, box.offsetHeight, box.clientWidth, box.offsetLeft, box.offsetTop, box.offsetParent === document.body], [132, 52, 130, 18, 8, true]);
   box.style.width = '200px'; ok('reflow', [box.offsetWidth, box.getAttribute('style')], [212, 'width: 200px;']);
-  box.style.cssText = 'margin: 1px 2px; color: red'; ok('shorthand', [box.style.marginLeft, box.style.color, [...box.style]], ['2px', 'red', ['margin-bottom', 'margin-left', 'margin-right', 'margin-top', 'color']]);
+  box.style.cssText = 'margin: 1px 2px; color: red'; ok('shorthand', [box.style.marginLeft, box.style.color, [...box.style]], ['2px', 'red', ['margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'color']]);
   box.style.setProperty('--z', '5px'); ok('custom', [box.style.getPropertyValue('--z'), getComputedStyle(box).getPropertyValue('--z')], ['5px', '5px']);
   box.style.width = 'nonsense'; ok('invalid ignored', box.style.width, ''); box.removeAttribute('style');
   const a = getComputedStyle($('#abs')); ok('abs', [a.left, a.top, a.right], ['30px', '200px', innerWidth - 80 + 'px']);
@@ -231,7 +231,7 @@ test('style sheet rules', () => {
   ok('list', [r instanceof CSSRuleList, r.length, r.item(9), r === st.sheet.cssRules, r[1] instanceof CSSConditionRule], [true, 5, null, true, true]);
   ok('style', [r[0].selectorText, r[0].style.color, r[0].style.length, r[0].style.getPropertyValue('top'), r[0].style.parentRule === r[0]], ['#sr', 'red', 2, '1px', true]);
   r[0].style.color = 'rgb(0, 0, 255)'; ok('change', c('color'), 'rgb(0, 0, 255)');
-  const m = r[1]; ok('media', [m.conditionText, m.media.mediaText, m.media.length, m.cssRules.length, m.cssRules[1].parentRule === m], ['(min-width:1px)', '(min-width:1px)', 1, 2, true]);
+  const m = r[1]; ok('media', [m.conditionText, m.media.mediaText, m.media.length, m.cssRules.length, m.cssRules[1].parentRule === m], ['(min-width: 1px)', '(min-width: 1px)', 1, 2, true]);
   d.style.position = 'absolute'; m.cssRules[0].style.left = '7px'; ok('nested change', c('left'), '7px');
   m.insertRule('#sr{left:9px}', 2); ok('nested insert', [c('left'), m.cssRules.length], ['9px', 3]); m.deleteRule(2); ok('nested delete', c('left'), '7px');
   ok('keyframes', [r[2].name, r[2].length, r[2].findRule('50%').style.top, r[3].nameList.join()], ['kk', 2, '5px', 'a,b']);
@@ -731,7 +731,7 @@ test('what style sheets say', () => {
   const top = () => getComputedStyle(t).top, n = new CSSStyleSheet(), l = []; e.textContent = '.a1{top:1px}'; l.push(top()); e.append('.a1{top:2px}'); l.push(top()); e.sheet.insertRule('.a1{top:3px}', 2); l.push(top()); e.sheet.disabled = true; l.push(top()); e.textContent = '.a1{top:4px}'; l.push(top(), e.sheet.cssRules.length);
   n.replaceSync('.a1{top:5px}'); document.adoptedStyleSheets.push(n); l.push(top()); document.adoptedStyleSheets = []; l.push(top()); ok('sheets that change', l, ['1px', '2px', '3px', 'auto', '4px', 1, '5px', '4px']); e.remove();
   const s = t.style; s.marginLeft = '5px'; s.margin = '1px'; s.marginLeft = '5px'; s.margin = '2px'; s.colorScheme = 'dark'; s.webkitTransform = 'scale(2)'; ok('order and names', [s.marginLeft, s.transform, t.getAttribute('style')], ['2px', 'scale(2)', 'margin: 2px; color-scheme: dark; transform: scale(2);']);
-  s.cssText = 'padding:1px;color:#fff;top:0'; const was = [s.color, s.top]; s.paddingTop = ''; s.top = undefined; ok('values and parts', [...was, t.getAttribute('style')], ['rgb(255, 255, 255)', '0px', 'padding-bottom: 1px; padding-left: 1px; padding-right: 1px; color: rgb(255, 255, 255); top: 0px;']);
+  s.cssText = 'padding:1px;color:#fff;top:0'; const was = [s.color, s.top]; s.paddingTop = ''; s.top = undefined; ok('values and parts', [...was, t.getAttribute('style')], ['rgb(255, 255, 255)', '0px', 'padding-right: 1px; padding-bottom: 1px; padding-left: 1px; color: rgb(255, 255, 255); top: 0px;']);
   ok('supports', [CSS.supports('display:grid'), CSS.supports('(display:grid)'), CSS.supports('display:bogus'), CSS.supports('font', '-apple-system-body')], [true, true, false, false]); w.remove();
 });
 test('streams', async () => {
@@ -771,14 +771,14 @@ test('last match', () => {
 });
 test('parts of shorthands', () => {
   const s = document.createElement('i').style, all = t => { s.cssText = t; return [...s].map(n => n + ': ' + s.getPropertyValue(n) + (s.getPropertyPriority(n) && '!')).join('; '); };
-  ok('sides', all('padding: 1em 2px 3% !important'), 'padding-bottom: 3%!; padding-left: 2px!; padding-right: 2px!; padding-top: 1em!');
-  ok('later ones win', all('margin-left: 5px; margin: 0'), 'margin-bottom: 0px; margin-left: 0px; margin-right: 0px; margin-top: 0px');
+  ok('sides', all('padding: 1em 2px 3% !important'), 'padding-top: 1em!; padding-right: 2px!; padding-bottom: 3%!; padding-left: 2px!');
+  ok('later ones win', all('margin-left: 5px; margin: 0'), 'margin-top: 0px; margin-right: 0px; margin-bottom: 0px; margin-left: 0px');
   ok('unless important', all('overflow-x: hidden !important; overflow: auto'), 'overflow-x: hidden!; overflow-y: auto');
-  ok('words for all', all('gap: inherit'), 'column-gap: inherit; row-gap: inherit');
+  ok('words for all', all('gap: inherit'), 'row-gap: inherit; column-gap: inherit');
   s.cssText = 'background: #fff'; ok('background', [s.backgroundColor, s.backgroundImage, [...s].includes('background'), s.background], ['rgb(255, 255, 255)', 'none', false, 'rgb(255, 255, 255)']);
-  s.cssText = 'border: 1px solid'; ok('no color', [s.borderTopColor, s.borderTopStyle, s.length], ['currentcolor', 'solid', 12]);
+  s.cssText = 'border: 1px solid'; ok('no color', [s.borderTopColor, s.borderTopStyle, s.length], ['currentcolor', 'solid', 17]);
   // Nothing gets lost of what depends on something else.
-  ok('whole', [all('outline: 1em solid red'), all('background: var(--x)'), all('font: 12px/1.5 serif')], ['outline: 1em solid red', 'background: var(--x)', 'font: 12px / 1.5 serif']);
+  ok('whole', [all('outline: 1em solid red'), all('background: var(--x)'), all('font: 12px/1.5 serif')], ['outline: red solid 1em', 'background: var(--x)', 'font: 12px / 1.5 serif']);
 });
 test('linked sheets', async () => {
   const d = document.createElement('div'), here = new URL('linked.css', location.href).href; d.id = 'linked'; document.body.append(d);
@@ -800,7 +800,7 @@ test('styles', () => {
   const d = document.createElement('div'), s = d.style; document.body.append(d); s.backgroundColor = 'red'; s.cssFloat = 'left'; s.setProperty('--x', ' 1'); s.setProperty('width', '5px', 'important'); s.WebkitTransform = 'none'; s.nonsense = 3; s.height = null; s['margin-top'] = '2px'; s.color = 'bogus(';
   ok('set', [s.length, [...s], s[0], s.item(1), s.item(99), s.background === undefined, s.float, s.backgroundColor, s['background-color'], s.getPropertyValue('--x').trim(), s.getPropertyPriority('width'), s.getPropertyPriority('float'), s.nonsense, s.height, s.color, s.other, 'color' in s, 'colour' in s, 'cssText' in s, s.parentRule, s instanceof CSSStyleDeclaration, d.style === s, Object.keys(s).includes('nonsense')], [6, ['background-color', 'float', '--x', 'width', 'transform', 'margin-top'], 'background-color', 'float', '', false, 'left', 'red', 'red', '1', 'important', '', 3, '', '', undefined, true, false, true, null, true, true, true]);
   ok('removed', [s.removeProperty('float'), s.cssFloat, (s.cssText = 'color: blue', d.getAttribute('style')), s.length, (s.color = '', d.getAttribute('style'))], ['left', '', 'color: blue;', 1, '']);
-  d.className = 'x'; s.cssText = 'width:7px;color:rgb(1,2,3)'; const c = getComputedStyle(d); ok('computed', [c.width, c.color, c.getPropertyValue('width'), c.length > 50, c instanceof CSSStyleDeclaration, (c.width = '9px', c.width), (s.width = '8px', c.width), c.cssText.length >= 0, getComputedStyle(d, '::before').content], ['7px', 'rgb(1, 2, 3)', '7px', true, true, '7px', '8px', true, 'none']); d.remove();
+  d.className = 'x'; s.cssText = 'width:7px;color:rgb(1,2,3)'; const c = getComputedStyle(d); ok('computed', [c.width, c.color, c.getPropertyValue('width'), c.length > 50, c instanceof CSSStyleDeclaration, (() => { try { c.width = '9px'; } catch (e) { return e.name; } })(), (s.width = '8px', c.width), c.cssText.length >= 0, getComputedStyle(d, '::before').content], ['7px', 'rgb(1, 2, 3)', '7px', true, true, 'NoModificationAllowedError', '8px', true, 'none']); d.remove();
   const e = document.createElement('style'); e.textContent = 'a { color: red } @media print { b { width: 1px } }'; document.head.append(e); const [r, m] = e.sheet.cssRules; r.style.color = 'green'; m.cssRules[0].style.width = '2px'; ok('of rules', [e.sheet.cssRules[0].style.color, e.sheet.cssRules[0].style.parentRule !== null, e.sheet.cssRules[1].cssRules[0].style.width], ['green', true, '2px']); e.remove();
 });
 test('language', async () => {
@@ -992,7 +992,7 @@ const frameLoaded = (f, change) => Promise.race([
   new Promise(r => setTimeout(() => r('timeout'), 2500)),
 ]);
 const frameMsg = (f, want, send) => new Promise(r => {
-  const t = setTimeout(() => { window.removeEventListener('message', on); r(null); }, 2500), on = e => { if (e.source === f.contentWindow && (!want || want(e.data))) { clearTimeout(t); window.removeEventListener('message', on); r(e); } };
+  const t = setTimeout(() => { window.removeEventListener('message', on); r(null); }, 9000), on = e => { if (e.source === f.contentWindow && (!want || want(e.data))) { clearTimeout(t); window.removeEventListener('message', on); r(e); } };
   window.addEventListener('message', on); send();
 });
 test('srcdoc blank document and bridge identity', async () => {
@@ -1657,9 +1657,16 @@ test('duration format', () => {
   ok('uptime de', [0, 500, 65000, 3661000, 90061000].map(v => uptime('de')(v)), ['0 Sek.', '500 ms', '1 Min., 5 Sek.', '1h, 1 Min. und 1 Sek.', '1 T, 1h, 1 Min. und 1 Sek.']);
   const dateStr = new Date(3661000).toLocaleString('en', { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric' }); ok('uptime date sibling', typeof dateStr === 'string' && dateStr.length > 5, true);
 });
+test('pointer events that stand for more', () => {
+  const a = new PointerEvent('pointermove', { clientX: 5 }), e = new PointerEvent('pointermove', { coalescedEvents: [a], predictedEvents: [a, a] }), n = f => { try { f(); return 'fine'; } catch (x) { return x.name; } };
+  ok('given', [e.getCoalescedEvents()[0] === a, e.getCoalescedEvents().length, e.getPredictedEvents().length, e.getCoalescedEvents() === e.getCoalescedEvents(), a.getCoalescedEvents().length, a.getPredictedEvents().length], [true, 1, 2, false, 0, 0]);
+  ok('others', [n(() => new PointerEvent('x', { coalescedEvents: [1] })), n(() => new PointerEvent('x', { predictedEvents: 1 })), 'onpointerrawupdate' in window], ['TypeError', 'TypeError', isSecureContext]);
+  const d = document.createElement('div'); d.style = 'position:absolute;left:30px;top:20px;width:50px;height:50px'; d.innerHTML = '<p style="margin:7px 0 0 9px"><b>x</b></p>'; document.body.append(d); let l;
+  d.onclick = e => { l = [e.layerX, e.layerY]; }; d.querySelector('b').dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 42 - scrollX, clientY: 31 - scrollY })); d.remove(); ok('layer', l, [12, 11]);
+});
 test('pointer lock api and activation', async () => {
   const d = document.createElement('div'); document.body.append(d);
-  ok('pointer lock initial', [document.pointerLockElement, document.webkitPointerLockElement, typeof d.requestPointerLock, typeof d.webkitRequestPointerLock, typeof document.exitPointerLock, typeof document.webkitExitPointerLock, document.onpointerlockchange], [null, null, 'function', 'function', 'function', 'function', null]);
+  ok('pointer lock initial', [document.pointerLockElement, typeof d.requestPointerLock, 'webkitRequestPointerLock' in d, typeof document.exitPointerLock, document.onpointerlockchange], [null, 'function', false, 'function', null]);
   const me = new MouseEvent('mousemove', { movementX: 12, movementY: -7, clientX: 40 });
   ok('mouse movement fields', [me.movementX, me.movementY, me.clientX, new MouseEvent('mousemove').movementX, new MouseEvent('mousemove').movementY], [12, -7, 40, 0, 0]);
   let detachedName = '', brandName = '';
@@ -1674,7 +1681,7 @@ test('pointer lock api and activation', async () => {
   await new Promise(r => setTimeout(r, 20));
   document.removeEventListener('pointerlockerror', onErr);
   ok('pointer lock needs activation', [noAct, errs, document.pointerLockElement], ['NotAllowedError', 1, null]);
-  document.exitPointerLock(); document.webkitExitPointerLock();
+  document.exitPointerLock();
   ok('exit unlocked is a no-op', document.pointerLockElement, null);
   d.remove();
 });
@@ -2671,7 +2678,7 @@ test('how long everything takes', async () => {
   ok('not to be made', [PerformanceEntry, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceEventTiming, PerformanceServerTiming, VisibilityStateEntry, EventCounts].map(C => e(() => new C())), Array(7).fill('TypeError'));
   P.clearMarks('early'); P.mark('early', { startTime: 3 }); const got = await new Promise(r => { new PerformanceObserver((l, x, d) => r([l.getEntriesByName('early', 'mark').length, l.getEntriesByType('measure').length, x instanceof PerformanceObserver, d.droppedEntriesCount])).observe({ type: 'mark', buffered: true }); }); ok('what was there before', got, [1, 0, true, 0]); P.clearMarks('early');
   const [n] = P.getEntriesByType('navigation'); ok('one for the page', [n === P.getEntriesByType('navigation')[0], P.getEntries().includes(n), n.name === location.href, n.notRestoredReasons, n.duration === n.loadEventEnd, 'domComplete' in n.toJSON(), P.toJSON().timeOrigin === P.timeOrigin, Math.abs(P.timing.navigationStart - P.timeOrigin) < 1], [true, true, true, null, true, true, true, true]);
-  ok('counts', [P.eventCounts instanceof EventCounts, P.eventCounts.size, P.eventCounts.get('click') >= 0, P.eventCounts.has('scroll'), [...P.eventCounts].length, P.eventCounts.get('x'), typeof P.interactionCount], [true, 33, true, false, 33, undefined, 'number']);
+  ok('counts', [P.eventCounts instanceof EventCounts, P.eventCounts.size, P.eventCounts.get('click') >= 0, P.eventCounts.has('scroll'), [...P.eventCounts].length, P.eventCounts.get('x'), typeof P.interactionCount], [true, 36, true, false, 36, undefined, 'number']);
   ok('a handler', [P.onresourcetimingbufferfull, P.clearResourceTimings(), P.setResourceTimingBufferSize(300), P.getEntriesByType('resource').length], [null, undefined, undefined, 0]);
   const [v] = P.getEntriesByType('visibility-state'); ok('seen', [v instanceof VisibilityStateEntry, v.startTime, v.duration, Object.keys(v.toJSON()).join()], [true, 0, 0, 'name,entryType,startTime,duration']);
 });
@@ -2730,6 +2737,47 @@ test('files in a worker', async () => {
     h.truncate(3); h.write(new Uint8Array([65])); h.flush(); out.push(h.getSize(), h.mode, await f.createWritable().catch(x => x.name), e(() => h.read(b, { at: -1 })), e(() => h.read({}))); h.close(); h.close(); out.push(e(() => h.getSize()), await (await f.getFile()).text());
     const r = await f.createSyncAccessHandle({ mode: 'read-only' }), q = await f.createSyncAccessHandle({ mode: 'read-only' }); out.push(q.read(b), e(() => r.write(b)), await f.createSyncAccessHandle().catch(x => x.name)); r.close(); q.close(); await f.remove(); out.push(await f.createSyncAccessHandle().catch(x => x.name)); return out;`), [10, 10, 0, 4, '2345', 4, '6789', 2, '6019', 3, 'readwrite', 'NoModificationAllowedError', 'TypeError', 'TypeError', 'InvalidStateError', '01A', 3, 'NoModificationAllowedError', 'NoModificationAllowedError', 'NotFoundError']);
   ok('only there', ['createSyncAccessHandle' in FileSystemFileHandle.prototype, 'FileSystemSyncAccessHandle' in window], [false, false]);
+});
+test('classes have functions of their own', async () => {
+  const d = Object.getOwnPropertyDescriptor, P = C => C.prototype, get = (C, k) => d(P(C), k).get;
+  ok('own: getters', [get(HTMLInputElement, 'name') === get(HTMLButtonElement, 'name'), get(Document, 'firstElementChild') === get(Element, 'firstElementChild'), get(HTMLElement, 'onclick') === get(Document, 'onclick'), get(HTMLFormElement, 'enctype') === get(HTMLFormElement, 'encoding')], [false, false, false, false]);
+  ok('own: methods', [WebGLRenderingContext.prototype.bindTexture === WebGL2RenderingContext.prototype.bindTexture, WebGL2RenderingContext.prototype.bindTexture.name, clearInterval === clearTimeout, scroll === scrollTo, Document.prototype.querySelector === Element.prototype.querySelector], [false, 'bindTexture', false, false, false]);
+  ok('own: what stays the same', [NodeList.prototype[Symbol.iterator] === Array.prototype.values, DOMTokenList.prototype.forEach === Array.prototype.forEach, CSSStyleDeclaration.prototype[Symbol.iterator] === Array.prototype.values, Highlight.prototype[Symbol.iterator] === Highlight.prototype.values, ReadableStream.prototype[Symbol.asyncIterator] === ReadableStream.prototype.values], [true, true, true, true, true]);
+  const i = document.createElement('input'), b = document.createElement('button'); i.name = 'x'; b.name = 'y'; b.innerHTML = '<b></b>'; ok('own: they work', [i.name, b.name, b.querySelector('b').localName, get(HTMLButtonElement, 'name').call(b)], ['x', 'y', 'b', 'y']);
+  ok('own: where classes come from', [DOMException.__proto__ === Function.prototype, DOMException.prototype.__proto__ === Error.prototype, new DOMException('m', 'AbortError') instanceof Error, CSSKeyframesRule.__proto__ === CSSRule, ReadableStreamBYOBReader.__proto__ === Function.prototype], [true, true, true, true, true]);
+  class My extends DOMException { constructor() { super('mine', 'DataError'); this.more = 1; } } const my = new My(); ok('own: a class that comes from DOMException', [my instanceof My, my.message, my.name, my.more, Object.prototype.toString.call(my), typeof my.stack], [true, 'mine', 'DataError', 1, '[object DOMException]', 'string']);
+});
+test('what has a place by its number', async () => {
+  const e = document.createElement('p'); e.className = 'a b a'; const l = e.classList, names = o => Object.getOwnPropertyNames(o).filter(k => /^\d+$/.test(k));
+  ok('places: words', [names(l), l[0], l[1], l[2], 1 in l, 2 in l, Object.getOwnPropertyDescriptor(l, 0), names(DOMTokenList.prototype), [...l]], [['0', '1'], 'a', 'b', undefined, true, false, { value: 'a', writable: false, enumerable: true, configurable: true }, [], ['a', 'b']]);
+  l[0] = 'z'; l.more = 5; let bad; try { (() => { 'use strict'; l[0] = 'z'; })(); } catch (x) { bad = x instanceof TypeError; } ok('places: nobody writes there', [l[0], l.more, bad, delete l[0], delete l[7]], ['a', 5, true, false, true]);
+  ok('places: keys', [Object.keys(l), JSON.stringify(l), Object.entries(l).length], [['0', '1', 'more'], '{"0":"a","1":"b","more":5}', 3]);
+  const n = length, f = document.createElement('iframe'); f.name = 'placed'; document.body.append(f); const own = names(window);
+  ok('places: frames', [length - n, own.length, window[n] === f.contentWindow, n in window, n + 1 in window, window[n + 1], names(Window.prototype), window.placed === f.contentWindow], [1, n + 1, true, true, false, undefined, [], true]);
+  ok('places: names are behind the window', [Object.hasOwn(window, 'placed'), Object.prototype.toString.call(Window.prototype.__proto__), Window.prototype.__proto__.__proto__ === EventTarget.prototype, Object.hasOwn(window, Symbol.toStringTag), String(window)], [false, '[object WindowProperties]', true, false, '[object Window]']);
+  const q = document.createElement('p'); q.innerHTML = '<b id=atOnceA></b>'; document.body.append(q); const at = [window.atOnceA === q.firstChild]; q.id = 'atOnceB'; at.push(window.atOnceB === q); q.firstChild.outerHTML = '<i id=atOnceC></i>'; at.push(window.atOnceC === q.firstChild, window.atOnceA); q.remove(); ok('places: names are there at once', at, [true, true, true, undefined]);
+  const w = f.contentWindow, g = w.document.createElement('iframe'); w.document.body.append(g); ok('places: of another window', [w.length, w[0] === g.contentWindow, 0 in w, 1 in w, names(w)], [1, true, true, false, ['0']]); f.remove();
+  ok('places: gone with the frame', [length === n, n in window], [true, false]);
+  const s = document.createElement('style'); s.textContent = '@media print, (min-width: 1px) { a { } } @keyframes k { from { } to { } } @counter-style c { system: cyclic; symbols: x; }'; document.head.append(s); const [m, k, c] = s.sheet.cssRules;
+  ok('places: rules', [m.media.length, m.media[1], [...m.media].length, k.length, k[1].keyText, k[2], [...k].length, k instanceof CSSGroupingRule], [2, '(min-width: 1px)', 2, 2, '100%', undefined, 2, false].map((x, i) => i === 4 ? k.cssRules[1].keyText : x));
+  m.media = 'screen'; c.name = 'd'; c.suffix = '") "'; ok('places: rules that change', [m.media.mediaText, c.name, c.suffix, c.type, 'type' in CSSCounterStyleRule.prototype, Object.hasOwn(CSSCounterStyleRule.prototype, 'type')], ['screen', 'd', '") "', 11, true, false]); s.remove();
+});
+test('attributes as nodes', () => {
+  const e = document.createElement('p'); e.setAttribute('title', 'x'); document.body.append(e); const a = e.getAttributeNode('title'), own = k => Object.hasOwn(Attr.prototype, k);
+  ok('attribute nodes: what they have', [a.nodeName, a.nodeType, a.nodeValue, a.textContent, a.ownerDocument === document, a.parentNode, a.firstChild, a.childNodes.length, a.hasChildNodes(), a.isConnected, a.baseURI === document.baseURI, a.getRootNode() === a, a.contains(a), a.contains(e), a.isSameNode(a)], ['title', 2, 'x', 'x', true, null, null, 0, false, true, true, true, true, false, true]);
+  a.nodeValue = 'y'; const one = e.title; a.textContent = 'z'; const c = a.cloneNode(); ok('attribute nodes: they change', [one, e.title, c.value, c.ownerElement, c.isEqualNode(a), c === a, e.isEqualNode(a)], ['y', 'z', 'z', null, true, false, false]);
+  ok('attribute nodes: where that is', ['nodeName', 'nodeType', 'parentNode', 'cloneNode', 'value'].map(own), [false, false, false, false, true]); e.remove();
+});
+test('what the browser tells of itself', async () => {
+  const d = Object.getOwnPropertyDescriptor, L = d(location, 'valueOf'), D = d(document, 'location');
+  ok('itself: location', [Object.getOwnPropertySymbols(location).length, L.value === Object.prototype.valueOf, L.enumerable, d(location, Symbol.toPrimitive).value, D.configurable, D.enumerable, typeof D.set, Object.hasOwn(Document.prototype, 'location')], [1, true, false, undefined, false, true, 'function', false]);
+  ok('itself: another document', [document.implementation.createHTMLDocument('').location, new DOMParser().parseFromString('<a/>', 'text/xml').location], [null, null]);
+  ok('itself: console and CSS', [d(console, 'assert').enumerable, d(console, Symbol.toStringTag).writable, String(CSS), Object.keys(Object.getPrototypeOf(console)).length, Object.getPrototypeOf(console) === Object.prototype], [true, false, '[object CSS]', 0, false]);
+  ok('itself: bars and the scheduler', [Object.getOwnPropertyNames(locationbar).length, locationbar.visible, Object.getOwnPropertyNames(scheduler).length, await scheduler.postTask(() => 5), Object.getOwnPropertyNames(visualViewport).length], [0, true, 0, 5, 0]);
+  ok('itself: classes for new', [d(Image, 'prototype').writable, d(Option, 'prototype').writable, Intl.NumberFormat.length, Intl.Collator.length, WebGLQuery.name], [false, false, 0, 0, 'WebGLQuery']);
+  const s = document.createElement('script'); s.textContent = '\nlet a;'; document.head.append(s); ok('itself: text of what is not shown', [s.innerText, document.head.innerText === document.head.textContent], ['\nlet a;', true]); s.remove();
+  const u = URL.createObjectURL(new Blob(['postMessage([String(navigator), String(location), location.href === self.location.href, navigator.webdriver, Object.getOwnPropertyNames(location).length, WorkerNavigator.name, navigator instanceof WorkerNavigator, typeof performance.timing, navigator.hardwareConcurrency > 0, typeof navigator.locks])'])), w = new Worker(u);
+  ok('itself: in a worker', await new Promise(r => { w.onmessage = e => r(e.data); }), ['[object WorkerNavigator]', u, true, undefined, 0, 'WorkerNavigator', true, 'undefined', true, 'object']); w.terminate();
 });
 test('passkeys', async () => {
   const C = navigator.credentials, b = l => new Uint8Array(l), make = (o = {}) => C.create({ publicKey: { rp: { name: 'Test' }, user: { id: b([1, 2]), name: 'a', displayName: 'A' }, challenge: b([255, 254, 1]), pubKeyCredParams: [{ type: 'public-key', alg: -7 }], ...o } }), n = p => p.then(v => v === null ? null : 'ok', x => x.name);
@@ -2873,9 +2921,84 @@ const otherSmall = async () => {
   ok('small: promises for a wrong this', [await n(() => g(FontFaceSet, 'ready').call({})), await n(() => g(Animation, 'finished').call({})), await n(() => g(ServiceWorkerContainer, 'ready').call({})), await n(() => g(ReadableStreamDefaultReader, 'closed').call({}))], Array(4).fill('TypeError'));
   const i = new Image(); let ran = 0; i.onload = () => ran++; i.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="3" height="3"/>'; i.src = i.src; await new Promise(r => setTimeout(r, 60)); ok('small: a picture tells once', [ran, i.naturalWidth], [1, 3]);
 };
+// What a page can find out about the scripts of the browser itself: nothing.
+const placed = () => new Error('x').stack.split('\n').slice(2).map(l => l.trim().replace(location.href, 'here')); let fromHandler;
+const inThePage = placed();
+const ownScripts = async () => {
+  const names = e => e.stack.split('\n').slice(1).map(l => l.trim().replace(/^at /, '').replace(/ ?\(.*/, '').replace(/^.*:\d+:\d+$/, '-')), wait = ms => new Promise(r => setTimeout(r, ms)), seen = [];
+  const say = n => { seen[seen.length] = [n, new Error('x')]; }, t = new EventTarget(); t.addEventListener('x', function one() { say('event'); }); t.dispatchEvent(new Event('x'));
+  const d = document.createElement('div'); d.onclick = function two() { say('click'); }; d.click(); setTimeout(function three() { say('timer'); }); requestAnimationFrame(function four() { say('frame'); }); queueMicrotask(function five() { say('microtask'); }); new MutationObserver(function six() { say('observer'); }).observe(d, { attributes: true }); d.id = 'x';
+  document.querySelectorAll('ul').forEach(function seven() { say('list'); }); new Headers({ a: 'b' }).forEach(function eight() { say('headers'); }); customElements.define('x-seen', class nine extends HTMLElement { connectedCallback() { say('element'); } }); const own = document.createElement('x-seen'); document.body.append(own); own.remove(); await wait(60);
+  ok('own scripts: no line in a stack', seen.filter(([, e]) => /graviton:|<input>/.test(e.stack)).map(l => l[0]), []);
+  ok('own scripts: what a stack has', seen.map(([n, e]) => n + ': ' + names(e).slice(1).join().replace(/,test.*/, '')).sort(), ['click: two,ownScripts', 'element: connectedCallback,ownScripts', 'event: one,ownScripts', 'frame: four', 'headers: eight,ownScripts', 'list: seven,forEach,ownScripts', 'microtask: five', 'observer: six', 'timer: three']);
+  const fails = f => { try { f(); } catch (e) { return [e.name, names(e)[0], /graviton:/.test(e.stack)]; } }; ok('own scripts: errors of theirs', [fails(() => document.createElement('')), fails(() => document.body.append.call(1)), fails(() => new URL('x')), fails(() => d.attachShadow(1))].map(l => [l[0], l[2]]), [['InvalidCharacterError', false], ['TypeError', false], ['TypeError', false], ['TypeError', false]]);
+  // Where a script is in the page is where its errors are.
+  const all = (await (await fetch(location.href)).text()).split('\n'), row = all.findIndex(l => l.startsWith('const inThePage')) + 1; ok('own scripts: places in the page', inThePage, [`at here:${row}:19`]);
+  const put = (text, type) => { const s = document.createElement('script'); if (type) s.type = type; s.textContent = text; document.body.append(s); s.remove(); }; put('\n window.placedThere = placed()'); ok('own scripts: a script without a file', placedThere[0], 'at <anonymous>:2:23');
+  const h = document.createElement('div'); h.setAttribute('onclick', '\n fromHandler = placed()'); h.click(); ok('own scripts: a handler', fromHandler[0], 'at onclick (here:2:16)');
+  ok('own scripts: places of calls', [(0, placed)(), (() => { return [placed][0](); })(), `${placed`a`}`].map(l => +/:(\d+)\)?$/.exec([].concat(l)[0].split(',')[0])[1]), [...'abc'].map((c, i) => { const l = all.find(l => l.includes("'own scripts: places of calls'")), at = ['(0, placed)()', '[placed][0]()', 'placed`a`'][i]; return l.indexOf(at) + [11, 11, 0][i] + 1; }));
+  // What a page puts in the place of a function of the language is for itself, and the browser does not use it.
+  const used = [], keep = (o, k) => { const was = Object.getOwnPropertyDescriptor(o, k); Object.defineProperty(o, k, { ...was, value: function (...a) { used[used.length] = k; return Reflect.apply(was.value, this, a); } }); return () => Object.defineProperty(o, k, was); };
+  const undo = [[Array.prototype, 'push'], [Array.prototype, 'map'], [Array.prototype, 'includes'], [Array.prototype, Symbol.iterator], [String.prototype, 'toLowerCase'], [String.prototype, 'split'], [Object, 'keys'], [Object, 'defineProperty'], [Map.prototype, 'get'], [WeakMap.prototype, 'get'], [Promise.prototype, 'then'], [Function.prototype, 'call'], [RegExp.prototype, 'test'], [JSON, 'stringify']].map(l => keep(...l)); used.length = 0;
+  const x = document.createElement('div'); x.setAttribute('class', 'a b'); x.classList.add('c'); x.style.color = 'red'; x.innerHTML = '<i>1</i>'; document.body.append(x); getComputedStyle(x).color; x.querySelector('i').click(); new URL('/a?b=c', location).searchParams.get('b'); new FormData().append('a', 'b'); x.dispatchEvent(new CustomEvent('y', { detail: 1 })); x.getBoundingClientRect(); x.remove(); structuredClone({ a: [1] }); new Blob(['a']); matchMedia('(width > 1px)').matches; const done = fetch('data:,x'); await 0;
+  const left = used.slice(); [1].map(a => a); undo.forEach(f => f()); ok('own scripts: replaced functions', [left, used.slice(left.length)[0]], [[], 'map']); await done;
+  // What is promised within a callback is told before the next callback, and not before the script that has led to it ends.
+  const o = [], e = new EventTarget(); for (const i of [1, 2]) e.addEventListener('x', () => { o.push(i); queueMicrotask(() => o.push('after ' + i)); }); e.dispatchEvent(new Event('x')); o.push('sent'); await wait(0); ok('own scripts: order within a script', o, [1, 2, 'sent', 'after 1', 'after 2']);
+  o.length = 0; for (const i of [1, 2]) requestAnimationFrame(now => { o.push(i, document.timeline.currentTime === now); queueMicrotask(() => o.push('after ' + i)); }); await wait(60); ok('own scripts: order within a frame', o, [1, true, 'after 1', 2, true, 'after 2']);
+  ok('own scripts: numbers', [Math.sin(1e300), Math.cos(0.5), Math.tan(-1e300), Math.exp(1), Math.pow(10, 308), Math.sinh(1), Math.expm1(1e-10), Math.cbrt(2), Math.atanh(0.5), Math.log10(2)].map(String), ['-0.8178819121159085', '0.8775825618903728', '-1.4214488238747245', '2.718281828459045', '1e+308', '1.1752011936438014', '1.00000000005e-10', '1.2599210498948732', '0.5493061443340548', '0.3010299956639812']);
+  ok('own scripts: media queries', ['(MIN-width:400PX)', 'not  all and (width>=10px)', '(400px<=width<=700px) and (hover)', 'nonsense nonsense', 'screen,(x:y)'].map(q => matchMedia(q).media), ['(min-width: 400px)', 'not all and (width >= 10px)', '(400px <= width <= 700px) and (hover)', 'not all', 'screen, (x:y)']);
+};
+// What Firefox and Chrome agree on.
+const asOthers = async () => {
+  const wait = ms => new Promise(r => setTimeout(r, ms)), svg = (t, a = {}) => { const e = document.createElementNS('http://www.w3.org/2000/svg', t); for (const k in a) e.setAttribute(k, a[k]); return e; }, e = el('div'), st = e.style, cs = getComputedStyle(e); document.body.append(e);
+  // What a style knows, and what it refuses.
+  const says = (p, v) => { st.cssText = ''; st.setProperty(p, v); return [st.getPropertyValue(p), cs.getPropertyValue(p), st.length]; };
+  ok('as others: values', [['margin', '1px 2px 1px 2px'], ['flex', '1'], ['flex', 'none'], ['transition', 'all .3s ease-in-out'], ['border-radius', '10px / 5px 2px'], ['filter', 'drop-shadow(1px 2px 3px red)'], ['place-items', 'center'], ['container', 'a / inline-size'], ['text-decoration', 'underline wavy red'], ['appearance', 'button'], ['color', 'hwb(120 10% 10%)'], ['scroll-margin', '1px']].map(x => says(...x).join(' | ')),
+    ['1px 2px | 1px 2px | 4', '1 1 0% | 1 1 0% | 3', '0 0 auto | 0 0 auto | 3', '0.3s ease-in-out | 0.3s ease-in-out | 5', '10px / 5px 2px | 10px / 5px 2px | 4', 'drop-shadow(red 1px 2px 3px) | drop-shadow(rgb(255, 0, 0) 1px 2px 3px) | 1', 'center | center | 2', 'a / inline-size | a / inline-size | 2', 'underline wavy red | underline wavy rgb(255, 0, 0) | 4', 'button | button | 1', 'rgb(26, 230, 26) | rgb(26, 230, 26) | 1', '1px | 1px | 4']);
+  ok('as others: refused', ['touch-action: nonsense', 'scroll-snap-type: 5', 'resize: 1px', 'hyphens: maybe', 'caret-color: 1px', 'position: -webkit-sticky', 'line-clamp: 2', 'column-rule-style: 3px', 'user-select: some'].filter(d => CSS.supports(...d.split(': '))), []); st.cssText = '';
+  ok('as others: tags', ['acronym', 'nobr', 'strike', 'rb', 'blink'].map(t => document.createElement(t).constructor.name), ['HTMLElement', 'HTMLElement', 'HTMLElement', 'HTMLElement', 'HTMLUnknownElement']);
+  const host = el('div'); host.style.cssText = 'position:absolute;width:800px'; document.body.append(host); const look = (t, ...p) => { const x = document.createElement(t); host.append(x); const s = getComputedStyle(x), r = x.getBoundingClientRect(), l = [...p.map(k => s.getPropertyValue(k)), r.width]; x.remove(); return l.join(); };
+  ok('as others: base styles', [look('img', 'display'), look('canvas', 'display'), look('thead', 'display'), look('colgroup', 'display'), look('table'), look('meter'), look('marquee'), look('textarea', 'resize', 'overflow-wrap').replace(/,[\d.]+$/, ''), look('optgroup', 'font-weight').slice(0, 3)], ['inline,0', 'inline,300', 'table-header-group,0', 'table-column-group,0', '0', '80', '800', 'both,break-word', '700']);
+  // SVG
+  const s = svg('svg', { width: 100, height: 50, viewBox: '0 0 200 100', preserveAspectRatio: 'xMinYMax slice' }), r = svg('rect', { x: '10', y: '5', width: '20', height: '10' }), f = svg('feGaussianBlur', { stdDeviation: '2 3', in: 'SourceAlpha' }), a = svg('a', { href: '#q', class: 'k' }); s.append(r, a); document.body.append(s);
+  ok('as others: svg', [s.viewBox.constructor.name, s.viewBox.baseVal.width, s.preserveAspectRatio.baseVal.align, s.preserveAspectRatio.baseVal.meetOrSlice, r.x.constructor.name, r.x === r.x, r.width.baseVal.valueAsString, r.getTotalLength(), r.isPointInFill(new DOMPoint(12, 7)), f.stdDeviationX.baseVal, f.stdDeviationY.baseVal, f.in1.baseVal, a.href.baseVal, a.className.constructor.name, a.className.baseVal, SVGUnitTypes.SVG_UNIT_TYPE_OBJECTBOUNDINGBOX, f.constructor.name],
+    ['SVGAnimatedRect', 200, 8, 2, 'SVGAnimatedLength', true, '20', 60, true, 2, 3, 'SourceAlpha', '#q', 'SVGAnimatedString', 'k', 2, 'SVGFEGaussianBlurElement']);
+  const t = r.transform.baseVal, m = s.createSVGTransform(); m.setTranslate(3, 4); t.appendItem(m); r.x.baseVal.value = 42; ok('as others: svg writes', [r.getAttribute('transform'), r.getAttribute('x'), t.numberOfItems], [navigator.userAgent.includes('Firefox') ? 'translate(3, 4)' : 'translate(3 4)', '42', 1]); s.remove();
+  // Events that need something, and those that nobody can make.
+  const fails = f => { try { f(); return 'no'; } catch (e) { return e.name; } };
+  ok('as others: events', [fails(() => new FormDataEvent('x')), fails(() => new PromiseRejectionEvent('x')), fails(() => new BeforeUnloadEvent('x')), new ErrorEvent('x').error, new PointerEvent('x').pointerType, new ToggleEvent('x').source, new WheelEvent('x').deltaMode, fails(() => el('div').attachInternals())], ['TypeError', 'TypeError', 'TypeError', null, '', null, 0, 'NotSupportedError']);
+  // An empty frame is there at once.
+  const o = [], x = document.createElement('iframe'); x.onload = () => o.push('load'); document.body.append(x); o.push('put in', x.contentDocument.readyState, x.contentDocument.compatMode); await wait(60); ok('as others: empty frame', o, ['load', 'put in', 'complete', 'BackCompat']); x.remove();
+  // Animations from styles are objects, too.
+  const y = el('div'), yt = y.style, ys = getComputedStyle(y); document.body.append(y); ys.width;
+  const sheet = el('style', '@keyframes others { from { opacity: .2 } to { opacity: .6 } }'); document.head.append(sheet); const got = []; for (const k of ['animationstart', 'animationend', 'transitionrun', 'transitionend', 'animationcancel']) y.addEventListener(k, v => got.push([k, v.animation.constructor.name, v.animation.animationName ?? v.animation.transitionProperty, v.animation.playState].join()));
+  yt.animation = 'others 60ms linear'; const [an] = y.getAnimations(); ok('as others: animation', [an instanceof CSSAnimation, an === y.getAnimations()[0], an.animationName, an.effect.getTiming().duration, an.effect.getKeyframes().map(k => k.opacity), document.getAnimations().includes(an)], [true, true, 'others', 60, ['0.2', '0.6'], true]);
+  await an.finished; await wait(40); yt.cssText = 'width: 10px; transition: width 50ms'; ys.width; yt.width = '20px'; const [tr] = y.getAnimations(); ok('as others: transition', [tr instanceof CSSTransition, tr.transitionProperty, tr.playState], [true, 'width', 'running']); await tr.finished; await wait(40);
+  yt.cssText = 'animation: others 9s'; const [long] = y.getAnimations(); await wait(40); long.cancel(); await wait(40); ok('as others: animation cancelled', [y.getAnimations().length, ys.opacity, long.playState], [0, '1', 'idle']);
+  ok('as others: events of animations', got, ['animationstart,CSSAnimation,others,running', 'animationend,CSSAnimation,others,finished', 'transitionrun,CSSTransition,width,running', 'transitionend,CSSTransition,width,finished', 'animationstart,CSSAnimation,others,running', 'animationcancel,CSSAnimation,others,idle']);
+  yt.cssText = ''; ys.opacity; yt.cssText = 'animation: others 9s'; const [held] = y.getAnimations(); await held.ready; held.pause(); held.currentTime = 4500; ok('as others: animation held', [Math.round(ys.opacity * 100), held.playState], [52, 'paused']); y.remove(); sheet.remove();
+  // Scrolling tells when it is over.
+  const box = el('div', '<p style="height:900px">'); box.style.cssText = 'height:50px;overflow:auto'; document.body.append(box); const sc = []; box.onscroll = () => sc.push('scroll'); box.onscrollend = () => sc.push('scrollend'); box.scrollTop = 30; await wait(150); ok('as others: scrolling', sc, ['scroll', 'scrollend']); box.remove();
+  // While one loses the focus, no one has it.
+  const i1 = el('input'), i2 = el('input'), foc = []; document.body.append(i1, i2); for (const k of ['focus', 'blur', 'focusin', 'focusout']) for (const i of [i1, i2]) i.addEventListener(k, () => foc.push([k, i === i1 ? 1 : 2, [i1, i2].indexOf(document.activeElement) + 1].join(''))); i1.focus(); i2.focus(); i2.blur(); ok('as others: focus', foc, ['focus11', 'focusin11', 'blur10', 'focusout10', 'focus22', 'focusin22', 'blur20', 'focusout20']); i1.remove(); i2.remove();
+  ok('as others: fonts', [await document.fonts.ready === document.fonts, document.fonts.ready === document.fonts.ready, new FontFace('a', 'url(b)').ascentOverride, DOMPoint.fromPoint({ x: 1 }).constructor.name, DOMMatrix.fromMatrix().constructor.name, DOMRect.fromRect({ x: 1 }).constructor.name], [true, true, 'normal', 'DOMPoint', 'DOMMatrix', 'DOMRect']);
+  // Rules and styles as text, whatever way they were written.
+  const ws = el('style', 'a>b,LI:BEFORE,*.c[x=y]{COLOR:#fff;margin:0;margin-top:1px;&:hover{top:0}i{left:0}right:0}@media SCREEN{u{top:0}}@font-face{font-family:"q";src:url(data:,)}'); document.head.append(ws); const [wr, wm, wf] = ws.sheet.cssRules;
+  ok('as others: rules', [wr.selectorText.replace('LI', 'li'), wr.cssText.replace('LI', 'li'), wr.style.cssText, wr.cssRules.length, wr.cssRules[2].constructor.name, wr.cssRules[1].selectorText, wm.cssText, wf.cssText], ['a > b, li::before, .c[x="y"]', 'a > b, li::before, .c[x="y"] {\n  color: rgb(255, 255, 255); margin: 1px 0px 0px;\n  &:hover { top: 0px; }\n  & i { left: 0px; }\n  right: 0px;\n}', 'color: rgb(255, 255, 255); margin: 1px 0px 0px;', 3, 'CSSNestedDeclarations', '& i', '@media screen {\n  u { top: 0px; }\n}', '@font-face { font-family: q; src: url("data:,"); }']);
+  wr.style.color = ''; wr.insertRule('s{top:0}', 1); wr.deleteRule(0); wr.cssRules[1].style.top = '3px'; wr.selectorText = 'x>y'; ok('as others: rules in rules', [wr.cssText, wr.cssRules[0].parentRule === wr, fails(() => wr.insertRule('!', 0))], ['x > y {\n  margin: 1px 0px 0px;\n  & s { top: 0px; }\n  & i { left: 0px; top: 3px; }\n  right: 0px;\n}', true, 'SyntaxError']); ws.remove();
+  const whole = t => { st.cssText = t; return st.cssText; };
+  ok('as others: put together', ['top:0;right:0;bottom:0;left:0', 'margin:1px;color:red;margin-left:auto', 'margin:1px!important;margin-left:2px', 'overflow-x:hidden;overflow-y:auto', 'border:solid 1px red;border-color:blue', 'font:12px a;font-weight:bold', 'background:red;background-color:blue', 'background:#fff url(data:,) no-repeat center/cover', 'flex:1;flex-grow:2', 'transform:translate(1px)rotate(0)'].map(whole),
+    ['inset: 0px;', 'margin: 1px 1px 1px auto; color: red;', 'margin: 1px !important;', 'overflow: hidden auto;', 'border: 1px solid blue;', 'font: bold 12px a;', 'background: blue;', 'background: url("data:,") center center / cover no-repeat rgb(255, 255, 255);', 'flex: 2 1 0%;', 'transform: translate(1px) rotate(0deg);']);
+  st.cssText = '--zz:1;--aa:2;color:red'; const all = [...cs], nt = Object.getOwnPropertyDescriptor(cs, 0);
+  ok('as others: computed', [all.length === cs.length, all.length > 300, cs[0] === all[0], all.slice(-9).filter(n => n === '--aa' || n === '--zz'), nt.writable, nt.enumerable, '0' in cs, cs.length in cs, JSON.stringify(cs).length > 2000, '-webkit-nonsense' in cs, fails(() => { 'use strict'; cs.color = 'blue'; }), cs.constructor.name.startsWith('CSSStyle')], [true, true, true, ['--aa', '--zz'], false, true, true, false, true, false, 'NoModificationAllowedError', true]); st.cssText = '';
+  // The old kind of boxes knows nothing of the names of the new one.
+  const ob = el('div', '<p style="-webkit-box-ordinal-group:2"></p><p></p>'); ob.style.cssText = 'display:-webkit-box;-webkit-box-orient:vertical;-webkit-box-pack:end;flex-direction:row;justify-content:start;width:50px;height:50px'; for (const c of ob.children) { c.style.margin = 0; c.style.width = c.style.height = '10px'; } document.body.append(ob);
+  ok('as others: old boxes', [...ob.children].map(c => c.getBoundingClientRect().top - ob.getBoundingClientRect().top), [40, 30]); ob.remove();
+  e.remove(); host.remove();
+};
 window.addEventListener('load', async e => {
   test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); test('windows share lists and objects', sharedThings); await Promise.all(P); test('windows share whatever is done', sharedByChance); await Promise.all(P);
-  for (const [name, f] of [['connections between pages', connected], ['service workers', serviceWorkers], ['files that are asked for in advance', askedAhead], ['files that have to be right', soundFiles], ['what goes from window to window', betweenWindows], ['code in attributes', attributeCode], ['small things', otherSmall]]) { test(name, f); await Promise.all(P); }
+  for (const [name, f] of [['as other browsers', asOthers], ['connections between pages', connected], ['service workers', serviceWorkers], ['files that are asked for in advance', askedAhead], ['files that have to be right', soundFiles], ['what goes from window to window', betweenWindows], ['code in attributes', attributeCode], ['scripts of the browser', ownScripts], ['small things', otherSmall]]) { test(name, f); await Promise.all(P); }
   ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');
 });

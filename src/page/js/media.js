@@ -11,7 +11,7 @@ class TextTrackCue extends EventTarget { get track() { return null; } constructo
 class VTTCue extends TextTrackCue { constructor(a, b, t) { super(a, b, t); assignTo(this, { text: String(t), vertical: '', snapToLines: true, line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center', region: null }); } }
 class TextTrack extends EventTarget { constructor(k, l, g) { super(); hide(this, '_c', []); assignTo(this, { kind: k, label: l, language: g, id: '' }); hide(this, '_md', 'hidden'); } get mode() { return this._md; } set mode(v) { if (v === 'disabled' || v === 'hidden' || v === 'showing') this._md = v; } get cues() { return this.mode === 'disabled' ? null : this._c; } get activeCues() { return this.mode === 'disabled' ? null : []; } addCue(c) { this._c.push(c); } removeCue(c) { const i = this._c.indexOf(c); if (i < 0) throw new DOMException('The cue is not in this track.', 'NotFoundError'); this._c.splice(i, 1); } }
 // A list with numbered members that tells when one comes or goes.
-const mList = C => { const add = (l, x) => { l._l.push(x); l[l._l.length - 1] = x; }, cut = (l, x) => { const i = l._l.indexOf(x); if (i < 0) return false; delete l[l._l.length - 1]; l._l.splice(i, 1); l._l.forEach((y, k) => { l[k] = y; }); return true; }; def(C.prototype, { get length() { return this._l.length; }, [Symbol.iterator]() { return this._l[Symbol.iterator](); } }); return [add, cut]; };
+const mList = C => { const add = (l, x) => { l._l.push(x); l[l._l.length - 1] = x; }, cut = (l, x) => { const i = l._l.indexOf(x); if (i < 0) return false; delete l[l._l.length - 1]; l._l.splice(i, 1); l._l.forEach((y, k) => { l[k] = y; }); return true; }; def(C.prototype, { get length() { return this._l.length; } }); hide(C.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]); return [add, cut]; };
 class TextTrackList extends EventTarget { constructor() { super(); hide(this, '_l', []); } getTrackById(i) { return this._l.find(t => t.id === i) || null; } }
 addHandlers(TextTrack.prototype, ['cuechange']); addHandlers(TextTrackCue.prototype, ['enter', 'exit']);
 class SourceBufferList extends EventTarget { constructor() { super(); hide(this, '_l', []); } }
@@ -20,7 +20,7 @@ addHandlers(TextTrackList.prototype, ['addtrack', 'change', 'removetrack']); add
 
 // Tasks run one after the other, each on its own. News from the player waits for those before it.
 let mTasks = [], mTimer = false;
-const mRun = () => { const l = mTasks; mTasks = []; for (const f of l) try { f(); } catch (e) { report(e); } };
+const mRun = () => { const l = mTasks; mTasks = []; for (const f of l) { try { f(); } catch (e) { report(e); } if (outer) N.settle(); } };
 const mTask = f => { mTasks.push(f); if (!mTimer) { mTimer = true; setTimeout(() => { mTimer = false; mRun(); }, 0); } };
 // Many pages only ask what could be played. When one with a video asks in vain because a library is
 // missing, the user hears about it.
@@ -255,7 +255,7 @@ const HTMLMediaElement = html('HTMLMediaElement', '', { autoplay: 'b', loop: 'b'
     if (want.length !== l._l.length || want.some((t, i) => t !== l._l[i])) { [...l._l].forEach(t => cutTrack(l, t)); want.forEach(t => addTrack(l, t)); }
     return l;
   },
-  addTextTrack(k, l = '', g = '') { const t = new TextTrack(String(k), String(l), String(g)); addTrack(this.textTracks, t); return t; },
+  addTextTrack(k, l = '', g = '') { const t = new TextTrack(String(k), String(l), String(g)); const list = this.textTracks; addTrack(list, t); mTask(() => deliver(list, new TrackEvent('addtrack', { track: t }))); return t; },
   play() {
     const m = med(this); mSync(this);
     if (m.err && m.err.code === 4 || m.none && m.net === 3) return Promise.reject(new DOMException(m.err ? m.err.message : 'The element has no supported sources.', 'NotSupportedError'));
@@ -263,12 +263,10 @@ const HTMLMediaElement = html('HTMLMediaElement', '', { autoplay: 'b', loop: 'b'
     return new Promise((...p) => { m.plays.push(p); mPlay(this); });
   },
   pause() { const m = med(this); if (!m.net) mSync(this); mPause(this); }, load() { const m = med(this); m.none = false; mLoad(this); m.now = true; }, canPlayType(t) { return ['', 'maybe', 'probably'][mCan(String(t))]; },
-  getStartDate() { return new Date(NaN); },
 });
 for (const C of [HTMLMediaElement, HTMLMediaElement.prototype]) for (const [k, v] of Object.entries({ NETWORK_EMPTY: 0, NETWORK_IDLE: 1, NETWORK_LOADING: 2, NETWORK_NO_SOURCE: 3, HAVE_NOTHING: 0, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3, HAVE_ENOUGH_DATA: 4 })) Object.defineProperty(C, k, { value: v, enumerable: true });
 // The attributes may have changed behind the back of this file.
 const mSync = el => { const m = med(el), a = el.getAttribute('src'); if (a !== null ? a !== m.attr : !m.net && [...el.children].some(c => c.localName === 'source')) { m.none = false; mLoad(el); } };
-addHandlers(HTMLMediaElement.prototype, ['abort', 'canplay', 'canplaythrough', 'durationchange', 'emptied', 'ended', 'error', 'loadeddata', 'loadedmetadata', 'loadstart', 'pause', 'play', 'playing', 'progress', 'ratechange', 'seeked', 'seeking', 'stalled', 'suspend', 'timeupdate', 'volumechange', 'waiting']);
 html('HTMLVideoElement', 'video', { poster: 'u', width: 'w', height: 'w', playsInline: 'b', disablePictureInPicture: 'b' }, {
   get videoWidth() { const m = med(this); return m.ready ? N.mState(this[I])[2] : 0; }, get videoHeight() { const m = med(this); return m.ready ? N.mState(this[I])[3] : 0; },
     getVideoPlaybackQuality() { const s = med(this).open ? N.mState(this[I]) : []; return { creationTime: N.now(), totalVideoFrames: s[4] || 0, droppedVideoFrames: s[5] || 0, corruptedVideoFrames: 0 }; },
@@ -350,6 +348,7 @@ const mediaCapabilities = { decodingInfo: async c => {
   const v = c.video ? N.mSmooth(String(c.video.contentType), +c.video.width || 0, +c.video.height || 0, +c.video.framerate || 0) : [true, true], a = c.audio ? N.mSmooth(String(c.audio.contentType), 0, 0, 0) : [true, true], ok = v[0] && a[0];
   return { supported: ok, smooth: ok && v[1], powerEfficient: ok && !c.video, keySystemAccess: null, configuration: c };
 }, encodingInfo: async c => ({ supported: false, smooth: false, powerEfficient: false, configuration: c }) };
+Object.defineProperty(MediaError.prototype, Symbol.toStringTag, { value: 'MediaError', configurable: true });
 def(G, { MediaError, TimeRanges, TextTrack, TextTrackCue, VTTCue, TextTrackList, MediaSource, SourceBuffer, SourceBufferList });
 
 // ---------------------------------------------------------------- Web Audio API

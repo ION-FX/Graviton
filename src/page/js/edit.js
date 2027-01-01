@@ -147,14 +147,16 @@ class Highlight {
   get priority() { return this._pr; } set priority(v) { this._pr = v | 0; marked(); } get type() { return this._ty; } set type(v) { if (/^(highlight|spelling-error|grammar-error)$/.test(v)) this._ty = String(v); }
   add(r) { if (!(r instanceof AbstractRange)) throw new TypeError("Failed to execute 'add' on 'Highlight': parameter 1 is not of type 'AbstractRange'."); this._r.add(r); r[S].lit = true; marked(); return this; }
   delete(r) { const had = this._r.delete(r); if (had) marked(); return had; } clear() { this._r.clear(); marked(); } has(r) { return this._r.has(r); } get size() { return this._r.size; }
-  keys() { return this._r.keys(); } values() { return this._r.values(); } entries() { return this._r.entries(); } forEach(f, t) { this._r.forEach((v, k) => f.call(t, v, k, this)); } [Symbol.iterator]() { return this._r.values(); }
+  keys() { return this._r.keys(); } values() { return this._r.values(); } entries() { return this._r.entries(); } forEach(f, t) { this._r.forEach((v, k) => f.call(t, v, k, this)); }
 }
+hide(Highlight.prototype, Symbol.iterator, Highlight.prototype.values);
 class HighlightRegistry {
   constructor() { throw new TypeError('Illegal constructor'); }
   set(k, v) { if (!(v instanceof Highlight)) throw new TypeError("Failed to execute 'set' on 'HighlightRegistry': parameter 2 is not of type 'Highlight'."); lit.set(String(k), v); marked(); return this; }
   delete(k) { const had = lit.delete(String(k)); if (had) marked(); return had; } clear() { lit.clear(); marked(); } get(k) { return lit.get(String(k)); } has(k) { return lit.has(String(k)); } get size() { return lit.size; }
-  keys() { return lit.keys(); } values() { return lit.values(); } entries() { return lit.entries(); } forEach(f, t) { lit.forEach((v, k) => f.call(t, v, k, this)); } [Symbol.iterator]() { return lit.entries(); }
+  keys() { return lit.keys(); } values() { return lit.values(); } entries() { return lit.entries(); } forEach(f, t) { lit.forEach((v, k) => f.call(t, v, k, this)); }
 }
+hide(HighlightRegistry.prototype, Symbol.iterator, HighlightRegistry.prototype.entries);
 const highlights = Object.create(HighlightRegistry.prototype);
 
 // The range that scripts have of the selection: the same one as long as nothing else has moved that.

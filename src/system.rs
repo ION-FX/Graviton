@@ -32,7 +32,7 @@ pub fn name() -> String {
     os::name().unwrap_or_else(|| std::env::consts::OS.into())
 }
 #[cfg(windows)]
-pub use os::{careful, console, memory_of, tell, zone_offset, zone_of_user, zones};
+pub use os::{careful, console, memory_of, tell, zone_name, zone_offset, zone_of_user, zones};
 
 /// The numbers of errors that say that the disk is full, or the user's part of it.
 pub const FULL: &[i32] = if cfg!(windows) { &[112, 39, 1295] } else if cfg!(target_os = "macos") { &[28, 69] } else { &[28, 122] };
@@ -388,6 +388,7 @@ mod os {
         close: unsafe extern "C" fn(*mut c_void),
         set: unsafe extern "C" fn(*mut c_void, f64, *mut i32),
         get: unsafe extern "C" fn(*mut c_void, i32, *mut i32) -> i32,
+        name: unsafe extern "C" fn(*mut c_void, i32, *const c_char, *mut u16, i32, *mut i32) -> i32,
         list: unsafe extern "C" fn(i32, *const c_char, *const i32, *mut i32) -> *mut c_void,
         next: unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> *const c_char,
         end: unsafe extern "C" fn(*mut c_void),
@@ -411,6 +412,7 @@ mod os {
                     close: f!(c"ucal_close"),
                     set: f!(c"ucal_setMillis"),
                     get: f!(c"ucal_get"),
+                    name: f!(c"ucal_getTimeZoneDisplayName"),
                     list: f!(c"ucal_openTimeZoneIDEnumeration"),
                     next: f!(c"uenum_next"),
                     end: f!(c"uenum_close"),
@@ -452,6 +454,20 @@ mod os {
             };
             (e <= 0).then_some(n as f64 / 60000.)
         }
+        /// Such as `Central European Summer Time`.
+        fn name(&self, ms: f64) -> Option<String> {
+            const DST_OFFSET: i32 = 16;
+            const NAME: i32 = 0;
+            const NAME_IN_SUMMER: i32 = 2;
+            let (i, mut b, mut e) = (icu()?, [0u16; 128], 0);
+            // SAFETY: the calendar is open, and it writes at most as much as there is room for.
+            let n = unsafe {
+                (i.set)(self.0, ms, &mut e);
+                let which = if (i.get)(self.0, DST_OFFSET, &mut e) != 0 { NAME_IN_SUMMER } else { NAME };
+                (i.name)(self.0, which, c"en_US".as_ptr(), b.as_mut_ptr(), 128, &mut e)
+            };
+            (e <= 0).then(|| String::from_utf16_lossy(&b[..n.clamp(0, 128) as usize]))
+        }
     }
     impl Drop for Cal {
         fn drop(&mut self) {
@@ -461,6 +477,13 @@ mod os {
     }
     /// Offset from UTC in minutes at a time in milliseconds.
     pub fn zone_offset(zone: &str, ms: f64) -> Option<f64> {
+        with_zone(zone, |c| c.offset(ms))
+    }
+    /// What it is called then, in English.
+    pub fn zone_name(zone: &str, ms: f64) -> Option<String> {
+        with_zone(zone, |c| c.name(ms))
+    }
+    fn with_zone<T>(zone: &str, f: impl FnOnce(&Cal) -> Option<T>) -> Option<T> {
         thread_local!(static CACHE: RefCell<HashMap<String, Option<Cal>>> = Default::default());
         CACHE.with(|c| {
             let mut c = c.borrow_mut();
@@ -471,7 +494,7 @@ mod os {
                 }
                 c.insert(zone.into(), Cal::new(zone));
             }
-            c[zone].as_ref()?.offset(ms)
+            f(c[zone].as_ref()?)
         })
     }
     pub fn zones() -> Vec<String> {

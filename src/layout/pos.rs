@@ -368,8 +368,8 @@ impl Lx<'_> {
         for q in s.shadow.iter().filter(|q| !q.inset) {
             v = v.union(&own.shift(q.x, q.y).inflate(q.blur * 1.5 + q.spread));
         }
-        if s.outline_w > 0. {
-            v = v.union(&own.inflate(s.outline_w + s.outline_off.max(0.)));
+        if s.outlined() > 0. {
+            v = v.union(&own.inflate(s.outlined() + s.outline_off.max(0.)));
         }
         if x.marker.is_some() {
             let (fs, n) = (s.font_size, x.marker.as_ref().map_or(0, |m| m.chars().count().min(100)));

@@ -47,7 +47,7 @@ props! {
     border_spacing "border-spacing", table_layout "table-layout", direction "direction", text_shadow "text-shadow", tab_size "tab-size", quotes "quotes", fill "fill", stroke "stroke", stroke_width "stroke-width",
     stroke_linecap "stroke-linecap", stroke_linejoin "stroke-linejoin", stroke_miterlimit "stroke-miterlimit", stroke_dasharray "stroke-dasharray", stroke_dashoffset "stroke-dashoffset", fill_opacity
     "fill-opacity", stroke_opacity "stroke-opacity", fill_rule "fill-rule", text_anchor "text-anchor", stop_color "stop-color", stop_opacity "stop-opacity", webkit_text_fill_color
-    "-webkit-text-fill-color", accent_color "accent-color", zoom "zoom", text_overflow "text-overflow", webkit_line_clamp "-webkit-line-clamp", line_clamp "line-clamp", webkit_box_orient
+    "-webkit-text-fill-color", accent_color "accent-color", zoom "zoom", text_overflow "text-overflow", webkit_line_clamp "-webkit-line-clamp", webkit_box_orient
     "-webkit-box-orient", content "content", counter_reset "counter-reset", counter_increment "counter-increment", container_type "container-type", container_name "container-name", container "container",
     appearance "appearance", webkit_appearance "-webkit-appearance", object_fit "object-fit", object_position "object-position", scrollbar_width "scrollbar-width", opacity "opacity", background_color
     "background-color", background_image "background-image", background_position "background-position", background_position_x "background-position-x", background_position_y "background-position-y",
