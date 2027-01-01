@@ -9,7 +9,7 @@ use super::js::{call, fire};
 use super::tab::{self, Config, Handle};
 use super::{windows as far, worker, Cmd, Look, Msg, Out};
 use crate::css::style::Cursor;
-use crate::dom::{NodeId, BUILD};
+use crate::dom::{Atom, Name, NodeId, BUILD};
 use crate::gfx::{Bitmap, Rect};
 use crate::net::csp::{self, Live};
 use crate::net::times::Note;
@@ -159,6 +159,8 @@ pub struct Frames {
     /// Those that have no window yet, but have told that they are there, see `Within::told`.
     pub told: HashSet<NodeId>,
     pub look: Look,
+    /// The numbers that the windows of empty frames get once they have one.
+    empty: HashMap<NodeId, u32>,
     /// The page is a frame that is out of sight itself.
     pub hidden: bool,
     /// The frame that a button was pressed in, and the one below the pointer.
@@ -349,7 +351,7 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
     let dark = doc.force_dark || doc.st.style_of(&doc.d, n).dark;
     d.flush();
     let (r, z) = place(&d, n).unwrap_or((Rect::default(), 1.));
-    let (win, gen, tx) = (NEXT.fetch_add(1, Ordering::Relaxed), d.gen, d.tx.clone());
+    let (win, gen, tx) = (fr.empty.remove(&n).unwrap_or_else(number), d.gen, d.tx.clone());
     let ups = above.iter().map(|a| a.0).collect();
     let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark: dark.into(), csp: d.csp.clone(), seat: d.seat.as_ref().map_or(0, |s| s.no), told: told.into(), known: false.into() };
     let w = Arc::new(w);
@@ -369,7 +371,21 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
     handle.send(Cmd::Open(Box::new(o)));
     d.imgs.frames.insert(n, Arc::new(Bitmap::new(0, 0)));
     fr.kids.insert(n, Kid { handle, win, referenced: false, size: (r.w / z, r.h / z, d.scale), seen: true, fresh: true, dark, loading: true, cursor: Cursor::Default, status: String::new(), media: 0, ticket: 0, choice: 0, full: false, allow, within: w });
+    // Those that came before it may look for it at once.
+    tell_others(h.win, &mut d, &mut fr);
     win
+}
+/// Says which frames there are, for windows that may know nothing else of this page.
+fn tell_others(win: u32, d: &mut Doc, fr: &mut Frames) {
+    d.frames_told = true;
+    let none = d.d.named(Name::Tag(Atom::new("iframe"))).is_some_and(|l| l.is_empty());
+    let all = if none { vec![] } else { super::nodes::by_names(&d.d, d.d.root, None, "iframe") };
+    fr.empty.retain(|n, _| all.contains(n));
+    let l = all.iter().take(MAX).map(|n| {
+        let win = fr.kids.get(n).map_or_else(|| *fr.empty.entry(*n).or_insert_with(number), |k| k.win);
+        (win, d.d.attr(*n, "name").unwrap_or_default().to_string())
+    });
+    super::frame_doc::frames_are(win, l.collect());
 }
 /// What `sandbox` on the element of a frame leaves it, and what this page is left itself.
 fn sandbox(h: &Host, d: &Doc, n: NodeId) -> Option<Allow> {
@@ -409,6 +425,7 @@ fn drop_kid(h: &Host, n: NodeId) {
     // The page may have waited for it.
     let _ = d.tx.send(Msg::More { gen: d.gen });
     drop(d);
+    tell_others(h.win, &mut h.doc.borrow_mut(), &mut h.frames.borrow_mut());
     if let Some(k) = k.filter(|k| k.referenced) {
         // Removing an iframe closes its browsing context, but the window object stays alive for
         // anyone still holding it. Keep its engine reachable over the bridge (the bridge still
@@ -448,6 +465,12 @@ pub fn busy(h: &Host) -> bool {
 
 /// Starts and ends frames, and tells them about their size and whether they can be seen.
 pub fn look(h: &Host) {
+    {
+        let (mut d, mut fr) = (h.doc.borrow_mut(), h.frames.borrow_mut());
+        if !d.frames_told || fr.empty.keys().any(|n| !d.d.connected(*n)) {
+            tell_others(h.win, &mut d, &mut fr);
+        }
+    }
     if h.frames.borrow().kids.is_empty() && h.doc.borrow().frame_news.is_empty() {
         return;
     }

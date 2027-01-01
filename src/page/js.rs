@@ -2339,6 +2339,12 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         portClose |c: Ctx<'js>, id: u32| super::ports::close(&c, &h, id);
         portPost |id: u32, v: Value<'js>, back: bool| super::ports::post(&h, id, &v, back);
         winAlive |id: u32| super::frames::alive(&h, id);
+        // What pages of all origins may know of a window: how many frames it has, and which one is at a place or has a name.
+        winForeign |id: u32| super::frame_doc::foreign(id, &h.origin());
+        winParent |id: u32| super::frame_doc::parent_of(&h, id);
+        winFrames |id: u32| super::frame_doc::frames_of(&h, id, |l| l.len() as u32);
+        winFrame |id: u32, i: u32| super::frame_doc::frames_of(&h, id, |l| l.get(i as usize).map_or(0, |f| f.0));
+        winNamed |id: u32, name: S| super::frame_doc::frames_of(&h, id, |l| l.iter().find(|f| !f.1.is_empty() && f.1 == name.0).map_or(0, |f| f.0));
         winGo |id: u32, u: S| super::frames::go(&h, id, u.0);
         frameGo |n: u32, u: S| super::frames::send(&h, n, Nav { url: u.0, ..Default::default() });
         mail |id: u32, to: S, v: Value<'js>| super::frames::mail(&h, id, to.0, &v);

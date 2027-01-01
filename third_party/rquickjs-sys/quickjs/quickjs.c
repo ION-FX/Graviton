@@ -12028,9 +12028,9 @@ void JS_SetPlaces(JSContext *ctx, JSValueConst func)
 }
 
 /* From now on 'obj' is such an object. It must be a plain one. If 'late' is a
-   function, 'obj' has nothing at numbers. Instead 'late' is called before it is
-   told that a property is not there, and can put it there. One object of a
-   context can have that. */
+   function, 'obj' has nothing at numbers. Instead 'late' is called with the name
+   before it is told that a property is not there, and can put it there. One
+   object of a context can have that. */
 void JS_GivePlaces(JSContext *ctx, JSValueConst obj, JSValueConst late)
 {
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
@@ -12072,7 +12072,11 @@ static int js_place_get(JSContext *ctx, JSPropertyDescriptor *desc,
     if (js_is_late(ctx, obj)) {
         if (__JS_AtomIsTaggedInt(prop))
             return false;
-        val = JS_Call(ctx, ctx->late_func, JS_UNDEFINED, 0, NULL);
+        arg = JS_AtomToValue(ctx, prop);
+        if (JS_IsException(arg))
+            return -1;
+        val = JS_Call(ctx, ctx->late_func, JS_UNDEFINED, 1, vc(&arg));
+        JS_FreeValue(ctx, arg);
         if (JS_IsException(val))
             return -1;
         JS_FreeValue(ctx, val);

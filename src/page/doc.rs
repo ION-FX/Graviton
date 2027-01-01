@@ -283,6 +283,8 @@ pub struct Doc {
     pub from: Option<Url>,
     /// `<iframe>` elements that are new, or have got another address.
     pub frame_news: Vec<(NodeId, bool)>,
+    /// Other windows know which frames there are and what they are called, see `frames::tell_others`.
+    pub frames_told: bool,
     pub icon: Option<String>,
     /// After how many seconds the page wants to go where, or load again, and whether scripts know.
     pub refresh: Option<(f64, String, bool)>,
@@ -435,6 +437,7 @@ impl Doc {
             framed: None,
             from: None,
             frame_news: vec![],
+            frames_told: true,
             icon: None,
             refresh: None,
             stays: false,
@@ -1009,6 +1012,7 @@ impl Doc {
     }
     /// The window of a frame is a global variable with its name.
     fn frame_named(&mut self, n: NodeId) {
+        self.frames_told = false;
         if let Some(k) = self.d.attr(n, "name").filter(|_| self.d.connected(n)).map(Atom::new) {
             self.d.new_ids.push(k);
         }

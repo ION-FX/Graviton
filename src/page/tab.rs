@@ -2479,6 +2479,7 @@ impl Tab {
         }
         self.calm.packed = 0;
         super::frame_doc::is_from(self.win, host.origin());
+        super::frame_doc::frames_are(self.win, vec![]);
         // As many files as `performance` has room for.
         super::timing::wake(&host, 250);
         self.page = Some(Page { restore, ..Page::new(js, doc) });
