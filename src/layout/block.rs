@@ -935,8 +935,8 @@ impl Lx<'_> {
             self.layout(k, w, h, ih, Some((bfc, ox + cx, oy + cy)));
             self.put(k, left + cx, top + cy);
             let c = &self.b[k as usize];
-            // Lines in a box that clips do not count for an `inline-block` around it.
-            let clb = c.last_base.filter(|_| c.style.overflow_x == Overflow::Visible && c.style.overflow_y == Overflow::Visible);
+            // Lines in a box that clips do not count for an `inline-block` around it, and the rows of a table are no lines.
+            let clb = c.last_base.filter(|_| c.kind != Kind::Table && c.style.overflow_x == Overflow::Visible && c.style.overflow_y == Overflow::Visible);
             let (ch, cb, trail, mb) = (c.h, c.base, c.trail, c.m[2]);
             let e = &mut self.b[b as usize];
             if e.base.is_none() {

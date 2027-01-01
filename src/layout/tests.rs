@@ -243,6 +243,20 @@ fn tables() {
     assert_eq!((r(&p, "a"), r(&p, "b"), r(&p, "c"), r(&p, "t")), ([0, 0, 100, 20], [100, 0, 200, 20], [0, 20, 300, 20], [0, 0, 300, 40]));
 }
 #[test]
+fn lines_of_cells() {
+    // Cells of a row stand on one line, which can make the row higher. One without text stands on the end of its contents.
+    let css = "table{border-spacing:0}td{padding:0;vertical-align:baseline}u{display:block;height:30px}";
+    let p = page(&format!("{css}#a{{padding-top:10px}}"), "<table id=t><tr><td id=a>a<td><b id=b>b</b><td style='vertical-align:top'><b id=c>c</b><td id=e><tr><td><b id=d>d</b><td><u id=u></u></table>");
+    let base = r(&p, "u")[1] + 30 - r(&p, "d")[1];
+    assert_eq!((r(&p, "a")[1], r(&p, "b")[1], r(&p, "c")[1], r(&p, "u")[1]), (0, 14, 4, 30));
+    assert!((5..15).contains(&base), "{base}");
+    // A table in a line stands on its first row. An `inline-block` around one does not: its rows are no lines.
+    let p = page(&format!("{css}table{{display:inline-table}}"), "<div><b id=x>x</b><table><tr><td><b id=a>a</b><tr><td>b</table></div>");
+    assert_eq!(r(&p, "x")[1], r(&p, "a")[1]);
+    let p = page(&format!("{css}#i{{display:inline-block}}"), "<div><b id=x>x</b><div id=i><table><tr><td>a<tr><td>b</table></div></div>");
+    assert_eq!(r(&p, "x")[1] + base, r(&p, "i")[1] + 40);
+}
+#[test]
 fn flex_corners() {
     // Reversed rows start at the right, also when they are too long.
     let p = page("div{display:flex;flex-direction:row-reverse;width:100px}i{width:40px;height:10px;flex:none}", "<div><i id=a></i></div><div style='justify-content:space-between'><i id=b></i><i></i><i id=c></i></div>");
