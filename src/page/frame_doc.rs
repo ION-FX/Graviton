@@ -48,6 +48,13 @@ struct Peer {
     above: Vec<u32>,
     /// The origin of its page, or of the one that it is about to get if it has none yet.
     origin: Option<String>,
+    /// The frames in its page with their names, in the order of the page.
+    frames: Vec<(u32, String)>,
+}
+impl Peer {
+    fn new(above: Vec<u32>, origin: Option<String>) -> Peer {
+        Peer { door: None, above, origin, frames: vec![] }
+    }
 }
 
 static PEERS: Mutex<Option<HashMap<u32, Peer>>> = Mutex::new(None);
@@ -60,12 +67,12 @@ fn peers<R>(f: impl FnOnce(&mut HashMap<u32, Peer>) -> R) -> R {
 /// every document that window has while it lives, so messages never land in a retired engine.
 pub fn register(win: u32, above: Vec<u32>, tx: &Sender<BridgeMsg>, wake: &Sender<Msg>) {
     let door = Some((tx.clone(), wake.clone(), thread::current()));
-    peers(|p| p.entry(win).or_insert(Peer { door: None, above, origin: None }).door = door);
+    peers(|p| p.entry(win).or_insert(Peer::new(above, None)).door = door);
 }
 /// Says that there is going to be a window, before its thread has begun: from now on it can be asked, and it is known of which
 /// origin its page will be, if that has an address.
 pub fn expect(win: u32, above: Vec<u32>, origin: Option<String>) {
-    peers(|p| p.insert(win, Peer { door: None, above, origin }));
+    peers(|p| p.insert(win, Peer::new(above, origin)));
 }
 
 /// Says of which origin the page of a window is, or will be if nothing leads it somewhere else on its way. A page must
@@ -76,6 +83,24 @@ pub fn is_from(win: u32, origin: String) {
 /// Whether a window is known to be of another origin than `own`.
 pub fn foreign(win: u32, own: &str) -> bool {
     peers(|p| p.get(&win).and_then(|p| p.origin.as_deref()).is_some_and(|o| !same_origin(o, own)))
+}
+
+/// Says which frames the page of a window has. Pages of all origins may know that, and which names they have.
+pub fn frames_are(win: u32, l: Vec<(u32, String)>) {
+    peers(|p| p.get_mut(&win).map(|p| p.frames = l));
+}
+/// Looks at the frames of a window in the same tree.
+pub fn frames_of<R: Default>(h: &Host, win: u32, f: impl FnOnce(&[(u32, String)]) -> R) -> R {
+    peers(|p| same_tree(p, h.win, win).map(|w| f(&w.frames)).unwrap_or_default())
+}
+/// The window around another one in the same tree, or 0.
+pub fn parent_of(h: &Host, win: u32) -> u32 {
+    peers(|p| same_tree(p, h.win, win).and_then(|w| w.above.first().copied()).unwrap_or(0))
+}
+/// The window `b` if it has the same one at the top as `a`.
+fn same_tree(p: &HashMap<u32, Peer>, a: u32, b: u32) -> Option<&Peer> {
+    let top = |w: u32| p.get(&w).and_then(|p| p.above.last().copied()).unwrap_or(w);
+    p.get(&b).filter(|_| top(a) == top(b))
 }
 
 /// Forgets a window that closed. Old engines of a page that moved on keep no inbox once dropped.
@@ -99,10 +124,9 @@ pub fn kid_towards(h: &Host, win: u32) -> u32 {
     above.iter().position(|&w| w == h.win).filter(|&i| i > 0).map_or(0, |i| above[i - 1])
 }
 
-/// Whether `win` is a page above this one or a frame below it in the frame tree.
-/// Whether the two windows are related in the same frame tree (caller or callee can be any depth).
+/// Whether the two windows are related in the same frame tree: one in the other at any depth, or both in the same page.
 fn kin_windows(h: &Host, win: u32) -> bool {
-    is_kid(h, win) || h.within.as_ref().is_some_and(|w| w.above.iter().any(|a| a.0 == win)) || peers(|p| p.get(&win).is_some_and(|peer| peer.above.contains(&h.win)))
+    is_kid(h, win) || h.within.as_ref().is_some_and(|w| w.above.iter().any(|a| a.0 == win)) || peers(|p| same_tree(p, h.win, win).is_some())
 }
 
 /// Only a non-opaque origin that is exactly the caller's own origin may have its document read.
@@ -388,6 +412,18 @@ pub fn make_win_fn<'js>(cx: &Ctx<'js>, h: &Host, win: u32, id: u32, name: &str, 
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_empty_page_is_complete_from_the_start() {
+        super::super::worlds::tests::page("", |js, _| {
+            let says = |ready, blank, opened| {
+                { let mut s = js.host.s.borrow_mut(); (s.ready, s.blank, s.opened) = (ready, blank, opened); }
+                super::super::worlds::tests::eval(js, "", "document.readyState")
+            };
+            assert_eq!([says(0, true, false), says(1, true, false), says(3, true, false)], ["complete"; 3]);
+            // Until a script writes one of its own there.
+            assert_eq!([says(0, true, true), says(1, true, true), says(0, false, false), says(3, false, false)], ["loading", "interactive", "loading", "complete"]);
+        });
+    }
     #[test]
     fn bridge_origins() {
         assert!(same_origin("https://a.test", "https://a.test"));

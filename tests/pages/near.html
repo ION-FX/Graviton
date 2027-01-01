@@ -1,0 +1,6 @@
+<!doctype html><title>near</title>
+<script>
+// Runs what the page asks for and says what came out.
+var mine = 'mine'; const no = f => { try { f(); return 'none'; } catch (e) { return e.name; } };
+onmessage = async e => { let v; try { v = await (0, eval)(e.data); } catch (x) { v = String(x); } e.ports[0].postMessage(v); };
+</script>

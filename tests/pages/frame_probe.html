@@ -12,9 +12,9 @@ window.addEventListener('message', e => {
   let ran; try { ran = new Function('e', e.data.run)(e); } catch (x) { ran = x.name; }
   parent.postMessage({ ran }, '*');
 });
-if (location.hash === '#deep') { parent.setBad = 1; top.setDeep = 4; }
+if (location.hash === '#deep') { try { parent.setBad = 1; } catch { } top.setDeep = 4; }
 if (location.hash === '#sees') {
-  const no = f => { try { return f(); } catch (x) { return x.name; } }, sees = w => [no(() => w.length), no(() => w.document.documentElement.tagName), no(() => delete w.seeNone), Object.getOwnPropertyNames(w).length > 100, Object.hasOwn(w, 'seeOpen')].join();
+  const no = f => { try { return f(); } catch (x) { return x.name; } }, sees = w => [no(() => w.length), no(() => w.document.documentElement.tagName), no(() => delete w.seeNone), Object.getOwnPropertyNames(w).length > 100, no(() => Object.hasOwn(w, 'seeOpen'))].join();
   top.seeDeep = sees(parent) + '|' + sees(top).replace(/^\d+/, n => n > 0);
 }
 </script>

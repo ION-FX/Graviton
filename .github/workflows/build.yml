@@ -232,7 +232,8 @@ jobs:
           case $(. /etc/os-release; echo "$ID") in
             ubuntu|debian) apt-get update -q; apt-get install -yq --no-install-recommends /files/*.deb fonts-dejavu-core; remove="apt-get remove -yq graviton";;
             fedora) dnf install -yq --setopt=install_weak_deps=False /files/*.rpm dejavu-sans-fonts; remove="dnf remove -yq graviton";;
-            opensuse*) zypper -nq install --no-recommends --allow-unsigned-rpm /files/*.rpm dejavu-fonts; remove="zypper -nq remove graviton";;
+            # Their server turns requests away now and then.
+            opensuse*) for n in 1 2 3 4; do zypper -nq install --no-recommends --allow-unsigned-rpm /files/*.rpm dejavu-fonts && break; sleep 30; done; remove="zypper -nq remove graviton";;
           esac
           command -v graviton; graviton --version
           echo '<!doctype html><title>It works</title><p>å ä ö' > /tmp/page.html

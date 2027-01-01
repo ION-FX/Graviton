@@ -75,7 +75,7 @@ const change = (...a) => N.far(0, 'change', a);
 const ids = n => { if (n == null || n[I] === undefined) throw new TypeError('parameter is not of type \'Node\''); return n[I]; };
 const wraps = a => { const l = []; for (let i = 0; i < a.length; i++) l[i] = wrap(a[i]); return l; };
 // The form, picture or the like with a name, or the list of them.
-const byName = k => { const l = [...document.getElementsByName(k)].filter(e => /^(form|img|embed|object)$/.test(e.localName)); return l.length > 1 ? mkList(l) : l[0]; };
+const byName = k => { const l = [...document.getElementsByName(k)].filter(e => e instanceof HTMLElement && /^(form|img|embed|object)$/.test(e.localName) && e.getAttributeNS(null, 'name') === k); return l.length > 1 ? mkList(l) : l[0]; };
 
 // ---------------------------------------------------------------- events
 // Every event has this one itself, so that nobody can put something else in its place on the prototype.
@@ -3042,7 +3042,7 @@ function copyOf(v, x, seen = new Map(), l = []) {
     if (typeof v === 'function' || typeof v === 'symbol') throw new DOMException(`${String(v).slice(0, 40)} could not be cloned.`, 'DataCloneError');
     if (typeof v !== 'object' || v === null) return v;
     if (seen.has(v)) return seen.get(v);
-    if (winDocState(farWin(v))) throw new DOMException('Window object could not be cloned.', 'DataCloneError');
+    if (farWin(v)) throw new DOMException('Window object could not be cloned.', 'DataCloneError');
     if (foreign(v)) { const near = nearBlob(v); if (near !== v) return x ? go(near) : (seen.set(v, near), near); }
     // The lists and records of another window as well.
     const plain = P => P === null || P === Object.prototype || P === Array.prototype || brRefs.get(P)?.id < 0; let o; const keep = x => (seen.set(v, x), x);
@@ -3655,7 +3655,7 @@ function winFnCall(win, id, isNew, thisVal, argsArr, inst) {
   const ref = brWinFns.get(brFnKey(win, inst, id)), st = ref && brRefs.get(brApply(brDeref, ref, [])), here = st && st.here;
   let to = { win, inst };
   if (here) {
-    const first = st.method ? thisVal : argsArr[0], of = first && brRefs.get(first), shared = of !== undefined && of.pid !== undefined;
+    const first = st.method ? thisVal : argsArr[0], of = first ? brRefs.get(first) : undefined, shared = of !== undefined && of.pid !== undefined;
     if (shared && !isNew && st.method) { const r = brGrow(of, st.home, here, argsArr); if (r !== undefined) return brVal(r); }
     // What such a function had from the start is described over there.
     const as = st.describes && of && of.here && (argsArr.length < 2 ? !of.changed : brShown.has(brDesc(first, argsArr[1])?.get));
@@ -3793,7 +3793,12 @@ const nearWins = brMap(Map), frRetire = new FinalizationRegistry(id => {
   if (brLive(nearWins.get(id))) return;
   nearWins.delete(id); brStates.delete(id); N.holdFrame(id, false);
 });
-const XWIN = ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage'];
+// What windows of other origins show: their frames, these, and symbols that the language looks for, which have nothing.
+const XWIN = ['window', 'self', 'location', 'closed', 'frames', 'length', 'top', 'opener', 'parent', 'blur', 'close', 'focus', 'postMessage'], XNONE = ['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable];
+const knownSymbols = new Set(Object.getOwnPropertyNames(Symbol).map(k => Symbol[k]).filter(k => typeof k === 'symbol'));
+const nothingAt = () => ({ value: undefined, writable: false, enumerable: false, configurable: true });
+// They have the same getters and setters each time.
+const farGetters = new WeakMap(), farAccess = (w, k) => { if (!farGetters.has(w)) farGetters.set(w, {}); return farGetters.get(w)[k] ??= Object.getOwnPropertyDescriptor({ get [k]() { return w[k]; }, set [k](v) { w[k] = v; } }, k); };
 const needNew = k => { throw new TypeError(`Failed to construct '${k}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.`); };
 const abs = u => new URL(String(u), document.baseURI).href;
 const mailTo = (o, x) => {
@@ -3804,9 +3809,23 @@ const mailTo = (o, x) => {
 function windowOf(id) {
   if (id === N.win) return G; if (winds.has(id)) return winds.get(id); if (N.winAt(id) !== null) { const w = farWindow(id); winds.set(id, w); return w; }
   const cached = brLive(nearWins.get(id)); if (cached) return cached;
-  const go = u => N.winGo(id, goal(u)), away = f => new Proxy({}, { get: (t, k) => typeof k === 'symbol' || k === 'then' ? undefined : f(k), getPrototypeOf: () => null, getOwnPropertyDescriptor: () => undefined, ownKeys() { throw denied(); }, defineProperty() { throw denied(); }, deleteProperty() { throw denied(); }, setPrototypeOf: () => false, has: (t, k) => { if (typeof k === 'symbol' || k === 'then') return false; throw denied(); }, set(t, k, v) { if (k !== 'href' && k !== 'location') throw denied(); go(v); return true; } });
-  const loc = away(k => { if (k === 'replace' || k === 'assign') return go; throw denied(); }), i = N.above.indexOf(id);
-  const own = { postMessage(d, o, x) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { const n = N.frameNode(id), l = n && !mayOpenDoc(wrap(n)) ? null : winGet('length'); return l ? l.v : 0; } };
+  // Pages of other origins may not look into it. That is known of most without asking.
+  const far = () => N.winForeign(id), i = N.above.indexOf(id);
+  // The frame in it at a place or with a name, which everybody may know.
+  const frameIn = k => { const n = typeof k !== 'string' || k === '' ? 0 : placed(k) ? N.winFrame(id, +k) : N.winNamed(id, k); return n ? windowOf(n) : undefined; };
+  const go = u => N.winGo(id, goal(u)), goTo = { replace(url) { if (arguments.length === 0) need('Location', 'replace', arguments, 1); go(url); } };
+  const loc = new Proxy({}, {
+    get(t, k) { if (k === 'replace') return goTo.replace; if (k === 'assign' && !far()) return go; if (XNONE.includes(k) || typeof k === 'symbol' && !knownSymbols.has(k)) return undefined; throw denied(); },
+    set(t, k, v) { if (k !== 'href') throw denied(); go(v); return true; },
+    has(t, k) { if (k === 'href' || k === 'replace' || XNONE.includes(k)) return true; if (typeof k === 'symbol' && !knownSymbols.has(k)) return false; throw denied(); },
+    getOwnPropertyDescriptor(t, k) {
+      if (k === 'href') return { get: undefined, set: farAccess(loc, k).set, enumerable: false, configurable: true };
+      if (k === 'replace') return { value: goTo.replace, writable: false, enumerable: false, configurable: true };
+      if (XNONE.includes(k)) return nothingAt(); if (typeof k === 'symbol' && !knownSymbols.has(k)) return undefined; throw denied();
+    },
+    ownKeys: () => ['href', 'replace', ...XNONE], getPrototypeOf: () => null, setPrototypeOf: (t, p) => p === null, preventExtensions: () => false, defineProperty() { throw denied(); }, deleteProperty() { throw denied(); },
+  });
+  const own = { postMessage(d, o = undefined, x = undefined) { if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'Window': 1 argument required, but only 0 present."); const [t, l] = mailTo(o, x), [p, done] = packed(d, l); N.mail(id, t, p); done(); }, close() { }, focus() { for (const f of document.getElementsByTagName('iframe')) if (f.contentWindow === w) f.focus(); }, blur() { }, opener: null, get length() { const n = N.frameNode(id), l = n && !mayOpenDoc(wrap(n)) ? null : winGet('length'); return l ? l.v : N.winFrames(id); } };
   // Asks the window itself. It only answers one of its own origin, which native code decides over there. The origins of the
   // pages around this one are known and stay the same, so what is meant for one of another origin does not even leave here.
   const askWin = (op, k, v) => i >= 0 && N.ancestors[i] !== N.origin() ? null : brAsk(id, { op, t: 'win', k, v: op === 'define' ? brDescribed(v, id) : brPack(v, id) });
@@ -3814,49 +3833,55 @@ function windowOf(id) {
   const told = (op, k, v) => { const r = askWin(op, k, v); if (r && r.name) throw brFail(r); return r && r.ok ? r : null; };
   const winGet = k => { const r = told('get', k); return r && { v: brUnpack(r.v) }; };
   const wSet = (t, k, v) => {
-    if (k === 'href' || k === 'location') { go(v); return true; }
-    // Same-origin windows take property writes; cross-origin WindowProxy ignores expando writes.
-    if (typeof k !== 'string') return true;
+    if (k === 'location') { go(v); return true; }
+    if (typeof k !== 'string') { if (far()) throw denied(); return true; }
     // False for what cannot be written, which is an error in strict mode.
-    const r = told('set', k, v); return r ? r.v : true;
+    const r = told('set', k, v); if (!r && far()) throw denied(); return r ? r.v : true;
   };
   const w = new Proxy({}, {
     get(t, k) {
-      if (typeof k === 'symbol' || k === 'then') return k === Symbol.toStringTag ? 'Window' : undefined;
-      if (brOwns(own, k)) return own[k]; if (k === 'window' || k === 'self' || k === 'frames') return w; if (k === 'closed') return !N.winAlive(id);
+      if (typeof k === 'symbol') { if (!knownSymbols.has(k)) return undefined; const x = far(); if (k === Symbol.toStringTag) return x ? undefined : 'Window'; if (x && !XNONE.includes(k)) throw denied(); return undefined; }
+      // Promises look for this one in everything.
+      if (k === 'then') return frameIn(k); if (brOwns(own, k)) return own[k]; if (k === 'window' || k === 'self' || k === 'frames') return w; if (k === 'closed') return !N.winAlive(id);
       if (k === 'frameElement') { const n = N.frameNode(id); if (n && !mayOpenDoc(wrap(n))) throw denied(); return n ? wrap(n) : null; }
       if (k === 'document') { const st = winDocState(id); if (st) return st.doc; if (st === false) throw denied(); return null; }
       if (k === 'location') { const l = winGet('location'); return l && l.v !== undefined ? l.v : loc; }
       if ((k === 'top' || k === 'parent') && !N.winAlive(id)) return null;
       if (k === 'top') return N.above.length ? windowOf(N.above[N.above.length - 1]) : G;
-      if (k === 'parent') { if (i >= 0) return windowOf(N.above[Math.min(i + 1, N.above.length - 1)]); const l = N.kidWin(id) ? null : winGet('parent'); return l ? l.v : G; }
+      if (k === 'parent') { if (i >= 0) return windowOf(N.above[Math.min(i + 1, N.above.length - 1)]); const l = N.kidWin(id) ? null : winGet('parent'), n = l ? 0 : N.winParent(id); return l ? l.v : n ? windowOf(n) : G; }
       const l = winGet(k); if (l) return l.v;
-      if (/^\d+$/.test(k)) return undefined;
+      const f = frameIn(k); if (f !== undefined) return f; if (placed(k) && !far()) return undefined;
       throw denied();
     },
     set(t, k, v) { return wSet(t, k, v); },
     defineProperty(t, k, d) {
-      if (typeof k !== 'string') return true;
-      if ((k === 'href' || k === 'location') && brOwns(d, 'value')) return wSet(t, k, d.value);
+      if (far()) throw denied(); if (typeof k !== 'string') return true;
+      if (k === 'location' && brOwns(d, 'value')) return wSet(t, k, d.value);
       const r = told('define', k, d); return r ? r.v : true;
     },
-    deleteProperty(t, k) { const r = typeof k === 'string' ? told('delete', k) : null; return r ? r.v : true; },
+    deleteProperty(t, k) { const r = typeof k === 'string' ? told('delete', k) : null; if (!r && far()) throw denied(); return r ? r.v : true; },
+    getPrototypeOf: t => far() ? null : brProto(t), setPrototypeOf: (t, p) => far() ? p === null : Reflect.setPrototypeOf(t, p),
     has(t, k) {
-      if (typeof k !== 'string') return false;
+      if (typeof k !== 'string') { if (!knownSymbols.has(k) || !far()) return false; if (XNONE.includes(k)) return true; throw denied(); }
       try { const r = askWin('has', k); if (r && r.ok) return !!r.v; } catch { }
-      return XWIN.includes(k) || !N.kidWin(id) && /^\d+$/.test(k);
+      if (XWIN.includes(k) || frameIn(k) !== undefined) return true; if (!far()) return false; if (k === 'then') return true; throw denied();
     },
-    ownKeys() { const r = told('keys'); return r ? r.v : XWIN.slice(); },
+    ownKeys() { const r = told('keys'); if (r) return r.v; const l = []; for (let j = 0, n = N.winFrames(id); j < n; j++) l.push(String(j)); return far() ? [...l, ...XWIN, ...XNONE] : [...l, ...XWIN]; },
     getOwnPropertyDescriptor(t, k) {
       const r = typeof k === 'string' ? told('desc', k) : null;
-      if (!r) return XWIN.includes(k) ? { configurable: true, enumerable: false, writable: true, value: undefined } : undefined;
+      if (!r) {
+        if (typeof k === 'symbol' && (!knownSymbols.has(k) || !far())) return undefined;
+        if (XWIN.includes(k)) return typeof own[k] === 'function' ? { value: own[k], writable: false, enumerable: false, configurable: true } : { get: farAccess(w, k).get, set: k === 'location' ? farAccess(w, k).set : undefined, enumerable: false, configurable: true };
+        const f = frameIn(k); if (f !== undefined) return { value: f, writable: false, enumerable: placed(k), configurable: true };
+        if (!far()) return undefined; if (XNONE.includes(k)) return nothingAt(); throw denied();
+      }
       const d = brUnpack(r.v); if (d === undefined) return undefined;
       if (brOwns(own, k) && brOwns(d, 'value')) d.value = own[k];
       // The engine only lets a proxy say that something cannot be deleted if what is behind it has the same.
       d.configurable = true; return d;
     },
     // Else nothing new could be seen in it from then on.
-    preventExtensions(t) { return !told('has', 'self') && Reflect.preventExtensions(t); },
+    preventExtensions(t) { return !far() && !told('has', 'self') && Reflect.preventExtensions(t); },
   });
   if (winds.size > 40) for (const k of [...winds.keys()]) if (!N.winAlive(k)) winds.delete(k);
   N.holdFrame(id, true); frRetire.register(w, id);
@@ -3897,8 +3922,17 @@ def(named.Plugin.prototype, { item(i) { return this[i] || null; }, namedItem(n) 
 // Elements and frames with a name are there as well, but behind all that a window has itself.
 const namedThings = Object.defineProperty(Object.create(EventTarget.prototype), Symbol.toStringTag, { value: 'WindowProperties', configurable: true });
 Object.setPrototypeOf(Window.prototype, bare ? EventTarget.prototype : namedThings);
-// New names are noted once somebody looks for something that is not there.
-if (!bare) F.placed(namedThings, () => N.newNames());
+const nameThem = l => {
+  for (const k of l) if (byName(k) && !(k in document)) Object.defineProperty(document, k, { get: () => byName(k), set(v) { Object.defineProperty(document, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
+  for (const k of l) if (!(k in G)) Object.defineProperty(namedThings, k, { get() { const e = document.getElementById(k); if (e && N.tag(e[I]) !== 'iframe') return e; const f = frameNamed(k); return f ? f.contentWindow : e || byName(k); }, set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
+};
+// New names are noted once somebody looks for something that is not there. Most of those that are no words of the language
+// are never looked for like that, so they only count when they are.
+let naming = false;
+if (!bare) F.placed(namedThings, k => {
+  N.newNames(); if (naming || typeof k !== 'string' || k === '' || /^[\w$]{1,39}$/.test(k)) return;
+  naming = true; try { if (document.getElementById(k)?.getAttributeNS(null, 'id') === k || frameNamed(k) || byName(k)) nameThem([k]); } finally { naming = false; }
+});
 Object.setPrototypeOf(G, Window.prototype);
 def(G, evs);
 // Memory cannot be shared with workers here, which scripts find out by looking for this.
@@ -4122,8 +4156,7 @@ const hooks = {
   reply(id, ok, json) { const r = calls.get(id); calls.delete(id); if (r) ok ? r[0](JSON.parse(json)) : r[1](new Error(json)); },
   reject(p, r) { const ev = new PromiseRejectionEvent('unhandledrejection', { promise: p, reason: r, cancelable: true }); ev[S].near = true; if (deliver(G, ev)) N.log('error', 'Uncaught (in promise) ' + fmt(r)); },
   // Elements with an id are reachable as globals unless the name is taken.
-  named(l) { for (const k of l) if (byName(k) && !(k in document)) Object.defineProperty(document, k, { get: () => byName(k), set(v) { Object.defineProperty(document, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true });
-    for (const k of l) if (!(k in G)) Object.defineProperty(namedThings, k, { get() { const e = document.getElementById(k); if (e && N.tag(e[I]) !== 'iframe') return e; const f = frameNamed(k); return f ? f.contentWindow : e || byName(k); }, set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, configurable: true }); },
+  named: nameThem,
   handlers: handlersOf, handlersIn,
   // What the parser has done to the page, in five numbers each, see `News`. Returns whether anybody observes that.
   news(l) { let any = false; for (let i = 0; i < l.length; i += 5) { const p = l[i], a = askers(KIDS, p); if (a) { any = true; const n = [l[i + 1]], came = l[i + 2] !== 0; record(a, KIDS, p, came ? n : NIL, came ? NIL : n, wrap(l[i + 3]), wrap(l[i + 4]), null, null); } } return any; },

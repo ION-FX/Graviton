@@ -944,7 +944,7 @@ impl Lx<'_> {
                             e.m[0] + e.h - if swatch { e.bw[2] + e.pad[2] + 4. } else { 0. }
                         }
                         (Kind::Rep(_), _) | (_, true) => mh,
-                        (Kind::Flex | Kind::Grid, _) => e.base.map_or(mh, |b| b + e.m[0]),
+                        (Kind::Flex | Kind::Grid | Kind::Table, _) => e.base.map_or(mh, |b| b + e.m[0]),
                         _ => e.last_base.map_or(mh, |b| b + e.m[0]),
                     };
                     let (asc, desc) = (bl, mh - bl);

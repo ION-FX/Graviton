@@ -340,16 +340,29 @@ impl Lx<'_> {
                 (rh[r], own[r]) = (h, true);
             }
         }
-        let mut order: Vec<&Cell> = t.cells.iter().collect();
-        order.sort_by_key(|c| c.rs);
-        for c in order {
+        // Where the first lines are in cells that stand on one line with others of their row, and where the lowest one of each
+        // row is. The end of its contents takes the place of a line if there is none.
+        let mut line = vec![None; t.cells.len()];
+        let mut low: Vec<Option<f32>> = vec![None; nr];
+        for (c, line) in t.cells.iter().zip(&mut line) {
             let cw = xs[c.c + c.cs] - sx - xs[c.c];
             if self.fills(c.b) {
                 self.measure(c.b, cw, None, None);
             } else {
                 self.layout(c.b, cw, None, None, None);
             }
-            let mut h = self.b[c.b as usize].h;
+            let e = &self.b[c.b as usize];
+            if !matches!(e.style.vertical_align, VAlign::Top | VAlign::Middle | VAlign::Bottom) && (e.h > self.pbh(c.b) || e.inl.is_none() && e.kids.iter().any(|&k| !self.is_abs(k) && self.b[k as usize].style.float == Float::None)) {
+                let v = e.base.unwrap_or(e.h - e.bw[2] - e.pad[2]);
+                *line = Some(v);
+                low[c.r] = Some(low[c.r].map_or(v, |l| l.max(v)));
+            }
+        }
+        let down = |i: usize| line[i].map_or(0., |v| low[t.cells[i].r].map_or(0., |l| l - v));
+        let mut order: Vec<(usize, &Cell)> = t.cells.iter().enumerate().collect();
+        order.sort_by_key(|c| c.1.rs);
+        for (i, c) in order {
+            let mut h = self.b[c.b as usize].h + down(i);
             if let Some(s) = { let l = self.b[c.b as usize].style.height.clone(); self.spec_h(c.b, &l, None) } {
                 h = h.max(s);
                 own[c.r] |= c.rs == 1;
@@ -388,7 +401,7 @@ impl Lx<'_> {
                 *g = std::array::from_fn(|i| g[i].max(z[i]));
             }
         }
-        for c in &t.cells {
+        for (i, c) in t.cells.iter().enumerate() {
             let to = c.r + c.rs - 1;
             let h = ys[to] + rh[to] - ys[c.r];
             if self.fills(c.b) {
@@ -399,7 +412,8 @@ impl Lx<'_> {
             let shift = match e.style.vertical_align {
                 VAlign::Middle => gap / 2.,
                 VAlign::Bottom => gap,
-                _ => 0.,
+                VAlign::Top => 0.,
+                _ => down(i),
             };
             if shift > 0. {
                 self.shift_content(c.b, shift);
@@ -430,8 +444,12 @@ impl Lx<'_> {
             let e = &mut self.b[k as usize];
             (e.w, e.h) = (inner, bottom - gy);
         }
-        let base = t.cells.first().and_then(|c| self.b[c.b as usize].base).map(|v| v + top + ys.first().unwrap_or(&0.));
-        (self.b[b as usize].base, self.b[b as usize].last_base) = (base, base);
+        // A row stands on the line of its cells, or else on the lowest end of the contents in it.
+        let stand = |me: &Self, r: usize| {
+            let ends = t.cells.iter().filter(|c| c.r == r).map(|c| &me.b[c.b as usize]).map(|e| e.h - e.bw[2] - e.pad[2]);
+            top + ys[r] + low[r].or_else(|| ends.reduce(f32::max)).unwrap_or(rh[r])
+        };
+        (self.b[b as usize].base, self.b[b as usize].last_base) = if nr == 0 { (None, None) } else { (Some(stand(self, 0)), Some(stand(self, nr - 1))) };
         under(self, end + pbh);
         end + below
     }

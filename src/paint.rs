@@ -396,7 +396,8 @@ impl<'a> Painter<'a> {
             self.base = self.c.clip.clone();
         }
         let masked = s.mask_image.iter().any(|m| m.is_some());
-        if !s.backdrop.is_empty() {
+        // What is hidden does not change what is below it either.
+        if !s.backdrop.is_empty() && s.visible {
             self.c.save();
             self.c.clip_rrect(&bx, radii(s, w, h));
             if masked {

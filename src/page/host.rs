@@ -127,6 +127,8 @@ pub struct State {
     pub parser: Option<Parser>,
     /// 0 loading, 1 interactive, 2 DOMContentLoaded done, 3 complete.
     pub ready: u8,
+    /// It is an empty page, with nothing to wait for, see `Host::ready_state`.
+    pub blank: bool,
     pub cur_script: NodeId,
     /// A module is being run. They cannot write.
     module: bool,
@@ -347,6 +349,7 @@ impl Host {
                 manual: false,
                 parser,
                 ready: 0,
+                blank: false,
                 cur_script: 0,
                 module: false,
                 written: false,
@@ -1278,6 +1281,12 @@ impl Host {
         self.stages.set(Default::default());
         self.shown.set(false);
         *self.ui.borrow_mut() = Default::default();
+    }
+    /// An empty frame is there at once, as in other browsers. Its thread only comes to that a little later, and the page
+    /// around it may ask before.
+    pub fn ready_state(&self) -> &'static str {
+        let s = self.s.borrow();
+        if s.blank && !s.opened { "complete" } else { ["loading", "interactive", "interactive", "complete"][s.ready as usize] }
     }
     /// `document.close()`: nothing more is going to be written.
     pub fn close_text(&self) {
