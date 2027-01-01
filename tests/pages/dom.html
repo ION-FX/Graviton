@@ -1140,6 +1140,11 @@ test('srcdoc clean window intrinsics', async () => {
   ok('cross-origin window nonthrowing ops', [xw.length >= 0, !!xw.location, no(() => xw.location.href), 'postMessage' in xw, 'notAWindowProp' in xw, no(() => { xw.expandoWrite = 1; }), no(() => xw.notAWindowProp)], [true, true, 'SecurityError', true, false, 'none', 'SecurityError']);
   x.remove();
 });
+test('functions of a window that is gone', () => {
+  const f = document.createElement('iframe'); document.body.append(f); const { stringify, parse } = f.contentWindow.JSON; f.remove();
+  ok('with nothing', [null, undefined, 0, '', false, { a: null }].map(v => stringify(v)), ['null', undefined, '0', '""', 'false', '{"a":null}']);
+  ok('and back', parse('null'), null);
+});
 test('detached same-origin window globals and proxy edges', async () => {
   if (!location.protocol.startsWith('http') || location.origin === 'null') return;
   // Friendly Captcha keeps an about:blank iframe's contentWindow, removes the iframe, then reads w.Error.

@@ -3655,7 +3655,7 @@ function winFnCall(win, id, isNew, thisVal, argsArr, inst) {
   const ref = brWinFns.get(brFnKey(win, inst, id)), st = ref && brRefs.get(brApply(brDeref, ref, [])), here = st && st.here;
   let to = { win, inst };
   if (here) {
-    const first = st.method ? thisVal : argsArr[0], of = first && brRefs.get(first), shared = of !== undefined && of.pid !== undefined;
+    const first = st.method ? thisVal : argsArr[0], of = first ? brRefs.get(first) : undefined, shared = of !== undefined && of.pid !== undefined;
     if (shared && !isNew && st.method) { const r = brGrow(of, st.home, here, argsArr); if (r !== undefined) return brVal(r); }
     // What such a function had from the start is described over there.
     const as = st.describes && of && of.here && (argsArr.length < 2 ? !of.changed : brShown.has(brDesc(first, argsArr[1])?.get));
