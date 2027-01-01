@@ -288,14 +288,14 @@ fn classic<'js>(cx: &Ctx<'js>, text: &str, name: &str) -> rquickjs::Result<Value
 }
 fn tried<T>(cx: &Ctx, h: &Host, name: &str, run: impl FnOnce() -> rquickjs::Result<T>) -> Option<T> {
     let far = foreign(h, name);
-    if far {
-        call::<_, ()>(cx, h, "farTrace", (true,));
-    }
+    // While a script of another origin runs, the page's `Error.prepareStackTrace` is not asked: the engine would hand it
+    // every error there as it is made.
+    // SAFETY: the context lives, and only a number in it changes.
+    let quiet = |on| if far { unsafe { rquickjs::qjs::JS_SetErrorsQuiet(cx.as_raw().as_ptr(), on) } };
+    quiet(true);
     // The error is taken out before anything else is called.
     let r = run().map_err(|e| CaughtError::from_error(cx, e));
-    if far {
-        call::<_, ()>(cx, h, "farTrace", (false,));
-    }
+    quiet(false);
     r.map_err(|e| tell(cx, h, e, name, far)).ok()
 }
 #[cfg(test)]
@@ -910,8 +910,13 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
 
 fn inner_text(d: &mut Doc, n: NodeId) -> String {
     d.flush_style();
-    if !d.d.connected(n) {
-        return d.d.text_content(n);
+    // Of what is not shown, all there is.
+    let mut up = if d.d.connected(n) { n } else { return d.d.text_content(n) };
+    while up != 0 {
+        if d.d.el(up).is_some() && d.st.style_of(&d.d, up).display == Display::None {
+            return d.d.text_content(n);
+        }
+        up = d.d.flat_parent(up);
     }
     // `kept`: up to here spaces count, because of `white-space`.
     fn walk(d: &mut Doc, n: NodeId, pre: bool, out: &mut String, kept: &mut usize) {
@@ -1636,6 +1641,8 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         content |n: u32| h.doc.borrow().d.el(n).map_or(0, |e| e.content);
         touch |n: u32| h.doc.borrow_mut().d.touch(n);
         runInserted |c: Ctx<'js>| h.run_inserted(&c);
+        // Any look at the window can lead here, also one of our own while the document is in use.
+        newNames |c: Ctx<'js>| if h.doc.try_borrow_mut().is_ok() { h.name_ids(&c) };
         dynScript |n: u32| h.dyn_script(n);
         setAsync |n: u32, on: bool| h.set_async(n, on);
         curScript | | h.s.borrow().cur_script;

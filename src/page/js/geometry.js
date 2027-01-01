@@ -148,9 +148,8 @@ const svgList = (n, C, read, text, copy) => {
     getItem(i) { const l = of(this); return l[there(l, i)]; }, initialize(x) { x = part(this, own(x)); of(this).splice(0, Infinity, x); put(this); return x; },
     insertItemBefore(x, i) { x = part(this, own(x)); of(this).splice(Math.min(i >>> 0, this.length), 0, x); put(this); return x; }, appendItem(x) { x = part(this, own(x)); of(this).push(x); put(this); return x; },
     replaceItem(x, i) { const l = of(this); i = there(l, i); x = part(this, own(x)); l[i] = x; put(this); return x; }, removeItem(i) { const l = of(this), [x] = l.splice(there(l, i), 1); hide(x, '_in', null); put(this); return x; },
-    [Symbol.iterator]() { return of(this).slice()[Symbol.iterator](); },
   });
-  hide(L.prototype, '_has', function (x) { return of(this).includes(x); }); hide(L.prototype, '_anew', function (x) { if (this._has(x)) put(this); }); return L;
+  hide(L.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]); hide(L.prototype, '_at', function (i) { const l = of(this); return i < 0 ? l.length : l[i]; }); hide(L.prototype, '_has', function (x) { return of(this).includes(x); }); hide(L.prototype, '_anew', function (x) { if (this._has(x)) put(this); }); return L;
 };
 const TURNS = ['', 'matrix', 'translate', 'scale', 'rotate', 'skewX', 'skewY'];
 const SVGTransform = svgKind('SVGTransform', Object.fromEntries('UNKNOWN MATRIX TRANSLATE SCALE ROTATE SKEWX SKEWY'.split(' ').map((k, i) => ['SVG_TRANSFORM_' + k, i])));
@@ -169,7 +168,7 @@ def(SVGTransformList.prototype, {
 });
 const flatOf = m => Object.values(FLAT).map(i => m[i]);
 // The same list each time, so that it can be told whether somebody holds a part of it.
-const held = (e, k, C) => { const s = F.inner(k); return e[s] ?? hide(e, s, made1(C, [e, k]))[s]; };
+const held = (e, k, C) => { const s = F.inner(k); if (e[s] === undefined) { const o = made1(C, [e, k]); if (o._at !== undefined) F.placed(o); hide(e, s, o); } return e[s]; };
 const SVGAnimatedTransformList = svgBoth('SVGAnimatedTransformList', ([e, k]) => held(e, k, SVGTransformList));
 const svgTransform = (C, name, k) => prop(C.prototype, name, function () { return made1(SVGAnimatedTransformList, [this, k]); });
 const SVGPointList = svgList('SVGPointList', DOMPoint, t => { const l = t.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? [], r = []; for (let i = 0; i + 1 < l.length; i += 2) r.push(new DOMPoint(+l[i], +l[i + 1])); return r; },

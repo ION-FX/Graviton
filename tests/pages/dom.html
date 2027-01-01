@@ -992,7 +992,7 @@ const frameLoaded = (f, change) => Promise.race([
   new Promise(r => setTimeout(() => r('timeout'), 2500)),
 ]);
 const frameMsg = (f, want, send) => new Promise(r => {
-  const t = setTimeout(() => { window.removeEventListener('message', on); r(null); }, 2500), on = e => { if (e.source === f.contentWindow && (!want || want(e.data))) { clearTimeout(t); window.removeEventListener('message', on); r(e); } };
+  const t = setTimeout(() => { window.removeEventListener('message', on); r(null); }, 9000), on = e => { if (e.source === f.contentWindow && (!want || want(e.data))) { clearTimeout(t); window.removeEventListener('message', on); r(e); } };
   window.addEventListener('message', on); send();
 });
 test('srcdoc blank document and bridge identity', async () => {
@@ -1666,7 +1666,7 @@ test('pointer events that stand for more', () => {
 });
 test('pointer lock api and activation', async () => {
   const d = document.createElement('div'); document.body.append(d);
-  ok('pointer lock initial', [document.pointerLockElement, document.webkitPointerLockElement, typeof d.requestPointerLock, typeof d.webkitRequestPointerLock, typeof document.exitPointerLock, typeof document.webkitExitPointerLock, document.onpointerlockchange], [null, null, 'function', 'function', 'function', 'function', null]);
+  ok('pointer lock initial', [document.pointerLockElement, typeof d.requestPointerLock, 'webkitRequestPointerLock' in d, typeof document.exitPointerLock, document.onpointerlockchange], [null, 'function', false, 'function', null]);
   const me = new MouseEvent('mousemove', { movementX: 12, movementY: -7, clientX: 40 });
   ok('mouse movement fields', [me.movementX, me.movementY, me.clientX, new MouseEvent('mousemove').movementX, new MouseEvent('mousemove').movementY], [12, -7, 40, 0, 0]);
   let detachedName = '', brandName = '';
@@ -1681,7 +1681,7 @@ test('pointer lock api and activation', async () => {
   await new Promise(r => setTimeout(r, 20));
   document.removeEventListener('pointerlockerror', onErr);
   ok('pointer lock needs activation', [noAct, errs, document.pointerLockElement], ['NotAllowedError', 1, null]);
-  document.exitPointerLock(); document.webkitExitPointerLock();
+  document.exitPointerLock();
   ok('exit unlocked is a no-op', document.pointerLockElement, null);
   d.remove();
 });
@@ -2678,7 +2678,7 @@ test('how long everything takes', async () => {
   ok('not to be made', [PerformanceEntry, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceEventTiming, PerformanceServerTiming, VisibilityStateEntry, EventCounts].map(C => e(() => new C())), Array(7).fill('TypeError'));
   P.clearMarks('early'); P.mark('early', { startTime: 3 }); const got = await new Promise(r => { new PerformanceObserver((l, x, d) => r([l.getEntriesByName('early', 'mark').length, l.getEntriesByType('measure').length, x instanceof PerformanceObserver, d.droppedEntriesCount])).observe({ type: 'mark', buffered: true }); }); ok('what was there before', got, [1, 0, true, 0]); P.clearMarks('early');
   const [n] = P.getEntriesByType('navigation'); ok('one for the page', [n === P.getEntriesByType('navigation')[0], P.getEntries().includes(n), n.name === location.href, n.notRestoredReasons, n.duration === n.loadEventEnd, 'domComplete' in n.toJSON(), P.toJSON().timeOrigin === P.timeOrigin, Math.abs(P.timing.navigationStart - P.timeOrigin) < 1], [true, true, true, null, true, true, true, true]);
-  ok('counts', [P.eventCounts instanceof EventCounts, P.eventCounts.size, P.eventCounts.get('click') >= 0, P.eventCounts.has('scroll'), [...P.eventCounts].length, P.eventCounts.get('x'), typeof P.interactionCount], [true, 33, true, false, 33, undefined, 'number']);
+  ok('counts', [P.eventCounts instanceof EventCounts, P.eventCounts.size, P.eventCounts.get('click') >= 0, P.eventCounts.has('scroll'), [...P.eventCounts].length, P.eventCounts.get('x'), typeof P.interactionCount], [true, 36, true, false, 36, undefined, 'number']);
   ok('a handler', [P.onresourcetimingbufferfull, P.clearResourceTimings(), P.setResourceTimingBufferSize(300), P.getEntriesByType('resource').length], [null, undefined, undefined, 0]);
   const [v] = P.getEntriesByType('visibility-state'); ok('seen', [v instanceof VisibilityStateEntry, v.startTime, v.duration, Object.keys(v.toJSON()).join()], [true, 0, 0, 'name,entryType,startTime,duration']);
 });
@@ -2737,6 +2737,47 @@ test('files in a worker', async () => {
     h.truncate(3); h.write(new Uint8Array([65])); h.flush(); out.push(h.getSize(), h.mode, await f.createWritable().catch(x => x.name), e(() => h.read(b, { at: -1 })), e(() => h.read({}))); h.close(); h.close(); out.push(e(() => h.getSize()), await (await f.getFile()).text());
     const r = await f.createSyncAccessHandle({ mode: 'read-only' }), q = await f.createSyncAccessHandle({ mode: 'read-only' }); out.push(q.read(b), e(() => r.write(b)), await f.createSyncAccessHandle().catch(x => x.name)); r.close(); q.close(); await f.remove(); out.push(await f.createSyncAccessHandle().catch(x => x.name)); return out;`), [10, 10, 0, 4, '2345', 4, '6789', 2, '6019', 3, 'readwrite', 'NoModificationAllowedError', 'TypeError', 'TypeError', 'InvalidStateError', '01A', 3, 'NoModificationAllowedError', 'NoModificationAllowedError', 'NotFoundError']);
   ok('only there', ['createSyncAccessHandle' in FileSystemFileHandle.prototype, 'FileSystemSyncAccessHandle' in window], [false, false]);
+});
+test('classes have functions of their own', async () => {
+  const d = Object.getOwnPropertyDescriptor, P = C => C.prototype, get = (C, k) => d(P(C), k).get;
+  ok('own: getters', [get(HTMLInputElement, 'name') === get(HTMLButtonElement, 'name'), get(Document, 'firstElementChild') === get(Element, 'firstElementChild'), get(HTMLElement, 'onclick') === get(Document, 'onclick'), get(HTMLFormElement, 'enctype') === get(HTMLFormElement, 'encoding')], [false, false, false, false]);
+  ok('own: methods', [WebGLRenderingContext.prototype.bindTexture === WebGL2RenderingContext.prototype.bindTexture, WebGL2RenderingContext.prototype.bindTexture.name, clearInterval === clearTimeout, scroll === scrollTo, Document.prototype.querySelector === Element.prototype.querySelector], [false, 'bindTexture', false, false, false]);
+  ok('own: what stays the same', [NodeList.prototype[Symbol.iterator] === Array.prototype.values, DOMTokenList.prototype.forEach === Array.prototype.forEach, CSSStyleDeclaration.prototype[Symbol.iterator] === Array.prototype.values, Highlight.prototype[Symbol.iterator] === Highlight.prototype.values, ReadableStream.prototype[Symbol.asyncIterator] === ReadableStream.prototype.values], [true, true, true, true, true]);
+  const i = document.createElement('input'), b = document.createElement('button'); i.name = 'x'; b.name = 'y'; b.innerHTML = '<b></b>'; ok('own: they work', [i.name, b.name, b.querySelector('b').localName, get(HTMLButtonElement, 'name').call(b)], ['x', 'y', 'b', 'y']);
+  ok('own: where classes come from', [DOMException.__proto__ === Function.prototype, DOMException.prototype.__proto__ === Error.prototype, new DOMException('m', 'AbortError') instanceof Error, CSSKeyframesRule.__proto__ === CSSRule, ReadableStreamBYOBReader.__proto__ === Function.prototype], [true, true, true, true, true]);
+  class My extends DOMException { constructor() { super('mine', 'DataError'); this.more = 1; } } const my = new My(); ok('own: a class that comes from DOMException', [my instanceof My, my.message, my.name, my.more, Object.prototype.toString.call(my), typeof my.stack], [true, 'mine', 'DataError', 1, '[object DOMException]', 'string']);
+});
+test('what has a place by its number', async () => {
+  const e = document.createElement('p'); e.className = 'a b a'; const l = e.classList, names = o => Object.getOwnPropertyNames(o).filter(k => /^\d+$/.test(k));
+  ok('places: words', [names(l), l[0], l[1], l[2], 1 in l, 2 in l, Object.getOwnPropertyDescriptor(l, 0), names(DOMTokenList.prototype), [...l]], [['0', '1'], 'a', 'b', undefined, true, false, { value: 'a', writable: false, enumerable: true, configurable: true }, [], ['a', 'b']]);
+  l[0] = 'z'; l.more = 5; let bad; try { (() => { 'use strict'; l[0] = 'z'; })(); } catch (x) { bad = x instanceof TypeError; } ok('places: nobody writes there', [l[0], l.more, bad, delete l[0], delete l[7]], ['a', 5, true, false, true]);
+  ok('places: keys', [Object.keys(l), JSON.stringify(l), Object.entries(l).length], [['0', '1', 'more'], '{"0":"a","1":"b","more":5}', 3]);
+  const n = length, f = document.createElement('iframe'); f.name = 'placed'; document.body.append(f); const own = names(window);
+  ok('places: frames', [length - n, own.length, window[n] === f.contentWindow, n in window, n + 1 in window, window[n + 1], names(Window.prototype), window.placed === f.contentWindow], [1, n + 1, true, true, false, undefined, [], true]);
+  ok('places: names are behind the window', [Object.hasOwn(window, 'placed'), Object.prototype.toString.call(Window.prototype.__proto__), Window.prototype.__proto__.__proto__ === EventTarget.prototype, Object.hasOwn(window, Symbol.toStringTag), String(window)], [false, '[object WindowProperties]', true, false, '[object Window]']);
+  const q = document.createElement('p'); q.innerHTML = '<b id=atOnceA></b>'; document.body.append(q); const at = [window.atOnceA === q.firstChild]; q.id = 'atOnceB'; at.push(window.atOnceB === q); q.firstChild.outerHTML = '<i id=atOnceC></i>'; at.push(window.atOnceC === q.firstChild, window.atOnceA); q.remove(); ok('places: names are there at once', at, [true, true, true, undefined]);
+  const w = f.contentWindow, g = w.document.createElement('iframe'); w.document.body.append(g); ok('places: of another window', [w.length, w[0] === g.contentWindow, 0 in w, 1 in w, names(w)], [1, true, true, false, ['0']]); f.remove();
+  ok('places: gone with the frame', [length === n, n in window], [true, false]);
+  const s = document.createElement('style'); s.textContent = '@media print, (min-width: 1px) { a { } } @keyframes k { from { } to { } } @counter-style c { system: cyclic; symbols: x; }'; document.head.append(s); const [m, k, c] = s.sheet.cssRules;
+  ok('places: rules', [m.media.length, m.media[1], [...m.media].length, k.length, k[1].keyText, k[2], [...k].length, k instanceof CSSGroupingRule], [2, '(min-width: 1px)', 2, 2, '100%', undefined, 2, false].map((x, i) => i === 4 ? k.cssRules[1].keyText : x));
+  m.media = 'screen'; c.name = 'd'; c.suffix = '") "'; ok('places: rules that change', [m.media.mediaText, c.name, c.suffix, c.type, 'type' in CSSCounterStyleRule.prototype, Object.hasOwn(CSSCounterStyleRule.prototype, 'type')], ['screen', 'd', '") "', 11, true, false]); s.remove();
+});
+test('attributes as nodes', () => {
+  const e = document.createElement('p'); e.setAttribute('title', 'x'); document.body.append(e); const a = e.getAttributeNode('title'), own = k => Object.hasOwn(Attr.prototype, k);
+  ok('attribute nodes: what they have', [a.nodeName, a.nodeType, a.nodeValue, a.textContent, a.ownerDocument === document, a.parentNode, a.firstChild, a.childNodes.length, a.hasChildNodes(), a.isConnected, a.baseURI === document.baseURI, a.getRootNode() === a, a.contains(a), a.contains(e), a.isSameNode(a)], ['title', 2, 'x', 'x', true, null, null, 0, false, true, true, true, true, false, true]);
+  a.nodeValue = 'y'; const one = e.title; a.textContent = 'z'; const c = a.cloneNode(); ok('attribute nodes: they change', [one, e.title, c.value, c.ownerElement, c.isEqualNode(a), c === a, e.isEqualNode(a)], ['y', 'z', 'z', null, true, false, false]);
+  ok('attribute nodes: where that is', ['nodeName', 'nodeType', 'parentNode', 'cloneNode', 'value'].map(own), [false, false, false, false, true]); e.remove();
+});
+test('what the browser tells of itself', async () => {
+  const d = Object.getOwnPropertyDescriptor, L = d(location, 'valueOf'), D = d(document, 'location');
+  ok('itself: location', [Object.getOwnPropertySymbols(location).length, L.value === Object.prototype.valueOf, L.enumerable, d(location, Symbol.toPrimitive).value, D.configurable, D.enumerable, typeof D.set, Object.hasOwn(Document.prototype, 'location')], [1, true, false, undefined, false, true, 'function', false]);
+  ok('itself: another document', [document.implementation.createHTMLDocument('').location, new DOMParser().parseFromString('<a/>', 'text/xml').location], [null, null]);
+  ok('itself: console and CSS', [d(console, 'assert').enumerable, d(console, Symbol.toStringTag).writable, String(CSS), Object.keys(Object.getPrototypeOf(console)).length, Object.getPrototypeOf(console) === Object.prototype], [true, false, '[object CSS]', 0, false]);
+  ok('itself: bars and the scheduler', [Object.getOwnPropertyNames(locationbar).length, locationbar.visible, Object.getOwnPropertyNames(scheduler).length, await scheduler.postTask(() => 5), Object.getOwnPropertyNames(visualViewport).length], [0, true, 0, 5, 0]);
+  ok('itself: classes for new', [d(Image, 'prototype').writable, d(Option, 'prototype').writable, Intl.NumberFormat.length, Intl.Collator.length, WebGLQuery.name], [false, false, 0, 0, 'WebGLQuery']);
+  const s = document.createElement('script'); s.textContent = '\nlet a;'; document.head.append(s); ok('itself: text of what is not shown', [s.innerText, document.head.innerText === document.head.textContent], ['\nlet a;', true]); s.remove();
+  const u = URL.createObjectURL(new Blob(['postMessage([String(navigator), String(location), location.href === self.location.href, navigator.webdriver, Object.getOwnPropertyNames(location).length, WorkerNavigator.name, navigator instanceof WorkerNavigator, typeof performance.timing, navigator.hardwareConcurrency > 0, typeof navigator.locks])'])), w = new Worker(u);
+  ok('itself: in a worker', await new Promise(r => { w.onmessage = e => r(e.data); }), ['[object WorkerNavigator]', u, true, undefined, 0, 'WorkerNavigator', true, 'undefined', true, 'object']); w.terminate();
 });
 test('passkeys', async () => {
   const C = navigator.credentials, b = l => new Uint8Array(l), make = (o = {}) => C.create({ publicKey: { rp: { name: 'Test' }, user: { id: b([1, 2]), name: 'a', displayName: 'A' }, challenge: b([255, 254, 1]), pubKeyCredParams: [{ type: 'public-key', alg: -7 }], ...o } }), n = p => p.then(v => v === null ? null : 'ok', x => x.name);

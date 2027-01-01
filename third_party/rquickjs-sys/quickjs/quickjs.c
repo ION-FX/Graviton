@@ -652,8 +652,7 @@ struct JSContext {
     JSValue native_error_proto[JS_NATIVE_ERROR_COUNT];
     JSValue error_ctor;
     JSValue error_back_trace;
-    JSValue error_prepare_stack;
-    JSValue error_stack_trace_limit;
+    int error_quiet; /* graviton: see JS_SetErrorsQuiet() */
     JSValue iterator_ctor;
     JSValue iterator_ctor_getset;
     JSValue iterator_proto;
@@ -663,6 +662,8 @@ struct JSContext {
     JSValue eval_obj;
 
     JSValue global_obj; /* global object */
+    JSValue place_at; /* graviton: see JS_SetPlaces() */
+    JSValue late_obj, late_func; /* graviton: see JS_GivePlaces() */
     JSValue global_var_obj; /* contains the global let/const definitions */
 
     double time_origin;
@@ -1730,6 +1731,7 @@ static int _JS_AddIntrinsicCallSite(JSContext *ctx);
 static void JS_SetOpaqueInternal(JSValueConst obj, void *opaque);
 
 static const JSClassExoticMethods js_arguments_exotic_methods;
+static const JSClassExoticMethods js_place_exotic_methods;
 static const JSClassExoticMethods js_string_exotic_methods;
 static const JSClassExoticMethods js_proxy_exotic_methods;
 static const JSClassExoticMethods js_module_ns_exotic_methods;
@@ -2863,6 +2865,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     if (init_class_range(rt, js_std_class_def, JS_CLASS_OBJECT,
                          countof(js_std_class_def)) < 0)
         goto fail;
+    rt->class_array[JS_CLASS_OBJECT].exotic = &js_place_exotic_methods;
     rt->class_array[JS_CLASS_ARGUMENTS].exotic = &js_arguments_exotic_methods;
     rt->class_array[JS_CLASS_MAPPED_ARGUMENTS].exotic = &js_arguments_exotic_methods;
     rt->class_array[JS_CLASS_STRING].exotic = &js_string_exotic_methods;
@@ -3407,9 +3410,10 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->eval_func = JS_UNDEFINED;
     ctx->promise_ctor = JS_NULL;
     ctx->error_ctor = JS_NULL;
+    ctx->place_at = JS_UNDEFINED;
+    ctx->late_obj = JS_UNDEFINED;
+    ctx->late_func = JS_UNDEFINED;
     ctx->error_back_trace = JS_UNDEFINED;
-    ctx->error_prepare_stack = JS_UNDEFINED;
-    ctx->error_stack_trace_limit = js_int32(10);
     init_list_head(&ctx->loaded_modules);
     if (js_random_bytes(rt, &ctx->random_state, sizeof(ctx->random_state))) {
         JS_FreeContext(ctx);
@@ -3542,6 +3546,9 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     }
 
     JS_MarkValue(rt, ctx->global_obj, mark_func);
+    JS_MarkValue(rt, ctx->place_at, mark_func);
+    JS_MarkValue(rt, ctx->late_obj, mark_func);
+    JS_MarkValue(rt, ctx->late_func, mark_func);
     JS_MarkValue(rt, ctx->global_var_obj, mark_func);
 
     JS_MarkValue(rt, ctx->throw_type_error, mark_func);
@@ -3553,8 +3560,6 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
     }
     JS_MarkValue(rt, ctx->error_ctor, mark_func);
     JS_MarkValue(rt, ctx->error_back_trace, mark_func);
-    JS_MarkValue(rt, ctx->error_prepare_stack, mark_func);
-    JS_MarkValue(rt, ctx->error_stack_trace_limit, mark_func);
     for(i = 0; i < rt->class_count; i++) {
         JS_MarkValue(rt, ctx->class_proto[i], mark_func);
     }
@@ -3631,6 +3636,9 @@ void JS_FreeContext(JSContext *ctx)
     js_free_modules(ctx, JS_FREE_MODULE_ALL);
 
     JS_FreeValue(ctx, ctx->global_obj);
+    JS_FreeValue(ctx, ctx->place_at);
+    JS_FreeValue(ctx, ctx->late_obj);
+    JS_FreeValue(ctx, ctx->late_func);
     JS_FreeValue(ctx, ctx->global_var_obj);
 
     JS_FreeValue(ctx, ctx->throw_type_error);
@@ -3642,8 +3650,6 @@ void JS_FreeContext(JSContext *ctx)
     }
     JS_FreeValue(ctx, ctx->error_ctor);
     JS_FreeValue(ctx, ctx->error_back_trace);
-    JS_FreeValue(ctx, ctx->error_prepare_stack);
-    JS_FreeValue(ctx, ctx->error_stack_trace_limit);
     for(i = 0; i < rt->class_count; i++) {
         JS_FreeValue(ctx, ctx->class_proto[i]);
     }
@@ -6861,6 +6867,17 @@ static inline JSShapeCacheEntry *js_shape_cache_slot(JSRuntime *rt, uint64_t key
     return &rt->shape_cache[hash64(key) >> (64 - JS_SHAPE_CACHE_BITS)];
 }
 
+/* whether what is special about an exotic object are only its numbers, which
+   never are in the cache: arrays, and what has got JS_GivePlaces() */
+static inline bool js_has_only_places(const JSObject *p)
+{
+    return p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_OBJECT;
+}
+
+/* an object that gets properties once somebody looks for them, see
+   JS_GivePlaces(). That something is not there cannot be in the cache then. */
+#define JS_IS_LATE(p) ((p)->is_coro)
+
 /* What a lookup of 'atom' in 'p' and its prototypes finds, or NULL if it is
    not in the cache. js_prop_cache_props() has to follow. */
 static inline JSPropCacheEntry *js_prop_cache_get(JSRuntime *rt, JSObject *p, JSAtom atom)
@@ -6872,7 +6889,7 @@ static inline JSPropCacheEntry *js_prop_cache_get(JSRuntime *rt, JSObject *p, JS
        properties that the object does not have */
     if (likely(e->key == key &&
                (e->epoch == 0 || (e->epoch == rt->proto_epoch &&
-                                  (!p->is_exotic || p->class_id == JS_CLASS_ARRAY)))))
+                                  (!p->is_exotic || js_has_only_places(p))))))
         return e;
     return NULL;
 }
@@ -6891,17 +6908,23 @@ static no_inline JSPropCacheEntry *js_prop_cache_fill(JSRuntime *rt, JSObject *p
     JSObject *p1 = p;
     JSShapeProperty *prs;
     uint64_t key;
+    bool late = false;
 
     if (__JS_AtomIsTaggedInt(atom))
         return NULL; /* arrays have these elsewhere */
     while (!(prs = find_own_property1(p1, atom))) {
         /* the other exotic objects may have more properties than their shape says */
-        if (p1->is_exotic && p1->class_id != JS_CLASS_ARRAY)
-            return NULL;
+        if (p1->is_exotic) {
+            if (!js_has_only_places(p1))
+                return NULL;
+            late |= p1->class_id == JS_CLASS_OBJECT && JS_IS_LATE(p1);
+        }
         p1 = p1->shape->proto;
         if (!p1)
             break;
     }
+    if (!prs && late)
+        return NULL;
     if (prs) {
         /* the property may still have to be made, or is found by reference */
         if ((prs->flags & JS_PROP_TMASK) >= JS_PROP_VARREF)
@@ -7851,7 +7874,7 @@ bool JS_ReadsQuietly(JSContext *ctx, JSValueConst obj, JSValueConst prop)
         return false;
     }
     for (p = JS_VALUE_GET_OBJ(obj); p; p = p->shape->proto) {
-        if (p->is_exotic && p->class_id != JS_CLASS_ARRAY) {
+        if (p->is_exotic && (!js_has_only_places(p) || (p->class_id == JS_CLASS_OBJECT && __JS_AtomIsTaggedInt(atom)))) {
             quiet = false;
             break;
         }
@@ -7865,28 +7888,155 @@ bool JS_ReadsQuietly(JSContext *ctx, JSValueConst obj, JSValueConst prop)
     return quiet;
 }
 
+typedef struct JSCFunctionDataRecord {
+    JSCFunctionData *func;
+    uint8_t length;
+    uint8_t data_len;
+    uint16_t magic;
+    JSValue data[];
+} JSCFunctionDataRecord;
+
+/* graviton: a function that a class of the browser has already */
+#define JS_IS_TAKEN(p) ((p)->is_coro)
+#define JS_MAX_TWICE 16
+
+static JSValue js_array_every(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv, int special);
+
+static bool js_can_be_taken(JSObject *f)
+{
+    if (!f || f->is_constructor)
+        return false;
+    /* lists have those of arrays, and they are to be the same ones */
+    if (f->class_id == JS_CLASS_C_FUNCTION)
+        return f->u.cfunc.c_function.generic_magic != js_create_array_iterator &&
+            f->u.cfunc.c_function.generic_magic != js_array_every;
+    return f->class_id == JS_CLASS_BYTECODE_FUNCTION || f->class_id == JS_CLASS_ASYNC_FUNCTION ||
+        (f->class_id == JS_CLASS_C_FUNCTION_DATA && f->u.c_function_data_record->func == js_kept_get);
+}
+
+static void js_take_function(JSObject *f)
+{
+    if (js_can_be_taken(f))
+        JS_IS_TAKEN(f) = true;
+}
+
+static JSValue js_new_function_object(JSContext *ctx, JSShape *sh, JSClassID class_id,
+                                      JSFunctionBytecode *b);
+
+/* graviton: another function that does the same as 'f' */
+static JSValue js_clone_function(JSContext *ctx, JSObject *f)
+{
+    JSCFunctionDataRecord *r;
+    JSFunctionBytecode *b;
+    JSShapeProperty *prs;
+    JSObject *c, **home;
+    JSValue obj;
+    uint32_t i;
+
+    if (f->class_id == JS_CLASS_C_FUNCTION_DATA) {
+        r = f->u.c_function_data_record;
+        obj = JS_NewCFunctionData(ctx, r->func, r->length, r->magic, r->data_len, vc(r->data));
+        if (JS_IsException(obj))
+            return obj;
+    } else if (f->class_id == JS_CLASS_C_FUNCTION) {
+        obj = JS_NewCFunction2(ctx, f->u.cfunc.c_function.generic, "", f->u.cfunc.length,
+                               f->u.cfunc.cproto, f->u.cfunc.magic);
+        if (JS_IsException(obj))
+            return obj;
+        JS_VALUE_GET_OBJ(obj)->u.cfunc.magic = f->u.cfunc.magic;
+    } else {
+        b = f->u.func.function_bytecode;
+        /* without properties it still has those that all functions have */
+        obj = js_new_function_object(ctx, f->prop ? js_get_proto_shape(ctx, ctx->function_proto) :
+                                     js_dup_shape(f->shape), f->class_id, b);
+        if (JS_IsException(obj))
+            return obj;
+        c = JS_VALUE_GET_OBJ(obj);
+        js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+        c->u.func.function_bytecode = b;
+        for(i = 0; i < b->closure_var_count; i++) {
+            c->u.func.var_refs[i] = f->u.func.var_refs[i];
+            if (c->u.func.var_refs[i])
+                JS_REF_COUNT(c->u.func.var_refs[i])++;
+        }
+        home = js_home_object(f);
+        if (home && *home)
+            *js_home_object(c) = JS_VALUE_GET_OBJ(js_dup(JS_MKPTR(JS_TAG_OBJECT, *home)));
+        JS_SetConstructorBit(ctx, obj, false);
+        if (!f->prop)
+            return obj;
+    }
+    for(i = 0; i < f->shape->prop_count; i++) {
+        prs = get_shape_prop(f->shape) + i;
+        if (prs->atom == JS_ATOM_NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+            continue;
+        if (JS_DefinePropertyValue(ctx, obj, prs->atom, js_dup(f->prop[i].u.value),
+                                   prs->flags & JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, obj);
+            return JS_EXCEPTION;
+        }
+    }
+    return obj;
+}
+
+/* graviton: puts another function in the place of '*pf' if a class has it
+   already. 'twice' tells those apart that one class has under two names. */
+static int js_own_function(JSContext *ctx, JSObject **pf, JSObject *twice[][2], int *count)
+{
+    JSObject *f = *pf;
+    JSValue obj;
+    int i;
+
+    if (!js_can_be_taken(f) || !JS_IS_TAKEN(f))
+        return 0;
+    for(i = 0; i < *count; i++) {
+        if (twice[i][0] == f)
+            break;
+    }
+    if (i < *count) {
+        obj = js_dup(JS_MKPTR(JS_TAG_OBJECT, twice[i][1]));
+    } else {
+        obj = js_clone_function(ctx, f);
+        if (JS_IsException(obj))
+            return -1;
+        i = *count < JS_MAX_TWICE ? (*count)++ : *count - 1;
+        twice[i][0] = f;
+        twice[i][1] = JS_VALUE_GET_OBJ(obj);
+    }
+    *pf = JS_VALUE_GET_OBJ(obj);
+    JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, f));
+    return 0;
+}
+
 /* graviton: the functions that 'obj' has are only called with as many arguments
    as their 'length' says, and, if 'obj' is the prototype of a class, on what
    that class can have made: 'guard' is one of JS_GUARD_x. Everything else is a
    TypeError. The script that they are from may do as it likes. Those without a
-   name get that of their property. */
+   name get that of their property. And what a class before this one has got as
+   well, a class gets as a function of its own. */
 int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard)
 {
     static const char lenient[][19] = { "onreadystatechange", "onmouseenter", "onmouseleave" };
     JSShapeProperty *prs;
     JSAtomStruct *name;
     JSProperty *pr;
-    JSObject *p;
+    JSObject *p, *twice[JS_MAX_TWICE][2];
+    int twice_count = 0;
     uint32_t i, j;
+    bool own = false;
 
     if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return 0;
     p = JS_VALUE_GET_OBJ(obj);
-    if (p->class_id == JS_CLASS_BYTECODE_FUNCTION)
+    if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
         js_guard_function(p, JS_GUARD_ARGS);
-    else if (guard != JS_GUARD_ARGS && p->class_id == JS_CLASS_OBJECT &&
-             p != JS_VALUE_GET_OBJ(ctx->global_obj))
+    } else if (guard != JS_GUARD_ARGS && p->class_id == JS_CLASS_OBJECT &&
+               p != JS_VALUE_GET_OBJ(ctx->global_obj)) {
+        /* some classes have two names */
+        own = !JS_IS_API_PROTO(p);
         JS_IS_API_PROTO(p) = true;
+    }
     if (!p->prop)
         return 0;
     for(i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
@@ -7929,6 +8079,36 @@ int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard)
             }
             js_guard_function(pr->u.getset->getter, guard);
             js_guard_function(pr->u.getset->setter, guard);
+        }
+    }
+    if (!own)
+        return 0;
+    for(i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL || prs->atom == JS_ATOM_constructor)
+            continue;
+        pr = &p->prop[i];
+        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
+            JSObject *f = JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(pr->u.value) : NULL;
+            if (js_own_function(ctx, &f, twice, &twice_count))
+                return -1;
+            if (f)
+                pr->u.value = JS_MKPTR(JS_TAG_OBJECT, f);
+        } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+            if (js_own_function(ctx, &pr->u.getset->getter, twice, &twice_count) ||
+                js_own_function(ctx, &pr->u.getset->setter, twice, &twice_count))
+                return -1;
+        }
+    }
+    for(i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL || prs->atom == JS_ATOM_constructor)
+            continue;
+        pr = &p->prop[i];
+        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
+            if (JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT)
+                js_take_function(JS_VALUE_GET_OBJ(pr->u.value));
+        } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+            js_take_function(pr->u.getset->getter);
+            js_take_function(pr->u.getset->setter);
         }
     }
     return 0;
@@ -8340,14 +8520,6 @@ JSValue JS_NewCFunction2(JSContext *ctx, JSCFunction *func,
     return JS_NewCFunction3(ctx, func, name, length, cproto, magic,
                             ctx->function_proto, 0);
 }
-
-typedef struct JSCFunctionDataRecord {
-    JSCFunctionData *func;
-    uint8_t length;
-    uint8_t data_len;
-    uint16_t magic;
-    JSValue data[];
-} JSCFunctionDataRecord;
 
 static void js_c_function_data_finalizer(JSRuntime *rt, JSValueConst val)
 {
@@ -10225,6 +10397,36 @@ static int js_frame_kind(JSContext *ctx, JSValueConst func, JSFunctionBytecode *
     return kind;
 }
 
+/* graviton: what a page has set on 'Error', which has nothing of that name
+   before. A getter is not asked, as no script may run here. */
+static JSValue js_error_option(JSContext *ctx, const char *name)
+{
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSValue val = JS_UNDEFINED;
+    JSAtom atom;
+
+    if (JS_VALUE_GET_TAG(ctx->error_ctor) != JS_TAG_OBJECT)
+        return val;
+    atom = JS_NewAtom(ctx, name);
+    if (atom == JS_ATOM_NULL) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return val;
+    }
+    prs = find_own_property(&pr, JS_VALUE_GET_OBJ(ctx->error_ctor), atom);
+    if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL)
+        val = js_dup(pr->u.value);
+    JS_FreeAtom(ctx, atom);
+    return val;
+}
+
+/* graviton: 'Error.prepareStackTrace' is not asked until this has been
+   switched off as many times as on */
+void JS_SetErrorsQuiet(JSContext *ctx, bool quiet)
+{
+    ctx->error_quiet += quiet ? 1 : -1;
+}
+
 static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
@@ -10257,9 +10459,12 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     saved_exception = JS_GetException(ctx);
 
     // Extract stack trace limit.
-    // Ignore error since it sets d to NAN anyway.
-    // coverity[check_return]
-    JS_ToFloat64(ctx, &d, ctx->error_stack_trace_limit);
+    prepare = js_error_option(ctx, "stackTraceLimit");
+    d = NAN;
+    if (JS_IsNumber(prepare))
+        JS_ToFloat64(ctx, &d, prepare);
+    JS_FreeValue(ctx, prepare);
+    prepare = ctx->error_quiet ? JS_UNDEFINED : js_error_option(ctx, "prepareStackTrace");
     if (isnan(d) || d < 0.0)
         stack_trace_limit = 0;
     else if (d > INT32_MAX)
@@ -10277,10 +10482,9 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     has_filter_func = backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC;
     i = 0;
 
-    if (!JS_IsNull(ctx->error_ctor)) {
-        prepare = js_dup(ctx->error_prepare_stack);
-        has_prepare = JS_IsFunction(ctx, prepare);
-    }
+    has_prepare = JS_IsFunction(ctx, prepare);
+    if (!has_prepare)
+        JS_FreeValue(ctx, prepare);
 
     if (has_prepare) {
         saved_exception = JS_GetException(ctx);
@@ -11628,6 +11832,98 @@ static void js_free_prop_enum(JSContext *ctx, JSPropertyEnum *tab, uint32_t len)
 
 /* return < 0 in case if exception, 0 if OK. ptab and its atoms must
    be freed by the user. */
+/* graviton: objects of the browser that have something at the numbers 0, 1, 2
+   and so on, like the frames of a window, without keeping it there. 'func' is
+   called on such an object and tells what is at a number, or 'undefined', and
+   how much there is if it gets -1. */
+void JS_SetPlaces(JSContext *ctx, JSValueConst func)
+{
+    set_value(ctx, &ctx->place_at, js_dup(func));
+}
+
+/* From now on 'obj' is such an object. It must be a plain one. If 'late' is a
+   function, 'obj' has nothing at numbers. Instead 'late' is called before it is
+   told that a property is not there, and can put it there. One object of a
+   context can have that. */
+void JS_GivePlaces(JSContext *ctx, JSValueConst obj, JSValueConst late)
+{
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT ||
+        JS_VALUE_GET_OBJ(obj)->class_id != JS_CLASS_OBJECT ||
+        !JS_IsFunction(ctx, ctx->place_at))
+        return;
+    if (JS_IsFunction(ctx, late)) {
+        set_value(ctx, &ctx->late_obj, js_dup(obj));
+        set_value(ctx, &ctx->late_func, js_dup(late));
+        JS_IS_LATE(JS_VALUE_GET_OBJ(obj)) = true;
+    }
+    JS_VALUE_GET_OBJ(obj)->is_exotic = true;
+}
+
+static bool js_is_late(JSContext *ctx, JSValueConst obj)
+{
+    return JS_IS_LATE(JS_VALUE_GET_OBJ(obj)) && JS_VALUE_GET_TAG(ctx->late_obj) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(ctx->late_obj) == JS_VALUE_GET_OBJ(obj);
+}
+
+static int js_place_count(JSContext *ctx, JSObject *p)
+{
+    JSValue arg = js_int32(-1);
+    int32_t count;
+
+    if (js_is_late(ctx, JS_MKPTR(JS_TAG_OBJECT, p)))
+        return 0;
+    if (JS_ToInt32Free(ctx, &count, JS_Call(ctx, ctx->place_at, JS_MKPTR(JS_TAG_OBJECT, p), 1, vc(&arg))))
+        return -1;
+    return max_int(count, 0);
+}
+
+static int js_place_get(JSContext *ctx, JSPropertyDescriptor *desc,
+                        JSValueConst obj, JSAtom prop)
+{
+    JSValue arg, val;
+    JSProperty *pr;
+
+    if (js_is_late(ctx, obj)) {
+        if (__JS_AtomIsTaggedInt(prop))
+            return false;
+        val = JS_Call(ctx, ctx->late_func, JS_UNDEFINED, 0, NULL);
+        if (JS_IsException(val))
+            return -1;
+        JS_FreeValue(ctx, val);
+        if (!find_own_property(&pr, JS_VALUE_GET_OBJ(obj), prop))
+            return false;
+        return JS_GetOwnPropertyInternal(ctx, desc, JS_VALUE_GET_OBJ(obj), prop);
+    }
+    if (!__JS_AtomIsTaggedInt(prop))
+        return false;
+    arg = js_int32(__JS_AtomToUInt32(prop) & INT32_MAX);
+    val = JS_Call(ctx, ctx->place_at, obj, 1, vc(&arg));
+    if (JS_IsException(val))
+        return -1;
+    if (JS_IsUndefined(val))
+        return false;
+    if (desc) {
+        desc->flags = JS_PROP_ENUMERABLE | JS_PROP_CONFIGURABLE;
+        desc->getter = JS_UNDEFINED;
+        desc->setter = JS_UNDEFINED;
+        desc->value = val;
+    } else {
+        JS_FreeValue(ctx, val);
+    }
+    return true;
+}
+
+static int js_place_delete(JSContext *ctx, JSValueConst obj, JSAtom prop)
+{
+    int ret = js_place_get(ctx, NULL, obj, prop);
+    return ret < 0 ? ret : !ret;
+}
+
+static const JSClassExoticMethods js_place_exotic_methods = {
+    .get_own_property = js_place_get,
+    .delete_property = js_place_delete,
+};
+
 static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                                                       JSPropertyEnum **ptab,
                                                       uint32_t *plen,
@@ -11642,6 +11938,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     uint32_t num_index, str_index, sym_index, exotic_count, exotic_keys_count;
     bool is_enumerable, num_sorted, is_list = js_is_api_list(p);
     uint32_t num_key;
+    int place_count = 0; /* graviton: see js_place_count() */
     JSAtomKindEnum kind;
 
     /* clear pointer for consistency in case of failure */
@@ -11692,6 +11989,13 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
         } else if (p->class_id == JS_CLASS_STRING) {
             if (flags & JS_GPN_STRING_MASK) {
                 num_keys_count += js_string_obj_get_length(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+            }
+        } else if (p->class_id == JS_CLASS_OBJECT) {
+            if (flags & JS_GPN_STRING_MASK) {
+                place_count = js_place_count(ctx, p);
+                if (place_count < 0)
+                    return -1;
+                num_keys_count += place_count;
             }
         } else {
             const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
@@ -11771,6 +12075,9 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                 len = p->array_count;
                 goto add_array_keys;
             }
+        } else if (p->class_id == JS_CLASS_OBJECT) {
+            len = place_count;
+            goto add_array_keys;
         } else if (p->class_id == JS_CLASS_STRING) {
             if (flags & JS_GPN_STRING_MASK) {
                 len = js_string_obj_get_length(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
@@ -13342,6 +13649,14 @@ static int JS_CreateProperty(JSContext *ctx, JSObject *p,
             }
         } else if (!(flags & JS_PROP_NO_EXOTIC)) {
             const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
+            if (p->class_id == JS_CLASS_OBJECT) {
+                /* graviton: nothing can take the place of what is there */
+                ret = js_place_get(ctx, NULL, JS_MKPTR(JS_TAG_OBJECT, p), prop);
+                if (ret < 0)
+                    return -1;
+                if (ret)
+                    return JS_ThrowTypeErrorOrFalse(ctx, flags, "property is not configurable");
+            }
             if (em) {
                 if (em->define_own_property) {
                     return em->define_own_property(ctx, JS_MKPTR(JS_TAG_OBJECT, p),
@@ -47088,45 +47403,6 @@ static JSValue js_error_isError(JSContext *ctx, JSValueConst this_val,
     return js_bool(JS_IsError(argv[0]));
 }
 
-static JSValue js_error_get_stackTraceLimit(JSContext *ctx, JSValueConst this_val)
-{
-    JSValue val;
-
-    val = JS_ToObject(ctx, this_val);
-    if (JS_IsException(val))
-        return val;
-    JS_FreeValue(ctx, val);
-    return js_dup(ctx->error_stack_trace_limit);
-}
-
-static JSValue js_error_set_stackTraceLimit(JSContext *ctx, JSValueConst this_val, JSValueConst value)
-{
-    if (JS_IsUndefined(this_val) || JS_IsNull(this_val))
-        return JS_ThrowTypeErrorNotAnObject(ctx);
-    ctx->error_stack_trace_limit = js_dup(value);
-    return JS_UNDEFINED;
-}
-
-static JSValue js_error_get_prepareStackTrace(JSContext *ctx, JSValueConst this_val)
-{
-    JSValue val;
-
-    val = JS_ToObject(ctx, this_val);
-    if (JS_IsException(val))
-        return val;
-    JS_FreeValue(ctx, val);
-    return js_dup(ctx->error_prepare_stack);
-}
-
-static JSValue js_error_set_prepareStackTrace(JSContext *ctx, JSValueConst this_val, JSValueConst value)
-{
-    if (JS_IsUndefined(this_val) || JS_IsNull(this_val))
-        return JS_ThrowTypeErrorNotAnObject(ctx);
-    JS_FreeValue(ctx, ctx->error_prepare_stack);
-    ctx->error_prepare_stack = js_dup(value);
-    return JS_UNDEFINED;
-}
-
 static JSValue js_error_capture_stack_trace(JSContext *ctx, JSValueConst this_val,
                                             int argc, JSValueConst *argv)
 {
@@ -47140,8 +47416,7 @@ static JSValue js_error_capture_stack_trace(JSContext *ctx, JSValueConst this_va
 static const JSCFunctionListEntry js_error_funcs[] = {
     JS_CFUNC_DEF("isError", 1, js_error_isError ),
     JS_CFUNC_DEF("captureStackTrace", 2, js_error_capture_stack_trace),
-    JS_CGETSET_DEF("stackTraceLimit", js_error_get_stackTraceLimit, js_error_set_stackTraceLimit ),
-    JS_CGETSET_DEF("prepareStackTrace", js_error_get_prepareStackTrace, js_error_set_prepareStackTrace ),
+    JS_PROP_INT32_DEF("stackTraceLimit", 10, JS_PROP_C_W_E ),
 };
 
 /* AggregateError */
@@ -52764,7 +53039,7 @@ static const JSCFunctionListEntry js_string_funcs[] = {
 };
 
 static const JSCFunctionListEntry js_string_proto_funcs[] = {
-    JS_PROP_INT32_DEF("length", 0, JS_PROP_CONFIGURABLE ),
+    JS_PROP_INT32_DEF("length", 0, 0 ),
     JS_CFUNC_DEF("at", 1, js_string_at ),
     JS_CFUNC_DEF("charCodeAt", 1, js_string_charCodeAt ),
     JS_CFUNC_DEF("charAt", 1, js_string_charAt ),
@@ -64063,6 +64338,8 @@ int JS_AddIntrinsicBaseObjects(JSContext *ctx)
             JS_FreeValue(ctx, obj2);
             return -1;
         }
+        JS_DefinePropertyValue(ctx, getter, JS_ATOM_name, JS_NewString(ctx, "get constructor"), JS_PROP_CONFIGURABLE);
+        JS_DefinePropertyValue(ctx, setter, JS_ATOM_name, JS_NewString(ctx, "set constructor"), JS_PROP_CONFIGURABLE);
         ctx->iterator_ctor_getset = js_dup(getter);
         if (JS_DefineProperty(ctx, ctx->class_proto[JS_CLASS_ITERATOR],
                               JS_ATOM_constructor, JS_UNDEFINED,

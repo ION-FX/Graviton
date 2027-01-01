@@ -5,7 +5,7 @@ let idbAll = null;
 const idb = () => idbAll || (idbAll = idbMake());
 for (const k of 'IDBCursor IDBCursorWithValue IDBDatabase IDBFactory IDBIndex IDBKeyRange IDBObjectStore IDBOpenDBRequest IDBRecord IDBRequest IDBTransaction IDBVersionChangeEvent indexedDB'.split(' ')) Object.defineProperty(G, k, {
   get() { const v = idb().all[k]; if (k !== 'indexedDB') hide(G, k, v); return v; },
-  set(v) { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: k === 'indexedDB', configurable: true,
+  set: k === 'indexedDB' ? undefined : v => { Object.defineProperty(G, k, { value: v, writable: true, enumerable: true, configurable: true }); }, enumerable: k === 'indexedDB', configurable: true,
 });
 // How things are stored that are no plain objects: a name and what belongs to it, and back again. These are on
 // the disks of users: a name and what comes with it never changes its meaning, only new names can come.

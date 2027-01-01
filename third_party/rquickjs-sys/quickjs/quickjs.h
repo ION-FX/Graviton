@@ -1043,6 +1043,9 @@ JS_EXTERN JSValue JS_NewPlainOrder(JSContext *ctx, const uint8_t *places);
 JS_EXTERN JSValue JS_ApplyForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 JS_EXTERN JSValue JS_ConstructForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 JS_EXTERN int JS_GuardProperties(JSContext *ctx, JSValueConst obj, int guard);
+JS_EXTERN void JS_SetErrorsQuiet(JSContext *ctx, bool quiet);
+JS_EXTERN void JS_SetPlaces(JSContext *ctx, JSValueConst func);
+JS_EXTERN void JS_GivePlaces(JSContext *ctx, JSValueConst obj, JSValueConst late);
 JS_EXTERN void JS_SetBrands(JSContext *ctx, JSValueConst a, JSValueConst b, JSValueConst c,
                             JSValueConst func);
 JS_EXTERN JSValue JS_InnerName(JSContext *ctx, JSValueConst name);

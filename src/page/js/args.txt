@@ -189,7 +189,7 @@ ResizeObserverEntry:0!
 ResizeObserverSize:0!
 Response:0 .json:1
 SVGElement focus:0
-Scheduler postTask:~ yield:~
+Scheduler postTask:1~ yield:~
 Screen:0!
 ScreenOrientation lock:1~
 Selection:0! getRangeAt:1 modify:0 setPosition:1

@@ -39,7 +39,7 @@ class RTCPeerConnectionIceErrorEvent extends Event {
     hide(this, '_rv', { address: o.address === undefined || o.address === null ? null : String(o.address), port: o.port === undefined || o.port === null ? null : o.port & 65535, url: o.url === undefined ? '' : String(o.url), errorCode: o.errorCode & 65535, errorText: o.errorText === undefined ? '' : usv(o.errorText) });
   }
 }
-rtcShows(RTCPeerConnectionIceEvent, '_rv', 'candidate url'); rtcShows(RTCPeerConnectionIceErrorEvent, '_rv', 'address port url errorCode errorText');
+rtcShows(RTCPeerConnectionIceEvent, '_rv', 'candidate'); rtcShows(RTCPeerConnectionIceErrorEvent, '_rv', 'address port url errorCode errorText');
 
 // ---- what is said to the other side
 class RTCSessionDescription {
@@ -109,7 +109,7 @@ const rtcRead = text => {
 
 // ---- the ways
 class RTCIceTransport extends EventTarget {
-  get role() { return this._it.role; } get component() { return 'rtp'; } get state() { return this._it.state; } get gatheringState() { return this._it.gath; }
+  get role() { return this._it.role; } get state() { return this._it.state; } get gatheringState() { return this._it.gath; }
   getLocalCandidates() { return this._it.own.slice(); } getRemoteCandidates() { return this._it.far.slice(); } getSelectedCandidatePair() { return this._it.pair; }
   getLocalParameters() { const p = this._it.ownWord; return p && { usernameFragment: p[0], password: p[1] }; } getRemoteParameters() { const p = this._it.farWord; return p && { usernameFragment: p[0], password: p[1] }; }
 }

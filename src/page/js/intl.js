@@ -89,7 +89,7 @@ class NumberFormat {
     this._o = { locale: pick(l), numberingSystem: 'latn', style, ...(style === 'currency' ? { currency: cur, currencyDisplay: opt(o, 'currencyDisplay', ['code', 'symbol', 'narrowSymbol', 'name'], 'symbol'), currencySign: opt(o, 'currencySign', ['standard', 'accounting'], 'standard') } : {}), ...(style === 'unit' ? { unit: String(o.unit), unitDisplay: opt(o, 'unitDisplay', ['short', 'narrow', 'long'], 'short') } : {}), minimumIntegerDigits: Math.floor(o.minimumIntegerDigits || 1), minimumFractionDigits: Math.floor(lo), maximumFractionDigits: Math.floor(hi), minimumSignificantDigits: o.minimumSignificantDigits ?? (o.maximumSignificantDigits !== undefined ? 1 : undefined), maximumSignificantDigits: o.maximumSignificantDigits ?? (o.minimumSignificantDigits !== undefined ? 21 : undefined), useGrouping: group === undefined || group === 'auto' || group === 'true' || group === 'false' ? compact ? 'min2' : 'auto' : group === true || group === 'always' ? 'always' : group === 'min2' ? 'min2' : false, notation, ...(compact ? { compactDisplay: opt(o, 'compactDisplay', ['short', 'long'], 'short') } : {}), signDisplay: opt(o, 'signDisplay', ['auto', 'never', 'always', 'exceptZero', 'negative'], 'auto'), roundingIncrement: 1, roundingMode: o.roundingMode || 'halfExpand', roundingPriority: o.roundingPriority || 'auto', trailingZeroDisplay: o.trailingZeroDisplay || 'auto' };
     this._auto = compact && o.maximumFractionDigits === undefined && o.minimumFractionDigits === undefined && o.maximumSignificantDigits === undefined; this._d = words(this._o.locale);
   }
-  get format() { return this._fn ??= v => text(this.formatToParts(v)); }
+  get format() { if (this._o === undefined) throw new TypeError('Illegal invocation'); return this._fn ??= v => text(this.formatToParts(v)); }
   _digits(v, whole) {
     const o = this._o;
     // Such a number is whole, and has more digits than fit into it.
@@ -171,7 +171,7 @@ class DateTimeFormat {
     if (o.hour === '2-digit') p = p.replace('{h}', '{hh}'); if (o.fractionalSecondDigits) p = s ? p.replace(/\{ss?\}/, x => x + D.n[1] + '{S}') : p + '{S}'; if (o.timeZoneName && p) p += ' {z}'; return p;
   }
   _join(a, b) { const o = this._o, i = this._index(); return (i === 16 || i === 32 ? '{D} {T}' : this._d.j[o.dateStyle ? ['full', 'long', 'medium', 'short'].indexOf(o.dateStyle) : o.month === 'long' ? o.weekday === undefined ? 5 : 4 : /short|narrow/.test(o.month) ? 6 : 7]).replace('{D}', () => a).replace('{T}', () => b); }
-  get format() { return this._fn ??= d => text(this.formatToParts(d)); }
+  get format() { if (this._o === undefined) throw new TypeError('Illegal invocation'); return this._fn ??= d => text(this.formatToParts(d)); }
   _when(d) { const t = d === undefined ? Date.now() : +(typeof d === 'string' ? NaN : d); if (isNaN(t) || Math.abs(t) > 864e13) throw new RangeError('Invalid time value'); return t; }
   // The parts of the pattern `p` for a time, or for two where the names end with `>`.
   _parts(p, t, t2) {
@@ -249,8 +249,8 @@ class Locale {
   _with(p) { const l = new Locale(p.filter(Boolean).join('-')); l._u = new Map(this._u); return l; }
   maximize() { const [g, s, r] = this._p; if (!spoken(g)) return this._with(this._p); const [, s2, r2] = words(r && s === undefined ? g + '-' + r : g).x.split('-'); return this._with([g, s || s2, r || r2]); }
   minimize() { const m = this.maximize(), [g, s, r] = m._p, full = m.baseName; for (const p of [[g], [g, undefined, r], [g, s]]) if (new Locale(p.filter(Boolean).join('-')).maximize().baseName === full) return this._with(p); return m; }
-  getTextInfo() { return { direction: /^(ar|he|fa|ur|ps|sd|ug|yi|dv|ckb)$/.test(this.language) ? 'rtl' : 'ltr' }; } get textInfo() { return this.getTextInfo(); }
-  getWeekInfo() { const r = this.maximize().region; return { firstDay: /^(US|CA|MX|JP|KR|TW|HK|IN|IL|BR|ID|PH|ZA|SA|PT|CO|PE|VE|TH|SG)$/.test(r) ? 7 : /^(EG|AE|DZ|IQ|JO|KW|QA|SY)$/.test(r) ? 6 : 1, weekend: /^(AE)$/.test(r) || !/^(IL|EG|SA|DZ|IQ|JO|KW|QA|SY)$/.test(r) ? [6, 7] : [5, 6] }; } get weekInfo() { return this.getWeekInfo(); }
+  getTextInfo() { return { direction: /^(ar|he|fa|ur|ps|sd|ug|yi|dv|ckb)$/.test(this.language) ? 'rtl' : 'ltr' }; }
+  getWeekInfo() { const r = this.maximize().region; return { firstDay: /^(US|CA|MX|JP|KR|TW|HK|IN|IL|BR|ID|PH|ZA|SA|PT|CO|PE|VE|TH|SG)$/.test(r) ? 7 : /^(EG|AE|DZ|IQ|JO|KW|QA|SY)$/.test(r) ? 6 : 1, weekend: /^(AE)$/.test(r) || !/^(IL|EG|SA|DZ|IQ|JO|KW|QA|SY)$/.test(r) ? [6, 7] : [5, 6] }; }
   getHourCycles() { return [words(this.toString()).h ? 'h12' : 'h23']; } getCalendars() { return ['gregory']; } getNumberingSystems() { return ['latn']; } getCollations() { return ['emoji', 'eor']; }
 }
 class Segmenter {
@@ -426,6 +426,7 @@ const Intl = {};
 for (const C of [NumberFormat, DateTimeFormat, PluralRules, RelativeTimeFormat, ListFormat, Collator, Locale, Segmenter, DisplayNames, DurationFormat]) {
   if (C !== Locale) def(C, { supportedLocalesOf(l) { return list(l).filter(spoken); } });
   Object.defineProperty(C.prototype, Symbol.toStringTag, { value: 'Intl.' + C.name, configurable: true });
+  if (C !== Locale && C !== DisplayNames) Object.defineProperty(C, 'length', { value: 0, configurable: true });
   // `Intl.NumberFormat()` works without `new`.
   const F = /Number|DateTime|Collator/.test(C.name) ? new Proxy(C, { apply: (t, _, a) => new C(...a) }) : C;
   def(Intl, { [C.name]: F }); if (F !== C) C.prototype.constructor = F;

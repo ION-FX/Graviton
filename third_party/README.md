@@ -37,6 +37,14 @@ Changes to the C code are marked with `graviton:`:
   that are in another window by now and whose calls go to a function of the browser instead, and
   `JS_SetFunctionCalls` which ones only the browser constructs or answer with a rejected promise. Accessors
   are called `get x` and `set x`, whatever they were made of.
+  Each class gets functions of its own: one that an earlier class has as well is copied
+  (`js_own_function`), as no two classes of a browser have the same function.
+- `JS_SetPlaces` and `JS_GivePlaces` give plain objects something at the numbers 0, 1, 2 and so on without
+  keeping it there, like the frames of a window or the words of a `DOMTokenList`. One object of a
+  context can also be asked to add what is new before it says that it does not have a property: the
+  names of elements, which are variables of the window.
+- `Error.stackTraceLimit` and `Error.prepareStackTrace` are properties like all others, and
+  `JS_SetErrorsQuiet` is for scripts of another origin.
 - Functions made in C keep their number whole. With 16 bits, a page that asked for more than 32 767 functions of a
   frame got others instead of them.
 - `for (k in o)` ends when `o` cannot be made an object, for example for want of memory, instead of reading through nothing.
