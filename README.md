@@ -357,7 +357,8 @@ interface (`--ui`), as `--headless` has no ad blocker.
 action prints what the current page spends memory on. `verify:` computes styles and
 layout of the page from scratch and lists where the step-by-step result was
 different; `check:` does the same for the pixels. `GRAVITON_LOG=net` lists
-every request, `GRAVITON_LOG=time` every step of 2 ms or more.
+every request, `GRAVITON_LOG=time` every step of 2 ms or more. With
+`GRAVITON_STACKS=1` the stacks of errors show the functions of the browser's own scripts.
 
 ## Helping
 

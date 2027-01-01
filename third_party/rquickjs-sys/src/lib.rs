@@ -57,6 +57,15 @@ extern "C" {
     pub fn JS_GivePlaces(ctx: *mut JSContext, obj: JSValue, late: JSValue);
     pub fn JS_ApplyForPage(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
     pub fn JS_ConstructForPage(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_GetForPage(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_HasForPage(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_GetForAsker(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_HasForAsker(ctx: *mut JSContext, this: JSValue, argc: c_int, argv: *mut JSValue) -> JSValue;
+    pub fn JS_SetBrowserFunctions(ctx: *mut JSContext, obj: JSValue, tab: *const JSCFunctionListEntry, len: c_int) -> c_int;
+    pub fn JS_ShowOwnFrames(rt: *mut JSRuntime);
+    pub fn JS_SetScriptStart(ctx: *mut JSContext, filename: *const ::core::ffi::c_char, line: c_int, col: c_int, injected: bool) -> c_int;
+    pub fn JS_IsRunning(ctx: *mut JSContext) -> bool;
+    pub fn JS_KeepFirst(ctx: *mut JSContext, count: c_int, tab: *mut JSValue) -> c_int;
     pub fn JS_SetFunctionCalls(func: JSValue, how: c_int);
     pub fn JS_IsOwnProxy(ctx: *mut JSContext, val: JSValue) -> bool;
     pub fn JS_PropertyKinds(ctx: *mut JSContext, obj: JSValue) -> c_int;

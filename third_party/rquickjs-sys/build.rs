@@ -16,6 +16,9 @@ fn main() {
     // Marks for the targets of indirect jumps cost time at every opcode, and protect nothing in a
     // program whose Rust parts have none.
     b.flag_if_supported("-fno-semantic-interposition").flag_if_supported("-fcf-protection=none");
+    // A product and a sum made in one step round once instead of twice, so that the last digits
+    // of `Math` would depend on the processor.
+    b.flag_if_supported("-ffp-contract=off");
     // Finds memory errors of the engine: `GRAVITON_JS_ASAN=1 cargo test`, with libasan preloaded.
     if env::var_os("GRAVITON_JS_ASAN").is_some() {
         b.flag("-fsanitize=address").flag("-fno-omit-frame-pointer");

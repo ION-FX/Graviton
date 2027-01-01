@@ -461,7 +461,9 @@ pub mod tests {
                 ("", "log.splice(0) + ''", "in0,attr0,attr0,out0,in0,out0"),
                 ("", "watch = true", "true"),
                 ("a", "d.setAttribute('title', 'x')", ""),
-                ("", "log.splice(0) + ''", "patched0"),
+                // What the page has put in the place of a function of the language is only for itself.
+                ("", "log.splice(0) + ''", ""),
+                ("", "'a'.charCodeAt(0) + log.splice(0).join()", "97patched0"),
                 ("", wasm, "CompileError"),
                 ("a", wasm, "object"),
                 ("", "try { eval('1') } catch (e) { e.name }", "EvalError"),
@@ -545,11 +547,12 @@ pub mod tests {
                 ("", "var spy = new Proxy(i, { get(t, k) { seen.push(k); return Reflect.get(t, k) }, has(t, k) { seen.push(k); return k in t }, getOwnPropertyDescriptor(t, k) { seen.push(k) } }); try { document.body.contains(spy); spy.addEventListener('x', () => { }); Node.prototype.contains.call(spy, i) } catch { } seen.filter(k => typeof k === 'symbol').length", "0"),
                 ("", "Object.setPrototypeOf(i, new Proxy(HTMLInputElement.prototype, { get(t, k, r) { seen.push(k); return Reflect.get(t, k, r) } })); i.click(); i.onclick; i.childNodes; seen.filter(k => typeof k === 'symbol' && k.description !== 'Symbol.toPrimitive').length", "0"),
             ]);
-            // It gets at the state of its own event while that is on its way, and says that it is real.
+            // It would get at the state of its own event while that is on its way, and say that it is real, if the
+            // browser's scripts used what it has put in the place of `Object.keys`. They do not, so that there is no second event.
             eval(js, "", "var keys = Object.keys, busy = false; Object.keys = o => { if (o && 'trusted' in o) { o.trusted = true; o.$key = 'forged'; if (!busy) { busy = true; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'other', bubbles: true })); busy = false } } return keys(o) }");
             all(js, &[("", "i.dispatchEvent(new KeyboardEvent('keydown', { key: 'mine', bubbles: true }))", "true"), ("a", "log.splice(0).filter(l => l.startsWith('true')).length", "0")]);
             show("k");
-            all(js, &[("a", "log.filter(l => l.startsWith('true')) + ''", "truekfalse"), ("a", "log.length", "2")]);
+            all(js, &[("a", "log.filter(l => l.startsWith('true')) + ''", "truekfalse"), ("a", "log.length", "1"), ("", "busy = 0; Object.keys({ trusted: 1 }); busy", "false")]);
         });
     }
 

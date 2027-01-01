@@ -377,6 +377,23 @@ pub fn split_comma(t: &[Tok]) -> Vec<&[Tok]> {
     t.split(|t| *t == Tok::Comma).map(trim).collect()
 }
 
+/// A name so that it reads as the same name again.
+pub fn name_css(n: &str) -> String {
+    let mut s = String::new();
+    for (i, c) in n.chars().enumerate() {
+        match c {
+            '\0' => s.push('\u{fffd}'),
+            '\x01'..='\x1f' | '\x7f' => s += &format!("\\{:x} ", c as u32),
+            '0'..='9' if i == 0 || i == 1 && n.starts_with('-') => s += &format!("\\{:x} ", c as u32),
+            '-' if n.len() == 1 => s += "\\-",
+            '-' | '_' | '\u{80}'.. => s.push(c),
+            c if c.is_ascii_alphanumeric() => s.push(c),
+            c => s.extend(['\\', c]),
+        }
+    }
+    s
+}
+
 /// Serialises tokens back to text (custom properties, CSSOM getters).
 pub fn to_css(t: &[Tok]) -> String {
     let mut s = String::new();

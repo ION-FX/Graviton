@@ -664,7 +664,12 @@ unsafe extern "C" fn brands(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut R
     }
     qjs::JS_UNDEFINED
 }
-pub const HIDE: &[Entry] = &[bind::fun("brands\0", 0, brands), bind::fun("listed\0", 0, listed), bind::fun("places\0", 0, set_places), bind::fun("placed\0", 0, placed), bind::fun("shaped\0", 0, shaped), bind::fun("hide\0", 0, hide), bind::fun("def\0", 0, def), bind::fun("shape\0", 0, shape), bind::fun("part\0", 0, part), bind::fun("quiet\0", 0, quiet), bind::fun("prop\0", 0, prop), bind::fun("apply\0", 0, qjs::JS_ApplyForPage), bind::fun("construct\0", 0, qjs::JS_ConstructForPage), bind::fun("kept\0", 0, kept), bind::fun("inner\0", 0, inner)];
+/// `first(...)`: all classes, and these objects, were there before the page. What it changes there does not change
+/// what our script finds, see `JS_KeepFirst`.
+unsafe extern "C" fn first(cx: *mut qjs::JSContext, _: Raw, n: c_int, v: *mut Raw) -> Raw {
+    if qjs::JS_KeepFirst(cx, n, v) < 0 { qjs::JS_EXCEPTION } else { qjs::JS_UNDEFINED }
+}
+pub const HIDE: &[Entry] = &[bind::fun("brands\0", 0, brands), bind::fun("listed\0", 0, listed), bind::fun("places\0", 0, set_places), bind::fun("placed\0", 0, placed), bind::fun("shaped\0", 0, shaped), bind::fun("hide\0", 0, hide), bind::fun("def\0", 0, def), bind::fun("shape\0", 0, shape), bind::fun("part\0", 0, part), bind::fun("quiet\0", 0, quiet), bind::fun("prop\0", 0, prop), bind::fun("apply\0", 0, qjs::JS_ApplyForPage), bind::fun("construct\0", 0, qjs::JS_ConstructForPage), bind::fun("get\0", 0, qjs::JS_GetForPage), bind::fun("has\0", 0, qjs::JS_HasForPage), bind::fun("seen\0", 0, qjs::JS_GetForAsker), bind::fun("there\0", 0, qjs::JS_HasForAsker), bind::fun("first\0", 0, first), bind::fun("kept\0", 0, kept), bind::fun("inner\0", 0, inner)];
 
 /// What is wrong with `n` as a child of `p`, before `b` or in the place of `old` if they are not 0: 0 for nothing, 1 if
 /// it cannot be there, 2 if `b` or `old` is no child of `p`. No node can be in itself, not even by way of a shadow tree.

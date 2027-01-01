@@ -46,6 +46,7 @@
 #include "list.h"
 #include "quickjs.h"
 #include "libregexp.h"
+#include "fdmath.h"
 #include "dtoa.h"
 
 #if defined(EMSCRIPTEN) || defined(_MSC_VER)
@@ -360,6 +361,13 @@ typedef struct JSShapeCacheEntry {
 // graviton: of the property tables of shapes, the same in all runtimes
 static uint32_t js_prop_hash_seed;
 
+/* graviton: from the frame 'at' on, what is looked up is for that one, see js_view_as() */
+enum { JS_VIEW_STACK, JS_VIEW_PAGE, JS_VIEW_OWN };
+typedef struct {
+    struct JSStackFrame *at;
+    int kind;
+} JSView;
+
 struct JSRuntime {
     JSMallocFunctions mf;
     JSMallocState malloc_state;
@@ -479,7 +487,14 @@ struct JSRuntime {
     /* graviton: caches for properties */
     uint32_t shape_id;    /* the last JSShape.id that was given away */
     uint32_t proto_epoch; /* changes with every change of a prototype; never 0 */
+    /* graviton: see JS_SetBrowserFunctions() and JS_ShowOwnFrames() */
+    struct { const JSCFunctionListEntry *tab; int len; } *own_lists;
+    int own_list_count, own_list_size;
+    bool own_frames;
     void *no_prop_holder; /* a JSObject whose first property is undefined */
+    JSAtom first_atom;  /* graviton: see JS_KeepFirst() */
+    bool first_changed; /* graviton: a page has changed something of that */
+    JSView view; /* graviton: see js_sees_first() */
     JSPropCacheEntry prop_cache[1 << JS_PROP_CACHE_BITS];
     JSShapeCacheEntry shape_cache[1 << JS_SHAPE_CACHE_BITS];
     uint8_t shape_seen[JS_SHAPE_SEEN_SIZE];
@@ -691,6 +706,10 @@ struct JSContext {
     JSAtom brands[3]; /* graviton: see JS_SetBrands() */
     JSValue far_func; /* graviton: see JS_SetBrands() */
     JSAtom own_script; /* graviton: see JS_DefineKept(). Its functions keep the name */
+    char *next_file; /* graviton: see JS_SetScriptStart() */
+    int next_line, next_col;
+    bool next_injected;
+    bool first_shadowed; /* graviton: a page has a class or constant named like something of JS_KeepFirst() */
 };
 
 typedef union JSFloat64Union {
@@ -978,6 +997,7 @@ typedef struct JSFunctionBytecode {
     uint8_t has_template : 1; /* graviton: or a function within has; only known for those from bytecode */
     uint8_t guard : 3; /* graviton: JS_GUARD_x */
     uint8_t rejects : 1; /* graviton: what the guard says is a promise */
+    uint8_t injected : 1; /* graviton: see JS_SetScriptStart() */
     uint8_t ctor_props; /* graviton: how many properties the objects made by this constructor get */
     int byte_code_len;
     JSAtom func_name;
@@ -1401,6 +1421,18 @@ static inline JSShapeProperty *find_own_property1(JSObject *p, JSAtom atom);
 static no_inline void js_init_function_props(JSObject *p);
 static bool js_class_has_bytecode(JSClassID class_id);
 static bool js_is_own_script(JSContext *ctx, JSAtom filename);
+static bool js_sees_first(JSContext *ctx);
+static JSShapeProperty *js_first_property(JSRuntime *rt, JSProperty **ppr, JSObject *p, JSAtom atom);
+/* why something of js_keep_first() changes */
+#define JS_FIRST_DEFINE 0
+#define JS_FIRST_SET    1
+#define JS_FIRST_DELETE 2
+static int js_keep_first(JSContext *ctx, JSObject *p, JSAtom prop, int why);
+static void js_mark_first(JSValueConst val);
+static JSValue js_reflect_get(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv);
+static JSValue js_reflect_has(JSContext *ctx, JSValueConst this_val,
+                              int argc, JSValueConst *argv);
 static JSValue js_rejected(JSContext *ctx);
 static JSValue js_kept_get(JSContext *ctx, JSValueConst this_val, int argc,
                            JSValueConst *argv, int magic, JSValueConst *data);
@@ -3224,6 +3256,7 @@ void JS_FreeRuntime(JSRuntime *rt)
 
     assert(!js_has_gc_objects(rt));
     js_free_rt(rt, rt->no_prop_holder);
+    JS_FreeAtomRT(rt, rt->first_atom);
 
     /* free the classes */
     for(i = 0; i < rt->class_count; i++) {
@@ -3310,6 +3343,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     }
     js_free_rt(rt, rt->atom_array);
     js_free_rt(rt, rt->inner_names);
+    js_free_rt(rt, rt->own_lists);
     js_free_rt(rt, rt->atom_hash);
     js_free_rt(rt, rt->shape_hash);
 #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
@@ -3634,6 +3668,7 @@ void JS_FreeContext(JSContext *ctx)
 #endif
 
     js_free_modules(ctx, JS_FREE_MODULE_ALL);
+    js_free(ctx, ctx->next_file); /* graviton */
 
     JS_FreeValue(ctx, ctx->global_obj);
     JS_FreeValue(ctx, ctx->place_at);
@@ -6867,6 +6902,12 @@ static inline JSShapeCacheEntry *js_shape_cache_slot(JSRuntime *rt, uint64_t key
     return &rt->shape_cache[hash64(key) >> (64 - JS_SHAPE_CACHE_BITS)];
 }
 
+/* an object that was there before the page, see JS_KeepFirst(). None of them is an error */
+#define JS_IS_FIRST(p) ((p)->is_uncatchable_error)
+/* in JSPropCacheEntry.flags: a page has changed this property of something that
+   was there first. What the page sees is in the entry, see js_sees_first() */
+#define JS_PROP_FIRST JS_PROP_LENGTH
+
 /* whether what is special about an exotic object are only its numbers, which
    never are in the cache: arrays, and what has got JS_GivePlaces() */
 static inline bool js_has_only_places(const JSObject *p)
@@ -6908,11 +6949,17 @@ static no_inline JSPropCacheEntry *js_prop_cache_fill(JSRuntime *rt, JSObject *p
     JSObject *p1 = p;
     JSShapeProperty *prs;
     uint64_t key;
-    bool late = false;
+    bool late = false, first = false;
+    JSProperty *pr;
 
     if (__JS_AtomIsTaggedInt(atom))
         return NULL; /* arrays have these elsewhere */
-    while (!(prs = find_own_property1(p1, atom))) {
+    for(;;) {
+        if (unlikely(JS_IS_FIRST(p1)) && js_first_property(rt, &pr, p1, atom))
+            first = true;
+        prs = find_own_property1(p1, atom);
+        if (prs)
+            break;
         /* the other exotic objects may have more properties than their shape says */
         if (p1->is_exotic) {
             if (!js_has_only_places(p1))
@@ -6939,11 +6986,11 @@ static no_inline JSPropCacheEntry *js_prop_cache_fill(JSRuntime *rt, JSObject *p
     e->key = key;
     if (prs) {
         e->idx = prs - get_shape_prop(p1->shape);
-        e->flags = prs->flags;
+        e->flags = (prs->flags & ~JS_PROP_LENGTH) | (first ? JS_PROP_FIRST : 0);
         e->holder = p1 == p ? NULL : p1;
     } else {
         e->idx = 0;
-        e->flags = 0;
+        e->flags = first ? JS_PROP_FIRST : 0;
         e->holder = rt->no_prop_holder;
     }
     e->epoch = p1 == p ? 0 : rt->proto_epoch;
@@ -10367,6 +10414,10 @@ static JSValue js_error_stack_text(JSContext *ctx, JSValueConst obj, JSValue cal
 
 /* graviton: whether a function belongs to another context. Those of extensions share a runtime with the
    page, and neither must get at the functions of the other. */
+static JSValue js_function_call(JSContext *ctx, JSValueConst this_val,
+                                int argc, JSValueConst *argv);
+static JSValue js_function_apply(JSContext *ctx, JSValueConst this_val,
+                                 int argc, JSValueConst *argv, int magic);
 static bool js_frame_elsewhere(JSContext *ctx, JSObject *p)
 {
     if (js_class_has_bytecode(p->class_id))
@@ -10378,24 +10429,124 @@ static bool js_frame_elsewhere(JSContext *ctx, JSObject *p)
 
 /* if filename != NULL, an additional level is added with the filename
    and line number information (used for parse error). */
-/* graviton: 0 for a function of the page, 1 for one of the browser's own script, 2 for the one there that
-   calls a function of another window. */
+/* graviton: start. What a page sees of the stack are its own functions and
+   those of the language that it has called. Browsers are not made of scripts,
+   so nothing there tells of ours, nor of the native functions of the browser. */
+
+/* what eval() and Function() run has this name */
+static bool js_is_input(JSRuntime *rt, JSAtom filename)
+{
+    JSAtomStruct *p = __JS_AtomIsTaggedInt(filename) ? NULL : rt->atom_array[filename];
+    return p && !p->is_wide_char && p->len == 7 && !memcmp(str8(p), "<input>", 7);
+}
+
+/* modules without a file of their own are called like the page and then '#inline1' */
+static int js_shown_length(const char *name)
+{
+    const char *p = strstr(name, "#inline"), *q;
+
+    if (!p)
+        return strlen(name);
+    for(q = p + 7; *q >= '0' && *q <= '9'; q++);
+    return *q || q == p + 7 ? strlen(name) : p - name;
+}
+
+static bool js_is_hidden_file(JSRuntime *rt, JSAtom filename)
+{
+    static const char names[][11] = { "dom", "intl", "hide", "chrome", "scriptlets" };
+    JSAtomStruct *p;
+    int i, len;
+
+    if (filename == JS_ATOM_NULL || __JS_AtomIsTaggedInt(filename))
+        return false;
+    p = rt->atom_array[filename];
+    len = (int)p->len - 9;
+    if (p->is_wide_char || len < 3 || len > 10 || memcmp(str8(p), "graviton:", 9))
+        return false;
+    for(i = 0; i < countof(names); i++) {
+        if (!strncmp(names[i], (const char *)str8(p) + 9, len) && (len == 10 || !names[i][len]))
+            return true;
+    }
+    return false;
+}
+
+/* 0 for a function of the page, 1 for one of the browser's own scripts, 2 for the
+   one there that calls a function of another window, and 3 for the one that
+   another window calls. */
 static int js_frame_kind(JSContext *ctx, JSValueConst func, JSFunctionBytecode *b)
 {
-    const char *file, *name;
-    int kind = 0;
+    const char *name;
+    int kind = 1;
 
-    if (!b->filename)
+    if (!js_is_hidden_file(ctx->rt, b->filename))
         return 0;
-    file = JS_AtomToCString(ctx, b->filename);
-    if (file && !strcmp(file, "graviton:dom")) {
-        name = get_func_name(ctx, func);
-        kind = name && !strcmp(name, "winFnCall") ? 2 : 1;
-        JS_FreeCString(ctx, name);
-    }
-    JS_FreeCString(ctx, file);
+    name = get_func_name(ctx, func);
+    if (name)
+        kind = !strcmp(name, "winFnCall") ? 2 : !strcmp(name, "bridgeEntry") ? 3 : 1;
+    JS_FreeCString(ctx, name);
     return kind;
 }
+
+/* whether a page does not see this call of a native function */
+static bool js_hides_native(JSContext *ctx, JSStackFrame *sf)
+{
+    JSRuntime *rt = ctx->rt;
+    JSObject *p = JS_VALUE_GET_OBJ(sf->cur_func);
+    JSCFunction *f;
+    int i, j;
+
+    for(sf = sf->prev_frame; sf; sf = sf->prev_frame) {
+        JSObject *q = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (js_class_has_bytecode(q->class_id)) {
+            if (js_is_hidden_file(rt, q->u.func.function_bytecode->filename))
+                return true;
+            break;
+        }
+        if (q->class_id == JS_CLASS_C_FUNCTION &&
+            (q->u.cfunc.c_function.generic == JS_ApplyForPage || q->u.cfunc.c_function.generic == JS_ConstructForPage))
+            break;
+    }
+    if (!sf)
+        return ctx->own_script != JS_ATOM_NULL;
+    if (p->class_id != JS_CLASS_C_FUNCTION)
+        return false;
+    f = p->u.cfunc.c_function.generic;
+    if (f == js_function_call || p->u.cfunc.c_function.generic_magic == js_function_apply)
+        return true;
+    for(i = 0; i < rt->own_list_count; i++) {
+        const JSCFunctionListEntry *tab = rt->own_lists[i].tab;
+        for(j = 0; j < rt->own_lists[i].len; j++) {
+            if (tab[j].def_type == JS_DEF_CFUNC && tab[j].u.func.cfunc.generic == f)
+                return true;
+        }
+    }
+    return false;
+}
+
+/* The same as JS_SetPropertyFunctionList() for functions of the browser. */
+int JS_SetBrowserFunctions(JSContext *ctx, JSValueConst obj, const JSCFunctionListEntry *tab, int len)
+{
+    JSRuntime *rt = ctx->rt;
+    int i;
+
+    for(i = 0; i < rt->own_list_count && rt->own_lists[i].tab != tab; i++);
+    if (i == rt->own_list_count) {
+        if (js_resize_array(ctx, (void **)&rt->own_lists, sizeof(rt->own_lists[0]),
+                            &rt->own_list_size, rt->own_list_count + 1))
+            return -1;
+        rt->own_lists[i].tab = tab;
+        rt->own_lists[i].len = len;
+        rt->own_list_count++;
+    }
+    return JS_SetPropertyFunctionList(ctx, obj, tab, len);
+}
+
+/* For those who look for faults in the browser's scripts. */
+void JS_ShowOwnFrames(JSRuntime *rt)
+{
+    rt->own_frames = true;
+}
+/* graviton: end */
 
 /* graviton: what a page has set on 'Error', which has nothing of that name
    before. A getter is not asked, as no script may run here. */
@@ -10496,7 +10647,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         js_dbuf_init(ctx, &dbuf);
         if (stack_trace_limit == 0)
             goto done;
-        if (filename) {
+        if (filename && strcmp(filename, "<input>")) { /* graviton: eval() and JSON.parse() */
             i++;
             dbuf_printf(&dbuf, "    at %s", filename);
             if (line_num != -1)
@@ -10542,6 +10693,12 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             /* graviton: a function of another window that runs in this one is a single call, however
                it gets there (winFnCall() in dom.js). */
             switch (js_frame_kind(ctx, sf->cur_func, b)) {
+            case 1:
+                if (!rt->own_frames)
+                    continue;
+                break;
+            case 3:
+                goto done;
             case 2:
                 if (has_prepare) {
                     while (i > page_i) {
@@ -10560,18 +10717,27 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                 page = true;
                 break;
             }
+        } else if (!page && !rt->own_frames && js_hides_native(ctx, sf)) {
+            continue;
         }
 
         if (has_prepare) {
             js_new_callsite_data(ctx, &csd[i], sf);
         } else {
             /* func_name_str is UTF-8 encoded if needed */
+            /* graviton: as in other browsers the position is without brackets if there is no name */
+            bool input = b && b->filename && js_is_input(ctx->rt, b->filename), named;
+            bool nameless = input || (b && b->injected);
             func_name_str = get_func_name(ctx, sf->cur_func);
-            if (!func_name_str || func_name_str[0] == '\0')
+            str1 = func_name_str ? func_name_str : "";
+            if (!strcmp(str1, "<eval>"))
+                str1 = input ? "eval" : "";
+            named = str1[0] != '\0';
+            if (!named && !(b && sf->cur_pc)) {
                 str1 = "<anonymous>";
-            else
-                str1 = func_name_str;
-            dbuf_printf(&dbuf, "    at %s", str1);
+                named = true;
+            }
+            dbuf_printf(&dbuf, named ? "    at %s (" : "    at ", str1);
             JS_FreeCString(ctx, func_name_str);
 
             if (b && sf->cur_pc) {
@@ -10582,18 +10748,20 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                 pc = sf->cur_pc - b->byte_code_buf - 1;
                 line_num1 = find_line_num(ctx, b, pc, &col_num1);
                 atom_str = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
-                dbuf_printf(&dbuf, " (%s", atom_str ? atom_str : "<null>");
+                dbuf_printf(&dbuf, "%.*s", nameless || !atom_str ? 11 : js_shown_length(atom_str),
+                            nameless || !atom_str ? "<anonymous>" : atom_str);
                 JS_FreeCString(ctx, atom_str);
                 if (line_num1 != -1)
                     dbuf_printf(&dbuf, ":%d:%d", line_num1, col_num1);
-                dbuf_putc(&dbuf, ')');
+                if (named)
+                    dbuf_putc(&dbuf, ')');
             } else if (b) {
                 // FIXME(bnoordhuis) Missing `sf->cur_pc = pc` in bytecode
                 // handler in JS_CallInternal. Almost never user observable
                 // except with intercepting JS proxies that throw exceptions.
-                dbuf_printf(&dbuf, " (missing)");
+                dbuf_printf(&dbuf, "missing)");
             } else {
-                dbuf_printf(&dbuf, " (native)");
+                dbuf_printf(&dbuf, "<anonymous>)");
             }
             dbuf_putc(&dbuf, '\n');
         }
@@ -11400,7 +11568,15 @@ static int JS_AutoInitProperty(JSContext *ctx, JSObject *p, JSAtom prop,
     }
     js_autoinit_free(ctx->rt, pr);
     pr->u.value = val;
+    if (unlikely(JS_IS_FIRST(p)))
+        js_mark_first(val);
     return 0;
+}
+
+/* graviton: for what js_first_property() has found: it was not there first */
+static inline bool js_is_later(const JSShapeProperty *prs, const JSProperty *pr)
+{
+    return (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && JS_IsUninitialized(pr->u.value);
 }
 
 static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
@@ -11411,6 +11587,7 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
     JSProperty *pr;
     JSShapeProperty *prs;
     uint32_t tag;
+    bool first; /* graviton: see js_sees_first() */
 
     tag = JS_VALUE_GET_TAG(obj);
     if (unlikely(tag != JS_TAG_OBJECT)) {
@@ -11466,7 +11643,12 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
     {
         JSRuntime *rt = ctx->rt;
         JSPropCacheEntry *e = js_prop_cache_get(rt, p, prop);
-        if (likely(e || (e = js_prop_cache_fill(rt, p, prop)) != NULL)) {
+        first = false;
+        if (!e)
+            e = js_prop_cache_fill(rt, p, prop);
+        if (unlikely(!e || (e->flags & JS_PROP_FIRST)) && rt->first_changed)
+            first = js_sees_first(ctx);
+        if (likely(e && !first)) {
             pr = js_prop_cache_props(p, e);
             if (unlikely(!pr)) {
                 js_init_function_props(p);
@@ -11487,7 +11669,11 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
     }
 
     for(;;) {
-        prs = find_own_property(&pr, p, prop);
+        prs = first ? js_first_property(ctx->rt, &pr, p, prop) : NULL;
+        if (!prs)
+            prs = find_own_property(&pr, p, prop);
+        else if (js_is_later(prs, pr))
+            prs = NULL;
         if (prs) {
             /* found */
             if (unlikely(prs->flags & JS_PROP_TMASK)) {
@@ -12333,6 +12519,8 @@ static JSValueConst js_peek_property(JSContext *ctx, JSObject *p, JSAtom prop)
         e = js_prop_cache_fill(ctx->rt, p, prop);
     if (!e || (e->flags & JS_PROP_TMASK))
         return JS_UNDEFINED;
+    if (unlikely(e->flags & JS_PROP_FIRST) && js_sees_first(ctx))
+        return JS_UNDEFINED;
     props = js_prop_cache_props(p, e);
     return props ? props[e->idx].u.value : JS_UNDEFINED;
 }
@@ -12344,14 +12532,26 @@ int JS_HasProperty(JSContext *ctx, JSValueConst obj, JSAtom prop)
     int ret;
     JSValue obj1;
     JSPropCacheEntry *e; /* graviton */
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    bool first = false;
 
     if (unlikely(JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT))
         return false;
     p = JS_VALUE_GET_OBJ(obj);
     e = js_prop_cache_get(ctx->rt, p, prop);
-    if (e || (e = js_prop_cache_fill(ctx->rt, p, prop)) != NULL)
+    if (!e)
+        e = js_prop_cache_fill(ctx->rt, p, prop);
+    if (unlikely(!e || (e->flags & JS_PROP_FIRST)) && ctx->rt->first_changed)
+        first = js_sees_first(ctx);
+    if (e && !first)
         return e->holder != ctx->rt->no_prop_holder;
     for(;;) {
+        if (first && (prs = js_first_property(ctx->rt, &pr, p, prop)) != NULL) {
+            if (!js_is_later(prs, pr))
+                return true;
+            goto next;
+        }
         if (p->is_exotic) {
             const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
             if (em && em->has_property) {
@@ -12376,6 +12576,7 @@ int JS_HasProperty(JSContext *ctx, JSValueConst obj, JSAtom prop)
                 return false;
             }
         }
+    next:
         p = p->shape->proto;
         if (!p)
             break;
@@ -12733,6 +12934,8 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
     uint32_t lpr_idx;
     intptr_t h, h1;
 
+    if (unlikely(JS_IS_FIRST(p)) && js_keep_first(ctx, p, atom, JS_FIRST_DELETE))
+        return -1;
  redo:
     sh = p->shape;
     h1 = hash_atom(atom, sh->prop_hash_mask);
@@ -12827,6 +13030,289 @@ static bool js_is_own_script(JSContext *ctx, JSAtom filename)
     }
     return false;
 }
+
+/* graviton: start. What was there before the page: the objects of the language
+   and of the browser. A page may change them, and the browser's own script must
+   neither be misled by that nor be seen using them, as browsers are not made
+   of such scripts. So what a page changes there is put aside first: in an
+   object that is a property of the changed one, under 'first_atom'. What a page
+   adds is there as JS_UNINITIALIZED. Where the browser's script runs, be it by
+   way of a native function, lookups find what was there first. */
+
+static bool js_is_own_file(JSContext *ctx, JSAtom filename)
+{
+    JSAtomStruct *p;
+
+    if (filename == ctx->own_script)
+        return true;
+    if (filename == JS_ATOM_NULL || __JS_AtomIsTaggedInt(filename))
+        return false;
+    p = ctx->rt->atom_array[filename];
+    return !p->is_wide_char && p->len == 13 && !memcmp(str8(p), "graviton:intl", 13);
+}
+
+/* whether the script that looks for something now is the browser's */
+static no_inline bool js_sees_first(JSContext *ctx)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSObject *p;
+    bool asked = false;
+
+    if (!ctx->rt->first_changed || ctx->own_script == JS_ATOM_NULL)
+        return false;
+    for(;; sf = sf->prev_frame) {
+        if (ctx->rt->view.kind && sf == ctx->rt->view.at)
+            return ctx->rt->view.kind == JS_VIEW_OWN;
+        if (!sf || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+            return false;
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (js_class_has_bytecode(p->class_id)) {
+            if (!asked)
+                return js_is_own_file(ctx, p->u.func.function_bytecode->filename);
+            asked = false; /* that one only answers */
+        } else if (p->class_id == JS_CLASS_C_FUNCTION) {
+            JSCFunction *f = p->u.cfunc.c_function.generic;
+            if (f == JS_ApplyForPage || f == JS_ConstructForPage || f == JS_GetForPage || f == JS_HasForPage)
+                return false;
+            if (f == JS_GetForAsker || f == JS_HasForAsker)
+                asked = true;
+        }
+    }
+}
+/* What an asynchronous function gives back, or waits for, is looked at when it
+   no longer runs: as if it did, and not for whoever is on the stack then. */
+static JSView js_view_as(JSContext *ctx, bool own)
+{
+    JSView was = ctx->rt->view;
+
+    ctx->rt->view.at = ctx->rt->current_stack_frame;
+    ctx->rt->view.kind = own ? JS_VIEW_OWN : JS_VIEW_PAGE;
+    return was;
+}
+
+static bool js_is_own_async(JSContext *ctx, JSAsyncFunctionData *s)
+{
+    JSObject *p;
+
+    if (!ctx->rt->first_changed || JS_VALUE_GET_TAG(s->func_state.frame.cur_func) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(s->func_state.frame.cur_func);
+    return js_class_has_bytecode(p->class_id) &&
+        js_is_own_file(ctx, p->u.func.function_bytecode->filename);
+}
+
+/* what has been put aside, or NULL if the property is as it was */
+static no_inline JSShapeProperty *js_first_property(JSRuntime *rt, JSProperty **ppr,
+                                                    JSObject *p, JSAtom atom)
+{
+    JSProperty *pr;
+
+    if (!JS_IS_FIRST(p) || !rt->first_changed || !find_own_property(&pr, p, rt->first_atom))
+        return NULL;
+    return find_own_property(ppr, JS_VALUE_GET_OBJ(pr->u.value), atom);
+}
+
+bool JS_IsRunning(JSContext *ctx)
+{
+    return ctx->rt->current_stack_frame != NULL;
+}
+
+/* whether the function that runs is one of a page */
+static bool js_page_runs(JSContext *ctx)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSObject *p;
+
+    for(; sf && JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT; sf = sf->prev_frame) {
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+        if (js_class_has_bytecode(p->class_id))
+            return !js_is_own_file(ctx, p->u.func.function_bytecode->filename);
+        if (p->class_id == JS_CLASS_C_FUNCTION &&
+            (p->u.cfunc.c_function.generic == JS_ApplyForPage ||
+             p->u.cfunc.c_function.generic == JS_ConstructForPage))
+            return true;
+    }
+    return false;
+}
+
+/* whether the first letter is a capital one: of the window only classes and
+   the like are kept, all else there are variables of the page */
+static bool js_is_class_name(JSRuntime *rt, JSAtom atom)
+{
+    JSAtomStruct *p;
+    int c;
+
+    if (__JS_AtomIsTaggedInt(atom))
+        return false;
+    p = rt->atom_array[atom];
+    if (p->atom_type != JS_ATOM_TYPE_STRING || p->len == 0)
+        return false;
+    c = string_get(p, 0);
+    return c >= 'A' && c <= 'Z';
+}
+
+/* Before 'prop' of 'p', for which JS_IS_FIRST() is true, is changed. 'p' may
+   get another property. Returns -1 if there is no memory. */
+static no_inline int js_keep_first(JSContext *ctx, JSObject *p, JSAtom prop, int why)
+{
+    JSRuntime *rt = ctx->rt;
+    JSShapeProperty *prs;
+    JSProperty *pr, *pr1;
+    JSPropCacheEntry *e;
+    JSObject *o;
+    JSValue obj;
+    bool window = p == JS_VALUE_GET_OBJ(ctx->global_obj);
+    int flags;
+
+    if (p->class_id == JS_CLASS_ERROR || __JS_AtomIsTaggedInt(prop) ||
+        JS_AtomGetKind(ctx, prop) == JS_ATOM_KIND_PRIVATE)
+        return 0;
+    if (window && !js_is_class_name(rt, prop))
+        return 0;
+    if (js_first_property(rt, &pr, p, prop) || !js_page_runs(ctx))
+        return 0;
+ again:
+    prs = find_own_property(&pr, p, prop);
+    if (prs) {
+        switch(prs->flags & JS_PROP_TMASK) {
+        case JS_PROP_AUTOINIT:
+            if (JS_AutoInitProperty(ctx, p, prop, pr, prs))
+                return -1;
+            goto again;
+        case JS_PROP_VARREF:
+            return 0;
+        case JS_PROP_GETSET:
+            if (why == JS_FIRST_SET)
+                return 0;
+            break;
+        }
+        if (window && ((prs->flags & JS_PROP_TMASK) || !JS_IsObject(pr->u.value)))
+            return 0;
+    } else {
+        if (why == JS_FIRST_DELETE || window)
+            return 0;
+        if (why == JS_FIRST_SET) {
+            /* a setter takes it, or it cannot be set */
+            e = js_prop_cache_get(rt, p, prop);
+            if (!e)
+                e = js_prop_cache_fill(rt, p, prop);
+            if (e && e->holder != rt->no_prop_holder &&
+                (e->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE)) != JS_PROP_WRITABLE)
+                return 0;
+        }
+    }
+    if (rt->first_atom == JS_ATOM_NULL) {
+        obj = JS_NewPrivateSymbol(ctx, "first");
+        if (JS_IsException(obj))
+            return -1;
+        rt->first_atom = js_symbol_to_atom(ctx, obj); /* takes the reference */
+    }
+    if (find_own_property(&pr, p, rt->first_atom)) {
+        o = JS_VALUE_GET_OBJ(pr->u.value);
+    } else {
+        obj = JS_NewObjectProto(ctx, JS_NULL);
+        if (JS_IsException(obj))
+            return -1;
+        pr = add_property(ctx, p, rt->first_atom, 0);
+        if (!pr) {
+            JS_FreeValue(ctx, obj);
+            return -1;
+        }
+        pr->u.value = obj;
+        o = JS_VALUE_GET_OBJ(obj);
+    }
+    prs = find_own_property(&pr, p, prop);
+    flags = prs ? prs->flags & ~JS_PROP_LENGTH : 0;
+    pr1 = add_property(ctx, o, prop, flags);
+    if (!pr1)
+        return -1;
+    if (!prs) {
+        pr1->u.value = JS_UNINITIALIZED;
+    } else if ((flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
+        JSObject *getter = pr->u.getset->getter, *setter = pr->u.getset->setter;
+        JSGetSet *gs = js_new_getset(ctx, getter, setter);
+        if (!gs) {
+            /* as if it had never been there */
+            delete_property(ctx, o, prop);
+            return -1;
+        }
+        pr1->u.getset = gs;
+    } else {
+        pr1->u.value = js_dup(pr->u.value);
+    }
+    rt->first_changed = true;
+    js_proto_changed(rt);
+    p->shape->id = 0;
+    return 0;
+}
+
+static void js_mark_first(JSValueConst val)
+{
+    JSObject *p;
+
+    while (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT) {
+        p = JS_VALUE_GET_OBJ(val);
+        if (p->class_id == JS_CLASS_ERROR || p->class_id == JS_CLASS_PROXY || JS_IS_FIRST(p))
+            break;
+        JS_IS_FIRST(p) = true;
+        val = p->shape->proto ? JS_MKPTR(JS_TAG_OBJECT, p->shape->proto) : JS_NULL;
+    }
+}
+
+/* All that is there now was there before the page: the classes in the global
+   object, their prototypes, and the 'count' objects in 'tab'. */
+int JS_KeepFirst(JSContext *ctx, int count, JSValueConst *tab)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(ctx->global_obj), *c;
+    JSShapeProperty *prs, *prs1;
+    JSProperty *pr;
+    int i;
+
+    for(i = 0; i < ctx->rt->class_count; i++)
+        js_mark_first(ctx->class_proto[i]);
+    js_mark_first(ctx->function_proto);
+    js_mark_first(ctx->iterator_ctor);
+    js_mark_first(ctx->async_iterator_proto);
+    for(i = 0; i < count; i++)
+        js_mark_first(tab[i]);
+    for(i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL || (prs->flags & JS_PROP_TMASK) ||
+            JS_VALUE_GET_TAG(p->prop[i].u.value) != JS_TAG_OBJECT ||
+            !js_is_class_name(ctx->rt, prs->atom))
+            continue;
+        c = JS_VALUE_GET_OBJ(p->prop[i].u.value);
+        js_mark_first(p->prop[i].u.value);
+        prs1 = find_own_property(&pr, c, JS_ATOM_prototype);
+        if (prs1 && !(prs1->flags & JS_PROP_TMASK))
+            js_mark_first(pr->u.value);
+    }
+    JS_IS_FIRST(p) = true;
+    return 0;
+}
+
+/* Reflect.get() and Reflect.has() for the handlers of proxies of the browser's
+   script: they find what the page would find, or what whoever has asked the
+   proxy would */
+JSValue JS_GetForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    return argc < 2 ? JS_ThrowTypeError(ctx, "get") : js_reflect_get(ctx, this_val, argc, argv);
+}
+
+JSValue JS_HasForPage(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    return argc < 2 ? JS_ThrowTypeError(ctx, "has") : js_reflect_has(ctx, this_val, argc, argv);
+}
+
+JSValue JS_GetForAsker(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    return argc < 2 ? JS_ThrowTypeError(ctx, "get") : js_reflect_get(ctx, this_val, argc, argv);
+}
+
+JSValue JS_HasForAsker(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    return argc < 2 ? JS_ThrowTypeError(ctx, "has") : js_reflect_has(ctx, this_val, argc, argv);
+}
+/* graviton: end */
 
 /* graviton: the getter of a property that JS_DefineKept() has made */
 static JSValue js_kept_get(JSContext *ctx, JSValueConst this_val, int argc,
@@ -13108,11 +13594,13 @@ static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop
     }
 
     /* graviton: here 'obj' and 'this_obj' are the same object */
+    if (unlikely(JS_IS_FIRST(p)) && js_keep_first(ctx, p, prop, JS_FIRST_SET))
+        goto fail;
     if (likely(!p->is_exotic)) {
         JSPropCacheEntry *e = js_prop_cache_get(ctx->rt, p, prop);
         if (!e)
             e = js_prop_cache_fill(ctx->rt, p, prop);
-        if (e) {
+        if (e && !(unlikely(e->flags & JS_PROP_FIRST) && js_sees_first(ctx))) {
             if (e->holder == NULL) {
                 if (likely((e->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE)) == JS_PROP_WRITABLE)) {
                     if (unlikely(!p->prop))
@@ -13269,7 +13757,12 @@ retry:
             break;
 
     retry2:
-        prs = find_own_property(&pr, p1, prop);
+        prs = unlikely(ctx->rt->first_changed) && JS_IS_FIRST(p1) && js_sees_first(ctx) ?
+            js_first_property(ctx->rt, &pr, p1, prop) : NULL;
+        if (!prs)
+            prs = find_own_property(&pr, p1, prop);
+        else if (js_is_later(prs, pr))
+            prs = NULL;
         if (prs) {
             if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET) {
                 return call_setter(ctx, pr->u.getset, this_obj, val, flags);
@@ -13872,6 +14365,8 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
         return -1;
     }
     p = JS_VALUE_GET_OBJ(this_obj);
+    if (unlikely(JS_IS_FIRST(p)) && js_keep_first(ctx, p, prop, JS_FIRST_DEFINE))
+        return -1;
 
  redo_prop_update:
     prs = find_own_property(&pr, p, prop);
@@ -14405,6 +14900,9 @@ static int JS_DefineGlobalVar(JSContext *ctx, JSAtom prop, int def_flags)
         return 0;
     if (!p->extensible)
         return 0;
+    if ((def_flags & DEFINE_GLOBAL_LEX_VAR) && js_is_class_name(ctx->rt, prop) &&
+        find_own_property1(JS_VALUE_GET_OBJ(ctx->global_obj), prop))
+        ctx->rt->first_changed = ctx->first_shadowed = true;
     pr = add_property(ctx, p, prop, flags);
     if (unlikely(!pr))
         return -1;
@@ -14449,7 +14947,7 @@ static JSValue JS_GetGlobalVar(JSContext *ctx, JSAtom prop,
     if (likely(e && e->holder == ctx->rt->no_prop_holder))
         goto not_lexical;
     prs = find_own_property(&pr, p, prop);
-    if (prs) {
+    if (prs && !(unlikely(ctx->first_shadowed) && js_sees_first(ctx))) {
         /* XXX: should handle JS_PROP_TMASK properties */
         if (unlikely(JS_IsUninitialized(pr->u.value)))
             return JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
@@ -14461,7 +14959,7 @@ static JSValue JS_GetGlobalVar(JSContext *ctx, JSAtom prop,
     /* fast path */
     p = JS_VALUE_GET_OBJ(ctx->global_obj);
     e = js_prop_cache_get(ctx->rt, p, prop);
-    if (likely(e && e->holder != ctx->rt->no_prop_holder && !(e->flags & JS_PROP_TMASK)))
+    if (likely(e && e->holder != ctx->rt->no_prop_holder && !(e->flags & (JS_PROP_TMASK | JS_PROP_FIRST))))
         return js_dup(js_prop_cache_props(p, e)[e->idx].u.value);
     return JS_GetPropertyInternal(ctx, ctx->global_obj, prop,
                                  ctx->global_obj, throw_ref_error);
@@ -14537,6 +15035,14 @@ static inline int JS_SetGlobalVar(JSContext *ctx, JSAtom prop, JSValue val,
 
     p = JS_VALUE_GET_OBJ(ctx->global_obj);
     prs = find_own_property(&pr, p, prop);
+    if (prs && unlikely(JS_IS_FIRST(p)) && !(prs->flags & JS_PROP_TMASK) &&
+        JS_IsObject(pr->u.value) && js_is_class_name(ctx->rt, prop)) {
+        if (js_keep_first(ctx, p, prop, JS_FIRST_SET)) {
+            JS_FreeValue(ctx, val);
+            return -1;
+        }
+        prs = find_own_property(&pr, p, prop);
+    }
     if (prs) {
         if (likely((prs->flags & (JS_PROP_TMASK | JS_PROP_WRITABLE |
                                   JS_PROP_LENGTH)) == JS_PROP_WRITABLE)) {
@@ -14806,6 +15312,7 @@ static JSValue JS_ToPrimitiveFree(JSContext *ctx, JSValue val, int hint)
 {
     int i;
     bool force_ordinary;
+    JSView view; /* graviton */
 
     JSAtom method_name;
     JSValue method, ret;
@@ -14814,7 +15321,10 @@ static JSValue JS_ToPrimitiveFree(JSContext *ctx, JSValue val, int hint)
     force_ordinary = hint & HINT_FORCE_ORDINARY;
     hint &= ~HINT_FORCE_ORDINARY;
     if (!force_ordinary) {
+        /* graviton: what a page hands over becomes text the way the page sees it */
+        view = js_view_as(ctx, false);
         method = JS_GetProperty(ctx, val, JS_ATOM_Symbol_toPrimitive);
+        ctx->rt->view = view;
         if (JS_IsException(method))
             goto exception;
         /* ECMA says *If exoticToPrim is not undefined* but tests in
@@ -14854,7 +15364,9 @@ static JSValue JS_ToPrimitiveFree(JSContext *ctx, JSValue val, int hint)
         } else {
             method_name = JS_ATOM_valueOf;
         }
+        view = js_view_as(ctx, false);
         method = JS_GetProperty(ctx, val, method_name);
+        ctx->rt->view = view;
         if (JS_IsException(method))
             goto exception;
         if (JS_IsFunction(ctx, method)) {
@@ -19843,7 +20355,8 @@ static void js_array_iteration_close(JSContext *ctx, JSValue *it)
     e = js_prop_cache_get(ctx->rt, p, JS_ATOM_return);
     if (!e)
         e = js_prop_cache_fill(ctx->rt, p, JS_ATOM_return);
-    if (unlikely(!e || e->holder != ctx->rt->no_prop_holder)) {
+    if (unlikely(!e || e->holder != ctx->rt->no_prop_holder) &&
+        !(e && (e->flags & JS_PROP_FIRST) && js_sees_first(ctx))) {
         /* one may be on its way already; without memory there is no return() */
         JSValue pending = JS_GetException(ctx);
         obj = js_create_array_iterator(ctx, it[0], 0, NULL, JS_ITERATOR_KIND_VALUE);
@@ -22597,13 +23110,13 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     uint32_t h = js_find_own_index(p->shape, atom);
                     if (likely(h != 0)) {
                         if (unlikely((get_shape_prop(p->shape)[h - 1].flags & JS_PROP_TMASK) ||
-                                     !p->prop))
+                                     !p->prop || JS_IS_FIRST(p)))
                             goto get_field_slow_path;
                         val = js_dup(p->prop[h - 1].u.value);
                     } else {
                         /* graviton: 'e->holder' is not NULL, as it is not here */
                         JSPropCacheEntry *e = js_prop_cache_get(rt, p, atom);
-                        if (unlikely(!e || (e->flags & JS_PROP_TMASK)))
+                        if (unlikely(!e || (e->flags & (JS_PROP_TMASK | JS_PROP_FIRST))))
                             goto get_field_slow_path;
                         val = js_dup(e->holder->prop[e->idx].u.value);
                     }
@@ -22635,7 +23148,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     if (unlikely(!e))
                         goto get_field2_slow_path;
                     props = js_prop_cache_props(p, e);
-                    if (unlikely(!props || (e->flags & JS_PROP_TMASK)))
+                    if (unlikely(!props || (e->flags & (JS_PROP_TMASK | JS_PROP_FIRST))))
                         goto get_field2_slow_path;
                     val = js_dup(props[e->idx].u.value);
                 } else {
@@ -22662,7 +23175,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
                     JSObject *p = JS_VALUE_GET_OBJ(obj);
                     uint32_t h = js_find_own_index(p->shape, atom);
-                    if (unlikely(h == 0 || !p->prop ||
+                    if (unlikely(h == 0 || !p->prop || JS_IS_FIRST(p) ||
                                  (get_shape_prop(p->shape)[h - 1].flags &
                                   (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) !=
                                  JS_PROP_WRITABLE))
@@ -24598,10 +25111,11 @@ static int js_async_function_resolve_create(JSContext *ctx,
 
 static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
 {
-    bool is_success = true;
+    bool is_success = true, own = js_is_own_async(ctx, s); /* graviton */
     JSValue func_ret, ret2;
 
     func_ret = async_func_resume(ctx, &s->func_state);
+    JSView view = js_view_as(ctx, own);
     if (JS_IsException(func_ret)) {
     fail:
         if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception))) {
@@ -24662,6 +25176,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
                 goto fail;
         }
     }
+    ctx->rt->view = view;
     return is_success;
 }
 
@@ -25406,6 +25921,7 @@ typedef struct JSFunctionDef {
     bool is_derived_class_constructor : 1;
     bool in_function_body : 1;
     bool backtrace_barrier : 1;
+    bool injected : 1; /* graviton */
     bool need_home_object : 1;
     bool use_short_opcodes : 1; /* true if short opcodes are used in byte_code */
     bool has_await : 1; /* true if await is used (used in module eval) */
@@ -25552,6 +26068,7 @@ typedef struct JSParseState {
     const uint8_t *buf_start;
     const uint8_t *buf_ptr;
     const uint8_t *buf_end;
+    int first_col; /* graviton: how much is before the first line, see JS_SetScriptStart() */
     const uint8_t *line_start; /* first character of the current line */
     const uint8_t *eol;  // most recently seen end-of-line character
     const uint8_t *mark; // first token character, invariant: eol < mark
@@ -25705,6 +26222,13 @@ static void __attribute((unused)) dump_token(JSParseState *s,
     }
 }
 
+/* graviton: the column of the token, from 1 */
+static inline int js_token_col(const JSParseState *s)
+{
+    int col = s->token.ptr - s->token.line_start + 1;
+    return s->token.line_start == s->buf_start ? col + s->first_col : max_int(1, col);
+}
+
 int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT const char *fmt, ...)
 {
     JSContext *ctx = s->ctx;
@@ -25721,8 +26245,9 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
        as the 1-based offset of the token from the start of its line. */
     int err_col_num = s->token.col_num;
     if (s->token.ptr && s->token.ptr >= s->token.line_start)
-        err_col_num = (int)(s->token.ptr - s->token.line_start) + 1;
-    build_backtrace(ctx, ctx->rt->current_exception, JS_UNDEFINED, s->filename,
+        err_col_num = js_token_col(s);
+    build_backtrace(ctx, ctx->rt->current_exception, JS_UNDEFINED,
+                    s->cur_func && s->cur_func->injected ? "<anonymous>" : s->filename,
                     s->token.line_num, err_col_num, backtrace_flags);
     return -1;
 }
@@ -26736,7 +27261,7 @@ static __exception int next_token(JSParseState *s)
         p++;
         break;
     }
-    s->token.col_num = max_int(1, s->mark - s->eol);
+    s->token.col_num = js_token_col(s); /* graviton */
     s->buf_ptr = p;
 
     //    dump_token(s, &s->token);
@@ -30788,6 +31313,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     FuncCallType call_type;
     int optional_chaining_label;
     int import_line_num, import_col_num;
+    int call_line = -1, call_col = 0; /* graviton: where a call is said to be: at the last name, at 'new', or at the '(' */
     bool accept_lparen = (parse_flags & PF_POSTFIX_CALL) != 0;
 
     call_type = FUNC_CALL_NORMAL;
@@ -30912,8 +31438,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         {
             JSAtom name;
             int identifier_line_num = s->token.line_num;
-            int identifier_col_num =
-                (int)(s->token.ptr - s->line_start) + 1;
+            int identifier_col_num = js_token_col(s); /* graviton */
             if (s->token.u.ident.is_reserved) {
                 return js_parse_error_reserved_identifier(s);
             }
@@ -30951,6 +31476,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     return -1;
                 }
             do_get_var:
+                call_line = identifier_line_num;
+                call_col = identifier_col_num;
                 emit_source_loc_at(s, identifier_line_num, identifier_col_num);
                 emit_op(s, OP_scope_get_var);
                 emit_u32(s, name);
@@ -30977,9 +31504,12 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         }
         break;
     case TOK_NEW:
+        call_line = s->token.line_num;
+        call_col = s->token.col_num;
         if (next_token(s))
             return -1;
         if (s->token.val == '.') {
+            call_line = -1;
             if (next_token(s))
                 return -1;
             if (!token_is_pseudo_keyword(s, JS_ATOM_target))
@@ -30998,6 +31528,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             accept_lparen = true;
             if (s->token.val != '(') {
                 /* new operator on an object */
+                emit_source_loc_at(s, call_line, call_col);
+                call_line = -1;
                 emit_op(s, OP_dup);
                 emit_op(s, OP_call_constructor);
                 emit_u16(s, 0);
@@ -31007,6 +31539,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         }
         break;
     case TOK_SUPER:
+        call_line = s->token.line_num;
+        call_col = s->token.col_num;
         if (next_token(s))
             return -1;
         if (s->token.val == '(') {
@@ -31093,6 +31627,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 return -1;
             has_optional_chain = true;
             if (s->token.val == '(' && accept_lparen) {
+                call_line = -1;
                 goto parse_func_call;
             } else if (s->token.val == '[') {
                 goto parse_array_access;
@@ -31111,12 +31646,19 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 
             /* function call */
         parse_func_call:
+            if (call_line < 0) {
+                call_line = s->token.line_num;
+                call_col = s->token.col_num;
+            }
             if (next_token(s))
                 return -1;
 
             if (call_type == FUNC_CALL_NORMAL) {
             parse_func_call2:
-                emit_source_loc(s);
+                if (call_line < 0) {
+                    call_line = s->token.line_num;
+                    call_col = s->token.col_num;
+                }
                 switch(opcode = get_prev_opcode(fd)) {
                 case OP_get_field:
                     /* keep the object on the stack */
@@ -31286,6 +31828,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 emit_op(s, OP_drop);
 
                 /* apply function call */
+                emit_source_loc_at(s, call_line, call_col);
                 switch(opcode) {
                 case OP_get_field:
                 case OP_scope_get_private_field:
@@ -31330,6 +31873,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 if (next_token(s))
                     return -1;
             emit_func_call:
+                emit_source_loc_at(s, call_line, call_col);
                 switch(opcode) {
                 case OP_get_field:
                 case OP_scope_get_private_field:
@@ -31367,10 +31911,15 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 }
             }
             call_type = FUNC_CALL_NORMAL;
+            call_line = -1;
         } else if (s->token.val == '.') {
             if (next_token(s))
                 return -1;
         parse_property:
+            if (call_type != FUNC_CALL_NEW) {
+                call_line = s->token.line_num;
+                call_col = s->token.col_num;
+            }
             if (s->token.val == TOK_PRIVATE_NAME) {
                 /* private class field */
                 if (get_prev_opcode(fd) == OP_get_super) {
@@ -31415,6 +31964,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             }
             if (next_token(s))
                 return -1;
+            if (call_type != FUNC_CALL_NEW)
+                call_line = -1;
             if (js_parse_expr(s))
                 return -1;
             if (js_parse_expect(s, ']'))
@@ -36731,6 +37282,7 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
     if (parent) {
         list_add_tail(&fd->link, &parent->child_list);
         fd->is_strict_mode = parent->is_strict_mode;
+        fd->injected = parent->injected;
         fd->parent_scope_level = parent->scope_level;
     }
 
@@ -40966,6 +41518,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     b->super_allowed = fd->super_allowed;
     b->arguments_allowed = fd->arguments_allowed;
     b->backtrace_barrier = fd->backtrace_barrier;
+    b->injected = fd->injected;
     b->realm = JS_DupContext(ctx);
 
     add_gc_object(ctx->rt, JS_GC_HEADER(b), JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
@@ -42019,6 +42572,7 @@ static void js_parse_init(JSContext *ctx, JSParseState *s,
     s->filename = filename;
     s->line_num = line;
     s->col_num = 1;
+    s->first_col = 0;
     s->buf_start = s->buf_ptr = (const uint8_t *)input;
     s->buf_end = s->buf_ptr + input_len;
     s->line_start = s->buf_ptr;
@@ -42076,9 +42630,44 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
 
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 /* `export_name` and `input` may be pure ASCII or UTF-8 encoded */
+static JSValue js_eval_at(JSContext *ctx, JSValueConst this_obj,
+                          const char *input, size_t input_len,
+                          const char *filename, int line, int col, bool injected,
+                          int flags, int scope_idx);
+
 static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                                  const char *input, size_t input_len,
                                  const char *filename, int line, int flags, int scope_idx)
+{
+    JSValue ret_val;
+    int eval_type;
+
+    eval_type = flags & JS_EVAL_TYPE_MASK;
+    /* graviton: see JS_SetScriptStart() */
+    char *file = NULL;
+    int col = 0;
+    bool injected = false;
+    if (eval_type != JS_EVAL_TYPE_DIRECT) {
+        file = ctx->next_file;
+        line += ctx->next_line;
+        col = ctx->next_col;
+        injected = ctx->next_injected;
+        ctx->next_file = NULL;
+        ctx->next_line = ctx->next_col = 0;
+        ctx->next_injected = false;
+        if (file)
+            filename = file;
+    }
+    ret_val = js_eval_at(ctx, this_obj, input, input_len, filename, line, col, injected, flags, scope_idx);
+    js_free(ctx, file);
+    return ret_val;
+}
+
+/* as JS_SetScriptStart() has said */
+static JSValue js_eval_at(JSContext *ctx, JSValueConst this_obj,
+                          const char *input, size_t input_len,
+                          const char *filename, int line, int col, bool injected,
+                          int flags, int scope_idx)
 {
     JSParseState s1, *s = &s1;
     int err, eval_type;
@@ -42091,6 +42680,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     bool is_strict_mode;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
+    s->first_col = col;
     skip_shebang(&s->buf_ptr, s->buf_end);
 
     eval_type = flags & JS_EVAL_TYPE_MASK;
@@ -42126,6 +42716,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     s->cur_func = fd;
     fd->eval_type = eval_type;
     fd->has_this_binding = (eval_type != JS_EVAL_TYPE_DIRECT);
+    fd->injected = injected || (b && b->injected);
     fd->backtrace_barrier = ((flags & JS_EVAL_FLAG_BACKTRACE_BARRIER) != 0);
     if (eval_type == JS_EVAL_TYPE_DIRECT) {
         fd->new_target_allowed = b->new_target_allowed;
@@ -42210,6 +42801,26 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 #endif // QJS_DISABLE_PARSER
 
 /* the indirection is needed to make 'eval' optional */
+/* graviton: The next script begins there, in the line and column of a file that
+   it is a part of: 'line' and 'col' are added to its own. 'filename', if it is
+   not NULL, is the name that it gets in place of its own. 'injected': another
+   script has made it, so that it is in no file: in the stacks of errors it has
+   no name. Without any of that, nothing is left of an earlier call. */
+int JS_SetScriptStart(JSContext *ctx, const char *filename, int line, int col, bool injected)
+{
+    js_free(ctx, ctx->next_file);
+    ctx->next_file = NULL;
+    ctx->next_line = line;
+    ctx->next_col = col;
+    ctx->next_injected = injected;
+    if (filename) {
+        ctx->next_file = js_strdup(ctx, filename);
+        if (!ctx->next_file)
+            return -1;
+    }
+    return 0;
+}
+
 static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                                const char *input, size_t input_len,
                                const char *filename, int line, int flags, int scope_idx)
@@ -53556,6 +54167,7 @@ static JSValue js_math_random(JSContext *ctx, JSValueConst this_val,
     return js_float64(u.d - 1.0);
 }
 
+/* graviton: those beyond the roots are in fdmath.h */
 /* use local wrappers for math functions to
    - avoid initializing data with dynamic library entry points.
    - avoid some overhead if the call can be inlined at compile or link time.
@@ -53564,27 +54176,27 @@ static double js_math_fabs(double d) { return fabs(d); }
 static double js_math_floor(double d) { return floor(d); }
 static double js_math_ceil(double d) { return ceil(d); }
 static double js_math_sqrt(double d) { return sqrt(d); }
-static double js_math_acos(double d) { return acos(d); }
-static double js_math_asin(double d) { return asin(d); }
-static double js_math_atan(double d) { return atan(d); }
-static double js_math_atan2(double a, double b) { return atan2(a, b); }
+static double js_math_acos(double d) { return fd_acos(d); }
+static double js_math_asin(double d) { return fd_asin(d); }
+static double js_math_atan(double d) { return fd_atan(d); }
+static double js_math_atan2(double a, double b) { return fd_atan2(a, b); }
 static double js_math_cos(double d) { return cos(d); }
 static double js_math_exp(double d) { return exp(d); }
 static double js_math_log(double d) { return log(d); }
 static double js_math_sin(double d) { return sin(d); }
 static double js_math_tan(double d) { return tan(d); }
 static double js_math_trunc(double d) { return trunc(d); }
-static double js_math_cosh(double d) { return cosh(d); }
-static double js_math_sinh(double d) { return sinh(d); }
+static double js_math_cosh(double d) { return fd_cosh(d); }
+static double js_math_sinh(double d) { return fd_sinh(d); }
 static double js_math_tanh(double d) { return tanh(d); }
-static double js_math_acosh(double d) { return acosh(d); }
-static double js_math_asinh(double d) { return asinh(d); }
-static double js_math_atanh(double d) { return atanh(d); }
-static double js_math_expm1(double d) { return expm1(d); }
-static double js_math_log1p(double d) { return log1p(d); }
+static double js_math_acosh(double d) { return fd_acosh(d); }
+static double js_math_asinh(double d) { return fd_asinh(d); }
+static double js_math_atanh(double d) { return fd_atanh(d); }
+static double js_math_expm1(double d) { return fd_expm1(d); }
+static double js_math_log1p(double d) { return fd_log1p(d); }
 static double js_math_log2(double d) { return log2(d); }
 static double js_math_log10(double d) { return log10(d); }
-static double js_math_cbrt(double d) { return cbrt(d); }
+static double js_math_cbrt(double d) { return fd_cbrt(d); }
 
 static const JSCFunctionListEntry js_math_funcs[] = {
     JS_CFUNC_MAGIC_DEF("min", 2, js_math_min_max, 0 ),
@@ -60949,10 +61561,16 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
     JSValueConst handler, func;
     JSValue res, res2;
     JSValueConst arg;
-    bool is_reject;
+    bool is_reject, own = false; /* graviton */
+    JSObject *p;
 
     assert(argc == 5);
     handler = argv[2];
+    if (unlikely(ctx->rt->first_changed) && JS_VALUE_GET_TAG(handler) == JS_TAG_OBJECT) {
+        p = JS_VALUE_GET_OBJ(handler);
+        own = js_class_has_bytecode(p->class_id) &&
+            js_is_own_file(ctx, p->u.func.function_bytecode->filename);
+    }
     is_reject = JS_ToBool(ctx, argv[3]);
     arg = argv[4];
 
@@ -60978,7 +61596,9 @@ static JSValue promise_reaction_job(JSContext *ctx, int argc,
        creating a dummy promise in the 'await' implementation of async
        functions */
     if (!JS_IsUndefined(func)) {
+        JSView view = js_view_as(ctx, own);
         res2 = JS_Call(ctx, func, JS_UNDEFINED, 1, vc(&res));
+        ctx->rt->view = view;
     } else {
         res2 = JS_UNDEFINED;
     }

@@ -1,5 +1,6 @@
 //! Rule indexing, matching, the cascade, incremental restyling and animations.
 use super::inval::{Inval, DEEP};
+use super::media;
 use super::parse::*;
 use super::props as P;
 use super::select::*;
@@ -467,40 +468,7 @@ pub struct Stylist {
     digits: std::cell::RefCell<HashMap<Digit, Option<f32>>>,
 }
 
-pub fn media_matches(t: &[Tok], env: &Env) -> bool {
-    let t = trim(t);
-    t.is_empty() || split_comma(t).iter().any(|q| media_query(q, env))
-}
-
-fn media_query(t: &[Tok], env: &Env) -> bool {
-    let w: Vec<&Tok> = t.iter().filter(|t| **t != Tok::Ws).collect();
-    let mut i = 0;
-    let mut neg = false;
-    let mut ok = true;
-    if w.first().is_some_and(|t| t.is_ident("not") || t.is_ident("only")) && !matches!(w.get(1), Some(Tok::Paren(_))) {
-        neg = w[0].is_ident("not");
-        i = 1;
-    }
-    if let Some(Tok::Ident(m)) = w.get(i) {
-        if !m.eq_ignore_ascii_case("not") {
-            ok = m.eq_ignore_ascii_case("all") || m.eq_ignore_ascii_case("screen");
-            i += 1;
-            if w.get(i).is_some_and(|t| t.is_ident("and")) {
-                i += 1;
-            }
-        }
-    }
-    if i < w.len() {
-        // What is not known stays so with a `not` in front.
-        match condition(&w[i..], &|p| media_feature(p, env)) {
-            Some(c) => ok = ok && c,
-            None => return false,
-        }
-    }
-    ok != neg
-}
-
-/// Boolean combination of parenthesised conditions shared by @media and @container.
+/// Boolean combination of parenthesised conditions of an @container.
 /// `None` if it depends on something that is not known.
 fn condition(w: &[&Tok], f: &dyn Fn(&[Tok]) -> Option<bool>) -> Option<bool> {
     let one = |t: &Tok| match t {
@@ -529,23 +497,21 @@ fn condition(w: &[&Tok], f: &dyn Fn(&[Tok]) -> Option<bool>) -> Option<bool> {
     acc
 }
 
-fn size_feature(t: &[Tok], vw: f32, vh: f32, dpr: Option<f32>, cx: &Cx) -> Option<bool> {
+/// What a container query asks about the size of the container.
+fn size_feature(t: &[Tok], vw: f32, vh: f32, cx: &Cx) -> Option<bool> {
     let w: Vec<&Tok> = t.iter().filter(|t| **t != Tok::Ws).collect();
     let dim = |n: &str| match n {
-        "width" | "inline-size" | "device-width" => Some(vw),
-        "height" | "block-size" | "device-height" => Some(vh),
+        "width" | "inline-size" => Some(vw),
+        "height" | "block-size" => Some(vh),
         "aspect-ratio" => Some(vw / vh.max(1.)),
-        "resolution" => dpr,
         _ => None,
     };
     // Lengths are not plain numbers.
-    let ratio = w.iter().any(|t| matches!(t, Tok::Ident(n) if n.ends_with("-ratio") || n.ends_with("resolution")));
+    let ratio = w.iter().any(|t| matches!(t, Tok::Ident(n) if n.ends_with("-ratio")));
     let v = |t: &Tok| if ratio { number(t, cx) } else { length_px(t, cx) };
     // `(min-width: 600px)`
     if let [Tok::Ident(n), Tok::Colon, rest @ ..] = &w[..] {
         let n = n.to_ascii_lowercase();
-        // The name before there was `resolution`. Only that of WebKit counts elsewhere.
-        let n = if n.starts_with("-webkit-") { n[8..].replace("device-pixel-ratio", "resolution") } else { n };
         let mut x = v(rest.first()?)?;
         if let [_, Tok::Delim('/'), d] = rest {
             x /= v(d)?;
@@ -585,33 +551,6 @@ fn size_feature(t: &[Tok], vw: f32, vh: f32, dpr: Option<f32>, cx: &Cx) -> Optio
         },
         _ => false,
     }))
-}
-
-fn media_feature(t: &[Tok], env: &Env) -> Option<bool> {
-    let cx = Cx { em: 16., rem: 16., lh: 19., vw: env.vw, vh: env.vh, cqw: env.vw, zoom: 1., ch: 0.5, color: Rgba::BLACK, dark: env.dark, binds: vec![] };
-    if let Some(b) = size_feature(t, env.vw, env.vh, Some(env.dpr), &cx) {
-        return Some(b);
-    }
-    let w: Vec<&Tok> = t.iter().filter(|t| **t != Tok::Ws).collect();
-    let Some(Tok::Ident(n)) = w.first() else { return None };
-    let val = w.get(2);
-    let is = |s: &str| val.map_or(s != "none" && s != "no-preference" && s != "0", |v| v.is_ident(s));
-    Some(match n.to_ascii_lowercase().as_str() {
-        "prefers-color-scheme" => is(if env.dark { "dark" } else { "light" }),
-        "prefers-reduced-motion" => is(if env.reduced_motion { "reduce" } else { "no-preference" }),
-        "prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" => val.is_some() && is("no-preference"),
-        "hover" | "any-hover" => is("hover"),
-        "pointer" | "any-pointer" => is("fine"),
-        "orientation" => is(if env.vw > env.vh { "landscape" } else { "portrait" }),
-        "display-mode" => is("browser"),
-        "scripting" => is("enabled"),
-        "update" => is("fast"),
-        "color" | "-webkit-transform-3d" => true,
-        "color-gamut" => is("srgb"),
-        "forced-colors" | "inverted-colors" => val.is_some() && is("none"),
-        "-webkit-device-pixel-ratio" if val.is_none() => true,
-        _ => return None,
-    })
 }
 
 /// Substitutes `var()`/`env()`. `None` means the declaration is invalid at computed-value time.
@@ -786,7 +725,7 @@ impl Stylist {
             d.full_restyle = true;
         }
         let mut want: Vec<(NodeId, NodeId, Rc<Vec<Rule>>)> = self.user.iter().chain(self.more.iter().map(|m| &m.1)).map(|u| (0, 0, u.clone())).collect();
-        want.extend(self.sheets.iter().filter(|s| media_matches(&s.media, &self.env)).map(|s| (s.scope, s.at, s.rules.clone())));
+        want.extend(self.sheets.iter().filter(|s| media::matches(&s.media, &self.env)).map(|s| (s.scope, s.at, s.rules.clone())));
         // Sheets that stay in the same order keep their rules.
         let mut have: HashMap<(NodeId, NodeId, *const Vec<Rule>), Vec<u32>> = HashMap::default();
         let mut old: Vec<(u32, u32)> = self.loaded.iter().enumerate().skip(1).filter_map(|(i, l)| Some((l.as_ref()?.pos, i as u32))).collect();
@@ -983,7 +922,7 @@ impl Stylist {
         let some = |l: &[Rule]| l.iter().any(|r| matches!(r, Rule::Layer(_) | Rule::Media(_) | Rule::Container(_) | Rule::Scope(_)));
         match r {
             Rule::Layer(n) if !self.layers.order.contains(n) => self.layers.order.push(*n),
-            Rule::Media(m) if some(&m.1) && media_matches(&m.0, &self.env) => m.1.iter().for_each(|r| self.name_layers(r)),
+            Rule::Media(m) if some(&m.1) && media::matches(&m.0, &self.env) => m.1.iter().for_each(|r| self.name_layers(r)),
             Rule::Container(c) if some(&c.2) => c.2.iter().for_each(|r| self.name_layers(r)),
             Rule::Scope(c) if some(&c.2) => c.2.iter().for_each(|r| self.name_layers(r)),
             _ => {}
@@ -1033,7 +972,7 @@ impl Stylist {
                     }
                 }
                 Rule::Media(m) => {
-                    if media_matches(&m.0, &self.env) {
+                    if media::matches(&m.0, &self.env) {
                         self.flatten(&m.1, cont, sheet, to, ix);
                     }
                 }
@@ -1069,7 +1008,7 @@ impl Stylist {
                     let (w, h) = self.cont_w.get(&p).copied().unwrap_or((self.env.vw, self.env.vh));
                     let cx = cx_for(s, 16., self.env.vw, self.env.vh, self.env.dark);
                     let toks: Vec<&Tok> = cond.iter().filter(|t| **t != Tok::Ws).collect();
-                    return condition(&toks, &|t| size_feature(t, w, h, None, &cx)) == Some(true);
+                    return condition(&toks, &|t| size_feature(t, w, h, &cx)) == Some(true);
                 }
             }
             p = d.flat_parent(p);
@@ -2569,7 +2508,7 @@ mod tests {
     }
     #[test]
     fn media() {
-        let m = |s: &str| media_matches(&tokenize(s), &env());
+        let m = |s: &str| media::matches(&tokenize(s), &env());
         assert!(m("(min-width:600px)") && !m("(min-width:1024px)") && m("screen and (max-width: 1000px)") && !m("print") && m("not print"));
         assert!(m("(400px <= width < 1001px)") && m("(width>=1000px)") && !m("(width > 1000px)") && m("(prefers-color-scheme: dark)") && m("print, (hover:hover)"));
         assert!(m("(min-width:1px) and (orientation:landscape)") && !m("(prefers-reduced-motion: reduce)") && m("not (max-width: 100px)"));

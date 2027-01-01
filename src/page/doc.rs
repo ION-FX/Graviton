@@ -6,7 +6,8 @@ use super::images::{self, Images};
 use super::serve::{self, Seat};
 use super::stage::{Drawn, Stage};
 use super::{Msg, Open, Part};
-use crate::css::cascade::{media_matches, Env, Sheet, Stylist};
+use crate::css::cascade::{Env, Sheet, Stylist};
+use crate::css::media;
 use crate::css::parse::{forget_sheets, linked_sheet, parse_sheet_at, tokenize, valid_rules, Import, Rule, Tok};
 use crate::css::style::*;
 use crate::css::values::{Image, Len, Rgba};
@@ -1218,7 +1219,7 @@ impl Doc {
             return;
         }
         self.sources.insert(n, Source { url: u.to_string(), ..Default::default() });
-        if self.parsing && self.d.attr(n, "media").is_none_or(|m| media_matches(&tokenize(m), &self.st.env)) {
+        if self.parsing && self.d.attr(n, "media").is_none_or(|m| media::matches(&tokenize(m), &self.st.env)) {
             self.loose.remove(&n);
         } else {
             self.loose.insert(n);
@@ -1261,7 +1262,7 @@ impl Doc {
         let rel = low("rel");
         let has = |k: &str| rel.split_ascii_whitespace().any(|r| r == k);
         let (module, later, what, ty) = (has("modulepreload"), !has("preload"), low("as"), low("type"));
-        if !(module || has("preload") || has("prefetch")) || !a("media").is_none_or(|m| media_matches(&tokenize(m), &self.st.env)) {
+        if !(module || has("preload") || has("prefetch")) || !a("media").is_none_or(|m| media::matches(&tokenize(m), &self.st.env)) {
             return;
         }
         let shows = ty.is_empty() || match what.as_str() {
@@ -1524,7 +1525,7 @@ impl Doc {
     }
     fn push(&mut self, scope: NodeId, rules: Rc<Vec<Rule>>, media: Vec<Tok>, out: &mut Vec<Sheet>, depth: u32, at: NodeId) {
         if depth < 8 {
-            let on = media_matches(&media, &self.st.env);
+            let on = media::matches(&media, &self.st.env);
             for r in rules.iter() {
                 if on {
                     self.st.name_layers(r);

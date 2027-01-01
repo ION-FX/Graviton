@@ -2760,6 +2760,16 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
+The modified copy also has functions of fdlibm (third_party/rquickjs-sys/
+quickjs/fdmath.h):
+
+Copyright (C) 1993, 2004 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
 ==============================================================================
 rustix 1.1.7 (COPYRIGHT)
 ------------------------------------------------------------------------------

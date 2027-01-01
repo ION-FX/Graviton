@@ -11,7 +11,7 @@ use super::ext::{CHROME, CHROME_JS};
 use super::host::{Host, Nav};
 use super::compile::{self, Scripts};
 use super::{fetch, files, input, ports, storage, windows, worker, worlds, Msg, Out};
-use crate::css::cascade::media_matches;
+use crate::css::media;
 use crate::css::computed;
 use crate::css::parse::{parse_decl, parse_decls, parse_sheet_at, plain_name, supports, to_css, tokenize, valid_rules, Decl, Rule, Tok};
 use crate::css::select::{self, parse_selectors, Pseudo, Sels};
@@ -192,7 +192,10 @@ pub fn error_text(cx: &Ctx, e: Error) -> String {
 pub fn call<'js, A: IntoArgs<'js>, R: FromJs<'js>>(cx: &Ctx<'js>, h: &Host, name: &str, a: A) -> Option<R> {
     let e = h.worlds.entry(h, cx, name)?;
     let f: Function = e.get(name).ok()?;
-    match f.call::<A, R>(a).catch(cx) {
+    let was = h.below.replace(unsafe { qjs::JS_IsRunning(cx.as_raw().as_ptr()) });
+    let r = f.call::<A, R>(a).catch(cx);
+    h.below.set(was);
+    match r {
         Ok(r) => Some(r),
         Err(e) => {
             h.log("error", format!("{name}: {}", describe(e)));
@@ -272,6 +275,13 @@ fn run_promises(cx: &Ctx, h: &Host) {
     }
 }
 
+/// Says where the script begins that is run or compiled next: in the file `name`, if that is another one than it is said to
+/// be from then, and at a line and column there. `injected`: a script has made it, and it is in no file.
+pub fn starts_at(cx: &Ctx, name: Option<&str>, (line, col): (i32, i32), injected: bool) {
+    let name = name.and_then(|n| std::ffi::CString::new(n).ok());
+    // SAFETY: the engine makes a copy of the name.
+    unsafe { qjs::JS_SetScriptStart(cx.as_raw().as_ptr(), name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()), line - 1, col - 1, injected) };
+}
 /// Runs a classic script; errors go to `window.onerror` and the console.
 pub fn eval(cx: &Ctx, h: &Host, text: &str, name: &str) {
     tried(cx, h, name, || Scripts::run(&h.scripts, cx, name).unwrap_or_else(|| classic(cx, text, name).map(|_| ())));
@@ -348,7 +358,12 @@ impl Loader for Load {
         let t = self.0.fetch_module(name).ok_or_else(|| Error::new_loading(name))?;
         let m = match Scripts::module(&self.0.scripts, cx, name) {
             Some(m) => m,
-            None => Module::declare(cx.clone(), name, t.as_str())?,
+            None => {
+                if let Some(at) = self.0.module_place(name) {
+                    starts_at(cx, None, at, false);
+                }
+                Module::declare(cx.clone(), name, t.as_str())?
+            }
         };
         let meta = m.meta()?;
         let url = name.split("#inline").next().unwrap_or(name).to_string();
@@ -404,6 +419,10 @@ impl Js {
         let js = Js { cx, rt, host };
         js.host.entry.replace(Some(js.cx.with(|cx| {
             js.host.worlds.set_main(&cx);
+            // For those who look for faults in our scripts, whose functions nobody else sees in the stacks of errors.
+            if std::env::var_os("GRAVITON_STACKS").is_some() {
+                unsafe { qjs::JS_ShowOwnFrames(qjs::JS_GetRuntime(cx.as_raw().as_ptr())) };
+            }
             fill(&cx, &js.host, 0)
         })?));
         Ok(js)
@@ -1417,6 +1436,17 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
         // Whether a text may become code. The browser's own scripts have asked in another way before `passEval`.
         mayEval |c: Ctx<'js>, v: Value<'js>| h.doc.borrow().csp.get().is_empty() || h.doc.borrow_mut().may_eval(false, &String::from_js(&c, v).unwrap_or_default());
         passEval |on: bool| h.passes.set(on);
+        // The next text that becomes code is one of the page, and its first line counts as this one. 0: it is not.
+        linesFrom |c: Ctx<'js>, n: i32, named: bool| {
+            let u = named.then(|| h.doc.borrow().url.to_string());
+            starts_at(&c, u.as_deref(), (if named { n } else { 1 }, 1), false);
+        };
+        // A text that a timer has been given is a script.
+        runText |c: Ctx<'js>, t: S| {
+            let u = h.doc.borrow().url.to_string();
+            starts_at(&c, None, (1, 1), true);
+            eval(&c, &h, &t.0, &u);
+        };
         passed | | h.passes.replace(false);
         // Whether the page wants something trusted where text becomes markup or code: 2, or 1 if it only wants to be told.
         ttMode | | if bind::world() != 0 { 0 } else { h.doc.borrow().csp.strict() as u32 };
@@ -1741,7 +1771,7 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
         };
         selText | | { let mut d = h.doc.borrow_mut(); d.flush(); d.selected_text() };
         settle |c: Ctx<'js>| {
-            if !h.nested.get() {
+            if !h.nested.get() && !h.below.get() {
                 checkpoint(&c, &h);
             }
         };
@@ -1885,7 +1915,8 @@ fn geometry<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             Ok(vec![s.into_js(&c)?, w.round().into_js(&c)?, k.round().into_js(&c)?, u.to_string().into_js(&c)?])
         })();
         visible | | h.doc.borrow().visible;
-        media |q: T| media_matches(&tokenize(&q.0), &h.doc.borrow().st.env);
+        media |q: T| media::matches(&tokenize(&q.0), &h.doc.borrow().st.env);
+        mediaList |q: T| media::texts(&tokenize(&q.0));
         pathLen |p: S, at: f64| path_len(&p.0, at);
         needFrame | | h.s.borrow_mut().raf = true;
         needShow | | { let mut s = h.s.borrow_mut(); (s.raf, s.show) = (true, true) };
@@ -2150,6 +2181,8 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             super::ask::ask(&h, kind, &text.0, &default.0).filter(|a| a.0).map(|a| a.1)
         });
         // What the user has copied is not lost to a page, or an ad in it, that nobody has clicked.
+        // What is wrong with a form, which the user asked to send or a script.
+        notify |s: S| h.send(Out::Notify(s.0));
         copy |s: S| { let ok = { let u = h.ui.borrow(); u.touched || u.last_input.is_some() || h.ext.borrow().copies }; if ok { h.send(Out::Copy(s.0)); } ok };
         log |c: Ctx<'js>, l: S, s: S| super::ext::log(&c, &h, &l.0, s.0);
         langs | | vec!["en-US", "en"];

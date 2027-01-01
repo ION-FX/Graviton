@@ -725,6 +725,7 @@ pub fn run_address(cx: &Ctx, h: &Host, href: &str) {
     let strict = h.doc.borrow().csp.strict() != 0;
     let code = if strict { super::js::call::<_, Option<String>>(cx, h, "addressText", (code,)).flatten() } else { Some(code) };
     if let Some(code) = code {
+        super::js::starts_at(cx, None, (1, 1), true);
         eval(cx, h, &code, "javascript:");
     }
 }

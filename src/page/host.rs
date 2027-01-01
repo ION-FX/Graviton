@@ -154,6 +154,9 @@ pub struct State {
     /// Those that a policy has stopped. Somebody else may still be allowed to have them.
     barred: HashSet<String>,
     inline_no: u32,
+    /// Where scripts without a file begin in the page, until they run: line and column. Those of modules by their names.
+    places: HashMap<NodeId, (i32, i32)>,
+    module_places: HashMap<String, (i32, i32)>,
     /// Bumped by changes that did not come from script.
     pub epoch: u32,
     /// Roots of trees that may be garbage.
@@ -264,6 +267,8 @@ pub struct Host {
     start: Instant,
     /// Script called into native code that dispatches events.
     pub nested: Cell<bool>,
+    /// A script was running already when the one that runs now was called from native code.
+    pub below: Cell<bool>,
     /// The next text that becomes code is the browser's own doing.
     pub passes: Cell<bool>,
     /// The page has had the chance to be shown.
@@ -359,6 +364,8 @@ impl Host {
                 trust: HashMap::new(),
                 barred: HashSet::new(),
                 inline_no: 0,
+                places: HashMap::default(),
+                module_places: HashMap::default(),
                 epoch: 0,
                 orphans: vec![],
                 watch: false,
@@ -423,6 +430,7 @@ impl Host {
             ears: Default::default(),
             allow: Cell::new(None),
             nested: Cell::new(false),
+            below: Cell::new(false),
             passes: Cell::new(false),
             stop,
             alive: Default::default(),
@@ -914,6 +922,17 @@ impl Host {
     }
 
     /// The same for one that the parser has come to the end of. A script may have changed its text in the meantime.
+    /// Keeps where the script that the parser has just found is in the page.
+    fn note_place(&self, n: NodeId) {
+        let mut s = self.s.borrow_mut();
+        if let Some(at) = s.parser.as_ref().and_then(|p| p.script_at()).filter(|_| self.doc.borrow().script_src(n).is_none()) {
+            s.places.insert(n, at);
+        }
+    }
+    /// Where the module `name` begins, if it is one without a file.
+    pub fn module_place(&self, name: &str) -> Option<(i32, i32)> {
+        self.s.borrow().module_places.get(name).copied()
+    }
     fn prepare_parsed(&self, cx: &Ctx, n: NodeId) -> Option<Job> {
         let touched = self.doc.borrow_mut().touched.remove(&n);
         let text = if touched { self.trusted_text(&self.worlds.at(cx, 0), n, 0).ok()? } else { None };
@@ -1001,7 +1020,11 @@ impl Host {
             (None, true) => {
                 let mut s = self.s.borrow_mut();
                 s.inline_no += 1;
-                (What::Module { url: format!("{page}#inline{}", s.inline_no), inline: Some(Arc::new(text)) }, true)
+                let (name, at) = (format!("{page}#inline{}", s.inline_no), s.places.remove(&n));
+                if let Some(at) = at {
+                    s.module_places.insert(name.clone(), at);
+                }
+                (What::Module { url: name, inline: Some(Arc::new(text)) }, true)
             }
             (None, false) => (What::Inline(text.into()), false),
         };
@@ -1115,8 +1138,7 @@ impl Host {
         }
         match j.what {
             What::Inline(t) => {
-                let name = self.doc.borrow().url.to_string();
-                self.eval(cx, &t, &name, j.node);
+                self.eval_inline(cx, &t, j.node);
             }
             What::File(u, sums) => {
                 let e = {
@@ -1182,6 +1204,13 @@ impl Host {
         r
     }
 
+    /// A script without a file: it is in the page itself, or a script has made it.
+    fn eval_inline(&self, cx: &Ctx, text: &str, node: NodeId) {
+        let name = self.doc.borrow().url.to_string();
+        let at = self.s.borrow_mut().places.remove(&node);
+        js::starts_at(cx, None, at.unwrap_or((1, 1)), at.is_none());
+        self.eval(cx, text, &name, node);
+    }
     fn eval(&self, cx: &Ctx, text: &str, name: &str, node: NodeId) {
         let (old, left) = {
             let mut s = self.s.borrow_mut();
@@ -1336,13 +1365,13 @@ impl Host {
             self.adopt(cx, fresh);
             self.tell(cx, news);
             let Step::Script(n) = step else { break };
+            self.note_place(n);
             let Some(j) = self.prepare_parsed(cx, n) else { continue };
             match &j.what {
                 What::Inline(t) if j.order == Order::Block && !self.doc.borrow().sheets_pending() => {
                     self.name_ids(cx);
-                    let name = self.doc.borrow().url.to_string();
                     let was = self.nested.replace(true);
-                    self.eval(cx, t, &name, n);
+                    self.eval_inline(cx, t, n);
                     self.nested.set(was);
                 }
                 _ => self.s.borrow_mut().jobs.push(j),
@@ -1379,9 +1408,8 @@ impl Host {
             };
             let Some(j) = j else { continue };
             if let What::Inline(t) = &j.what {
-                let name = self.doc.borrow().url.to_string();
                 let was = self.nested.replace(true);
-                self.eval(cx, t, &name, n);
+                self.eval_inline(cx, t, n);
                 self.nested.set(was);
             } else {
                 self.s.borrow_mut().jobs.push(j);
@@ -1557,6 +1585,7 @@ impl Host {
                         return false;
                     }
                     if let Step::Script(n) = step {
+                        self.note_place(n);
                         if let Some(j) = self.prepare_parsed(cx, n) {
                             self.s.borrow_mut().jobs.push(j);
                         }
@@ -1841,6 +1870,7 @@ impl Host {
                 s.started.remove(&n);
                 s.force_sync.remove(&n);
                 s.parser_scripts.remove(&n);
+                s.places.remove(&n);
                 s.canvases.remove(&n);
                 super::webgl::drop_node(n);
                 s.players.remove(&n);

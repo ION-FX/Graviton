@@ -134,6 +134,19 @@ Changes to the C code are marked with `graviton:`:
   nothing about it, and on a proxy of the browser itself (`js_is_own_proxy`) whatever that took.
 - A getter or setter that the `getOwnPropertyDescriptor` of a `Proxy` tells of is one for whoever asks; it was a
   property with the value `undefined`. What it says of a property of the target that can no longer change has to be true.
+- `Math` has the functions beyond the roots from fdlibm (`quickjs/fdmath.h`), as Firefox and Chrome do, so that the last
+  digits are the same on all systems. `build.rs` forbids the compiler to join a multiplication and an addition.
+- What a page changes in the objects that were there before it (`JS_KeepFirst`) is only there for the page. The scripts of
+  the browser find what was there first (`js_sees_first`), also by way of native functions and after an `await`. The first
+  value is put aside when it is changed (`js_keep_first`), so that nothing is slower before that. `JS_GetForPage`,
+  `JS_GetForAsker` and the like are for the handlers of proxies, which have to answer as the page sees it.
+- The `stack` of an error shows no functions of the browser's own scripts, nor its native ones
+  (`js_is_hidden_file`, `js_hides_native`, `JS_SetBrowserFunctions`). With the environment variable `GRAVITON_STACKS` it does.
+  Functions without a name, `eval` and native functions read as in Chrome there.
+- A call is where the last name before it is, or `new`, or the `(` if there is no such name, and not where its arguments end.
+- A script can begin at any line and column of a file, and one that a script has made is called `<anonymous>` in a
+  `stack` (`JS_SetScriptStart`).
+- `JS_IsRunning` says whether any function runs, for the host to know when promises are to be told.
 
 `tests/props.js` checks that none of these shortcuts can be noticed.
 

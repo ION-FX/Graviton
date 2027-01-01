@@ -29,7 +29,7 @@ const brShots = brMap(Map), brPids = brMap(WeakMap); let brShotNo = 0, brPid = 0
 const brHanded = { __proto__: null };
 function brSame(to) {
   const h = brHanded[to]; if (h === undefined) return 0; const { l } = h;
-  for (let i = 0; i < l.length; i++) { const [o, k, f] = l[i]; if (!F.quiet(o, k) || o[k] !== f) { h.n++; h.l = []; break; } }
+  for (let i = 0; i < l.length; i++) { const [o, k, f] = l[i]; if (!F.quiet(o, k) || brSee(o, k) !== f) { h.n++; h.l = []; break; } }
   return h.n;
 }
 function brHand(to, o, k, f) {
@@ -414,7 +414,7 @@ function brInherited(me, k, r) {
   if (st.sure === brTurn && n in st.kept) return had[n] = st.kept[n];
   const q = brAsk(st.win, { op: 'get', i: st.inst, t: me.t, k }); if (q && q.h !== undefined) { brSure(st, q.h); return had[n] = st.kept[n] = brVal(q); }
   // Without that window it is what every list has.
-  return had[n] = q && (q.ok || q.name) ? brVal(q) : brGet(me.id === LISTS ? brLists : brRecords, k);
+  return had[n] = q && (q.ok || q.name) ? brVal(q) : brSee(me.id === LISTS ? brLists : brRecords, k);
 }
 // Whether `x` is of the class `Array` or `Object` of that window.
 function brOfThere(st, x) {
@@ -461,8 +461,8 @@ const brWrites = {
 };
 const brReads = {
   __proto__: null,
-  get(t, k, r) { if (typeof k === 'symbol') return brGet(t, k, r); brFresh(this); return this.get === undefined ? brGet(t, k, r) : this.get(t, k, r); },
-  has(t, k) { if (typeof k === 'symbol') return k in t; brFresh(this); return this.has === undefined ? k in t : this.has(t, k); },
+  get(t, k, r) { if (typeof k === 'symbol') return brSee(t, k, r); brFresh(this); return this.get === undefined ? brSee(t, k, r) : this.get(t, k, r); },
+  has(t, k) { if (typeof k === 'symbol') return brThere(t, k); brFresh(this); return this.has === undefined ? brThere(t, k) : this.has(t, k); },
   ownKeys(t) { brFresh(this); return this.ownKeys === undefined ? brAllKeys(t) : this.ownKeys(t); },
   getOwnPropertyDescriptor(t, k) { if (typeof k === 'symbol') return brDesc(t, k); brFresh(this); return this.getOwnPropertyDescriptor === undefined ? brDesc(t, k) : this.getOwnPropertyDescriptor(t, k); },
   isExtensible(t) { brFresh(this); if (this.part && this.shut) brAll(this); return brGrows(t); },
@@ -472,8 +472,8 @@ const brAtFirst = { next: undefined, from: undefined, at: 0, wrote: 0, part: fal
 // Before anything is known; when only a part has come; and when it is an ordinary object.
 const brOld = { __proto__: brWrites, get: brReads.get, has: brReads.has, ownKeys: brReads.ownKeys, getOwnPropertyDescriptor: brReads.getOwnPropertyDescriptor, isExtensible: brReads.isExtensible }, brFree = { __proto__: null }, brParts = {
   __proto__: brWrites, isExtensible: brReads.isExtensible,
-  get(t, k, r) { if (this.turn !== brTurn) return brApply(brReads.get, this, [t, k, r]); if (typeof k !== 'symbol' && !brOwns(t, k)) brMore(this, k); return brGet(t, k, r); },
-  has(t, k) { if (this.turn !== brTurn) return brApply(brReads.has, this, [t, k]); if (typeof k !== 'symbol' && !brOwns(t, k)) brMore(this, k); return k in t; },
+  get(t, k, r) { if (this.turn !== brTurn) return brApply(brReads.get, this, [t, k, r]); if (typeof k !== 'symbol' && !brOwns(t, k)) brMore(this, k); return brSee(t, k, r); },
+  has(t, k) { if (this.turn !== brTurn) return brApply(brReads.has, this, [t, k]); if (typeof k !== 'symbol' && !brOwns(t, k)) brMore(this, k); return brThere(t, k); },
   ownKeys(t) { if (this.turn !== brTurn) return brApply(brReads.ownKeys, this, [t]); brAll(this); return brAllKeys(t); },
   getOwnPropertyDescriptor(t, k) { if (this.turn !== brTurn) return brApply(brReads.getOwnPropertyDescriptor, this, [t, k]); if (typeof k !== 'symbol' && !brOwns(t, k)) brMore(this, k); return brDesc(t, k); },
 };

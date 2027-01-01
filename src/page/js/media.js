@@ -20,7 +20,7 @@ addHandlers(TextTrackList.prototype, ['addtrack', 'change', 'removetrack']); add
 
 // Tasks run one after the other, each on its own. News from the player waits for those before it.
 let mTasks = [], mTimer = false;
-const mRun = () => { const l = mTasks; mTasks = []; for (const f of l) try { f(); } catch (e) { report(e); } };
+const mRun = () => { const l = mTasks; mTasks = []; for (const f of l) { try { f(); } catch (e) { report(e); } if (outer) N.settle(); } };
 const mTask = f => { mTasks.push(f); if (!mTimer) { mTimer = true; setTimeout(() => { mTimer = false; mRun(); }, 0); } };
 // Many pages only ask what could be played. When one with a video asks in vain because a library is
 // missing, the user hears about it.

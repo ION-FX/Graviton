@@ -15,7 +15,9 @@ const F = N.F;
 const atFirst = Object.getOwnPropertyNames(G), bare = N.inWorker === null ? null : new Set(atFirst);
 // `hide(o, k, v)` gives `o` a property that nobody lists, `def(o, props)` several. `prop(o, k, get, set)`
 // is listed.
-const { hide, def, prop } = F;
+// `seen(o, k)` and `there(o, k)` are `o[k]` and `k in o` in the handlers of proxies: as whoever asks the proxy sees it. What a
+// page has changed of the browser's classes is only there for the page.
+const { hide, def, prop, seen, there } = F;
 // What objects that have been `F.placed` have under numbers, without keeping it there: `_at` tells what is at one, or
 // how much there is for -1.
 F.places(function (i) { return this._at(i); });
@@ -221,13 +223,14 @@ for (const [C, p, l] of [[WheelEvent, 'DOM_DELTA_', ['PIXEL', 'LINE', 'PAGE']], 
 const evs = { DataTransfer, DataTransferItem, DataTransferItemList, Event, CustomEvent, UIEvent, MouseEvent, PointerEvent, WheelEvent, DragEvent, KeyboardEvent, InputEvent, FocusEvent, TouchEvent, CompositionEvent, TextEvent, ClipboardEvent, MessageEvent, ErrorEvent, PromiseRejectionEvent, PopStateEvent, HashChangeEvent, PageTransitionEvent, SecurityPolicyViolationEvent, BeforeUnloadEvent, ProgressEvent, StorageEvent, SubmitEvent, CloseEvent, TransitionEvent, AnimationEvent, MediaQueryListEvent, ToggleEvent };
 
 // Where an error was thrown, going by its trace.
-const placeOf = e => { const m = e && typeof e.stack === 'string' && /^ +at (?:.*\()?((?:https?|blob|data|file|graviton):[^\s()]*?):(\d+)(?::(\d+))?\)?$/m.exec(e.stack); return m ? [m[1], +m[2], +(m[3] || 0)] : null; };
+// What a script has made is in no file, and then it is said to be in the page.
+const placeOf = (e, file) => { const m = e && typeof e.stack === 'string' && /^ +at (?:.*\()?((?:https?|blob|data|file|graviton):[^\s()]*?|<anonymous>(?=:\d)):(\d+)(?::(\d+))?\)?$/m.exec(e.stack); return m ? [m[1] === '<anonymous>' ? file || N.baseUrl() : m[1], +m[2], +(m[3] || 0)] : null; };
 // `file` is the script that could not be run, for errors without a trace.
 function report(e, file) {
   if (reporting) return N.log('error', fmt(e));
   reporting = true;
   try {
-    const at = placeOf(e), [filename, lineno, colno] = at || [file || '', 0, 0], message = e && e.message ? (e.name || 'Error') + ': ' + e.message : String(e), all = fmt(e) + (at || !file ? '' : ' in ' + file);
+    const at = placeOf(e, file), [filename, lineno, colno] = at || [file || '', 0, 0], message = e && e.message ? (e.name || 'Error') + ': ' + e.message : String(e), all = fmt(e) + (at || !file ? '' : ' in ' + file);
     const ev = new ErrorEvent('error', { message, error: e, filename, lineno, colno, cancelable: true }); ev[S].near = true;
     if (!deliver(G, ev)) N.log('caught', 'Uncaught, but the page knows: ' + all);
     else if (N.inWorker === null) N.log('error', 'Uncaught ' + all);
@@ -295,6 +298,8 @@ function clicked(t, ev) { const id = t[I]; given = ev; try { N.click(id); return
 // their turn after each listener, while the event is still `window.event`.
 let outer = false;
 const outside = f => { const was = outer; outer = true; try { return f(); } finally { outer = was; } };
+// The same for a function of the page that is called from outside, as for a frame or by an observer.
+function callPage(f, self, ...args) { const was = outer; outer = false; try { return Reflect.apply(f, self, args); } catch (e) { reportOf(f, e); } finally { if (was) N.settle(); outer = was; } }
 // The event that listeners are being told of, `window.event`.
 let current;
 // Counts what listeners have thrown.
@@ -587,10 +592,10 @@ function live(proto, get) {
     get(t, k) {
       const v = cur()[k];
       if (own && Object.hasOwn(t, k) && !Object.hasOwn(l, k)) return t[k];
-      return v !== undefined ? v : k in t ? t[k] : names && typeof k === 'string' ? names.call(l, k) || undefined : undefined;
+      return v !== undefined ? v : there(t, k) ? seen(t, k) : names && typeof k === 'string' ? names.call(l, k) || undefined : undefined;
     },
     defineProperty(t, k, d) { if (place(k) || !Object.hasOwn(t, k) && called(k)) return false; own = true; return Reflect.defineProperty(t, k, d); },
-    has(t, k) { return k in cur() || k in t || !!called(k); },
+    has(t, k) { return k in cur() || there(t, k) || !!called(k); },
     deleteProperty(t, k) { return place(k) ? !Object.hasOwn(cur(), k) : !(Object.hasOwn(t, k) ? !Reflect.deleteProperty(t, k) : called(k)); },
     // The places, then the names, then what a script put there.
     ownKeys(t) { const l = Object.keys(cur()); if (names) { const s = new Set(l); for (const e of cur()) { const i = e.id, n = e.namespaceURI === HTML_NS ? e.getAttribute('name') : ''; if (i) s.add(i); if (n) s.add(n); } return [...s, ...Reflect.ownKeys(t).filter(k => !s.has(k))]; } return own ? [...l, ...Reflect.ownKeys(t)] : l; },
@@ -981,17 +986,17 @@ def(CSSStyleDeclaration.prototype, {
 });
 const styleHandler = {
   get(t, k) {
-    if (typeof k !== 'string') return t[k];
+    if (typeof k !== 'string') return seen(t, k);
     const c = k.charCodeAt(0); if (c >= 48 && c <= 57) return t[S].names()[k];
     const p = cssName(k);
-    return p !== null ? t[S].get(p) : k in t ? t[k] : undefined;
+    return p !== null ? t[S].get(p) : seen(t, k);
   },
   set(t, k, v) {
     const p = typeof k === 'string' ? cssName(k) : null, s = t[S];
     if (p === null) t[k] = v; else if (!s.ro) s.set(p, v === null ? '' : String(v), false);
     return true;
   },
-  has(t, k) { return k in t || (typeof k === 'string' && cssName(k) !== null); },
+  has(t, k) { return there(t, k) || (typeof k === 'string' && cssName(k) !== null); },
 };
 function mkStyle(e, get, set, names, ro, save = null, rule = null) {
   const t = Object.create(CSSStyleDeclaration.prototype);
@@ -1294,10 +1299,13 @@ const ofWindow = 'load scroll resize error blur focus hashchange popstate before
 // extension: `chrome.js` has taken `Function` away there.
 const Func = Function;
 let texts = true;
-const compile = (a, b) => {
-  if (!texts) throw new EvalError("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not allowed in extensions.");
+// `line`: which line of the page the first one of the text is said to be, if it is a handler.
+const mayText = () => { if (!texts) throw new EvalError("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not allowed in extensions."); };
+const compile = (a, b, line) => {
+  mayText();
   // What is let through must not be left over for the page, if this fails before it is asked for.
-  N.passEval(true); try { return b === undefined ? new Func(a) : new Func(a, b); } finally { N.passEval(false); }
+  N.passEval(true); if (line !== undefined) N.linesFrom(line, true);
+  try { return b === undefined ? new Func(a) : new Func(a, b); } finally { N.passEval(false); if (line !== undefined) N.linesFrom(0, false); }
 };
 // What an attribute says is no code while the element is in a document without scripts, such as that of a `DOMParser`.
 const asleep = t => t[I] !== undefined && N.docOf(t[I]) !== N.doc;
@@ -1313,9 +1321,10 @@ function attrHandler(e, n, code, by, came = false) {
   setHandler(t, n.slice(2), () => {
     const a = t === G && n === 'onerror' ? 'event, source, lineno, colno, error' : 'event';
     // By itself it has to be what a function can have in it.
-    compile(a, code); const f = `return function ${n}(${a}) {\n${code}\n}`; if (t === G) return compile(f)();
+    // The engine puts two lines before it, and there is one more here.
+    compile(a, code, -1); const f = `return function ${n}(${a}) {\n${code}\n}`; if (t === G) return compile(f, undefined, -2)();
     const form = N.formOf(id);
-    return form ? compile('d,f,e', `with(d){with(f){with(e){${f}}}}`)(document, wrap(form), e) : compile('d,e', `with(d){with(e){${f}}}`)(document, e);
+    return form ? compile('d,f,e', `with(d){with(f){with(e){${f}}}}`, -2)(document, wrap(form), e) : compile('d,e', `with(d){with(e){${f}}}`, -2)(document, e);
   }, true);
 }
 const handlersOf = l => { for (const id of l) { const e = wrap(id), a = N.attrs(id); for (let i = 0; i < a.length; i += 2) if (a[i].startsWith('on')) attrHandler(e, a[i], a[i + 1]); } };
@@ -1344,9 +1353,9 @@ const elemMixin = {
   get dataset() {
     const e = this, k = p => 'data-' + p.replace(/[A-Z]/g, c => '-' + c.toLowerCase());
     return this._ds || (hide(this, '_ds', new Proxy(Object.create(DOMStringMap.prototype), {
-      get: (t, p) => (typeof p === 'string' && (!p.includes('-') || !/-[a-z]/.test(p)) ? N.attr(e[I], k(p)) : null) ?? t[p],
+      get: (t, p) => (typeof p === 'string' && (!p.includes('-') || !/-[a-z]/.test(p)) ? N.attr(e[I], k(p)) : null) ?? seen(t, p),
       set: (t, p, v) => { if (p.includes('-') && /-[a-z]/.test(p)) throw new DOMException(`'${p}' is not a valid property name.`, 'SyntaxError'); setAttr(e, k(p), str(v)); return true; },
-      has: (t, p) => p in t || typeof p === 'string' && N.attr(e[I], k(p)) !== null,
+      has: (t, p) => there(t, p) || typeof p === 'string' && N.attr(e[I], k(p)) !== null,
       deleteProperty: (t, p) => (e.removeAttribute(k(p)), true),
       ownKeys: () => e.getAttributeNames().filter(a => a.startsWith('data-')).map(a => a.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())),
       getOwnPropertyDescriptor: (t, p) => { const v = typeof p === 'string' ? N.attr(e[I], k(p)) : null; return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true }; },
@@ -1671,12 +1680,12 @@ for (const p of [FormProto, SelectProto]) hide(p, Symbol.iterator, Array.prototy
 const placed = k => typeof k === 'string' && /^(0|[1-9]\d{0,9})$/.test(k);
 // One whose node is in another window has nothing itself but what a page has given it, and the rest is there.
 const parts = (at, size, called, sets, more) => ({
-  get(t, k, r) { return t[I] === undefined && typeof k === 'string' && !(k in t) ? farAsk(t, k, 0) : placed(k) ? at(r, k) : typeof k !== 'string' || k in t ? Reflect.get(t, k, r) : called(r, k); },
-  has(t, k) { return t[I] === undefined ? k in t : placed(k) ? +k < size(wrap(t[I])) : k in t || typeof k === 'string' && called(wrap(t[I]), k) !== undefined; },
+  get(t, k, r) { return t[I] === undefined && typeof k === 'string' && !there(t, k) ? farAsk(t, k, 0) : placed(k) ? at(r, k) : typeof k !== 'string' || there(t, k) ? seen(t, k, r) : called(r, k); },
+  has(t, k) { return t[I] === undefined ? there(t, k) : placed(k) ? +k < size(wrap(t[I])) : there(t, k) || typeof k === 'string' && called(wrap(t[I]), k) !== undefined; },
   ownKeys(t) { return t[I] === undefined ? Reflect.ownKeys(t) : [...Array.from({ length: size(wrap(t[I])) }, (_, i) => String(i)), ...Reflect.ownKeys(t)]; },
   getOwnPropertyDescriptor(t, k) {
     const d = Reflect.getOwnPropertyDescriptor(t, k); if (d || typeof k !== 'string' || t[I] === undefined) return d;
-    const n = placed(k), v = n ? at(wrap(t[I]), k) : k in t ? undefined : called(wrap(t[I]), k); return v === undefined ? undefined : { value: v, writable: n && sets, enumerable: n, configurable: true };
+    const n = placed(k), v = n ? at(wrap(t[I]), k) : there(t, k) ? undefined : called(wrap(t[I]), k); return v === undefined ? undefined : { value: v, writable: n && sets, enumerable: n, configurable: true };
   },
   ...more,
 });
@@ -2063,7 +2072,7 @@ class CSSGroupingRule extends CSSRule {
   insertRule(t, i = 0) { putRule(this, t, i); return i; } deleteRule(i) { dropRule(this, i); }
 }
 class CSSConditionRule extends CSSGroupingRule { get conditionText() { return this._arg; } }
-class CSSMediaRule extends CSSConditionRule { get _ty() { return 4; } get media() { return mkMedia(() => this._arg, v => this._edit(`@media ${v} { ${this._body} }`)); } set media(v) { this.media.mediaText = v; } }
+class CSSMediaRule extends CSSConditionRule { get _ty() { return 4; } get conditionText() { return this.media.mediaText; } get media() { return this._md || hide(this, '_md', mkMedia(() => this._arg, v => this._edit(`@media ${v} { ${this._body} }`)))._md; } set media(v) { this.media.mediaText = v; } }
 class CSSSupportsRule extends CSSConditionRule { get _ty() { return 12; } }
 class CSSContainerRule extends CSSConditionRule { get containerName() { return /^(?!not\b)[\w-]*/.exec(this._arg)[0]; } get containerQuery() { return this._arg.slice(this.containerName.length).trim(); } }
 class CSSScopeRule extends CSSGroupingRule {
@@ -2105,9 +2114,10 @@ function mkRule(t, s, p, i) {
 }
 class MediaList {
   _at(i) { const l = this._all(); return i < 0 ? l.length : l[i]; }
-  get mediaText() { return this._get(); } set mediaText(v) { this._set(String(v)); } toString() { return this.mediaText; }
-  _all() { return this.mediaText.split(',').map(m => m.trim()).filter(Boolean); } get length() { return this._all().length; } item(i) { return this._all()[i] || null; }
-  appendMedium(m) { const l = this._all(); if (!l.includes(m)) this.mediaText = [...l, m].join(', '); } deleteMedium(m) { this.mediaText = this._all().filter(x => x !== m).join(', '); }
+  get mediaText() { return this._all().join(', '); } set mediaText(v) { this._set(String(v)); } toString() { return this.mediaText; }
+  _all() { return N.mediaList(this._get()); } get length() { return this._all().length; } item(i) { return this._all()[i] || null; }
+  appendMedium(m) { const l = this._all(), n = N.mediaList(String(m)); if (n.length === 1 && !l.includes(n[0])) this.mediaText = [...l, n[0]].join(', '); }
+  deleteMedium(m) { const l = this._all(), n = N.mediaList(String(m)); if (n.length !== 1) return; if (!l.includes(n[0])) throw new DOMException('The medium is not in the list.', 'NotFoundError'); this.mediaText = l.filter(x => x !== n[0]).join(', '); }
 }
 hide(MediaList.prototype, Symbol.iterator, Array.prototype[Symbol.iterator]);
 class StyleSheet { constructor() { throw new TypeError('Illegal constructor'); } }
@@ -2203,7 +2213,10 @@ class FontFaceSet extends EventTarget {
 hide(FontFaceSet.prototype, Symbol.iterator, FontFaceSet.prototype.values);
 const fontSet = new FontFaceSet();
 
-class AnimationTimeline { constructor() { throw new TypeError('Illegal constructor'); } get currentTime() { return performance.now(); } }
+// What animations go by: the time of the frame that is being made, or of the last one that could have been.
+let lineAt = 0, framing = false;
+const lineNow = () => { if (!framing) { const t = performance.now(); lineAt += Math.max(0, Math.floor((t - lineAt) * 0.06)) / 0.06; } return lineAt; };
+class AnimationTimeline { constructor() { throw new TypeError('Illegal constructor'); } get currentTime() { return lineNow(); } }
 class DocumentTimeline extends AnimationTimeline { }
 const timeline = Object.create(DocumentTimeline.prototype), AnimationPlaybackEvent = evs.AnimationPlaybackEvent = evClass('AnimationPlaybackEvent', Event, { currentTime: null, timelineTime: null });
 // How long something takes, in `_d.o`, with what the engine gets of it in `_d.css`; `_a` is the animation that plays it.
@@ -2265,7 +2278,7 @@ const Animation_ = class Animation extends EventTarget {
   _from(at) {
     const l = this._el._an; if (!l.includes(this)) l.push(this);
     if (this._st === 'finished') this._mk();
-    this._st = 'running'; this._hold = this._rate ? null : at; this._t0 = performance.now() - at / (this._rate || 1);
+    this._st = 'running'; this._hold = this._rate ? null : at; this._t0 = lineNow() - at / (this._rate || 1);
     if (this._rate > 0 && at >= this._end) return this.finish();
     this._run(at);
   }
@@ -2274,23 +2287,23 @@ const Animation_ = class Animation extends EventTarget {
     if (at === null || (this._rate < 0 ? at <= 0 || at > end : at < 0 || at >= end)) at = this._rate < 0 ? end : 0;
     if (this._dur) return this._from(at);
     if (this._st === 'finished') this._mk();
-    this._st = 'running'; this._hold = null; this._t0 = performance.now(); this._run(0); queueMicrotask(() => this.finish());
+    this._st = 'running'; this._hold = null; this._t0 = lineNow(); this._run(0); queueMicrotask(() => this.finish());
   }
   pause() { if (this._st === 'finished') return; const at = this.currentTime ?? 0; this._st = 'paused'; this._hold = at; this._t0 = null; this._run(at); }
   reverse() { this._speed(-this._rate); this.play(); }
   _speed(v) { const at = this.currentTime; this._rate = v; if (this._st === 'running') { this._hold = null; this._from(at); } }
   get playState() { return this._st; } get pending() { return false; } persist() { }
   get playbackRate() { return this._rate; } set playbackRate(v) { this._speed(+v); } updatePlaybackRate(v) { this._speed(+v); }
-  get currentTime() { return this._st === 'idle' ? null : this._hold ?? (performance.now() - this._t0) * this._rate; }
+  get currentTime() { return this._st === 'idle' ? null : this._hold ?? (lineNow() - this._t0) * this._rate; }
   set currentTime(v) { if (v === null) return; v = +v; if (this._st === 'idle' || this._st === 'paused') { this._st = 'paused'; this._hold = v; this._run(v); } else this._from(v); }
   get startTime() { return this._t0; }
-  set startTime(v) { if (v === null) return this.pause(); this._hold = null; this._from((performance.now() - v) * this._rate); this._t0 = +v; }
+  set startTime(v) { if (v === null) return this.pause(); this._hold = null; this._from((lineNow() - v) * this._rate); this._t0 = +v; }
   commitStyles() { const c = getComputedStyle(this._el); for (const f of this._effect ? this._effect._kf : []) for (const k in f) if (!['offset', 'easing', 'composite'].includes(k)) { const p = kebab(k === 'cssOffset' ? 'offset' : k); this._el.style.setProperty(p, c.getPropertyValue(p)); } }
   _drop(e) { anims.delete(this._n); clearTimeout(this._tm); const l = this._el._an, i = l.indexOf(this); if (i >= 0 && !/forwards|both/.test(this._d.o.fill || '')) { l.splice(i, 1); } if (!/forwards|both/.test(this._d.o.fill || '') || e === 'cancel') if (this._el[I] !== undefined) N.cancelAnim(this._el[I], this._n); }
   // `done` if the engine has got to the end by itself.
   get ready() { return this._ready; } get finished() { return this._finished; }
   finish(done) { if (this._st === 'finished' || this._st === 'idle') return; this._hold = null; if (!done && /forwards|both/.test(this._d.o.fill || '')) this._run(this._rate < 0 ? 0 : this._end); this._st = 'finished'; this._hold = this._rate < 0 ? 0 : this._end; this._drop('finish'); this._ok(this); this._tell('finish', this._hold); }
-  _tell(t, at) { queueMicrotask(() => queueMicrotask(() => deliver(this, new AnimationPlaybackEvent(t, { currentTime: at, timelineTime: performance.now() })))); }
+  _tell(t, at) { queueMicrotask(() => queueMicrotask(() => deliver(this, new AnimationPlaybackEvent(t, { currentTime: at, timelineTime: lineNow() })))); }
   cancel() { if (this._st === 'idle') return; const was = this._st; this._st = 'idle'; this._hold = this._t0 = null; this._drop('cancel'); if (was !== 'finished') this._no(new DOMException('The user aborted a request.', 'AbortError')); this._tell('cancel', null); }
 };
 addHandlers(Animation_.prototype, ['finish', 'cancel', 'remove']);
@@ -2335,7 +2348,7 @@ class PerformanceObserver {
     if (!many && o.buffered) for (const e of buffered(l[0])) this._add(e);
     if (l.includes('resource')) arm();
   }
-  _add(e) { if (this._l.push(e) === 1) soon(() => { const l = this.takeRecords().sort(byStart); if (l.length) this._f(hide(Object.create(PerformanceObserverEntryList.prototype), '_l', l), this, this._n++ ? {} : { droppedEntriesCount: 0 }); }); }
+  _add(e) { if (this._l.push(e) === 1) soon(() => { const l = this.takeRecords().sort(byStart); if (l.length) callPage(this._f, this, hide(Object.create(PerformanceObserverEntryList.prototype), '_l', l), this, this._n++ ? {} : { droppedEntriesCount: 0 }); }); }
   disconnect() { POs.delete(this); this._l = []; this._k.clear(); } takeRecords() { const l = this._l; this._l = []; return l; }
 }
 const inform = e => { for (const o of POs) if (o._k.has(e.entryType) && !(e.entryType === 'event' && e.duration < o._d)) o._add(e); return e; };
@@ -2447,7 +2460,7 @@ function observe() {
       ro._t.set(e, f.was[r[i]] = [w, h]);
       const dpr = G.devicePixelRatio; out.push(roEntry(e, r[i + 5], r[i + 6], w, h, bw, bh, w * dpr, h * dpr));
     }
-    if (out.length) { any = true; try { ro._cb.call(ro, out, ro); } catch (x) { reportOf(ro._cb, x); } }
+    if (out.length) { any = true; callPage(ro._cb, ro, out, ro); }
   }
   const all = IOs.size ? [0, 0, N.view(0), N.view(1)] : null, px = (m, b) => m[1] ? m[0] / 100 * b : m[0];
   for (const io of [...IOs]) {
@@ -2459,7 +2472,7 @@ function observe() {
       io._t.set(e, f.was[r[i]] = st);
       out.push(ioEntry(e, shown && (ratio >= io.thresholds[0]), ratio, [x, y, w, h], shown ? [l, t, rr - l, b - t] : [], [R[0], R[1], R[2] - R[0], R[3] - R[1]]));
     }
-    if (out.length) { any = true; try { io._cb.call(io, out, io); } catch (x) { reportOf(io._cb, x); } }
+    if (out.length) { any = true; callPage(io._cb, io, out, io); }
   }
   return any;
 }
@@ -3153,17 +3166,18 @@ class EventSource extends EventTarget {
 
 // ---------------------------------------------------------------- window
 const timers = new Map();
-const mkTimer = rep => (f, ms, ...a) => {
-  if (typeof f !== 'function') { f = ttText(1, f, (N.inWorker === null ? 'Window ' : 'WorkerGlobalScope ') + (rep ? 'setInterval' : 'setTimeout')); if (!N.mayEval(f)) return 0; f = compile(f); }
-  const id = N.timer(Math.max(0, ms | 0), rep); timers.set(id, { f, a, rep }); return id;
+// `page`: it is for a page. What the browser has to do itself may send events, and runs as if from outside.
+const mkTimer = (rep, page) => (f, ms, ...a) => {
+  if (typeof f !== 'function') { f = ttText(1, f, (N.inWorker === null ? 'Window ' : 'WorkerGlobalScope ') + (rep ? 'setInterval' : 'setTimeout')); if (!N.mayEval(f)) return 0; mayText(); const t = f; f = () => N.runText(t); }
+  const id = N.timer(Math.max(0, ms | 0), rep); timers.set(id, { f, a, rep, page }); return id;
 };
-const setTimeout = mkTimer(false), setInterval = mkTimer(true);
+const setTimeout = mkTimer(false, false), pageTimeout = mkTimer(false, true), pageInterval = mkTimer(true, true);
 // A task without a time, such as a message: these never have to wait as timers do.
-const soon = f => { timers.set(N.timer(-1, false), { f, a: [], rep: false }); };
+const soon = f => { timers.set(N.timer(-1, false), { f, a: [], rep: false, page: false }); };
 const clearTimeout = id => { id = +id; if (timers.delete(id)) N.clearTimer(id); };
 let rafs = [], rafId = 0, rafNow = [];
 const requestAnimationFrame = f => { if (typeof f !== 'function') throw new TypeError("Failed to execute 'requestAnimationFrame' on 'Window': parameter 1 is not of type 'Function'."); rafs.push([++rafId, f]); N.needFrame(); return rafId; }, cancelAnimationFrame = id => { id = +id; rafs = rafs.filter(r => r[0] !== id); rafNow = rafNow.filter(r => r[0] !== id); };
-const requestIdleCallback = (f, o) => setTimeout(() => { const t = performance.now(); f(brand('IdleDeadline', hide({}, '_t', t))); }, 1);
+const requestIdleCallback = (f, o) => setTimeout(() => { const t = performance.now(); callPage(f, undefined, brand('IdleDeadline', hide({}, '_t', t))); }, 1);
 class Window extends EventTarget { constructor() { super(); throw new TypeError('Illegal constructor'); } }
 let again;
 const goal = v => { try { return new URL(String(v), document.baseURI).href; } catch { throw new DOMException(`'${v}' is not a valid URL.`, 'SyntaxError'); } };
@@ -3199,10 +3213,10 @@ const SK = Symbol(), stPut = (k, p, v) => { if (!N.stSet(k, stSafe(p), stSafe(v)
 const store = local => {
   const k = local ? 1 : 0;
   return new Proxy(hide(Object.create(Storage.prototype), SK, k), {
-    get: (t, p) => typeof p !== 'string' || p in t ? t[p] : stBack(N.stGet(k, stSafe(p))) ?? undefined,
-    set(t, p, v) { if (typeof p === 'string') stPut(k, p, v); else t[p] = v; return true; }, has: (t, p) => p in t || typeof p === 'string' && N.stGet(k, stSafe(p)) !== null, deleteProperty(t, p) { if (typeof p === 'string') N.stDel(k, stSafe(p)); return delete t[p]; }, ownKeys: () => N.stKeys(k).map(stBack),
+    get: (t, p) => typeof p !== 'string' || there(t, p) ? seen(t, p) : stBack(N.stGet(k, stSafe(p))) ?? undefined,
+    set(t, p, v) { if (typeof p === 'string') stPut(k, p, v); else t[p] = v; return true; }, has: (t, p) => there(t, p) || typeof p === 'string' && N.stGet(k, stSafe(p)) !== null, deleteProperty(t, p) { if (typeof p === 'string') N.stDel(k, stSafe(p)); return delete t[p]; }, ownKeys: () => N.stKeys(k).map(stBack),
     getOwnPropertyDescriptor(t, p) { const v = typeof p === 'string' ? stBack(N.stGet(k, stSafe(p))) : null; return v === null ? Reflect.getOwnPropertyDescriptor(t, p) : { value: v, writable: true, enumerable: true, configurable: true }; },
-    defineProperty(t, p, d) { if (typeof p !== 'string' || p in t || !('value' in d)) return Reflect.defineProperty(t, p, d); stPut(k, p, d.value); return true; },
+    defineProperty(t, p, d) { if (typeof p !== 'string' || there(t, p) || !('value' in d)) return Reflect.defineProperty(t, p, d); stPut(k, p, d.value); return true; },
   });
 };
 const stm = { getItem(p) { return stBack(N.stGet(this[SK], stSafe(p))); }, setItem(p, v) { stPut(this[SK], p, v); }, removeItem(p) { N.stDel(this[SK], stSafe(p)); }, clear() { N.stClear(this[SK]); }, key(i) { return stBack(N.stKeys(this[SK])[i] ?? null); } };
@@ -3249,14 +3263,14 @@ __CRYPTO__
 __WASM__
 __XPATH__
 const mqls = new Set();
-class MediaQueryList extends EventTarget { constructor(q) { super(); hide(this, '_q', q); hide(this, '_m', N.media(q)); mqls.add(new WeakRef(this)); } get media() { return this._q; } get matches() { return N.media(this._q); } addListener(f) { this.addEventListener('change', f); } removeListener(f) { this.removeEventListener('change', f); } _listens() { strong.add(this); } }
+class MediaQueryList extends EventTarget { constructor(q) { super(); hide(this, '_q', q = N.mediaList(q).join(', ')); hide(this, '_m', N.media(q)); mqls.add(new WeakRef(this)); } get media() { return this._q; } get matches() { return N.media(this._q); } addListener(f) { this.addEventListener('change', f); } removeListener(f) { this.removeEventListener('change', f); } _listens() { strong.add(this); } }
 const strong = new Set();
 addHandlers(MediaQueryList.prototype, ['change']);
 function stubWindow(el) {
   // An empty frame has no page. Scripts that poke at it get an inert document.
   const d = impl.createHTMLDocument(''), go = u => N.frameGo(el[I], goal(u)), own = () => N.connected(el[I]) && N.frame(el[I]), loc = { get href() { return 'about:blank'; }, set href(u) { go(u); }, replace: go, assign: go, toString: () => 'about:blank' };
   // It may have got a page since script asked for this.
-  const w = assignTo(new EventTarget(), { document: d, navigator, parent: G, top: G, console: G.console, setTimeout, clearTimeout, setInterval, clearInterval: clearTimeout, eval: G.eval, Array, Object, JSON, Date, Math, Function, String, Promise, fetch, name: el.getAttribute('name') || '', closed: false, status: '', length: 0, frameElement: el, postMessage(...a) { const id = own(); if (id) windowOf(id).postMessage(...a); } }); Object.defineProperty(w, 'location', { get: () => loc, set: go });
+  const w = assignTo(new EventTarget(), { document: d, navigator, parent: G, top: G, console: G.console, setTimeout: pageTimeout, clearTimeout, setInterval: pageInterval, clearInterval: clearTimeout, eval: G.eval, Array, Object, JSON, Date, Math, Function, String, Promise, fetch, name: el.getAttribute('name') || '', closed: false, status: '', length: 0, frameElement: el, postMessage(...a) { const id = own(); if (id) windowOf(id).postMessage(...a); } }); Object.defineProperty(w, 'location', { get: () => loc, set: go });
   // Globals a fresh about:blank frame exposes before any page of its own loads.
   for (const k of Object.getOwnPropertyNames(G)) if (!(k in w)) try { Object.defineProperty(w, k, { value: /^on/.test(k) ? null : G[k], writable: true, configurable: true }); } catch { }
   Object.defineProperty(w, Symbol.toStringTag, { value: 'Window', configurable: true });
@@ -3281,7 +3295,7 @@ let brFrom = 0, brMost = 20000;
 const brRoots = 'Array ArrayBuffer BigInt BigInt64Array BigUint64Array Boolean DataView Date Error EvalError FinalizationRegistry Float32Array Float64Array Function Int16Array Int32Array Int8Array JSON Map Math Number Object Promise Proxy RangeError ReferenceError Reflect RegExp Set String Symbol SyntaxError TypeError URIError Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet'.split(' ');
 const { apply: brApply, construct: brConstruct, getOwnPropertyDescriptor: brDesc } = Reflect, brText = Function.prototype.toString, brTyped = Object.getPrototypeOf(Int8Array);
 // The same for what a script of another window asks for: then only what a page may do is done, on what it may be done.
-const { apply: brPageApply, construct: brPageNew } = F, brPageGet = (o, k) => brPageApply(brGet, undefined, [o, k]), brPageSet = (o, k, v) => brPageApply(brSet, undefined, [o, k, v]);
+const { apply: brPageApply, construct: brPageNew, get: brSee, has: brThere } = F, brPageGet = (o, k) => brPageApply(brGet, undefined, [o, k]), brPageSet = (o, k, v) => brPageApply(brSet, undefined, [o, k, v]);
 // Pages put functions of their own in the place of others, and those ask a frame for the original. They must not run
 // while that is on its way, or it never ends: the bridge itself uses only what was there from the start.
 const { keys: brKeys, hasOwn: brOwns, defineProperty: brDefine, getPrototypeOf: brProto, getOwnPropertyNames: brNamesOf } = Object, { get: brGet, set: brSet, ownKeys: brAllKeys, defineProperty: brPut, deleteProperty: brDrop, isExtensible: brOpen, setPrototypeOf: brSetProto } = Reflect, brIsArray = Array.isArray;
@@ -3510,7 +3524,7 @@ function brSetProp(st, spec, k, v) {
 const brAsks = (t, me) => me.on === null && me.id > 0 && !me.fn && !brIsArray(t) && brOpen(t), brQuery = (me, op, k, v) => brAsk(me.win, { op, i: me.inst, t: me.t, k, v });
 const brPlain = {}, brTraps = {
   get(t, k, r) {
-    const me = t[ME]; if (me.on !== null) return me.on.get ? me.on.get(t, k, r) : brGet(t, k, r);
+    const me = t[ME]; if (me.on !== null) return me.on.get ? me.on.get(t, k, r) : brSee(t, k, r);
     if (me.id < 0) return brInherited(me, k, r);
     if (typeof k === 'symbol') {
       if (k === Symbol.toStringTag) return brVal(brAsk(me.win, { op: 'tag', i: me.inst, t: me.t }));
@@ -3521,7 +3535,7 @@ const brPlain = {}, brTraps = {
     return brGetProp(me.st, me.t, k);
   },
   set(t, k, v, r) { const me = t[ME]; return me.on !== null ? brSet(t, k, v, r) : me.id < 0 && r !== me.st.objs[me.id] ? brSet(brNone, k, v, r) : brSetProp(me.st, me.t, k, v); },
-  has(t, k) { const me = t[ME]; return me.id < 0 ? typeof k === 'symbol' ? k === brIter && me.id === LISTS : brKnown(me, k) !== 0 : me.on !== null ? me.on.has ? me.on.has(t, k) : k in t : typeof k === 'string' && !!brVal(brAsk(me.win, { op: 'has', i: me.inst, t: me.t, k })); },
+  has(t, k) { const me = t[ME]; return me.id < 0 ? typeof k === 'symbol' ? k === brIter && me.id === LISTS : brKnown(me, k) !== 0 : me.on !== null ? me.on.has ? me.on.has(t, k) : brThere(t, k) : typeof k === 'string' && !!brVal(brAsk(me.win, { op: 'has', i: me.inst, t: me.t, k })); },
   ownKeys(t) {
     const me = t[ME], { on } = me, r = brAsks(t, me) ? brQuery(me, 'keys') : null, l = r !== null && r.ok ? r.v : null;
     if (l !== null) { const own = brAllKeys(t); for (let i = 0; i < own.length; i++) if (!brIncludes(l, own[i])) l[l.length] = own[i]; return l; }
@@ -3638,8 +3652,8 @@ function bridgeEntry(req, from) {
       return { ok: true, v: brNamed(v, brDesc, null, [obj, req.k]), s: F.shape(obj, true) };
     }
     if (req.op === 'proto') return { ok: true, v: brPack(brProto(obj), true), s: F.shape(obj, true) };
-    if (req.op === 'define') { const q = !F.shape(obj, true); return { ok: true, v: brPut(obj, req.k, brUnpack(req.v)), q }; }
-    if (req.op === 'delete') { const q = !F.shape(obj, true); return { ok: true, v: brDrop(obj, req.k), q }; }
+    if (req.op === 'define') { const q = !F.shape(obj, true); return { ok: true, v: brPageApply(brPut, undefined, [obj, req.k, brUnpack(req.v)]), q }; }
+    if (req.op === 'delete') { const q = !F.shape(obj, true); return { ok: true, v: brPageApply(brDrop, undefined, [obj, req.k]), q }; }
     const far = typeof req.k === 'string' && req.op !== 'has' && foreign(obj) && obj[TO] !== undefined;
     if (far && req.op !== 'get') return { ok: true, v: brPack(farPass(obj, req), true) };
     if (req.op === 'end') return { ok: true, v: brStill(obj), s: F.shape(obj, true) };
@@ -3655,16 +3669,15 @@ function bridgeEntry(req, from) {
       return s ? { ok: true, v: p, s } : { ok: true, v: p };
     }
     if (req.op === 'set') { const q = brCalm(obj, req.k, true); return { ok: true, v: brPageSet(obj, req.k, brUnpack(req.v)), q }; }
-    if (req.op === 'has') return { ok: true, v: req.k in obj };
+    if (req.op === 'has') return { ok: true, v: brThere(obj, req.k) };
     if (req.op === 'tag') { const t = obj[Symbol.toStringTag], own = brApply(Object.prototype.toString, obj, []).slice(8, -1); return { ok: true, v: typeof t === 'string' ? t : own === 'Object' || own === 'Array' ? undefined : own }; }
     if (req.op === 'call') return { ok: true, v: brPack(brPageApply(brPageGet(obj, req.k), obj, brEach(req.args || [], x => brUnpack(x))), true) };
     if (req.op === 'callFn') return { ok: true, v: brPack(brPageApply(brUnpack(req.fn), req.self !== undefined ? brUnpack(req.self) : undefined, brEach(req.args || [], x => brUnpack(x))), true) };
     return { ok: false };
   } catch (e) {
     if (e === brBusy) return { ok: false, again: true };
-    // Up to where it came in, and without the call that was made for the other window.
-    const l = e instanceof Error ? brLines(e) : [], n = l.findIndex(x => x.includes('(graviton:dom:')), calls = l.slice(0, n < 0 ? 20 : n);
-    if (/ at (apply|construct) \(native\)$/.test(calls[calls.length - 1])) calls.pop();
+    // These end where it came in.
+    const calls = e instanceof Error ? brLines(e).slice(0, 20) : [];
     return brThrown(e, calls, (brOps[req.op] & ofNodes) !== 0);
   } finally { brFrom = was; brAsker = asker; }
 }
@@ -3824,7 +3837,7 @@ const plainText = m => String(m).replace(/\r\n?/g, '\n');
 hide(G, 'WebAssembly', WebAssembly);
 const own = { Notification, PermissionStatus, ...(bare ? {} : { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCIceCandidatePair, RTCPeerConnectionIceEvent, RTCPeerConnectionIceErrorEvent, RTCCertificate, RTCIceTransport, RTCDtlsTransport, RTCSctpTransport, RTCDataChannel, RTCDataChannelEvent, RTCError, RTCErrorEvent, RTCStatsReport, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCTrackEvent, RTCDTMFSender, RTCDTMFToneChangeEvent, MediaStream, MediaStreamTrack, MediaStreamTrackEvent, OverconstrainedError, SpeechSynthesis, SpeechSynthesisUtterance, SpeechSynthesisVoice, SpeechSynthesisEvent, SpeechSynthesisErrorEvent, speechSynthesis, Credential, CredentialsContainer, PublicKeyCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse }), FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream, ...bare ? { FileSystemSyncAccessHandle } : null, ...N.srvRun() ? srvTypes : bare ? { ServiceWorkerRegistration, NavigationPreloadManager } : { ServiceWorker, ServiceWorkerContainer, ServiceWorkerRegistration, NavigationPreloadManager }, trustedTypes, TrustedHTML, TrustedScript, TrustedScriptURL, TrustedTypePolicy, TrustedTypePolicyFactory, XPathEvaluator, XPathExpression, XPathResult, EventTarget, SVGTextContentElement, Node, Element, HTMLElement, HTMLUnknownElement, CharacterData, Text, CDATASection, ProcessingInstruction, Comment, DocumentType, DocumentFragment, ShadowRoot, Document, HTMLDocument, XMLDocument, Attr, NamedNodeMap, NodeList, HTMLCollection, HTMLAllCollection, DOMTokenList, CSSStyleDeclaration, CSSStyleSheet, StyleSheet, MediaList, CSSRule, CSSStyleRule, CSSGroupingRule, CSSConditionRule, CSSMediaRule, CSSSupportsRule, CSSContainerRule, CSSScopeRule, CSSLayerBlockRule, CSSLayerStatementRule, CSSKeyframeRule, CSSKeyframesRule, CSSFontFaceRule, CSSImportRule, CSSPropertyRule, CSSPageRule, CSSNamespaceRule, CSSCounterStyleRule, CSS, HTMLOptionsCollection, HTMLFormControlsCollection, RadioNodeList, MathMLElement, FormDataEvent, SVGRect: DOMRect, SVGPoint: DOMPoint, SVGMatrix: DOMMatrix, DOMRect, DOMRectReadOnly, DOMPoint, DOMPointReadOnly, DOMQuad, DOMMatrix, DOMMatrixReadOnly, SVGTextPositioningElement, WebKitCSSMatrix: DOMMatrix, SVGElement, SVGGraphicsElement, SVGGeometryElement, SVGSVGElement, SVGPathElement, SVGUseElement,
   Cache, CacheStorage, caches, MutationObserver, WebKitMutationObserver: MutationObserver, MutationRecord, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, IntersectionObserver, IntersectionObserverEntry, PerformanceObserver, PerformanceObserverEntryList, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceEventTiming, PerformancePaintTiming, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceLongTaskTiming, PerformanceServerTiming, VisibilityStateEntry, ReportingObserver, AbstractRange, Highlight, HighlightRegistry, StaticRange, Range, Selection, TreeWalker, NodeIterator, NodeFilter, DOMImplementation, DOMParser, XMLSerializer, DOMException, AbortController, AbortSignal, TextEncoder, TextDecoder, TextDecoderStream, btoa, atob, URL, webkitURL: URL, URLSearchParams, Blob, File, FileReader, FormData, Headers, Request, Response, fetch, XMLHttpRequest, XMLHttpRequestUpload, XMLHttpRequestEventTarget, ReadableStream, ReadableStreamDefaultReader, ReadableStreamBYOBReader, ReadableStreamDefaultController, WritableStream, WritableStreamDefaultWriter, WritableStreamDefaultController, TransformStream, TransformStreamDefaultController, TextEncoderStream, CompressionStream, DecompressionStream, CountQueuingStrategy, ByteLengthQueuingStrategy, structuredClone, MessagePort, MessageChannel, BroadcastChannel, WebSocket, EventSource, Worker,
-  setTimeout, setInterval, clearTimeout, clearInterval(id) { clearTimeout(id); }, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback(id) { clearTimeout(id); }, Window, Location, History, Navigator, Screen, Storage, Crypto, SubtleCrypto, CustomElementRegistry, MediaQueryList, FontFace, FontFaceSet, Animation: Animation_, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, console, navigator, clientInformation: navigator, history, screen, performance, crypto, customElements: new CustomElementRegistry(), localStorage: store(true), sessionStorage: store(false), getComputedStyle,
+  setTimeout: pageTimeout, setInterval: pageInterval, clearTimeout, clearInterval(id) { clearTimeout(id); }, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback(id) { clearTimeout(id); }, Window, Location, History, Navigator, Screen, Storage, Crypto, SubtleCrypto, CustomElementRegistry, MediaQueryList, FontFace, FontFaceSet, Animation: Animation_, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, console, navigator, clientInformation: navigator, history, screen, performance, crypto, customElements: new CustomElementRegistry(), localStorage: store(true), sessionStorage: store(false), getComputedStyle,
   window: G, self: G, frames: G, parent: N.above.length ? windowOf(N.above[0]) : G, top: N.above.length ? windowOf(N.above[N.above.length - 1]) : G, frameElement: null, closed: false, name: N.frameName, status: '', isSecureContext: N.secure(), origin: N.origin(), crossOriginIsolated: false, external: brand('External', { AddSearchProvider() { }, IsSearchProviderInstalled() { } }), scheduler: brand('Scheduler', { postTask: (f, o) => new Promise((ok, no) => { const g = () => { try { ok(f()); } catch (e) { no(e); } }, t = o && o.delay; t > 0 ? setTimeout(g, t) : soon(g); }), yield: () => new Promise(soon) }),
   ...Object.fromEntries(['locationbar', 'menubar', 'toolbar', 'statusbar', 'personalbar', 'scrollbars'].map(k => [k, brand('BarProp', hide({}, '_visible', true))])),
   matchMedia: q => new MediaQueryList(String(q)), getSelection: () => selection, alert(...m) { N.ask(0, m.length ? plainText(m[0]) : '', ''); }, confirm(m = '') { return N.ask(1, plainText(m), '') !== null; }, prompt(m = '', v = '') { return N.ask(2, plainText(m), String(v)); }, print() { }, stop() { }, focus() { }, blur() { }, close() { N.closeWindow(); }, moveTo() { }, moveBy() { }, resizeTo() { }, resizeBy() { }, find() { return false; }, captureEvents() { }, releaseEvents() { },
@@ -3844,7 +3857,7 @@ if (!bare) { Object.defineProperty(G, 'opener', { get() { const id = N.winOpener
 // Frames without an origin have nowhere to store something.
 if (N.origin() === 'null' && (N.above.length || N.href().startsWith('http'))) for (const k of ['localStorage', 'sessionStorage']) Object.defineProperty(G, k, { get() { throw new DOMException(`Failed to read the '${k}' property from 'Window': Access is denied for this document.`, 'SecurityError'); }, enumerable: true, configurable: true });
 // Those made in a loop do not know what they are called; pages look at that to see whether they are the real ones.
-for (const o of [console, { setTimeout, setInterval, reportError: report }]) for (const k of Object.getOwnPropertyNames(o)) {
+for (const o of [console, { setTimeout: pageTimeout, setInterval: pageInterval, reportError: report }]) for (const k of Object.getOwnPropertyNames(o)) {
   const d = Object.getOwnPropertyDescriptor(o, k), f = d.value;
   if (typeof f === 'function' && k !== 'constructor' && f.name !== k) Object.defineProperty(f, 'name', { value: k, configurable: true });
 }
@@ -3949,7 +3962,9 @@ if (away) {
   for (const k of ['caches', 'Cache', 'CacheStorage', 'CustomElementRegistry', 'ServiceWorker', 'ServiceWorkerContainer', 'ServiceWorkerRegistration', 'NavigationPreloadManager']) delete G[k]; delete Navigator.prototype.serviceWorker;
   hide(G, 'customElements', null);
 }
-return {
+// From here on a page can change all of this, and that is only for the page.
+F.first(document, navigator, location, history, performance, crypto, G.screen);
+const hooks = {
   event(id, cls, type, bubbles, cancelable, props) {
     if (given !== null && type === 'click') { const ev = given; given = null; return dispatch(wrap(id), ev); }
     const o = props || {}; o.bubbles = bubbles; o.cancelable = cancelable; o.composed = cls === 'Event' ? type === 'input' : !/^((mouse|pointer)(enter|leave)|submit)$/.test(type); o.view = G;
@@ -3964,10 +3979,10 @@ return {
     const to = id === -1 ? G : wrap(id); if (type === 'visibilitychange') { if (!states.length) states.push(stateOf(document.hidden ? 'visible' : 'hidden', 0)); states.push(inform(stateOf(document.visibilityState, N.now()))); } else if (type === 'pageshow' && id === -1) soon(() => inform(visit()));
     return counted(ev, to, () => outside(() => deliver(to, ev))) && !(cls === 'BeforeUnloadEvent' && ev.returnValue);
   },
-  timer(id) { const t = timers.get(id); if (!t) return; if (!t.rep) timers.delete(id); try { t.f.apply(G, t.a); } catch (e) { reportOf(t.f, e); } },
+  timer(id) { const t = timers.get(id); if (!t) return; if (!t.rep) timers.delete(id); outside(() => { if (t.page) callPage(t.f, G, ...t.a); else try { t.f(...t.a); } catch (e) { reportOf(t.f, e); } }); },
   glShow,
-  raf(ts) { rafNow = rafs; rafs = []; while (rafNow.length) { const f = rafNow.shift()[1]; try { f(ts); } catch (e) { reportOf(f, e); } } return rafs.length > 0; },
-  observe,
+  raf(ts) { rafNow = rafs; rafs = []; lineAt = ts; framing = true; outside(() => { while (rafNow.length) callPage(rafNow.shift()[1], undefined, ts); }); framing = false; return rafs.length > 0; },
+  observe: () => outside(observe),
   socket(id, what, a, b, c) {
     const s = sockets.get(id); if (!s) return; const w = s._w;
     if (what === 'close') { sockets.delete(id); w.st = 3; if (!c && !w.bye) deliver(s, new Event('error')); return deliver(s, new CloseEvent('close', { code: a, reason: b, wasClean: c })); }
@@ -4075,4 +4090,7 @@ return {
   winFnCall,
   wrap,
 };
+// These send events.
+for (const k of 'socket fetched flow wished sent ownCame crypted rtc popstate media anim mediaLoad mediaEvent mediaDo worker served servedEnd workerRan mail farMail stored cast port sound silence fullDone fullLost frameFull breach clip submit reset closeDialog turn idb idbRest emit reply'.split(' ')) { const f = hooks[k]; hooks[k] = (...a) => outside(() => f.apply(hooks, a)); }
+return hooks;
 })
