@@ -506,7 +506,11 @@ impl Host {
         };
         let (from, to) = (old.to_string(), u.to_string());
         self.add_place(u.clone(), n.replace || from == to || self.hasty(), "null".into());
-        super::tab::scroll_to_fragment(&mut self.doc.borrow_mut(), &u);
+        {
+            let mut d = self.doc.borrow_mut();
+            d.st.now = self.now() / 1000.;
+            super::tab::scroll_to_fragment(&mut d, &u, self.s.borrow().ready == 3);
+        }
         {
             let s = &mut *self.s.borrow_mut();
             // What it is about may be still to come.
@@ -1093,6 +1097,11 @@ impl Host {
             What::Module { url, .. } | What::Import(_, url) => self.graph_ready(url),
         }
     }
+    /// Whether the parser does not wait for a script or a style sheet.
+    fn parses_on(&self) -> bool {
+        let next = self.s.borrow().jobs.iter().find(|j| j.order == Order::Block).map(|j| j.what.clone());
+        next.is_none_or(|j| self.job_ready(&j) && !self.doc.borrow().sheets_pending())
+    }
     /// Takes the first ready job of the given order; `strict` only looks at the queue's head.
     fn take_job(&self, order: Order, strict: bool) -> Option<Job> {
         let l: Vec<(usize, What)> = self.s.borrow().jobs.iter().enumerate().filter(|(_, j)| j.order == order).map(|(i, j)| (i, j.what.clone())).collect();
@@ -1245,7 +1254,7 @@ impl Host {
         self.empty();
         {
             let mut d = self.doc.borrow_mut();
-            (d.early, d.d.quirks) = (None, false);
+            (d.early, d.d.quirks, d.d.thin) = (None, false, false);
         }
         let mut s = self.s.borrow_mut();
         (s.parser, s.ready, s.written, s.opened) = (Some(Parser::new(String::new()).with_shades().open()), 0, true, true);
@@ -1267,7 +1276,7 @@ impl Host {
         let mut d = self.doc.borrow_mut();
         std::mem::swap(&mut new.d, &mut d.d);
         let (t, was) = (&mut new.d, &d.d);
-        (t.quirks, t.relayout, t.full_restyle, t.no_scroll, t.aside) = (was.quirks, true, true, was.no_scroll, was.aside);
+        (t.quirks, t.thin, t.relayout, t.full_restyle, t.no_scroll, t.aside) = (was.quirks, was.thin, true, true, was.no_scroll, was.aside);
         (t.focus, t.target, t.sel) = (0, 0, Default::default());
         t.hover.clear();
         t.active.clear();
@@ -1547,6 +1556,8 @@ impl Host {
     }
     fn steps(&self, cx: &Ctx) -> bool {
         let t0 = Instant::now();
+        // Whether all text that has arrived is read.
+        let mut dry = false;
         loop {
             if self.stop.load(Ordering::Relaxed) || self.s.borrow().nav.is_some() && self.s.borrow().ready >= 2 {
                 return false;
@@ -1570,11 +1581,14 @@ impl Host {
                     return true;
                 }
             }
-            if let Some(j) = self.take_job(Order::Async, false).or_else(|| self.take_job(Order::Ordered, true)) {
+            let ready = self.s.borrow().ready;
+            // Scripts that can run at any time often expect a `<body>`, so they let the parser come that far if nothing is in
+            // its way.
+            let first = ready == 0 && !dry && self.s.borrow().parser.is_some() && self.doc.borrow().d.body() == 0 && self.parses_on();
+            if let Some(j) = if first { None } else { self.take_job(Order::Async, false).or_else(|| self.take_job(Order::Ordered, true)) } {
                 self.run_job(cx, j);
                 continue;
             }
-            let ready = self.s.borrow().ready;
             if ready == 0 {
                 if self.has_job(Order::Block) {
                     self.look_ahead();
@@ -1601,6 +1615,10 @@ impl Host {
                     timed("adopt", || self.adopt(cx, fresh));
                     self.tell(cx, news);
                     if matches!(step, Step::More) {
+                        if first {
+                            dry = true;
+                            continue;
+                        }
                         return false;
                     }
                     if let Step::Script(n) = step {
@@ -1687,7 +1705,7 @@ impl Host {
         if self.s.borrow().fragment && self.ui.borrow().last_input.is_none() {
             let mut d = self.doc.borrow_mut();
             let u = d.url.clone();
-            super::tab::scroll_to_fragment(&mut d, &u);
+            super::tab::scroll_to_fragment(&mut d, &u, false);
         }
     }
     fn root(&self) -> i64 {

@@ -1,7 +1,7 @@
 //! Media queries: which ones apply, and how they read.
 use super::cascade::Env;
 use super::parse::{name_css, split_comma, to_css, trim, Tok};
-use super::values::{density, length_px, num, number, Cx, Rgba};
+use super::values::{density, length_px, num, number, Cx};
 use std::cmp::Ordering::*;
 use std::fmt::Write;
 
@@ -113,7 +113,7 @@ fn word(name: &str, e: &Env) -> &'static str {
 }
 
 fn cx(vw: f32, vh: f32) -> Cx {
-    Cx { em: 16., rem: 16., lh: 19., vw, vh, cqw: vw, zoom: 1., ch: 0.5, color: Rgba::BLACK, dark: false, binds: vec![] }
+    Cx::plain(vw, vh)
 }
 
 /// A number of the given type, and how it reads.

@@ -1,5 +1,7 @@
 //! Positioned boxes, overflow bounds, stacking order and geometry queries.
+use super::anchor::By;
 use super::grid::{area, pick, within};
+use crate::css::style::Line as GLine;
 use super::*;
 use crate::gfx::Mat;
 
@@ -12,6 +14,39 @@ pub(super) fn is_ctx(l: &[LBox], b: BoxId) -> bool {
     !matches!(x.kind, Kind::Text(_) | Kind::Br) && (if x.kind == Kind::Inline { x.style.stacking_inline() } else { x.style.stacking() } || (x.style.z.is_some() && in_flex(l, b)))
 }
 
+/// Whether one scrolls to the left, and up, as what is in there starts on the right or at the bottom.
+pub(super) fn runs_back(s: &Style) -> (bool, bool) {
+    if !matches!(s.display, Display::Flex | Display::InlineFlex) {
+        return (s.rtl, false);
+    }
+    let wrap = s.flex_wrap == Wrap::Rev;
+    match s.flex_dir {
+        FlexDir::Row => (s.rtl, wrap),
+        FlexDir::RowRev => (!s.rtl, wrap),
+        FlexDir::Col => (s.rtl != wrap, false),
+        FlexDir::ColRev => (s.rtl != wrap, true),
+    }
+}
+
+/// Where a box outside the flow can be.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Frame {
+    /// The box around it, and the one that it hangs on, which is another one if that is part of a line.
+    pub cb: BoxId,
+    pub stop: BoxId,
+    /// The closest box around it that is not part of a line.
+    around: BoxId,
+    /// Where the flow would have put it.
+    flow: (f32, f32),
+    /// The room that there is, from the corner of `cb`.
+    pub r: [f32; 4],
+    pub rtl: bool,
+    /// It stays when the page scrolls.
+    pub fixed: bool,
+    /// The room is an area of a grid.
+    pub area: bool,
+}
+
 impl Lx<'_> {
     /// Applies the offset of a relative box, or lays out an absolutely positioned one. Its
     /// ancestors must have been through this already.
@@ -20,10 +55,14 @@ impl Lx<'_> {
         if self.b[self.b[b as usize].parent as usize].kind == Kind::Rep(Rep::Svg) {
             self.place_foreign(b, &s);
         } else if self.is_abs(b) {
-            self.place_abs(b, &s);
+            if self.marks.is_some() && self.by_anchor(b) {
+                return self.place_by(b);
+            }
+            let f = self.frame(b, &s);
+            self.put_abs(b, &s, &f, &By::default());
         } else if s.position == Position::Relative && !matches!(self.b[b as usize].kind, Kind::Inline) {
             let p = self.b[b as usize].cp;
-            let (pw, ph) = if p == 0 { (self.vw, Some(self.vh)) } else { ((self.b[p as usize].w - self.pbw(p)).max(0.), Some(self.b[p as usize].h - self.pbh(p)).filter(|_| !self.b[p as usize].style.height.is_auto())) };
+            let (pw, ph) = if p == 0 { (self.vw, Some(self.vh)) } else { ((self.b[p as usize].w - self.pbw(p)).max(0.), Some(self.b[p as usize].h - self.pbh(p)).filter(|_| self.sure(p))) };
             // Items of a grid move by a part of their area.
             let (pw, ph) = self.grids.get(&p).filter(|_| self.b[p as usize].kind == Kind::Grid).and_then(|g| g.area_of(b)).map_or((pw, ph), |a| (a.0, Some(a.1)));
             let dx = s.inset[3].resolve(Some(pw)).or(s.inset[1].resolve(Some(pw)).map(|v| -v)).unwrap_or(0.);
@@ -42,6 +81,14 @@ impl Lx<'_> {
                 }
             }
         }
+    }
+
+    /// Whether the height of a box is known without its contents.
+    fn sure(&self, b: BoxId) -> bool {
+        let x = &self.b[b as usize];
+        let up = &self.b[x.parent as usize];
+        // What an item gets of a column is no more certain than the height of that.
+        x.sure && (up.kind != Kind::Flex || up.sure || matches!(up.style.flex_dir, FlexDir::Row | FlexDir::RowRev) || !x.style.height.is_auto())
     }
 
     /// Puts a `<foreignObject>` where the drawing wants it.
@@ -69,26 +116,27 @@ impl Lx<'_> {
         }
     }
 
-    fn place_abs(&mut self, b: BoxId, s: &Rc<Style>) {
+    /// The box that one outside the flow is placed in.
+    pub(super) fn holder(&self, b: BoxId, s: &Style) -> BoxId {
         let fixed = s.position == Position::Fixed;
-        let mut cb = self.b[b as usize].parent;
-        // Where the flow would have put it: relative to the closest box that is not inline.
-        let mut p = cb;
-        while matches!(self.b[p as usize].kind, Kind::Inline) {
-            p = self.b[p as usize].parent;
-        }
-        let p0 = p;
+        let mut cb = if s.top { 0 } else { self.b[b as usize].parent };
         while cb != 0 {
             let p = &self.b[cb as usize];
-            if s.top {
-                cb = 0;
-                break;
-            }
             if p.style.holds(fixed, p.kind == Kind::Inline) || (!fixed && p.style.position != Position::Static && !matches!(p.kind, Kind::Text(_))) {
                 break;
             }
             cb = p.parent;
         }
+        cb
+    }
+    pub(super) fn frame(&self, b: BoxId, s: &Style) -> Frame {
+        let cb = self.holder(b, s);
+        // Where the flow would have put it: relative to the closest box that is not inline.
+        let mut p = self.b[b as usize].parent;
+        while matches!(self.b[p as usize].kind, Kind::Inline) {
+            p = self.b[p as usize].parent;
+        }
+        let around = p;
         // Static position relative to the containing block's border box.
         let (mut sx, mut sy) = (self.b[b as usize].fx, self.b[b as usize].fy);
         let stop = if matches!(self.b[cb as usize].kind, Kind::Inline) { self.b[cb as usize].cp } else { cb };
@@ -101,15 +149,26 @@ impl Lx<'_> {
             sx -= self.b[cb as usize].x;
             sy -= self.b[cb as usize].y;
         }
-        let (cx, cy, cw, ch) = if cb == 0 {
-            (0., 0., self.vw, self.vh)
+        let mut part = false;
+        let r = if cb == 0 {
+            [0., 0., self.vw, self.vh]
         } else {
             let e = &self.b[cb as usize];
             match area(&self.b, &self.grids, cb, s) {
-                Some([x, y, w, h]) => (e.bw[3] + x, e.bw[0] + y, w, h),
-                None => (e.bw[3], e.bw[0], (e.w - e.bw[1] - e.bw[3]).max(0.), (e.h - e.bw[0] - e.bw[2]).max(0.)),
+                Some([x, y, w, h]) => {
+                    part = s.grid_col != [GLine::Auto; 2] || s.grid_row != [GLine::Auto; 2];
+                    [e.bw[3] + x, e.bw[0] + y, w, h]
+                }
+                None => [e.bw[3], e.bw[0], (e.w - e.bw[1] - e.bw[3]).max(0.), (e.h - e.bw[0] - e.bw[2]).max(0.)],
             }
         };
+        let rtl = if cb == 0 { self.view_rtl } else { self.b[cb as usize].style.rtl };
+        Frame { cb, stop, around, flow: (sx, sy), r, rtl, fixed: s.position == Position::Fixed && stop == 0, area: part }
+    }
+
+    /// Lays out a box that is not in the flow, and puts it where it belongs.
+    pub(super) fn put_abs(&mut self, b: BoxId, s: &Rc<Style>, f: &Frame, by: &By) {
+        let Frame { cb, stop, around: p0, flow: (sx, sy), r: [cx, cy, cw, ch], rtl: cb_rtl, .. } = *f;
         let par = self.b[b as usize].parent;
         let ps = self.b[par as usize].style.clone();
         // A child of a grid that says nothing of where it is starts in its area, or else in all that is inside of
@@ -118,7 +177,6 @@ impl Lx<'_> {
             let q = if par == cb { [cx, cy, cw, ch] } else { [sx, sy, self.b[par as usize].w - self.pbw(par), self.b[par as usize].h - self.pbh(par)] };
             (q, pick(s.justify_self, ps.justify_items), pick(s.align_self, ps.align_items))
         });
-        let cb_rtl = if cb == 0 { self.view_rtl } else { self.b[cb as usize].style.rtl };
         self.edges(b, cw);
         let m = self.b[b as usize].m;
         let ins = |i: usize, base: f32| s.inset[i].resolve(Some(base));
@@ -164,27 +222,33 @@ impl Lx<'_> {
             let (a, z, open) = if cb == 0 { (0., size, own) } else if i == 3 { (e.bw[3], e.w - e.bw[1], e.style.scrolls()) } else { (e.bw[0], e.h - e.bw[2], e.style.scrolls()) };
             if !open { (a, z) } else if rtl { (f32::NEG_INFINITY, z) } else { (a, f32::INFINITY) }
         };
-        let axis = |a: Option<f32>, z: Option<f32>, size: f32, cs: f32, ma: f32, mz: f32, aa: bool, az: bool, stat: f32, off: f32, rtl: bool, al: Align, ends: (f32, f32)| match (a, z) {
+        let axis = |a: Option<f32>, z: Option<f32>, size: f32, cs: f32, ma: f32, mz: f32, aa: bool, az: bool, stat: f32, off: f32, rtl: bool, al: Align, ends: (f32, f32), mid: Option<f32>, loose: bool, across: bool| match (a, z) {
             // Between the two it may be somewhere else than at the start. Where it does not fit, it is moved so that as
             // little as possible of it is outside of the box around it.
             (Some(a), Some(z)) if !aa && !az && !matches!(al, Align::Normal | Align::Stretch) => {
                 let all = size + ma + mz;
-                let at = off + a + within(cs - a - z - all, [false; 2], al, rtl, s.rtl);
+                let free = cs - a - z - all;
+                let at = match mid {
+                    Some(m) if free >= 0. => (m - all / 2.).max(off + a).min(off + a + free),
+                    Some(m) => m - all / 2.,
+                    None => off + a + within(free, [false; 2], al, rtl, s.rtl),
+                };
                 let (lo, hi) = (ends.0.min(off + a), ends.1.max(off + cs - z) - all);
-                ma + if cs - a - z >= all { at } else if rtl { at.max(lo).min(hi) } else { at.min(hi).max(lo) }
+                ma + if free >= 0. || loose { at } else if rtl { at.max(lo).min(hi) } else { at.min(hi).max(lo) }
             }
             // What is said of the left counts less there.
             (Some(a), Some(z)) if rtl && (aa == az) && (!aa || cs - a - z - size - ma - mz < 0.) => off + cs - z - mz - size,
             (Some(a), Some(z)) if aa || az => {
                 let free = cs - a - z - size - ma - mz;
-                off + a + ma + if aa && az { free.max(0.) / 2. } else if aa { free } else { 0. }
+                // Up and down, it sticks out as far on both sides.
+                off + a + ma + if aa && az { if across { free.max(0.) / 2. } else { free / 2. } } else if aa { free } else { 0. }
             }
             (Some(a), _) => off + a + ma,
             (None, Some(z)) => off + cs - z - mz - size,
             _ => stat + ma,
         };
-        let mut x = axis(l, r, w, cw, m[3], m[1], s.margin[3].is_auto(), s.margin[1].is_auto(), sx, cx, cb_rtl, s.justify_self, ends(3, cw, cb_rtl));
-        let mut y = axis(t, bt, h, ch, m[0], m[2], s.margin[0].is_auto(), s.margin[2].is_auto(), sy, cy, false, s.align_self, ends(0, ch, false));
+        let mut x = axis(l, r, w, cw, m[3], m[1], s.margin[3].is_auto(), s.margin[1].is_auto(), sx, cx, cb_rtl, s.justify_self, ends(3, cw, cb_rtl), by.mid[0], by.loose[0], true);
+        let mut y = axis(t, bt, h, ch, m[0], m[2], s.margin[0].is_auto(), s.margin[2].is_auto(), sy, cy, false, s.align_self, ends(0, ch, false), by.mid[1], by.loose[1], false);
         let far = l.is_none() && r.is_none() && self.b[p0 as usize].style.rtl;
         if far && matches!(self.b[p0 as usize].kind, Kind::Block | Kind::Cell { .. } | Kind::Caption) {
             // It starts on the right, or ends where it would start in a line.
@@ -298,9 +362,6 @@ impl Lx<'_> {
         }
         // What is drawn inside, and what one can scroll to.
         let (mut vis, mut sc) = (Rect::default(), Rect::default());
-        // Where the contents in the flow end with their margins. After them, what scrolls shows its padding.
-        let mut end = (0f32, 0f32);
-        let mut start = f32::MAX;
         let mut add = |k: BoxId| {
             let k = &self.b[k as usize];
             if !matches!(k.kind, Kind::Text(_) | Kind::Br | Kind::Col { .. } | Kind::Inline) {
@@ -323,12 +384,6 @@ impl Lx<'_> {
         }
         if !matches!(x.kind, Kind::Inline) {
             x.kids.iter().copied().filter(|&k| !self.is_abs(k)).for_each(&mut add);
-            if x.inl.is_none() {
-                for k in x.kids.iter().filter(|&&k| !self.is_abs(k)).map(|&k| &self.b[k as usize]).filter(|k| k.w > 0. || k.h > 0.) {
-                    start = start.min(k.fx - k.m[3]);
-                    end = (end.0.max(k.fx + k.w + k.m[1]), end.1.max(k.fy + k.h + Mg { pos: k.m[2].max(k.trail.pos), neg: k.m[2].min(k.trail.neg) }.sum()));
-                }
-            }
         }
         if let Some(i) = &x.inl {
             for t in &i.items {
@@ -339,27 +394,19 @@ impl Lx<'_> {
                 }
             }
             let (all, drawn) = self.line_rects(b);
-            (vis, sc, end) = (vis.union(&drawn), sc.union(&all), (all.right(), all.bottom()));
-            start = if all.w > 0. { all.x } else { start };
+            (vis, sc) = (vis.union(&drawn), sc.union(&all));
         }
-        if x.kind == Kind::Grid && x.style.scrolls() {
-            // One can also scroll to the rest of the areas that items do not fill.
-            if let Some(r) = self.grids.get(&b).map(|g| g.reach).filter(|r| r.w > 0. || r.h > 0.) {
-                let (l, t) = (x.bw[3] + x.pad[3], x.bw[0] + x.pad[0]);
-                start = start.min(l + r.x);
-                end = (end.0.max(l + r.right()), end.1.max(t + r.bottom()));
-            }
-        }
+        let scrolls = self.b[b as usize].style.scrolls();
+        let [top, right, bottom, left] = if scrolls { self.contents(b) } else { [f32::MAX, 0., 0., f32::MAX] };
         let x = &mut self.b[b as usize];
         let s = &*x.style;
         let own = Rect::new(0., 0., x.w, x.h);
         let pad = Rect::new(x.bw[3], x.bw[0], x.w - x.bw[1] - x.bw[3], x.h - x.bw[0] - x.bw[2]);
-        let end = if s.scrolls() { (end.0 + x.pad[1], end.1 + x.pad[2]) } else { (0., 0.) };
         // To the left with lines that run that way, where the room at the end is on the left as well.
-        let first = if sc.w > 0. || sc.h > 0. { sc.x } else { pad.x };
-        let wide = if s.rtl { pad.right() - if s.scrolls() { first.min(start - x.pad[3]) } else { first } } else { sc.right().max(end.0) - pad.x };
-        x.sw = wide.max(pad.w);
-        x.sh = (sc.bottom().max(end.1) - pad.y).max(pad.h);
+        let first = if sc.w > 0. || sc.h > 0. { (sc.x, sc.y) } else { (pad.x, pad.y) };
+        let back = runs_back(s);
+        x.sw = if back.0 { pad.right() - first.0.min(left) } else { sc.right().max(right) - pad.x }.max(pad.w);
+        x.sh = if back.1 { pad.bottom() - first.1.min(top) } else { sc.bottom().max(bottom) - pad.y }.max(pad.h);
         if s.clips() {
             vis = Rect::default();
             sc = Rect::default();
@@ -367,6 +414,9 @@ impl Lx<'_> {
         let mut v = own.union(&vis);
         for q in s.shadow.iter().filter(|q| !q.inset) {
             v = v.union(&own.shift(q.x, q.y).inflate(q.blur * 1.5 + q.spread));
+        }
+        if let Some(e) = s.own.as_ref().and_then(|_| crate::css::edge::EdgeImage::of(s)) {
+            v = v.union(&e.area(&own, x.bw));
         }
         if s.outlined() > 0. {
             v = v.union(&own.inflate(s.outlined() + s.outline_off.max(0.)));
@@ -394,6 +444,37 @@ impl Lx<'_> {
         }
         (x.ink, x.over) = (v, all);
         !matches!(x.kind, Kind::Inline)
+    }
+
+    /// The edges of the contents in the flow, from the top on, with their margins and the padding around them.
+    pub(super) fn contents(&self, b: BoxId) -> [f32; 4] {
+        let x = &self.b[b as usize];
+        let (mut from, mut to) = ((f32::MAX, f32::MAX), (0f32, 0f32));
+        let mut add = |k: &LBox| {
+            let low = Mg { pos: k.m[2].max(k.trail.pos), neg: k.m[2].min(k.trail.neg) }.sum();
+            from = (from.0.min(k.fx - k.m[3]), from.1.min(k.fy - k.m[0]));
+            to = (to.0.max(k.fx + k.w + k.m[1]), to.1.max(k.fy + k.h + low));
+        };
+        if b == 0 {
+            if self.root != 0 {
+                add(&self.b[self.root as usize]);
+            }
+        } else if x.inl.is_some() {
+            let all = self.line_rects(b).0;
+            to = (all.right(), all.bottom());
+            from = if all.w > 0. { (all.x, all.y) } else { from };
+        } else if x.kind != Kind::Inline {
+            x.kids.iter().filter(|&&k| !self.is_abs(k)).map(|&k| &self.b[k as usize]).filter(|k| k.w > 0. || k.h > 0.).for_each(add);
+        }
+        if x.kind == Kind::Grid && x.style.scrolls() {
+            // One can also scroll to the rest of the areas that items do not fill.
+            if let Some(r) = self.grids.get(&b).map(|g| g.reach).filter(|r| r.w > 0. || r.h > 0.) {
+                let (l, t) = (x.bw[3] + x.pad[3], x.bw[0] + x.pad[0]);
+                from = (from.0.min(l + r.x), from.1.min(t + r.y));
+                to = (to.0.max(l + r.right()), to.1.max(t + r.bottom()));
+            }
+        }
+        [from.1 - x.pad[0], to.0 + x.pad[1], to.1 + x.pad[2], from.0 - x.pad[3]]
     }
 
     /// Bounds of the line boxes in `b`, without and with what glyphs and shadows add.
@@ -464,8 +545,16 @@ impl Layout {
         !matches!(x.kind, Kind::Text(_) | Kind::Br) && (x.style.position != Position::Static || self.is_ctx(b)) && b != self.root
     }
 
-    /// Whether it shows its back, which is hidden, like one side of a card that turns around.
+    /// Whether it is a `<foreignObject>`, which is painted together with the drawing that it is in.
+    pub fn in_drawing(&self, b: BoxId) -> bool {
+        self.b[self.b[b as usize].parent as usize].kind == Kind::Rep(Rep::Svg)
+    }
+
+    /// Whether it shows its back, which is hidden, like one side of a card that turns around, or hides with its anchor.
     pub fn away(&self, mut b: BoxId) -> bool {
+        if self.shut(b) {
+            return true;
+        }
         let mut away = false;
         let mut s = &self.b[b as usize].style;
         if !s.back_hidden {
@@ -516,6 +605,23 @@ impl Layout {
         self.of.get(n as usize).copied().unwrap_or(0)
     }
 
+    /// The box of something that style sheets put before or after what is in `n`.
+    pub fn part_of(&self, n: NodeId, p: Pseudo) -> BoxId {
+        let mut todo = vec![self.box_of(n)];
+        while let Some(b) = todo.pop() {
+            for &k in self.b[b as usize].kids.iter().filter(|_| b != 0) {
+                let x = &self.b[k as usize];
+                if x.node == n && x.pseudo == Some(p) {
+                    return k;
+                }
+                if x.node == 0 {
+                    todo.push(k);
+                }
+            }
+        }
+        0
+    }
+
     /// Scroll offset of the content inside `b`.
     pub fn scroll_of(&self, d: &Dom, b: BoxId) -> (f32, f32) {
         let x = &self.b[b as usize];
@@ -529,11 +635,15 @@ impl Layout {
             return e.scroll;
         }
         let (mx, my) = self.max_scroll(b);
-        (self.within(b, e.scroll.0, mx), e.scroll.1.clamp(0., my))
+        self.within(b, e.scroll, (mx, my))
     }
-    /// The closest position to `x` that one can scroll to: from 0 to the left if lines run that way.
-    pub fn within(&self, b: BoxId, x: f32, mx: f32) -> f32 {
-        if self.rtl(b) { x.clamp(-mx, 0.) } else { x.clamp(0., mx) }
+    /// The closest position that one can scroll to: from 0 to the left if lines run that way, and up from the end of some.
+    pub fn within(&self, b: BoxId, (x, y): (f32, f32), (mx, my): (f32, f32)) -> (f32, f32) {
+        let (left, up) = self.runs_back(b);
+        (if left { x.clamp(-mx, 0.) } else { x.clamp(0., mx) }, if up { y.clamp(-my, 0.) } else { y.clamp(0., my) })
+    }
+    pub fn runs_back(&self, b: BoxId) -> (bool, bool) {
+        if b == 0 { (self.view_rtl, false) } else { runs_back(&self.b[b as usize].style) }
     }
     /// Whether what `b` holds starts on the right.
     pub fn rtl(&self, b: BoxId) -> bool {
@@ -544,11 +654,11 @@ impl Layout {
         ((x.sw - (x.w - x.bw[1] - x.bw[3])).max(0.), (x.sh - (x.h - x.bw[0] - x.bw[2])).max(0.))
     }
 
-    /// Offset that keeps a sticky box in view.
+    /// Offset that keeps a sticky box in view, and one that goes by an anchor beside that.
     pub fn sticky(&self, d: &Dom, b: BoxId) -> (f32, f32) {
         let x = &self.b[b as usize];
         if x.style.position != Position::Sticky {
-            return (0., 0.);
+            return self.shifted(b);
         }
         let (mut px, mut py) = (x.x, x.y);
         let mut par = x.cp;
@@ -633,7 +743,23 @@ impl Layout {
             }
             return v;
         }
+        if x.kind == Kind::Br {
+            let Some(l) = self.b[x.cp as usize].inl.iter().flat_map(|i| &i.lines).find(|l| l.br == b) else { return vec![Rect::default()] };
+            let at = Rect::new(self.sides(x.cp, l).1, l.base - x.base.unwrap_or(0.), 0., x.h);
+            return vec![Self::place(&self.to_view(d, x.cp), at)];
+        }
+        if let Some(c) = self.cuts.get(&b).filter(|c| !c.parts.is_empty()) {
+            let m = self.to_view(d, b);
+            return c.parts.iter().map(|p| Self::place(&m, p.0)).collect();
+        }
         vec![self.rect(d, b)]
+    }
+    /// The size of the border box, which for one that goes on in other columns is that of all its pieces put together.
+    pub fn size(&self, b: BoxId) -> (f32, f32) {
+        match self.cuts.get(&b).and_then(|c| c.parts.first().map(|p| (p.0.w, c.h))) {
+            Some(s) => s,
+            None => (self.b[b as usize].w, self.b[b as usize].h),
+        }
     }
     pub fn bounding(&self, d: &Dom, n: NodeId) -> Rect {
         Self::union(&self.rects(d, n))

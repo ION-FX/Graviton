@@ -208,8 +208,9 @@ that you have built yourself finds them if `graviton-media.so` or `graviton-medi
 - "Copy a problem report" in the page's menu puts failed requests, script errors
   and the state of video support on the clipboard, without cookies, page texts
   or the values in addresses
-- PNG, JPEG, WebP, GIF, ICO, BMP, SVG, also those that move (GIF, WebP, APNG);
+- PNG, JPEG, WebP, AVIF, GIF, ICO, BMP, SVG, also those that move (GIF, WebP, APNG, SVG);
   TrueType, OpenType, WOFF and WOFF2 fonts
+- Sites are told which languages the system is set to, so that they come in yours
 
 Only what changed is painted, on all cores, and scrolling moves the pixels that
 are already there. A tab with nothing to do uses next to no CPU.
@@ -236,7 +237,7 @@ are already there. A tab with nothing to do uses next to no CPU.
   other's functions, and cannot send a `MessagePort`.
 - HTTP/3
 - Input methods for Chinese, Japanese, Korean
-- Complex scripts other than Arabic (Indic, Thai), AVIF
+- Complex scripts other than Arabic (Indic, Thai), AVIF that moves
 - `Intl` is mostly English
 - Logins of servers other than `Basic` (`Digest`, `Negotiate`)
 - GPU rendering, developer tools

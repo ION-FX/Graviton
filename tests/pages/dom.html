@@ -222,6 +222,55 @@ test('element callbacks', () => {
   h.append(h.querySelector('q-in')); ok('move', L.join(' '), 'Dtrue Ctrue'); L.length = 0;
   h.replaceChildren(); ok('removal', L.join(' '), 'Dfalse'); h.remove();
 });
+test('a canvas for finished pictures', async () => {
+  const el = t => document.createElement(t), c = el('canvas'), g = c.getContext('bitmaprenderer'), made = async (w, h, color) => { const o = new OffscreenCanvas(w, h), x = o.getContext('2d'); x.fillStyle = color; x.fillRect(0, 0, w, h); return createImageBitmap(o); }, at = (c, x, y) => { const q = el('canvas'), k = q.getContext('2d'); k.drawImage(c, 0, 0); return [...k.getImageData(x, y, 1, 1).data].join(); };
+  c.width = 40; c.height = 30; const b = await made(40, 30, '#f00'), name = f => { try { return String(f()); } catch (e) { return e.name; } };
+  ok('what it is', [g instanceof ImageBitmapRenderingContext, g.canvas === c, c.getContext('bitmaprenderer') === g, c.getContext('2d'), name(() => new ImageBitmapRenderingContext())], [true, true, true, null, 'TypeError']);
+  g.transferFromImageBitmap(b); ok('shown', [at(c, 20, 20), b.width, c.width, name(() => g.transferFromImageBitmap(b)), name(() => g.transferFromImageBitmap({}))], ['255,0,0,255', 0, 40, 'InvalidStateError', 'TypeError']);
+  g.transferFromImageBitmap(await made(20, 15, '#00f')); const other = [at(c, 10, 10), at(c, 30, 20)]; g.transferFromImageBitmap(null); ok('another one, and none', [...other, at(c, 10, 10)], ['0,0,255,255', '0,0,0,0', '0,0,0,0']);
+  const o = new OffscreenCanvas(5, 5), x = o.getContext('bitmaprenderer'); x.transferFromImageBitmap(await made(5, 5, '#0f0')); ok('out of sight', [x.canvas === o, at(o, 2, 2), o.transferToImageBitmap().width], [true, '0,255,0,255', 5]);
+});
+test('connected', () => {
+  const d = document.implementation.createHTMLDocument(''), p = new DOMParser().parseFromString('<p>a</p>', 'text/html').querySelector('p'), f = document.createDocumentFragment(), t = document.createElement('template'), h = d.createElement('div'); f.append('x'); t.innerHTML = '<i></i>';
+  const s = h.attachShadow({ mode: 'open' }); s.innerHTML = '<u></u>'; const l = [h.isConnected, s.firstChild.isConnected]; d.body.append(h); l.push(h.isConnected, s.firstChild.isConnected, d.isConnected, p.isConnected, p.firstChild.isConnected, f.firstChild.isConnected, t.content.firstChild.isConnected);
+  ok('also without a window', l, [false, false, true, true, true, true, true, false, false]); const g = d.createElement('dialog'); d.body.append(g); let no; try { g.showModal(); } catch (e) { no = e.name; } ok('nothing opens there', no, 'InvalidStateError');
+});
+test('anchors', () => {
+  const h = document.createElement('div'), st = document.createElement('style'), at = e => { const r = e.getBoundingClientRect(), c = h.firstElementChild.getBoundingClientRect(); return [r.x - c.x, r.y - c.y, r.width, r.height].map(Math.round); };
+  st.textContent = '#anc{position:relative;width:200px;height:200px;overflow:hidden}#ana{width:50px;height:40px;margin:60px 0 300px 60px;anchor-name:--an}#ant{position:absolute;position-anchor:--an;position-area:bottom;width:20px;height:10px} @position-try --an { top: 1px; color: red; left: 2px; width: 30px !important; position-area: none } @position-try nix { top: 0 }';
+  document.head.append(st); document.body.prepend(h); h.innerHTML = '<div id=anc><div id=ana></div><div id=ant></div></div><button id=anb popovertarget=anp>b</button><div id=anp popover style="margin:0;border:0;padding:0;width:9px;height:9px;position-area:right;inset:auto"></div>';
+  const [c, a, t, b, p] = ['anc', 'ana', 'ant', 'anb', 'anp'].map(i => document.getElementById(i)), s = getComputedStyle(t);
+  ok('below', at(t), [75, 100, 20, 10]); c.scrollTop = 30; ok('scrolled', at(t), [75, 70, 20, 10]); c.scrollTop = 0; a.style.width = '90px'; ok('larger', at(t), [95, 100, 20, 10]); a.style.transform = 'translateX(10px)'; ok('moved', at(t), [105, 100, 20, 10]); a.style.transform = '';
+  t.style.cssText = 'position-area:none;left:anchor(right);top:anchor(bottom);width:anchor-size(height)'; ok('functions', [at(t), s.left, s.width], [[150, 100, 40, 10], '150px', '40px']);
+  t.style.cssText = 'position-area:left;width:70px;position-try-fallbacks:top left,--an'; ok('another place', [at(t), s.top, s.left], [[2, 1, 70, 10], '1px', '2px']);
+  p.showPopover({ source: b }); const r = b.getBoundingClientRect(), q = p.getBoundingClientRect(); ok('beside its button', [Math.round(q.x - r.right), Math.round(q.y + 4.5 - r.y - r.height / 2), p.offsetParent], [0, 0, null]); p.hidePopover();
+  const l = st.sheet.cssRules, u = l[3]; ok('rules', [l.length, u.constructor.name, u.name, u.cssText, u.style.constructor.name], [4, 'CSSPositionTryRule', '--an', '@position-try --an { top: 1px; left: 2px; position-area: none; }', 'CSSPositionTryDescriptors']);
+  let no; try { st.sheet.insertRule('@position-try an { top: 0 }'); } catch (e) { no = e.name; } ok('no name', no, 'SyntaxError');
+  const w = (k, v) => { t.style.cssText = `${k}:${v}`; return [t.style.cssText, s.getPropertyValue(k)]; };
+  ok('texts', [w('position-try', 'most-width flip-block, --x'), w('position-try', 'none'), w('position-area', 'left span-all'), w('inset', 'anchor( TOP ) 1px')[0], w('align-self', 'safe anchor-center')], [['position-try: most-width flip-block, --x;', 'most-width flip-block, --x'], ['position-try: none;', 'none'], ['position-area: left;', 'left'], 'inset: anchor(top) 1px;', ['align-self: safe anchor-center;', 'anchor-center']]);
+  ok('supports', ['position-area:top', 'position-area:top bottom', 'top:anchor(bottom)', 'top:anchor(left)', 'width:anchor(top)', 'width:anchor-size(width, 1px)', 'width:anchor-size(width, calc(0))', 'anchor-name:--a, --b', 'anchor-scope:all'].map(v => CSS.supports(v)), [true, false, true, true, false, true, false, true, true]);
+  h.remove(); st.remove();
+});
+test('scrolled from the end', () => {
+  const d = document.createElement('div'); d.style.cssText = 'display:flex;flex-direction:column-reverse;width:50px;height:50px;overflow:auto;scrollbar-width:none'; d.innerHTML = '<div style="flex:none;height:120px">a</div>'; document.body.append(d); const l = [d.scrollTop, d.scrollHeight];
+  d.scrollTop = -30; l.push(d.scrollTop); d.firstChild.style.height = '150px'; l.push(d.scrollTop); d.scrollTo(0, -999); l.push(d.scrollTop); d.scrollTop = 9; l.push(d.scrollTop); ok('up', l, [0, 120, -30, -30, -100, 0]);
+  d.style.flexDirection = 'row-reverse'; d.firstChild.style.width = '90px'; d.scrollLeft = -99; ok('to the left', [d.scrollLeft, d.scrollWidth, d.scrollTop], [-40, 90, 0]); d.remove();
+});
+test('parts that are passed on', () => {
+  const h = document.createElement('div'), st = document.createElement('style'); h.id = 'pph'; st.textContent = '#pph::part(a){left:7px}#pph::part(z){top:3px}#pph::part(b){right:1px}'; document.head.append(st); document.body.append(h);
+  const s = h.attachShadow({ mode: 'open' }); s.innerHTML = '<style>p::part(a){left:2px;bottom:4px}</style><p></p>'; const p = s.querySelector('p'), i = p.attachShadow({ mode: 'open' }); i.innerHTML = '<i part="a b">x</i>';
+  const c = getComputedStyle(i.firstChild), l = () => [c.left, c.top, c.right, c.bottom].join(); i.firstChild.style.position = 'relative'; const m = [l()]; p.setAttribute('exportparts', 'a'); m.push(l()); p.setAttribute('exportparts', 'b: z, c'); m.push(l()); p.removeAttribute('exportparts'); m.push(l());
+  ok('by their names there', m, ['2px,-4px,-2px,4px', '7px,-4px,-7px,4px', '2px,3px,-2px,4px', '2px,-4px,-2px,4px']); h.remove(); st.remove();
+});
+test('handlers and functions of the same name', async () => {
+  const f = document.createElement('iframe'); f.srcdoc = '<script>let n = 0; function onload() { parent.postMessage("ran " + ++n); }</'+'script><body onload="onload()">';
+  const said = new Promise(r => addEventListener('message', function g(e) { if (e.source === f.contentWindow) { removeEventListener('message', g); r(e.data); } })); document.body.append(f); ok('the one of the page', await said, 'ran 1'); f.remove();
+  const d = document.createElement('div'); d.setAttribute('onclick', 'return [typeof onclick, arguments.callee.name, onclick === this.onclick]'); ok('its name', [d.onclick(), String(d.onclick).split('\n')[0]], [['function', 'onclick', true], 'function onclick(event) {']);
+});
+test('what automatic margins come to', () => {
+  const d = document.createElement('div'); d.innerHTML = '<div style="position:absolute;inset:0 10px;margin:auto;width:20px;height:140px"></div>'; d.style.cssText = 'position:relative;width:100px;height:100px'; document.body.append(d); const s = getComputedStyle(d.firstChild);
+  ok('between two insets', [s.margin, s.top, s.right, s.left, d.firstChild.offsetTop], ['-20px 30px', '0px', '10px', '10px', -20]); d.remove();
+});
 test('style sheet rules', () => {
   const st = document.createElement('style'), d = document.createElement('div'); d.id = 'sr';
   st.textContent = '#sr{color:red;top:1px} @media (min-width:1px){#sr{left:2px} #sr{right:3px}} @keyframes kk{from{top:0} 50%{top:5px}} @layer a,b; @supports (color:red){}';
@@ -237,6 +286,11 @@ test('style sheet rules', () => {
   ok('keyframes', [r[2].name, r[2].length, r[2].findRule('50%').style.top, r[3].nameList.join()], ['kk', 2, '5px', 'a,b']);
   st.sheet.insertRule('#sr{bottom:4px}', 0); ok('insert', [st.sheet.cssRules.length, st.sheet.cssRules[0].style.bottom], [6, '4px']);
   ok('sheets', [document.styleSheets instanceof StyleSheetList, [...document.styleSheets].includes(st.sheet)], [true, true]); st.remove(); d.remove();
+  // Without a window, too. Google's page looks at what a rule comes to in such a document.
+  const o = document.implementation.createHTMLDocument(''), e = o.createElement('style'), no = e.sheet; o.head.append(e); e.sheet.insertRule('a.b{color:red;top:1px}', 0); const text = e.sheet.cssRules[0].cssText;
+  ok('sheet of another document', [no, e.sheet.ownerNode === e, e.sheet.cssRules.length, e.sheet.cssRules[0] instanceof CSSStyleRule, text, o.styleSheets.length, o.styleSheets[0] === e.sheet], [null, true, 1, true, 'a.b { color: red; top: 1px; }', 1, true]);
+  e.textContent = 'p{margin:0}@media print{b{top:1px}}'; const two = e.sheet; two.disabled = true; e.remove(); const p = new DOMParser().parseFromString('<style>i{left:1px}</style><style type=text/plain></style>', 'text/html');
+  ok('its text', [two.cssRules.length, two.cssRules[1] instanceof CSSMediaRule, two.disabled, e.sheet, p.styleSheets.length, p.querySelector('style').sheet.cssRules[0].style.left, p.querySelectorAll('style')[1].sheet], [2, true, true, null, 1, '1px', null]);
 });
 test('rules that stay', () => {
   const st = document.createElement('style'), d = document.createElement('p'), s = () => ['a', 'b', 'c'].map(k => { d.className = 'st' + k; return getComputedStyle(d).textIndent; }).join(); st.textContent = '.sta{text-indent:1px}.stb{text-indent:2px}.stb{text-indent:2px}.stc{text-indent:3px}'; document.body.append(st, d);
@@ -2989,7 +3043,7 @@ const asOthers = async () => {
   const s = svg('svg', { width: 100, height: 50, viewBox: '0 0 200 100', preserveAspectRatio: 'xMinYMax slice' }), r = svg('rect', { x: '10', y: '5', width: '20', height: '10' }), f = svg('feGaussianBlur', { stdDeviation: '2 3', in: 'SourceAlpha' }), a = svg('a', { href: '#q', class: 'k' }); s.append(r, a); document.body.append(s);
   ok('as others: svg', [s.viewBox.constructor.name, s.viewBox.baseVal.width, s.preserveAspectRatio.baseVal.align, s.preserveAspectRatio.baseVal.meetOrSlice, r.x.constructor.name, r.x === r.x, r.width.baseVal.valueAsString, r.getTotalLength(), r.isPointInFill(new DOMPoint(12, 7)), f.stdDeviationX.baseVal, f.stdDeviationY.baseVal, f.in1.baseVal, a.href.baseVal, a.className.constructor.name, a.className.baseVal, SVGUnitTypes.SVG_UNIT_TYPE_OBJECTBOUNDINGBOX, f.constructor.name],
     ['SVGAnimatedRect', 200, 8, 2, 'SVGAnimatedLength', true, '20', 60, true, 2, 3, 'SourceAlpha', '#q', 'SVGAnimatedString', 'k', 2, 'SVGFEGaussianBlurElement']);
-  const t = r.transform.baseVal, m = s.createSVGTransform(); m.setTranslate(3, 4); t.appendItem(m); r.x.baseVal.value = 42; ok('as others: svg writes', [r.getAttribute('transform'), r.getAttribute('x'), t.numberOfItems], [navigator.userAgent.includes('Firefox') ? 'translate(3, 4)' : 'translate(3 4)', '42', 1]); s.remove();
+  const t = r.transform.baseVal, m = s.createSVGTransform(); m.setTranslate(3, 4); t.appendItem(m); r.x.baseVal.value = 42; ok('as others: svg writes', [r.getAttribute('transform'), r.getAttribute('x'), t.numberOfItems], [navigator.userAgent.includes('Firefox') && !navigator.userAgent.includes('Graviton') ? 'translate(3, 4)' : 'translate(3 4)', '42', 1]); s.remove();
   // Events that need something, and those that nobody can make.
   const fails = f => { try { f(); return 'no'; } catch (e) { return e.name; } };
   ok('as others: events', [fails(() => new FormDataEvent('x')), fails(() => new PromiseRejectionEvent('x')), fails(() => new BeforeUnloadEvent('x')), new ErrorEvent('x').error, new PointerEvent('x').pointerType, new ToggleEvent('x').source, new WheelEvent('x').deltaMode, fails(() => el('div').attachInternals())], ['TypeError', 'TypeError', 'TypeError', null, '', null, 0, 'NotSupportedError']);
@@ -3024,9 +3078,52 @@ const asOthers = async () => {
   ok('as others: old boxes', [...ob.children].map(c => c.getBoundingClientRect().top - ob.getBoundingClientRect().top), [40, 30]); ob.remove();
   e.remove(); host.remove();
 };
+// How pages look: what Firefox and Chrome agree on. Each part has a frame of its own, as sizes go by what is around.
+const siteLooks = async () => {
+  const wait = ms => new Promise(r => setTimeout(r, ms)), page = async (html, f) => { const old = !html.startsWith('<!'), style = 'position:absolute;width:400px;height:300px;border:0', x = old ? frameOf({ style }) : await loadedFrame({ srcdoc: html, style }), d = x.contentDocument; if (old) { d.open(); d.write(html); d.close(); } const at = s => { const r = d.querySelector(s).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(v => Math.round(v * 10) / 10); }; await f(d, at, (s, p) => x.contentWindow.getComputedStyle(d.querySelector(s))[p], x.contentWindow); x.remove(); }, body = '<!DOCTYPE html><style>body{margin:0;font:16px/20px monospace}p{margin:0}</style>';
+  // Lists that show several rows.
+  await page(body + '<select id=s size=3><option>a<option selected>b<option>c<option>d<option>e</select><select id=m multiple><option>a</select>', (d, at, css) => {
+    const s = d.querySelector('#s'), [a, b, c] = [...s.options].map(o => o.getBoundingClientRect()), r = s.getBoundingClientRect();
+    ok('looks: list of rows', [a.height > 10, b.top - a.top === a.height, c.top - b.top === a.height, a.left >= r.left && a.right <= r.right, s.scrollHeight > s.clientHeight, Math.round(s.clientHeight / a.height), css('#m', 'display')], [true, true, true, true, true, 3, 'inline-block']);
+    s.scrollTop = 1000; ok('looks: list of rows scrolls', [s.scrollTop > a.height, s.options[4].getBoundingClientRect().bottom <= r.bottom], [true, true]);
+  });
+  // Columns side by side.
+  await page(body + '<style>#c{columns:2;column-gap:20px;width:220px}#c p{height:30px;break-inside:avoid}#a{column-span:all;height:10px}</style><div id=c><p id=p1></p><p id=p2></p><p id=p3></p><p id=p4></p><div id=a></div><p id=p5></p><p id=p6></p></div>', (d, at) =>
+    ok('looks: columns', ['#p1', '#p2', '#p3', '#p4', '#a', '#p5', '#p6', '#c'].map(at), [[0, 0, 100, 30], [0, 30, 100, 30], [120, 0, 100, 30], [120, 30, 100, 30], [0, 60, 220, 10], [0, 70, 100, 30], [120, 70, 100, 30], [0, 0, 220, 100]]));
+  // Pages from before there were rules for them.
+  await page('<style>body{margin:0;font:16px sans-serif}p{line-height:20px}.a{width:50;height:30;background-color:cccccc}table{border-spacing:0}td{padding:0;vertical-align:top}</style><p id=p0 style="height:10px">y</p><div class=a></div><div style="font-size:30px"><table><tr><td id=t>x<td><p id=p1>a</p><p id=p2>b</p></table></div>', (d, at, css) => {
+    const look = () => { const y = ['#p0', '.a', '#p1', '#p2'].map(s => at(s)[1]), t = d.querySelector('table').getBoundingClientRect(); return [y[0], y[1] - y[0] - 10, y[2] - t.top, y[3] - y[2] - 20, t.bottom - 20 - t.top - (y[3] - t.top)].join(); };
+    ok('looks: old pages', [at('.a').slice(2), css('.a', 'backgroundColor'), css('#t', 'fontSize'), look()], [[50, 30], 'rgb(204, 204, 204)', '16px', '0,16,0,16,0']);
+    // What is beside them or in them decides, also when it changes.
+    const t = d.createTextNode(' '), low = d.querySelector('table').offsetHeight; d.body.prepend(t); d.querySelector('#p2').after(' ', d.createComment('c'), ' '); const one = look(); t.data = 'x'; d.querySelector('#p1').before('e', 'f'); d.querySelector('#p2').after('g', 'h');
+    ok('looks: old pages that change', [one, at('#p0')[1] > 30, at('#p1')[1] - d.querySelector('table').getBoundingClientRect().top > 30, d.querySelector('table').offsetHeight > low + 60], ['0,16,0,16,0', true, true, true]);
+  });
+  // Animations in drawings. Attributes stay as they are.
+  await page(body + '<svg id=s width=100 height=100 viewBox="0 0 100 100"><rect id=r x=10 y=10 width=10 height=10><animate attributeName=width values="10;50" dur=2s /><animate attributeName=fill values="#000;#fff" dur=2s /><set id=e attributeName=height to=40 begin=1.5s fill=freeze /><set attributeName=y to=20 begin="e.begin+.5s" /></rect><g transform="translate(5)"><path id=t d="M0 0h10v10h-10z"><animateTransform attributeName=transform type=translate from=0 to="40 20" dur=2s fill=freeze /></path></g></svg>', async (d, at, css) => {
+    await wait(60); const s = d.querySelector('#s'), at0 = [], to = t => { s.setCurrentTime(t); at0.push(at('#r').join(), at('#t').slice(0, 2).join()); }; s.pauseAnimations(); to(0); to(1); const fill = css('#r', 'fill'); to(1.75); to(3);
+    ok('looks: moving drawings', [at0, fill, d.querySelector('#r').getAttribute('width'), s.getCurrentTime(), s.animationsPaused()], [['10,10,10,10', '5,0', '10,10,30,10', '25,10', '10,10,45,40', '40,17.5', '10,20,10,40', '45,20'], 'rgb(128, 128, 128)', '10', 3, true]);
+  });
+  // Lengths that go by the font, and lines that are cut to their letters.
+  await page(body + '<style>.w{height:5px}#a{width:10ch}#b{width:3lh}#c{width:2rlh}#d{width:10ex}#e{width:10cap}html{line-height:30px}#h{font-size:40px;line-height:80px;text-box:trim-both cap alphabetic}#i{position:relative;top:50%;height:10px}</style><span id=z>0000000000</span><div id=a class=w></div><div id=b class=w></div><div id=c class=w></div><div id=d class=w></div><div id=e class=w></div><p id=h>H</p><div style="height:60px"><div id=i></div></div>', (d, at, css) => {
+    const w = s => at(s)[2], h = at('#h')[3], y = at('#i')[1] - at('#h')[1] - h;
+    ok('looks: lengths of fonts', [Math.abs(w('#a') - w('#z')) < 0.5, w('#b'), w('#c'), w('#d') > 50 && w('#d') < 110, w('#e') > w('#d') && w('#e') < 160, CSS.supports('text-box', 'trim-both cap alphabetic') ? h > 15 && h < 40 : true, y], [true, 60, 60, true, true, true, 30]);
+  });
+  // A font of the system under another name, and with another size.
+  await page(body + '<style>@font-face{font-family:twice;src:local("DejaVu Sans Mono"),local("Liberation Mono"),local("Courier New"),local("Menlo");size-adjust:200%}@font-face{font-family:once;src:local("DejaVu Sans Mono"),local("Liberation Mono"),local("Courier New"),local("Menlo")}@font-face{font-family:none;src:local("No Such Font")}</style><span id=a style="font-family:once">mm</span> <span id=b style="font-family:twice">mm</span> <span id=c style="font-family:none,once">mm</span>', async (d, at) => {
+    await d.fonts.ready; await wait(50); const [a, b, c] = ['#a', '#b', '#c'].map(s => at(s)[2]); ok('looks: fonts with other sizes', [Math.abs(b / a - 2) < 0.1, a === c], [true, true]);
+  });
+  // Where things come to rest when they are scrolled to.
+  await page(body + '<style>div{height:500px}#a{scroll-margin-top:30px;height:20px}</style><div></div><p id=a></p><div></div>', (d, at, css, w) => {
+    d.querySelector('#a').scrollIntoView(); const y = w.scrollY; d.documentElement.style.scrollPaddingTop = '50px'; d.querySelector('#a').scrollIntoView(); ok('looks: scrolled to', [y, w.scrollY], [470, 420]);
+  });
+  // A script in a frame moves the focus there.
+  await page(body + '<button id=b>b</button>', async (d, at, css, w) => { const was = document.activeElement; d.querySelector('#b').focus(); await wait(60); const now = document.activeElement; ok('looks: focus in a frame', [now.tagName, now.contentDocument === d, d.activeElement.id, document.hasFocus() === d.hasFocus()], ['IFRAME', true, 'b', true]); was.focus(); });
+  // What is in an object, and what takes its place.
+  await page(body + '<object id=a data="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2230%22 height=%2220%22/>"></object><object id=b><i id=i style="display:block;width:7px;height:5px"></i></object>', (d, at) => ok('looks: objects', [at('#a').slice(2), at('#i').slice(2)], [[30, 20], [7, 5]]));
+};
 window.addEventListener('load', async e => {
   test('load', () => ok('about', e.target === document, true)); order.push('load'); await Promise.all(P); test('nodes that three windows want at the same time', threeWindows); await Promise.all(P); test('windows share lists and objects', sharedThings); await Promise.all(P); test('windows share whatever is done', sharedByChance); await Promise.all(P);
-  for (const [name, f] of [['as other browsers', asOthers], ['connections between pages', connected], ['service workers', serviceWorkers], ['files that are asked for in advance', askedAhead], ['files that have to be right', soundFiles], ['what goes from window to window', betweenWindows], ['code in attributes', attributeCode], ['scripts of the browser', ownScripts], ['small things', otherSmall]]) { test(name, f); await Promise.all(P); }
+  for (const [name, f] of [['as other browsers', asOthers], ['how sites look', siteLooks], ['connections between pages', connected], ['service workers', serviceWorkers], ['files that are asked for in advance', askedAhead], ['files that have to be right', soundFiles], ['what goes from window to window', betweenWindows], ['code in attributes', attributeCode], ['scripts of the browser', ownScripts], ['small things', otherSmall]]) { test(name, f); await Promise.all(P); }
   ok('script order', order, ['inline-head', 'inline-body', 'defer', 'module', 'load']);
   document.title = R.length ? 'FAIL' : 'PASS'; window.summary = `${T} checks, ${R.length} failed\n` + R.join('\n');
 });

@@ -23,6 +23,7 @@ const PARTS: &[(&str, &[&str])] = &[
     ("place-self", &["align-self", "justify-self"]),
     ("background-position", &["background-position-x", "background-position-y"]),
     ("flex-flow", &["flex-direction", "flex-wrap"]),
+    ("position-try", &["position-try-order", "position-try-fallbacks"]),
     ("margin-block", &["margin-block-start", "margin-block-end"]),
     ("margin-inline", &["margin-inline-start", "margin-inline-end"]),
     ("padding-block", &["padding-block-start", "padding-block-end"]),
@@ -157,6 +158,10 @@ fn split(d: &Decl) -> Option<Vec<Decl>> {
             }).collect()
         }
         "outline" | "list-style" => return None,
+        "position-try" => {
+            let n = l[0].is_ident("normal") || matches!(&l[0], Tok::Ident(w) if w.to_ascii_lowercase().starts_with("most-"));
+            vec![vec![if n { l[0].clone() } else { word("normal") }], l[n as usize..].split(|t| *t == Tok::Comma).map(spread).collect::<Vec<_>>().join(&[Tok::Comma, Tok::Ws][..])]
+        }
         "border-image" => match &l[..] {
             [t] if t.is_ident("none") => no_image(),
             _ => return None,
@@ -260,6 +265,10 @@ fn join(p: &str, v: &[Words]) -> Option<Words> {
             spread(&l)
         }
         "flex" | "background-position" => spread(&one()?),
+        "position-try" => {
+            let plain = matches!(&v[0][..], [t] if t.is_ident("normal"));
+            if plain { v[1].clone() } else { v.join(&Tok::Ws) }
+        }
         "flex-flow" => {
             let l: Words = one()?.into_iter().zip(["row", "nowrap"]).filter(|(t, k)| !t.is_ident(k)).map(|(t, _)| t).collect();
             if l.is_empty() { vec![word("row")] } else { spread(&l) }

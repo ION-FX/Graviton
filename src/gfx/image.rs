@@ -537,7 +537,7 @@ pub fn crc(b: &[u8]) -> u32 {
 
 /// Decodes a picture of any supported kind into a small square PNG (for tab icons).
 pub fn icon_png(b: &[u8], size: i32) -> Option<Vec<u8>> {
-    let bm = if is_svg(b) { crate::svg::SvgImage::parse(b)?.render(size, size, &mut Default::default()) } else { decode(b)? };
+    let bm = if is_svg(b) { crate::svg::SvgImage::parse(b)?.plain().render(size, size, &mut Default::default()) } else { decode(b)? };
     let k = size as f32 / bm.w.max(bm.h).max(1) as f32;
     let bm = if k < 1. { resize(&bm, ((bm.w as f32 * k) as i32).max(1), ((bm.h as f32 * k) as i32).max(1)) } else { bm };
     Some(encode_png(&bm))

@@ -1,8 +1,8 @@
 //! What each property takes, written as in the standards, and how a page reads it back. Some properties are only
 //! kept: nothing here goes by them, but styles hand them on, and pages can ask for them.
-use super::computed;
+use super::{anchor, computed};
 use super::parse::{name_css, to_css, Tok};
-use super::values::{angle, color, image, length, num, num_or_pct, number, position, time, Cx, Len, Rgba};
+use super::values::{angle, color, image, length, num, num_or_pct, number, position, time, Cx, Len};
 use crate::util::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -153,12 +153,15 @@ const RULES: &[(&str, Use, bool, &str, &str)] = &[
     ("scrollbar-gutter", Keep, false, "auto", "auto|stable && both-edges?"),
     ("shape-outside", Keep, false, "none", "none|<shape>||[<box>|margin-box]|<image>"),
     ("shape-rendering", Keep, true, "auto", "auto|optimizespeed|crispedges|geometricprecision"),
+    ("text-box-edge", Keep, true, "auto", "auto|[text|cap|ex|ideographic|ideographic-ink] [text|alphabetic|ideographic|ideographic-ink]?"),
+    ("text-box-trim", Keep, false, "none", "none|trim-start|trim-end|trim-both"),
     ("text-align-last", Keep, true, "auto", "auto|start|end|left|right|center|justify"),
     ("text-decoration-skip-ink", Keep, true, "auto", "auto|none|all"),
     ("text-emphasis-color", Keep, true, "currentcolor", "<color>"),
     ("text-emphasis-position", Keep, true, "over", "[over|under] && [right=|left]?"),
     ("text-emphasis-style", Keep, true, "none", "none|filled|[filled=||open]||[dot|circle|double-circle|triangle|sesame]|<string>"),
     ("text-justify", Keep, true, "auto", "auto|none|inter-word|inter-character|distribute=inter-character"),
+    ("-webkit-font-smoothing", Keep, true, "auto", "auto|none|antialiased|subpixel-antialiased"),
     ("text-rendering", Keep, true, "auto", "auto|optimizespeed|optimizelegibility|geometricprecision"),
     ("text-underline-position", Keep, true, "auto", "auto|[from-font|under]||[left|right]"),
     ("touch-action", Keep, false, "auto", "auto|none|manipulation|[pan-x||pan-y||pinch-zoom]"),
@@ -169,6 +172,13 @@ const RULES: &[(&str, Use, bool, &str, &str)] = &[
     ("x", Keep, false, "0px", "<length-percentage>"),
     ("y", Keep, false, "0px", "<length-percentage>"),
 
+    ("anchor-name", Also, false, "none", "none|<dashed>#"),
+    ("anchor-scope", Also, false, "none", "none|all|<dashed>#"),
+    ("position-anchor", Also, false, "normal", "normal|none|auto|<dashed>"),
+    ("position-area", Also, false, "none", "none|<area>"),
+    ("position-try-fallbacks", Also, false, "none", "none|[<dashed>||<flips>|<area>]#"),
+    ("position-try-order", Also, false, "normal", "normal|most-width|most-height|most-block-size|most-inline-size"),
+    ("position-visibility", Also, false, "anchor-visible", "always|[[anchor-valid|anchors-valid=anchor-valid]||[anchor-visible|anchors-visible=anchor-visible]||no-overflow]"),
     ("alignment-baseline", Also, false, "baseline", "baseline|auto=baseline|alphabetic|ideographic|hanging|mathematical|central|middle|text-before-edge=text-top|text-after-edge=text-bottom|text-top|text-bottom"),
     ("background-attachment", Also, false, "scroll", "[scroll|fixed|local]#"),
     ("baseline-shift", Keep, false, "0px", "sub|super|<length-percentage>"),
@@ -272,7 +282,7 @@ const RULES: &[(&str, Use, bool, &str, &str)] = &[
     ("-webkit-text-stroke-width", Text, true, "", "<line-width>"),
     ("align-content", Rare, false, "", "normal|first=? baseline|last baseline|<spread>|[safe|unsafe]? <way>"),
     ("align-items", Rare, false, "", "normal|<self>"),
-    ("align-self", Rare, false, "", "auto|normal|anchor-center|<self>"),
+    ("align-self", Rare, false, "", "auto|normal|[safe|unsafe]? anchor-center|<self>"),
     ("aspect-ratio", Text, false, "", "auto||<ratio>"),
     ("background-position", Text, false, "", "<position>#"),
     ("background-size", Text, false, "", "[cover|contain|<two>]#"),
@@ -315,7 +325,7 @@ const RULES: &[(&str, Use, bool, &str, &str)] = &[
     ("inset-inline-start", Text, false, "", "<inset>"),
     ("justify-content", Rare, false, "", "normal|<spread>|[safe|unsafe]? <way>|<sides>"),
     ("justify-items", Rare, false, "", "normal|<self>|<sides>|legacy && [left|right|center]?"),
-    ("justify-self", Rare, false, "", "auto|normal|anchor-center|<self>|<sides>"),
+    ("justify-self", Rare, false, "", "auto|normal|[safe|unsafe]? anchor-center|<self>|<sides>"),
     ("left", Text, false, "", "<inset>"),
     ("letter-spacing", Rare, true, "", "normal|<length-percentage>"),
     ("line-height", Text, true, "", "normal|<+number>|<+length-percentage>"),
@@ -367,6 +377,7 @@ const SHORTHANDS: &[(&str, bool, &[&str])] = &[
     ("border-image", false, &["border-image-source", "border-image-slice", "border-image-width", "border-image-outset", "border-image-repeat"]),
     ("column-rule", false, &["column-rule-width", "column-rule-style", "column-rule-color"]),
     ("font-synthesis", false, &["font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps"]),
+    ("position-try", false, &["position-try-order", "position-try-fallbacks"]),
     ("marker", true, &["marker-start", "marker-mid", "marker-end"]),
     ("overscroll-behavior", true, &["overscroll-behavior-x", "overscroll-behavior-y"]),
     ("page-break-after", true, &["break-after"]),
@@ -378,6 +389,7 @@ const SHORTHANDS: &[(&str, bool, &[&str])] = &[
     ("scroll-padding", true, &["scroll-padding-top", "scroll-padding-right", "scroll-padding-bottom", "scroll-padding-left"]),
     ("scroll-padding-block", true, &["scroll-padding-top", "scroll-padding-bottom"]),
     ("scroll-padding-inline", true, &["scroll-padding-left", "scroll-padding-right"]),
+    ("text-box", false, &["text-box-trim", "text-box-edge"]),
     ("text-emphasis", false, &["text-emphasis-style", "text-emphasis-color"]),
     ("-webkit-column-break-after", true, &["break-after"]),
     ("-webkit-column-break-before", true, &["break-before"]),
@@ -385,6 +397,8 @@ const SHORTHANDS: &[(&str, bool, &[&str])] = &[
     ("-webkit-print-color-adjust", true, &["print-color-adjust"]),
 ];
 
+/// What changes where columns end, and how high boxes with text are.
+pub const ENDS: [&str; 7] = ["break-after", "break-before", "break-inside", "column-fill", "column-span", "text-box-edge", "text-box-trim"];
 pub fn names() -> impl Iterator<Item = &'static str> {
     RULES.iter().map(|r| r.0).chain(SHORTHANDS.iter().map(|s| s.0))
 }
@@ -446,7 +460,7 @@ impl Rule {
     pub fn text(&self, t: &[Tok], cx: Option<&Cx>) -> Option<String> {
         let t: Vec<&Tok> = t.iter().filter(|t| **t != Tok::Ws).collect();
         let mut out = vec![];
-        (self.g.eat(&t, cx, &mut out)? == t.len() && !t.is_empty()).then(|| {
+        (anchor::with(anchor::level(self.name), || self.g.eat(&t, cx, &mut out))? == t.len() && !t.is_empty()).then(|| {
             let s = join(&out);
             match self.name {
                 _ if s.is_empty() => self.initial.to_string(),
@@ -457,6 +471,7 @@ impl Rule {
                     if l.len() > 1 && l[1] != rest[0] { l[..2].join(" ") } else { l[0].clone() }
                 }
                 "grid-auto-flow" if s == "row dense" => "dense".into(),
+                "position-visibility" => s.replace("anchors-", "anchor-"),
                 "background-repeat" | "mask-repeat" => s.replace("no-repeat repeat", "repeat-y").split(", ").map(|s| if s == "repeat no-repeat" { "repeat-x" } else { s }).collect::<Vec<_>>().join(", "),
                 // There, this box goes without saying.
                 "shape-outside" if s.contains('(') => s.trim_end_matches(" margin-box").into(),
@@ -485,7 +500,7 @@ impl Rule {
             "fill" | "stroke" | "filter" | "backdrop-filter" => t.iter().any(|t| matches!(t, Tok::Url(_)) || matches!(t, Tok::Func(n, _) if n.eq_ignore_ascii_case("url"))),
             // Alone it is what it takes from around it, and there is no such thing here.
             "justify-items" if t.len() == 1 && t[0].is_ident("legacy") => false,
-            _ => t.iter().any(|t| ["unsafe", "anchor-center", "legacy", "content"].iter().any(|k| t.is_ident(k)) || self.name.ends_with("-self") && t.is_ident("normal")),
+            _ => t.iter().any(|t| ["unsafe", "legacy", "content"].iter().any(|k| t.is_ident(k)) || self.name.ends_with("-self") && t.is_ident("normal")),
         }
     }
     pub fn takes(&self, t: &[Tok]) -> bool {
@@ -513,6 +528,16 @@ pub fn expand(p: &str, t: &[Tok]) -> Option<Vec<(&'static str, Vec<Tok>)>> {
     }
     let mut got: Vec<Option<Vec<Tok>>> = vec![None; l.len()];
     let mut i = 0;
+    if p == "position-try" && !t.is_empty() {
+        // First the order, where there is one, and always some places.
+        let n = rule(l[0])?.g.eat(&t, None, &mut vec![]).filter(|n| t.len() > *n).unwrap_or(0);
+        let places = back(&t[n..]);
+        let order = if n > 0 { back(&t[..n]) } else { vec![Tok::Ident("initial".into())] };
+        return rule(l[1])?.takes(&places).then(|| vec![(l[0], order), (l[1], places)]);
+    }
+    if p == "text-box" && t.len() == 1 && t[0].is_ident("normal") {
+        return Some(l.iter().map(|n| (*n, vec![Tok::Ident("initial".into())])).collect());
+    }
     while i < t.len() {
         // After the slices of a border picture come its widths, and then how far it goes out.
         let after = *t[i] == Tok::Delim('/') && p == "border-image";
@@ -531,6 +556,10 @@ pub fn expand(p: &str, t: &[Tok]) -> Option<Vec<(&'static str, Vec<Tok>)>> {
         }
         got[k] = Some(back(&t[i..i + n]));
         i += n;
+    }
+    if p == "text-box" && got[0].is_none() {
+        // Who says up to where means both sides.
+        got[0] = Some(vec![Tok::Ident("trim-both".into())]);
     }
     (!t.is_empty()).then(|| l.iter().zip(got).map(|(n, v)| (*n, v.unwrap_or_else(|| vec![Tok::Ident("initial".into())]))).collect())
 }
@@ -848,6 +877,9 @@ fn sum(t: &[Tok]) -> Option<Vec<(String, f64)>> {
 }
 /// A `calc()` as it stands in a style sheet.
 pub fn calc(t: &Tok) -> String {
+    if let Some(s) = Some(t).filter(|t| anchor::inside(t)).and_then(anchor::said) {
+        return s;
+    }
     let Tok::Func(n, a) = t else { return to_css(std::slice::from_ref(t)) };
     let Some(l) = sum(a).filter(|_| n.eq_ignore_ascii_case("calc")) else { return tidy(std::slice::from_ref(t)) };
     let mut s = String::from("calc(");
@@ -868,7 +900,7 @@ fn typed(kind: &str, above: bool, t: &[&Tok], cx: Option<&Cx>, out: &mut Vec<Str
     let c = match cx {
         Some(c) => c,
         None => {
-            any = Cx { em: 16., ch: 0.5, rem: 16., lh: 19., vw: 1280., vh: 800., cqw: 1280., zoom: 1., color: Rgba::BLACK, dark: false, binds: vec![] };
+            any = Cx::plain(1280., 800.);
             &any
         }
     };
@@ -989,6 +1021,8 @@ fn typed(kind: &str, above: bool, t: &[&Tok], cx: Option<&Cx>, out: &mut Vec<Str
             out.extend(t[..n].iter().filter_map(|t| if let Tok::Ident(i) = t { Some(name_css(i)) } else { None }));
             return Some(n);
         }
+        "flips" => return anchor::flips(t, out),
+        "area" => return anchor::area(t, cx.is_some(), out),
         "any" => {
             out.push(t.iter().map(|t| calc(t)).collect::<Vec<_>>().join(" ").replace(" , ", ", "));
             return Some(t.len());

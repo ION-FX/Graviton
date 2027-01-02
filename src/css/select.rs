@@ -110,6 +110,8 @@ pub enum State {
     Root,
     /// Internal: the document has no standards-mode doctype.
     Quirks,
+    /// A `<select>` that shows several of its options.
+    List,
     Empty,
     Link,
     Visited,
@@ -562,6 +564,7 @@ fn simple_pseudo(n: &str) -> Option<Simple> {
         "focus-within" => Simple::State(State::FocusWithin),
         "root" => Simple::State(State::Root),
         "-quirks" => Simple::State(State::Quirks),
+        "-list" => Simple::State(State::List),
         "empty" => Simple::State(State::Empty),
         "checked" => Simple::State(State::Checked),
         "disabled" => Simple::State(State::Disabled),
@@ -694,6 +697,21 @@ pub fn parse_nth(t: &[Tok]) -> Option<(i32, i32)> {
 pub struct Ctx {
     pub scope: NodeId,
     pub host: NodeId,
+    /// For `::part()`: how many trees the rule is further out than the one around that of the element.
+    pub out: u8,
+}
+/// The names of a part as they are known `out` trees further out than in the one around its own, where the hosts between
+/// them pass them on with `exportparts`, and the host that it is a part of there.
+pub fn part_names(d: &Dom, id: NodeId, out: u8) -> Option<(NodeId, Vec<&str>)> {
+    let host = |n: NodeId| if let Data::Shadow { host } = d.n(d.root_of(n, false)).data { Some(host) } else { None };
+    let mut h = host(id)?;
+    let mut names: Vec<&str> = d.attr(id, "part")?.split_ascii_whitespace().collect();
+    for _ in 0..out {
+        let l = d.attr(h, "exportparts")?.split(',').map(|p| p.split_once(':').unwrap_or((p, p)));
+        names = l.map(|(a, b)| (a.trim_ascii(), b.trim_ascii())).filter(|p| names.contains(&p.0)).map(|p| p.1).collect();
+        h = host(h)?;
+    }
+    Some((h, names))
 }
 
 fn prev_el(d: &Dom, mut n: NodeId) -> NodeId {
@@ -808,6 +826,7 @@ impl Selector {
                 false
             }
             Comb::Part => match d.n(d.root_of(id, false)).data {
+                _ if cx.out > 0 => part_names(d, id, cx.out).is_some_and(|p| Self::match_from(l, d, p.0, Ctx { out: 0, ..cx }, end)),
                 Data::Shadow { host } => Self::match_from(l, d, host, cx, end),
                 _ => false,
             },
@@ -950,6 +969,9 @@ fn is_rtl(d: &Dom, id: NodeId) -> bool {
 impl Dom {
     /// The text in `id` is another. What takes its direction from it may have to turn around.
     pub(crate) fn text_turned(&mut self, id: NodeId) {
+        if self.quirks && !self.full_restyle && self.connected(id) {
+            self.ends_turned(id);
+        }
         if self.autos.borrow().is_empty() || self.full_restyle {
             return;
         }
@@ -980,6 +1002,7 @@ impl Simple {
             Simple::Space(s) => d.space(id) == s.as_str(),
             Simple::Id(i) => e.id == Some(*i),
             Simple::Class(c) => e.classes.contains(c),
+            Simple::Attr(n, t) if cx.out > 0 && n.as_str() == "part" => part_names(d, id, cx.out).is_some_and(|p| p.1.contains(&&*t.v)),
             Simple::Attr(n, t) => {
                 let AttrTest { op, v, ci } = &**t;
                 let Some((_, a)) = e.attrs.iter().find(|(k, _)| k == n || (e.ns != Ns::Html && k.as_str().eq_ignore_ascii_case(n.as_str()))) else { return false };
@@ -1100,10 +1123,11 @@ impl Simple {
                 State::Hover => d.hover.contains(&id),
                 State::Active => d.active.contains(&id),
                 State::Focus => (d.focus == id || e.shadow != 0 && d.focus_below(id)) && !d.aside,
-                State::FocusVisible => d.focus == id && !d.aside && (is_text_input(d, id) || d.key_focus),
+                State::FocusVisible => d.focus == id && !d.aside && d.key_focus,
                 State::FocusWithin => d.focus != 0 && !d.aside && (d.contains(id, d.focus) || d.focus_below(id)),
                 State::Root => d.n(id).parent == d.root,
                 State::Quirks => d.quirks,
+                State::List => crate::page::forms::list_rows(d, id).is_some(),
                 State::Empty => d.children(id).all(|c| match &d.n(c).data {
                     Data::Text(t) => t.is_empty(),
                     n => matches!(n, Data::Comment(_)),
@@ -1250,7 +1274,7 @@ fn few<'a>(d: &'a Dom, comp: &[Simple]) -> Option<&'a [NodeId]> {
 
 /// Elements below `root` that match, in tree order.
 pub fn query(d: &Dom, root: NodeId, sels: &[Selector], first: bool) -> Vec<NodeId> {
-    let cx = Ctx { scope: if d.el(root).is_some() { root } else { 0 }, host: 0 };
+    let cx = Ctx { scope: if d.el(root).is_some() { root } else { 0 }, ..Ctx::default() };
     let mut out = vec![];
     let mut top = root;
     if d.root_of(root, false) == d.root {
@@ -1362,7 +1386,7 @@ mod tests {
             }
             let s = &sels[rnd(sels.len())];
             let root = if rnd(2) == 0 { d.root } else { els[rnd(els.len())] };
-            let cx = Ctx { scope: if root == d.root { 0 } else { root }, host: 0 };
+            let cx = Ctx { scope: if root == d.root { 0 } else { root }, ..Ctx::default() };
             let mut all = vec![];
             let mut k = d.next_in(root, root);
             while k != 0 {

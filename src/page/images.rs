@@ -30,23 +30,25 @@ pub enum State {
     Svg(Box<SvgImage>),
     Failed,
 }
-struct Sized {
-    w: i32,
-    h: i32,
-    bm: Arc<Bitmap>,
-    used: u64,
+pub(super) struct Sized {
+    pub(super) w: i32,
+    pub(super) h: i32,
+    pub(super) bm: Arc<Bitmap>,
+    pub(super) used: u64,
 }
 pub struct Img {
     pub state: State,
     /// Blocked.
     pub off: bool,
-    sizes: Vec<Sized>,
+    pub(super) sizes: Vec<Sized>,
     decoding: Vec<(i32, i32)>,
     /// Script may read its pixels: it is from the same site, or from one that allows it.
     pub open: bool,
     /// Its frames, if it moves, and whether it is known that it does not.
     pub(super) motion: Option<Rc<RefCell<Motion>>>,
     pub(super) still: bool,
+    /// The same for a drawing.
+    pub(super) play: Option<super::moving::Play>,
 }
 /// Follows the address of a picture that has to be asked for with the rules of `crossorigin`, as
 /// the answer can be another one: 'a' without cookies, 'c' with them.
@@ -65,6 +67,8 @@ pub struct Images {
     pub drawn: RefCell<HashMap<NodeId, Arc<Bitmap>>>,
     /// Frames whose page is blocked.
     pub shut: Vec<NodeId>,
+    /// What each `<object>` and `<embed>` that has something shows.
+    pub held: HashMap<NodeId, Held>,
     /// What videos show.
     pub film: HashMap<NodeId, super::media::Film>,
     pub base: Url,
@@ -79,7 +83,9 @@ pub struct Images {
     pub(super) moving: Vec<Rc<RefCell<Motion>>>,
     pub(super) moved: Option<Instant>,
     pub(super) tick: u64,
-    fonts: Fonts,
+    /// The drawings that move and have been drawn.
+    pub(super) playing: Vec<Rc<str>>,
+    pub(super) fonts: Fonts,
     /// What `plain` gave, and when it was last asked for it: some pages send the same picture over and over.
     plain: Vec<(Rc<str>, Arc<Vec<u8>>, u64)>,
 }
@@ -98,7 +104,7 @@ pub fn plain_bytes(b: &[u8]) -> Option<Vec<u8>> {
 
 impl Images {
     pub fn new(base: Url, tx: Sender<Msg>, gen: u32) -> Images {
-        Images { map: HashMap::new(), of: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), drawn: RefCell::default(), shut: vec![], film: HashMap::new(), base, asked: RefCell::default(), tx, gen, sync: false, decoding: 0, moving: vec![], moved: None, tick: 0, fonts: Fonts::default(), plain: vec![] }
+        Images { map: HashMap::new(), of: HashMap::new(), canvas: HashMap::new(), frames: HashMap::new(), drawn: RefCell::default(), shut: vec![], held: HashMap::new(), film: HashMap::new(), base, asked: RefCell::default(), tx, gen, sync: false, decoding: 0, moving: vec![], moved: None, tick: 0, playing: vec![], fonts: Fonts::default(), plain: vec![] }
     }
 
     pub fn resolve(&self, u: &str) -> Rc<str> {
@@ -133,14 +139,14 @@ impl Images {
         if self.map.contains_key(&u) {
             return false;
         }
-        self.map.insert(u, Img { state: State::Loading, off: false, sizes: vec![], decoding: vec![], open: false, motion: None, still: false });
+        self.map.insert(u, Img { state: State::Loading, off: false, sizes: vec![], decoding: vec![], open: false, motion: None, still: false, play: None });
         true
     }
 
     /// Stores a finished download. Returns whether it is a usable image.
     pub fn loaded(&mut self, u: &str, body: Option<Arc<Vec<u8>>>) -> bool {
         let Some(i) = self.map.get_mut(u) else { return false };
-        (i.motion, i.still) = (None, false);
+        (i.motion, i.still, i.play) = (None, false, None);
         self.plain.retain(|p| &*p.0 != u);
         i.state = match body {
             Some(b) if image::is_svg(&b) => SvgImage::parse(&b).map_or(State::Failed, |s| State::Svg(Box::new(s))),
@@ -247,6 +253,7 @@ impl Images {
             if let Some(b) = i.frame((w, h), self.tick, &mut self.moving) {
                 return b;
             }
+            i.seen(u, self.tick, &mut self.playing);
         }
         if let Some(s) = i.sizes.iter_mut().find(|s| (s.w, s.h) == (w, h)) {
             s.used = self.tick;
@@ -363,6 +370,9 @@ impl Res for Images {
     }
     fn fills(&self, n: NodeId) -> bool {
         self.of.get(&n).is_some_and(|(u, _)| self.loose(u))
+    }
+    fn held(&self, n: NodeId) -> Option<Held> {
+        self.held.get(&n).copied()
     }
     fn gone(&self, n: NodeId) -> bool {
         self.shut.contains(&n) || self.of.get(&n).and_then(|(u, _)| self.map.get(u)).is_some_and(|i| i.off)
@@ -492,12 +502,47 @@ fn choose<'a>(set: &'a str, sizes: Option<&'a str>, src: Option<&'a str>, env: &
     c.iter().find(|x| x.1 >= env.dpr - 0.05).or(c.last()).map(|x| (x.0, x.1))
 }
 
+/// What an `<object>` or `<embed>` shows instead of what is written in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Held {
+    Picture,
+    Page,
+}
+/// What one is to show, and from where. By its type, or else by what the address ends in; what nobody can show
+/// here, like the programs of old, leaves what is written inside.
+pub fn held(d: &Dom, n: NodeId) -> Option<(Held, String)> {
+    let u = d.attr(n, if d.tag(n) == "object" { "data" } else { "src" })?.trim();
+    let mime = d.attr(n, "type").unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let low = u.to_ascii_lowercase();
+    let path = low.split(['?', '#']).next().unwrap_or("");
+    // Without the name of the server, which has dots of its own.
+    let path = path.split_once("//").map_or(path, |r| r.1.split_once('/').map_or("", |p| p.1));
+    let end = path.rsplit('/').next().and_then(|name| name.rsplit_once('.')).map_or("", |e| e.1);
+    let of = |m: &str| match m {
+        m if m.starts_with("image/") => crate::css::values::shows(m).then_some(Held::Picture),
+        "text/html" | "text/plain" | "text/xml" | "application/xml" | "application/xhtml+xml" => Some(Held::Page),
+        _ => None,
+    };
+    let k = match (mime.as_str(), low.strip_prefix("data:")) {
+        _ if u.is_empty() => None,
+        ("", Some(rest)) => of(rest.split([',', ';']).next().unwrap_or("")),
+        ("", None) => match end {
+            "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" => Some(Held::Picture),
+            "" | "htm" | "html" | "xhtml" | "php" | "asp" | "aspx" | "jsp" | "cgi" | "txt" | "xml" => Some(Held::Page),
+            _ => None,
+        },
+        (m, _) => of(m),
+    };
+    k.map(|k| (k, u.to_string()))
+}
+
 /// Chooses the resource an image-like element should show.
 pub fn pick(d: &Dom, n: NodeId, env: &Env) -> Option<(String, f32)> {
     let some = |u: &str, k: f32| (!u.trim().is_empty()).then(|| (u.trim().to_string(), k));
     match d.tag(n) {
         "video" => return some(d.attr(n, "poster")?, 1.),
-        "input" => return some(d.attr(n, "src")?, 1.),
+        "input" => return some(d.attr(n, "src").filter(|_| d.attr(n, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("image")))?, 1.),
+        "object" | "embed" => return held(d, n).filter(|h| h.0 == Held::Picture).map(|h| (h.1, 1.)),
         "img" => {}
         _ => return None,
     }
@@ -563,6 +608,17 @@ mod tests {
             assert_eq!(now, key(&im));
             last = now;
         }
+    }
+    #[test]
+    fn what_objects_hold() {
+        let of = |h: &str| {
+            let d = crate::html::parse_document(format!("<!doctype html><body>{h}"));
+            held(&d, d.children(d.body()).next().unwrap()).map(|h| h.0)
+        };
+        let (pic, page) = (Some(Held::Picture), Some(Held::Page));
+        assert_eq!([of("<object data=a/logo.SVG?v=1.2>"), of("<object data=x type=image/png>"), of("<embed src='data:image/svg+xml,<svg>'>")], [pic; 3]);
+        assert_eq!([of("<object data=https://a.test>"), of("<object data=https://a.test/b.c/embed/x>"), of("<embed src=x.html>"), of("<object data=a.b type='text/html; charset=x'>")], [page; 4]);
+        assert_eq!([of("<object>"), of("<object data=''>"), of("<embed src=x.swf>"), of("<object data=x.pdf>"), of("<object data=x type=application/x-shockwave-flash>"), of("<object data=x.png type=image/tiff>")], [None; 6]);
     }
     #[test]
     fn source_selection() {

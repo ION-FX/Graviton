@@ -257,6 +257,19 @@ fn lines_of_cells() {
     assert_eq!(r(&p, "x")[1] + base, r(&p, "i")[1] + 40);
 }
 #[test]
+fn a_great_many_of_something() {
+    // Numbers from a page that no one means.
+    for css in ["column-width:1e-30px;column-gap:0", "column-count:4294967295", "columns:2;orphans:18446744073709500000;widows:51618", "columns:2;orphans:3;widows:18446744073709551615"] {
+        let p = page("#a{width:100px}", &format!("<div id=a style='{css}'>a<br>b<br>c</div>"));
+        assert_eq!(r(&p, "a")[2], 100, "{css}");
+    }
+    // Floats next to all of them, further down each time.
+    let deep: String = (0..40).map(|i| format!("<div style='display:flow-root'><div style='float:left;width:1px;height:5px'></div><div style='float:left;clear:left;width:{}px;height:1000px'></div>", 1. + (1u64 << (i % 20)) as f32 / 1e5)).collect();
+    let p = page("#a{height:9px}", &format!("{deep}<div id=a></div>"));
+    assert_eq!(r(&p, "a")[3], 9);
+}
+
+#[test]
 fn flex_corners() {
     // Reversed rows start at the right, also when they are too long.
     let p = page("div{display:flex;flex-direction:row-reverse;width:100px}i{width:40px;height:10px;flex:none}", "<div><i id=a></i></div><div style='justify-content:space-between'><i id=b></i><i></i><i id=c></i></div>");
@@ -573,7 +586,7 @@ const RULES: &str = "
     .auto{display:grid;grid-template-columns:auto minmax(20px,1fr);grid-auto-rows:minmax(10px,auto)} .grow{flex:1} .basis{flex:0 1 40%}
     .left{float:left;width:60px} .right{float:right} .clear{clear:both} .root{display:flow-root} .cols{columns:2} .hide{display:none} .bare{display:contents} .ib{display:inline-block} .in{display:inline} .blk{display:block}
     .rel{position:relative;top:3px;left:5%} .abs{position:absolute;top:10px;right:5px} .stat{position:absolute} .fill{position:absolute;inset:0} .fix{position:fixed;bottom:2px;left:2px} .stick{position:sticky;top:0} .z{z-index:2}
-    .scroll{overflow:auto;height:50px} .clip{overflow:hidden} .half{width:50%} .tall{height:60px} .pct{height:50%} .minh{min-height:30px} .maxw{max-width:90px} .ratio{aspect-ratio:2;width:40px} .fit{width:fit-content}
+    .all{column-span:all} .three{columns:30px 3;column-gap:5px} .whole{break-inside:avoid} .next{break-before:column} .low{column-fill:auto;height:40px} .scroll{overflow:auto;height:50px} .clip{overflow:hidden} .half{width:50%} .tall{height:60px} .pct{height:50%} .minh{min-height:30px} .maxw{max-width:90px} .ratio{aspect-ratio:2;width:40px} .fit{width:fit-content}
     .m{margin:7px 3px} .neg{margin-top:-6px} .mauto{margin:0 auto;width:40px} .pad{padding:4px 5%} .bord{border:2px solid} .big{font-size:16px} .loose{line-height:2} .pre{white-space:pre-wrap} .nowrap{white-space:nowrap} .break{overflow-wrap:anywhere;width:30px}
     .center{text-align:center} .just{text-align:justify} .mid{vertical-align:middle} .vtop{vertical-align:top} .upper{text-transform:uppercase} .clamp{display:-webkit-box;-webkit-line-clamp:2} .dots{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .bef::before{content:'>> '} .aft::after{content:attr(title);position:absolute;left:3px} .dec{list-style:decimal} .ins{list-style-position:inside} .coll{border-collapse:collapse} .fixed{table-layout:fixed;width:100%}
@@ -581,24 +594,29 @@ const RULES: &str = "
     .hold{position:relative;display:grid;grid:20px auto/30% 1fr} .area{grid-area:2/2} .last{align-items:last baseline;justify-items:end} .part{left:10%;top:20%}
     .cont{container-type:inline-size} @container (min-width:200px){.q{width:50px;height:20px}} .v{width:var(--w)} .mid2{align-content:center;height:50px} .ord{order:-1} .self{align-self:flex-end} .base{align-items:baseline}
     p:first-child{padding-top:2px} li:nth-child(2n){margin-left:4px} .def{--a:5px} .calc{--b:calc(var(--a)*2);min-height:var(--b)} .use{margin-left:var(--b,var(--a))} .gen::before{content:'v';padding-left:var(--a,3px)} .red + *{padding-left:6px} div:empty{height:4px}
+    .anc{anchor-name:--x} .ancs{anchor-name:--x,--y;anchor-scope:--y} .by{position:absolute;position-anchor:--x;position-area:bottom} .acen{position:absolute;position-anchor:--x;justify-self:anchor-center;top:anchor(--y top,3px);width:anchor-size(width,20px)}
+    .try{position:absolute;position-anchor:--y;left:anchor(right,5px);top:anchor(bottom);position-try-fallbacks:flip-block,--p,top left}
 ";
 const CLASSES: &[&str] = &[
     "flex", "col", "wrap", "grid", "auto", "grow", "basis", "left", "right", "clear", "root", "cols", "hide", "bare", "ib", "in", "blk", "rel", "abs", "stat", "fill", "fix", "stick", "z", "scroll", "clip", "half", "tall", "pct", "minh", "maxw", "ratio", "fit", "m", "neg", "mauto",
     "pad", "bord", "big", "loose", "pre", "nowrap", "break", "center", "just", "mid", "vtop", "upper", "clamp", "dots", "bef", "aft", "dec", "ins", "coll", "fixed", "moved", "shade", "glow", "red", "faint", "blur", "line", "cont", "q", "v", "def", "calc", "use", "gen", "mid2", "ord", "self", "base",
-    "hold", "area", "last", "part",
+    "hold", "area", "last", "part", "cols", "three", "all", "whole", "next", "low", "anc", "ancs", "by", "acen", "try",
 ];
 const STYLES: &[&str] = &[
     "", "width:80px", "height:33px", "height:auto;width:20%", "margin:5px 10%", "padding:3px", "top:7px;left:9px", "left:20%;bottom:4px", "color:blue", "--w:55px", "--a:22px", "--b:7px;--w:1em", "--a:inherit;--b:initial", "width:inherit", "margin:inherit;border-left:inherit", "text-decoration:inherit", "text-decoration:underline", "font-size:12px", "min-width:50px", "max-height:12px", "transform:rotate(9deg)", "opacity:.3", "flex-grow:2", "border-left:5px solid", "z-index:3",
     "background:red", "letter-spacing:1px", "vertical-align:top", "text-indent:12px", "display:inline-flex", "display:none", "position:relative", "position:absolute;left:0", "overflow:hidden",
     "contain:size", "contain:content", "contain:strict;contain-intrinsic-size:auto 20px 9px", "content-visibility:auto", "content-visibility:hidden", "container-type:size;height:30px", "perspective:90px", "transform-style:preserve-3d", "scale:1", "rotate:x 60deg", "will-change:transform,opacity", "will-change:position", "mask:none",
     "clip:rect(1px,20px,auto,2px)", "position:absolute;clip:rect(1px,20px,auto,2px)", "list-style:'- '", "list-style:lower-greek inside", "display:table;height:9px", "display:table-cell;float:left", "font-variant:small-caps", "font-kerning:none",
-    "quotes:'<' '>'", "text-transform:uppercase", "text-transform:capitalize", "height:80%", "grid-column:2/3;position:absolute;right:0", "grid-row:auto/2;position:absolute", "place-self:center",
+    "quotes:'<' '>'", "text-transform:uppercase", "text-transform:capitalize", "height:80%", "grid-column:2/3;position:absolute;right:0", "grid-row:auto/2;position:absolute", "place-self:center", "columns:2", "column-span:all", "break-inside:avoid", "columns:4;max-height:50px",
+    "anchor-name:--x", "position:absolute;left:30px;anchor-name:--y", "position:fixed;position-anchor:--x;position-area:right span-top;position-try-fallbacks:flip-inline", "position:absolute;left:anchor(--x left);right:anchor(--y right,0px)", "width:anchor-size(--x width,12px)",
+    "position:absolute;position-anchor:--x;position-area:top;position-try:most-height --p,bottom", "flex-direction:column-reverse;overflow:auto;height:30px", "text-box:trim-both cap alphabetic", "text-box-trim:trim-end", "text-box-edge:ex", "position:relative;top:30%", "position:relative;bottom:40%;height:50%",
 ];
 /// Style sheets that come and go.
 const SHEETS: &[&str] = &[
     ".red{color:green} .bord{border-width:1px}", "p,.ib{margin:4px}", "@media (min-width:300px){.flex{gap:9px} .q{height:7px}}", "body{--w:70px;--b:3px}", ".v{--w:20px}", "@layer a{.m{margin:1px}} @layer b{.m{margin:12px} .pad{padding:2px}}", "@layer b{.pad{padding:9px}} @layer c{.pad{padding:1px}}",
     ".grid > *{padding:1px} .flex .big{font-size:20px}", ".aft::after{content:'zz'} .bef::before{color:red}", ".bef::before{content:open-quote 'z'} .bef::after{content:close-quote}", "@namespace s 'http://www.w3.org/2000/svg'; s|*{width:9px} :not(s|*){text-indent:3px}", "@property --w{syntax:'*';inherits:false;initial-value:12px}", "@container (max-width:150px){.q{height:44px}}", "html{font-size:20px} .half{height:2rem}", "*{box-sizing:border-box}",
     ".hide{display:block} .in{display:none}", "li:nth-child(3){margin-left:9px} .m + .pad{padding:8px}", "b::part(x),div::part(x){height:12px} :is(.a,section) p{width:44px}",
+    "@position-try --p{left:0;top:anchor(top);width:30px}", "@position-try --p{right:0;bottom:0;position-area:none} .abs{anchor-name:--y}",
 ];
 /// For shadow trees.
 const SCOPED: &[&str] = &[":host{border:1px solid} b{margin:2px}", "::slotted(*){margin:3px} p{padding:5px}", ":host(.red) p{height:9px} .big{font-size:22px}"];
@@ -668,6 +686,18 @@ fn compare(d: &Dom, a: &Layout, b: &Layout) {
         }
         todo.extend(x.kids.iter().copied().zip(y.kids.iter().copied()));
     }
+    let cut = |l: &Layout, b: BoxId| l.cuts.get(&b).map(|c| (c.parts.len(), c.rules.len(), c.h.round()));
+    for &(i, j) in &list {
+        if cut(a, i) != cut(b, j) {
+            let (mut s, mut p) = (String::new(), i);
+            while p != 0 {
+                let e = &a.b[p as usize];
+                s += &format!("\n  {p} {:?} {}#{} .{} {} at {:?}", e.kind, d.tag(e.node), e.node, d.attr(e.node, "class").unwrap_or(""), d.attr(e.node, "style").unwrap_or(""), (e.x, e.y, e.w, e.h));
+                p = e.parent;
+            }
+            panic!("pieces {:?} should be {:?}: {s}", a.cuts.get(&i), b.cuts.get(&j));
+        }
+    }
     // Inner boxes first, where differences start.
     for (i, j) in list.into_iter().rev() {
         let (x, y) = (&a.b[i as usize], &b.b[j as usize]);
@@ -688,7 +718,9 @@ fn compare(d: &Dom, a: &Layout, b: &Layout) {
             }
             s
         };
-        assert_eq!(x.style.change(&y.style), 0, "style of {}", name());
+        // A text takes no notice of where its element goes.
+        let plain = |s: &Rc<Style>| if let Kind::Text(_) | Kind::Br = x.kind { crate::css::anchor::nowhere(s) } else { s.clone() };
+        assert_eq!(plain(&x.style).change(&plain(&y.style)), 0, "style of {}", name());
         assert_eq!(ids[&x.cp], y.cp, "coordinate parent of {}", name());
         assert!(near(x.w, y.w) && near(x.h, y.h), "size {:?} should be {:?}: {}", (x.w, x.h), (y.w, y.h), name());
         // Text without fragments and columns have no position.
@@ -794,8 +826,13 @@ fn patches_match_layout_from_scratch() {
                     9 if d.tag(e) != "body" => {
                         let to = els[r.below(els.len())];
                         log.push(format!("to {}#{to}", d.tag(to)));
-                        if !d.contains(e, to) {
-                            let first = d.n(to).first;
+                        // Nothing goes into itself, also not by way of its shadow tree.
+                        let mut up = to;
+                        while up != 0 && up != e {
+                            up = if let Data::Shadow { host } = d.n(up).data { host } else { d.n(up).parent };
+                        }
+                        if up == 0 {
+                            let first = Some(d.n(to).first).filter(|f| *f != e).unwrap_or(d.n(e).next);
                             d.insert(to, e, first);
                         }
                     }
@@ -962,4 +999,46 @@ fn lines_break_between_words() {
     // A number stays with the word before it, and a hyphen with the word that it begins.
     assert_eq!((at("ה-13"), at("ה–13"), at("-אב"), at("-اب")), (vec![], vec![], vec![], vec![]));
     assert_eq!((at("אב-גד"), at("ab-cd"), at("a-1"), at("مه؟اب")), (vec![3], vec![3], vec![2], vec![3]));
+}
+
+#[test]
+fn beside_an_anchor() {
+    let css = "#c{position:relative;width:400px;height:300px}#a{position:absolute;left:100px;top:100px;width:50px;height:40px;anchor-name:--a}#t{position:absolute;position-anchor:--a;width:20px;height:10px;";
+    let at = |c: &str| r(&page(&format!("{css}{c}}}@position-try --p{{top:0;left:anchor(right)}}"), "<div id=c><div id=a></div><div id=t></div></div>"), "t");
+    // The middle of the free room beside it, if that is not at a corner.
+    assert_eq!(["position-area:bottom", "position-area:top left", "position-area:right", "position-area:span-right bottom"].map(at), [[115, 140, 20, 10], [80, 90, 20, 10], [150, 115, 20, 10], [100, 140, 20, 10]]);
+    assert_eq!(["left:anchor(right);top:anchor(bottom)", "right:anchor(left);bottom:anchor(25%);width:anchor-size(width)", "justify-self:anchor-center;top:3px"].map(at), [[150, 140, 20, 10], [50, 100, 50, 10], [115, 3, 20, 10]]);
+    // One that is not there.
+    assert_eq!(["left:anchor(--b right,7px)", "position-anchor:--b;position-area:bottom;left:0;top:0"].map(at), [[7, 0, 20, 10], [0, 0, 20, 10]]);
+    // Where there is no room, it goes to another place.
+    assert_eq!(["position-area:bottom;height:170px;position-try-fallbacks:top,right span-all", "position-area:left;width:120px;position-try-fallbacks:flip-inline", "top:anchor(bottom);height:200px;position-try-fallbacks:--p"].map(at), [[150, 35, 20, 170], [150, 115, 120, 10], [150, 0, 20, 200]]);
+    assert_eq!(at("position-area:left;position-try:most-width top left,right"), [150, 115, 20, 10]);
+}
+#[test]
+fn which_anchor() {
+    // The last one that has its place before. One that is kept to itself is not known outside.
+    let css = ".a{width:10px;height:10px;anchor-name:--a}#t{position:absolute;left:anchor(--a right);top:anchor(--a top)}#s{anchor-scope:--a}";
+    let p = page(css, "<div class=a></div><div class=a></div><div id=s><div class=a></div></div><div id=t></div><div style='position:absolute;top:90px' class=a></div>");
+    assert_eq!(r(&p, "t")[..2], [10, 10]);
+    // Nor is one inside of the box, also where that is held by part of a line.
+    let p = page(".a{width:10px;height:10px;anchor-name:--a}#s{position:relative}#t{position:absolute;left:anchor(--a right,3px);top:0}", "<div class=a></div>x<span id=s>y<div id=t><div class=a></div></div></span>");
+    assert_eq!(r(&p, "t")[0], 9);
+}
+#[test]
+fn scrolled_from_the_end() {
+    let size = |css: &str| {
+        let p = page(&format!("#s{{display:flex;width:50px;height:50px;overflow:auto;{css}}}#s div{{flex:none;width:40px;height:40px}}"), "<div id=s><div id=x></div><div></div><div id=z></div></div>");
+        let b = p.1.box_of(p.0.by_id("s"));
+        (p.1.max_scroll(b), p.1.runs_back(b), r(&p, "z")[..2] == [0, 0], [r(&p, "x")[0], r(&p, "x")[1]])
+    };
+    assert_eq!(size("flex-direction:column"), ((0., 70.), (false, false), false, [0, 0]));
+    assert_eq!(size("flex-direction:column-reverse"), ((0., 70.), (false, true), false, [0, 10]));
+    assert_eq!(size("flex-direction:row-reverse"), ((70., 0.), (true, false), false, [10, 0]));
+    assert_eq!(size("flex-direction:row-reverse;direction:rtl"), ((70., 0.), (false, false), false, [0, 0]));
+}
+#[test]
+fn larger_than_what_is_around_it() {
+    // Up and down it sticks out on both sides, but not where lines start.
+    let p = page("#c{position:relative;width:100px;height:100px;top:200px}#t{position:absolute;inset:0;margin:auto;width:140px;height:160px}", "<div id=c><div id=t></div></div>");
+    assert_eq!(r(&p, "t"), [0, 170, 140, 160]);
 }

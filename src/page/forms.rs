@@ -14,6 +14,21 @@ pub fn options(d: &Dom, select: NodeId) -> Vec<NodeId> {
     v
 }
 
+/// How many lines a `<select>` shows if it is a list and no button for one.
+pub fn list_rows(d: &Dom, select: NodeId) -> Option<u32> {
+    let size = d.attr(select, "size").and_then(|s| s.trim().parse::<u32>().ok()).filter(|s| *s > 0);
+    d.is_html(select, "select").then(|| size.or(d.attr(select, "multiple").map(|_| 4))).flatten().filter(|n| *n > 1)
+}
+/// The `<select>` that an option or a group of them belongs to, or 0.
+pub fn list_of(d: &Dom, option: NodeId) -> NodeId {
+    std::iter::successors(Some(d.n(option).parent), |&n| Some(d.n(n).parent)).take_while(|&n| n != 0).take(3).find(|&n| d.is_html(n, "select")).unwrap_or(0)
+}
+/// What an option is called.
+pub fn option_text(d: &Dom, o: NodeId) -> String {
+    let own = d.attr(o, "label").filter(|l| !l.is_empty());
+    own.map_or_else(|| d.text_content(o), str::to_string).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Whether the option is selected, honouring script-set state over the attribute.
 pub fn option_on(d: &Dom, o: NodeId) -> bool {
     d.el(o).is_some_and(|e| e.checked.unwrap_or_else(|| d.attr(o, "selected").is_some()))

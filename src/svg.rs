@@ -1,4 +1,5 @@
 //! SVG rendering, for inline `<svg>` elements and standalone images.
+pub mod smil;
 use crate::css::cascade::{Env, Sheet, Stylist, Vars};
 use crate::css::parse::{parse_sheet, tokenize};
 use crate::css::style::*;
@@ -7,18 +8,20 @@ use crate::dom::*;
 use crate::gfx::font::{Fonts, Glyph, GlyphBm, Metrics};
 use crate::gfx::shape::{cursive, is_mark, places, plain, MOVE};
 use crate::gfx::*;
-use crate::layout::{ops_matrix, own_matrix};
-use crate::paint::{clip_outline, Pics};
+use crate::layout::{ops_matrix, own_matrix, Layout, Res};
+use crate::paint::{clip_outline, Inner, Pics};
 use crate::util::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-struct Ctx<'a, 'p> {
+struct Ctx<'a, 'p, 'l> {
     d: &'a Dom,
     st: &'a mut Stylist,
     fonts: &'a mut Fonts,
     c: &'a mut Canvas,
     pics: &'a mut (dyn Pics + 'p),
+    /// The boxes of the HTML inside.
+    inner: Option<&'a mut Inner<'l>>,
     /// Size percentages refer to.
     vw: f32,
     vh: f32,
@@ -36,18 +39,18 @@ struct Ctx<'a, 'p> {
 }
 
 fn cx() -> Cx {
-    Cx { em: 16., rem: 16., lh: 19., vw: 0., vh: 0., cqw: 0., zoom: 1., ch: 0.5, color: Rgba::BLACK, dark: false, binds: vec![] }
+    Cx::plain(0., 0.)
 }
 
 fn view_box(d: &Dom, n: NodeId) -> Option<[f32; 4]> {
-    let v: Vec<f32> = d.attr(n, "viewBox")?.split([' ', ',', '\n', '\t']).filter_map(|x| x.parse().ok()).collect();
+    let v: Vec<f32> = d.drawn(n, "viewBox")?.split([' ', ',', '\n', '\t']).filter_map(|x| x.parse().ok()).collect();
     (v.len() == 4 && v[2] > 0. && v[3] > 0.).then(|| [v[0], v[1], v[2], v[3]])
 }
 
 /// Maps a viewBox into `r` following preserveAspectRatio.
 fn fit(d: &Dom, n: NodeId, r: &Rect) -> Mat {
     let Some(v) = view_box(d, n) else { return Mat::translate(r.x, r.y) };
-    fit_box(&v, d.attr(n, "preserveAspectRatio").unwrap_or(""), r)
+    fit_box(&v, d.drawn(n, "preserveAspectRatio").unwrap_or(""), r)
 }
 fn fit_box(v: &[f32; 4], par: &str, r: &Rect) -> Mat {
     let (sx, sy) = (r.w / v[2], r.h / v[3]);
@@ -67,7 +70,7 @@ const BUDGET: u32 = 200_000;
 const BOXES: u32 = BUDGET * 4;
 
 #[allow(clippy::too_many_arguments)]
-pub fn draw(d: &Dom, st: &mut Stylist, fonts: &mut Fonts, c: &mut Canvas, pics: &mut dyn Pics, n: NodeId, r: &Rect, _s: &Rc<Style>) {
+pub fn draw(d: &Dom, st: &mut Stylist, fonts: &mut Fonts, c: &mut Canvas, pics: &mut dyn Pics, n: NodeId, r: &Rect, inner: Option<&mut Inner>) {
     if d.el(n).is_none() {
         return;
     }
@@ -77,15 +80,15 @@ pub fn draw(d: &Dom, st: &mut Stylist, fonts: &mut Fonts, c: &mut Canvas, pics: 
     c.save();
     c.m = c.m.mul(&m);
     let (vw, vh) = vb.map_or((r.w, r.h), |v| (v[2], v[3]));
-    let mut cx = Ctx { d, st, fonts, c, pics, vw, vh, under: None, depth: 0, left: BUDGET, boxes: BOXES, zoom, lighten: false };
+    let mut cx = Ctx { d, st, fonts, c, pics, inner, vw, vh, under: None, depth: 0, left: BUDGET, boxes: BOXES, zoom, lighten: false };
     cx.lighten = cx.c.dark && cx.all_dark(n);
     cx.kids(n);
     c.restore();
 }
 
 /// The `<mask>` that an element is seen through, or 0.
-pub fn mask_of(d: &Dom, n: NodeId, s: &Style) -> NodeId {
-    let m = match (s.mask_image.first(), d.attr(n, "mask")) {
+fn mask_of(d: &Dom, n: NodeId, s: &Style) -> NodeId {
+    let m = match (s.mask_image.first(), d.drawn(n, "mask")) {
         (Some(Some(Image::Url(u))), _) => u.strip_prefix('#').map_or(0, |u| d.by_id(u)),
         (None, Some(v)) => v.trim().strip_prefix("url(").map_or(0, |v| d.by_id(v.trim_end_matches(')').trim_matches(['"', '\'']).trim_start_matches('#'))),
         _ => 0,
@@ -93,14 +96,9 @@ pub fn mask_of(d: &Dom, n: NodeId, s: &Style) -> NodeId {
     if d.tag(m) == "mask" { m } else { 0 }
 }
 /// Whether the brightness of a `<mask>` counts, and not only what is there.
-pub fn mask_by(d: &Dom, mask: NodeId) -> By {
+fn mask_by(d: &Dom, mask: NodeId) -> By {
     let css = d.style(mask).unwrap_or("").split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim() == "mask-type").map(|p| p.1.trim());
-    if css.or(d.attr(mask, "mask-type")) == Some("alpha") { By::Alpha } else { By::Light }
-}
-/// Draws the contents of a `<mask>` for something with the bounds `r`.
-pub fn draw_mask(d: &Dom, st: &mut Stylist, fonts: &mut Fonts, c: &mut Canvas, pics: &mut dyn Pics, mask: NodeId, r: &Rect) {
-    let zoom = c.m.mean_scale();
-    Ctx { d, st, fonts, c, pics, vw: r.w, vh: r.h, under: None, depth: 0, left: BUDGET, boxes: BOXES, zoom, lighten: false }.mask(mask, r);
+    if css.or(d.drawn(mask, "mask-type")) == Some("alpha") { By::Alpha } else { By::Light }
 }
 
 /// Where a `<foreignObject>` is: its area in its own coordinates and the way from there to `area`,
@@ -136,7 +134,7 @@ pub fn place(d: &Dom, st: &Stylist, root: NodeId, n: NodeId, area: &Rect) -> (Re
 /// Union of a `<clipPath>`'s shapes for something with the bounds `b`, and whether it follows the even-odd rule.
 pub fn clip_path(d: &Dom, st: &mut Stylist, fonts: &mut Fonts, n: NodeId, b: &Rect, vw: f32, vh: f32) -> (Path, bool) {
     let (mut out, mut odd) = (Path::new(), false);
-    let bbox = d.attr(n, "clipPathUnits") == Some("objectBoundingBox");
+    let bbox = d.drawn(n, "clipPathUnits") == Some("objectBoundingBox");
     let (units, vw, vh) = if bbox { (Mat([b.w, 0., 0., b.h, b.x, b.y]), 1., 1.) } else { (Mat::ID, vw, vh) };
     let all = units.mul(&transform(d, n, &st.style_of(d, n), b, vw, vh));
     for k in d.children(n).collect::<Vec<_>>() {
@@ -167,13 +165,13 @@ pub fn clip_path(d: &Dom, st: &mut Stylist, fonts: &mut Fonts, n: NodeId, b: &Re
 }
 
 fn href(d: &Dom, n: NodeId) -> NodeId {
-    let h = d.attr(n, "href").or(d.attr(n, "xlink:href")).unwrap_or("");
+    let h = d.drawn(n, "href").or(d.drawn(n, "xlink:href")).unwrap_or("");
     h.strip_prefix('#').map_or(0, |i| d.by_id(i))
 }
 
 /// The way from the coordinates of an element to those around it; `vw` and `vh` are the size of the drawing.
 fn transform(d: &Dom, n: NodeId, s: &Style, bbox: &Rect, vw: f32, vh: f32) -> Mat {
-    let attr = d.attr(n, "transform").filter(|_| s.transform.is_empty()).map(|t| svg_transform(t, &cx()));
+    let attr = d.drawn(n, "transform").filter(|_| s.transform.is_empty()).map(|t| svg_transform(t, &cx()));
     if s.origin.0.is_auto() && !s.has_transform() {
         return attr.map_or(Mat::ID, |t| ops_matrix(&t, 0., 0.));
     }
@@ -192,7 +190,7 @@ fn transform(d: &Dom, n: NodeId, s: &Style, bbox: &Rect, vw: f32, vh: f32) -> Ma
 fn shape(d: &Dom, n: NodeId, s: &Style, vw: f32, vh: f32) -> Option<Path> {
     let diag = ((vw * vw + vh * vh) / 2.).sqrt();
     let len = |a: &str, base: f32| -> Option<f32> {
-        let v = d.attr(n, a)?.trim();
+        let v = d.drawn(n, a)?.trim();
         if let Ok(v) = v.parse::<f32>() {
             return Some(v);
         }
@@ -200,7 +198,7 @@ fn shape(d: &Dom, n: NodeId, s: &Style, vw: f32, vh: f32) -> Option<Path> {
     };
     let mut p = Path::new();
     match d.tag(n) {
-        "path" => p = Path::parse(d.attr(n, "d").unwrap_or("")),
+        "path" => p = Path::parse(d.drawn(n, "d").unwrap_or("")),
         "rect" => {
             let css = |l: &Len, a: &str, b: f32| l.resolve(Some(b)).or_else(|| len(a, b)).unwrap_or(0.);
             let (w, h) = (css(&s.width, "width", vw), css(&s.height, "height", vh));
@@ -231,7 +229,7 @@ fn shape(d: &Dom, n: NodeId, s: &Style, vw: f32, vh: f32) -> Option<Path> {
         }
         t @ ("polyline" | "polygon") => {
             // Points follow the same rules as the numbers of a path.
-            p = Path::parse(&format!("M{}", d.attr(n, "points")?));
+            p = Path::parse(&format!("M{}", d.drawn(n, "points")?));
             if t == "polygon" {
                 p.close();
             }
@@ -338,7 +336,7 @@ impl Run {
     }
 }
 fn number(d: &Dom, n: NodeId, a: &str, base: f32) -> Option<f32> {
-    let v = d.attr(n, a)?.trim();
+    let v = d.drawn(n, a)?.trim();
     v.parse().ok().or_else(|| length(tokenize(v).first()?, &cx()).map(|l| l.px(base)))
 }
 
@@ -389,14 +387,14 @@ impl Pen<'_> {
     }
     fn walk(&mut self, n: NodeId, s: &Rc<Style>, keep: bool, style: Styler) {
         let d = self.d;
-        let keep = match d.attr(n, "xml:space") {
+        let keep = match d.drawn(n, "xml:space") {
             Some(v) => v == "preserve",
             None => keep || s.ws_pre,
         };
         // There can be a position for each letter.
         let c = Cx { em: s.font_size, ..cx() };
         let list = |a: &str, base: f32| -> Vec<f32> {
-            let v = d.attr(n, a).unwrap_or("").split([' ', ',', '\n', '\t']).filter(|v| !v.is_empty());
+            let v = d.drawn(n, a).unwrap_or("").split([' ', ',', '\n', '\t']).filter(|v| !v.is_empty());
             v.map_while(|v| v.parse().ok().or_else(|| length(tokenize(v).first()?, &c).map(|l| l.px(base)))).collect()
         };
         let at = [list("x", self.vw), list("y", self.vh), list("dx", self.vw), list("dy", self.vh)];
@@ -411,7 +409,7 @@ impl Pen<'_> {
         go(self, 0);
         let (first, x0, own) = (self.out.len(), self.x, at.iter().map(|v| v.len()).max().unwrap_or(0));
         // How far each letter is turned. The last number is for all that follow.
-        let turns: Vec<f32> = d.attr(n, "rotate").unwrap_or("").split([' ', ',', '\n', '\t']).filter(|v| !v.is_empty()).map_while(|v| v.parse().ok().filter(|v: &f32| v.is_finite())).collect();
+        let turns: Vec<f32> = d.drawn(n, "rotate").unwrap_or("").split([' ', ',', '\n', '\t']).filter(|v| !v.is_empty()).map_while(|v| v.parse().ok().filter(|v: &f32| v.is_finite())).collect();
         let turn0 = self.turn;
         let mut i = 0;
         for k in d.children(n) {
@@ -463,7 +461,7 @@ impl Pen<'_> {
         // A given length is reached by moving the letters apart, or by widening them.
         let (w, c) = (self.x - x0, self.out[first..].iter().map(Run::count).sum::<usize>());
         if let Some(l) = number(d, n, "textLength", self.vw).filter(|l| *l > 0. && w > 0. && self.from <= first && own < 2) {
-            if d.attr(n, "lengthAdjust") == Some("spacingAndGlyphs") {
+            if d.drawn(n, "lengthAdjust") == Some("spacingAndGlyphs") {
                 let k = l / w;
                 self.out[first..].iter_mut().for_each(|q| (q.x, q.w, q.wide) = (x0 + (q.x - x0) * k, q.w * k, q.wide * k));
             } else if c > 1 {
@@ -621,7 +619,7 @@ fn join(a: Rect, b: Rect) -> Rect {
     Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
 }
 
-impl Ctx<'_, '_> {
+impl Ctx<'_, '_, '_> {
     fn style(&mut self, n: NodeId) -> Rc<Style> {
         match &self.under {
             Some((p, v)) => {
@@ -657,7 +655,7 @@ impl Ctx<'_, '_> {
     fn choose(&mut self, n: NodeId) {
         let d = self.d;
         let fits = |k: &NodeId| {
-            let ok = |a: &str, f: fn(&str) -> bool| d.attr(*k, a).is_none_or(|v| v.split([' ', ',']).any(f));
+            let ok = |a: &str, f: fn(&str) -> bool| d.drawn(*k, a).is_none_or(|v| v.split([' ', ',']).any(f));
             d.el(*k).is_some() && ok("requiredExtensions", |v| v == "http://www.w3.org/1999/xhtml") && ok("systemLanguage", |v| v == "en" || v.starts_with("en-"))
         };
         if let Some(k) = d.children(n).find(fits) {
@@ -671,7 +669,7 @@ impl Ctx<'_, '_> {
         }
         self.left -= 1;
         let tag = self.d.tag(n);
-        if matches!(tag, "defs" | "symbol" | "linearGradient" | "radialGradient" | "clipPath" | "mask" | "filter" | "title" | "desc" | "metadata" | "style" | "marker" | "pattern" | "script" | "animate" | "animateTransform") {
+        if matches!(tag, "defs" | "symbol" | "linearGradient" | "radialGradient" | "clipPath" | "mask" | "filter" | "title" | "desc" | "metadata" | "style" | "marker" | "pattern" | "script" | "animate" | "animateTransform" | "animateMotion" | "set") {
             return;
         }
         // What is inside of something used inherits from there.
@@ -694,14 +692,14 @@ impl Ctx<'_, '_> {
         }
         if let ClipPath::Url(id) = &s.clip_path {
             let k = self.d.by_id(id.as_str());
-            let b = if self.d.attr(k, "clipPathUnits") == Some("objectBoundingBox") { p.as_ref().map_or_else(|| self.around(n), |p| p.bounds()) } else { Rect::default() };
+            let b = if self.d.drawn(k, "clipPathUnits") == Some("objectBoundingBox") { p.as_ref().map_or_else(|| self.around(n), |p| p.bounds()) } else { Rect::default() };
             self.clip(k, &b);
         }
         let url = |a: Option<&str>, d: &Dom| a.and_then(|v| v.trim().strip_prefix("url(")).map_or(0, |v| d.by_id(v.trim_end_matches(')').trim_matches(['"', '\'']).trim_start_matches('#')));
         let mask = mask_of(self.d, n, &s);
         let filter_el = match s.filter.first() {
             Some(FOp::Svg(id)) => self.d.by_id(Atom::text(*id)),
-            _ => url(self.d.attr(n, "filter"), self.d),
+            _ => url(self.d.drawn(n, "filter"), self.d),
         };
         let has_filter = self.d.tag(filter_el) == "filter";
         let group = s.opacity < 1. || mask != 0 || has_filter || s.blend != Blend::Normal || !s.filter.is_empty();
@@ -727,12 +725,19 @@ impl Ctx<'_, '_> {
             "svg" => self.nested(n, &s, None),
             "use" => self.use_el(n, &s),
             "image" => self.image(n, &s),
+            // What is used elsewhere has no boxes there.
+            "foreignObject" if self.under.is_none() => {
+                if let Some(i) = self.inner.as_deref_mut() {
+                    let at = |a: &str, b: f32| number(self.d, n, a, b).unwrap_or(0.);
+                    i.draw(self.d, self.st, self.fonts, self.pics, self.c, n, (at("x", self.vw), at("y", self.vh)));
+                }
+            }
             "text" => self.text(n, &s),
             _ => {
                 if let Some(p) = &p {
                     if s.visible {
                         self.shape(p, &s, k, self.long(n, p, &s));
-                        if ["marker-start", "marker-mid", "marker-end"].iter().any(|a| self.d.attr(n, a).is_some()) {
+                        if ["marker-start", "marker-mid", "marker-end"].iter().any(|a| self.d.drawn(n, a).is_some()) {
                             self.markers(n, &p.path, &s);
                         }
                     }
@@ -776,7 +781,7 @@ impl Ctx<'_, '_> {
     fn mask(&mut self, n: NodeId, r: &Rect) {
         self.c.save();
         let old = (self.vw, self.vh);
-        let user = self.d.attr(n, "maskUnits") == Some("userSpaceOnUse");
+        let user = self.d.drawn(n, "maskUnits") == Some("userSpaceOnUse");
         let (bw, bh) = if user { old } else { (1., 1.) };
         let f = |a: &str, b: f32, or: f32| number(self.d, n, a, b).unwrap_or(or * b);
         let area = Rect::new(f("x", bw, -0.1), f("y", bh, -0.1), f("width", bw, 1.2), f("height", bh, 1.2));
@@ -785,7 +790,7 @@ impl Ctx<'_, '_> {
         } else if !r.is_empty() {
             self.c.clip_rect(&Rect::new(r.x + area.x * r.w, r.y + area.y * r.h, area.w * r.w, area.h * r.h));
         }
-        if self.d.attr(n, "maskContentUnits") == Some("objectBoundingBox") {
+        if self.d.drawn(n, "maskContentUnits") == Some("objectBoundingBox") {
             self.c.m = self.c.m.mul(&Mat([r.w, 0., 0., r.h, r.x, r.y]));
             (self.vw, self.vh) = (1., 1.);
         }
@@ -837,7 +842,7 @@ impl Ctx<'_, '_> {
         if let Some((file, id)) = far {
             if let Some(mut f) = self.pics.sheet(file) {
                 let t = f.d.by_id(id);
-                let mut there = Ctx { d: &f.d, st: &mut f.st, fonts: self.fonts, c: self.c, pics: self.pics, under: self.under.clone(), vw: self.vw, vh: self.vh, depth: self.depth, left: self.left, boxes: self.boxes, zoom: self.zoom, lighten: self.lighten };
+                let mut there = Ctx { d: &f.d, st: &mut f.st, fonts: self.fonts, c: self.c, pics: self.pics, inner: None, under: self.under.clone(), vw: self.vw, vh: self.vh, depth: self.depth, left: self.left, boxes: self.boxes, zoom: self.zoom, lighten: self.lighten };
                 there.used(t, size);
                 (self.left, self.boxes) = (there.left, there.boxes);
                 self.pics.done(file, f);
@@ -880,7 +885,7 @@ impl Ctx<'_, '_> {
         if area.is_empty() || !s.visible {
             return;
         }
-        let par = self.d.attr(n, "preserveAspectRatio").unwrap_or("");
+        let par = self.d.drawn(n, "preserveAspectRatio").unwrap_or("");
         let r = fit_box(&[0., 0., nw, nh], par, &area).map_rect(&Rect::new(0., 0., nw, nh));
         let m = self.c.m.mean_scale();
         if let Some(b) = self.pics.url(&u, (r.w * m).round().max(1.) as i32, (r.h * m).round().max(1.) as i32) {
@@ -922,8 +927,8 @@ impl Ctx<'_, '_> {
     fn pattern(&mut self, n: NodeId, op: f32, bb: &Rect) -> Option<Paint> {
         let d = self.d;
         let chain = self.chain(n);
-        let get = |a: &str| chain.iter().find(|&&k| d.attr(k, a).is_some()).copied();
-        let user = |a: &str| get(a).and_then(|k| d.attr(k, a)) == Some("userSpaceOnUse");
+        let get = |a: &str| chain.iter().find(|&&k| d.drawn(k, a).is_some()).copied();
+        let user = |a: &str| get(a).and_then(|k| d.drawn(k, a)) == Some("userSpaceOnUse");
         let units = user("patternUnits");
         let f = |a: &str, b: f32| get(a).and_then(|k| number(d, k, a, if units { b } else { 1. })).unwrap_or(0.);
         let r = Rect::new(f("x", self.vw), f("y", self.vh), f("width", self.vw), f("height", self.vh));
@@ -932,7 +937,7 @@ impl Ctx<'_, '_> {
         if r.is_empty() || self.depth > 20 {
             return None;
         }
-        let way = get("patternTransform").and_then(|k| d.attr(k, "patternTransform")).map_or(Mat::ID, |t| ops_matrix(&svg_transform(t, &cx()), 0., 0.));
+        let way = get("patternTransform").and_then(|k| d.drawn(k, "patternTransform")).map_or(Mat::ID, |t| ops_matrix(&svg_transform(t, &cx()), 0., 0.));
         let m = self.c.m.mul(&way).mul(&Mat::translate(r.x, r.y));
         let px = |side: f32, a: f32, b: f32| (side * a.hypot(b)).round().clamp(1., 2048.);
         let (w, h) = (px(r.w, m.0[0], m.0[1]), px(r.h, m.0[2], m.0[3]));
@@ -975,7 +980,7 @@ impl Ctx<'_, '_> {
             return None;
         }
         let chain = self.chain(n);
-        let get = |a: &str| chain.iter().find_map(|&k| self.d.attr(k, a));
+        let get = |a: &str| chain.iter().find_map(|&k| self.d.drawn(k, a));
         let user = get("gradientUnits") == Some("userSpaceOnUse");
         if !user && bb.is_empty() {
             return None;
@@ -1011,7 +1016,7 @@ impl Ctx<'_, '_> {
                 continue;
             }
             let s = self.st.style_of(self.d, c);
-            let o = self.d.attr(c, "offset").map_or(0., |v| v.trim().strip_suffix('%').map_or_else(|| v.trim().parse().unwrap_or(0.), |p| p.parse::<f32>().unwrap_or(0.) / 100.));
+            let o = self.d.drawn(c, "offset").map_or(0., |v| v.trim().strip_suffix('%').map_or_else(|| v.trim().parse().unwrap_or(0.), |p| p.parse::<f32>().unwrap_or(0.) / 100.));
             let o = o.clamp(0., 1.).max(stops.last().map_or(0., |s| s.0));
             stops.push((o, s.stop_color.mul_alpha(s.stop_opacity * op)));
         }
@@ -1032,7 +1037,7 @@ impl Ctx<'_, '_> {
                 Arc::new(Figure::new(p, key))
             });
         }
-        let text = d.attr(n, "d").unwrap_or("");
+        let text = d.drawn(n, "d").unwrap_or("");
         let key = damage::text(text);
         let e = self.c.figures.paths.entry(key).or_insert_with(|| (Arc::new(Figure::new(Path::parse(text), key)), true));
         e.1 = true;
@@ -1041,7 +1046,7 @@ impl Ctx<'_, '_> {
 
     /// How long the author thinks a length along the outline is.
     fn long(&self, n: NodeId, p: &Figure, s: &Style) -> f32 {
-        let Some(l) = self.d.attr(n, "pathLength").and_then(|v| v.trim().parse::<f32>().ok()).filter(|l| *l > 0. && !s.ink.stroke_dash.is_empty()) else { return 1. };
+        let Some(l) = self.d.drawn(n, "pathLength").and_then(|v| v.trim().parse::<f32>().ok()).filter(|l| *l > 0. && !s.ink.stroke_dash.is_empty()) else { return 1. };
         let close = |v: &Vec<(f32, f32)>, c: bool| if c && v.len() > 1 { (v[0].0 - v[v.len() - 1].0).hypot(v[0].1 - v[v.len() - 1].1) } else { 0. };
         let len = p.path.flatten(&Mat::scale(16., 16.)).iter().map(|(v, c)| v.windows(2).map(|w| (w[0].0 - w[1].0).hypot(w[0].1 - w[1].1)).sum::<f32>() + close(v, *c)).sum::<f32>();
         len / 16. / l
@@ -1084,7 +1089,7 @@ impl Ctx<'_, '_> {
     /// Arrow heads and dots at the points of a line.
     fn markers(&mut self, n: NodeId, p: &Path, s: &Style) {
         let d = self.d;
-        let of = |a: &str| d.attr(n, a).and_then(|v| v.trim().strip_prefix("url(")).map_or(0, |v| d.by_id(v.trim_end_matches(')').trim_matches(['"', '\'']).trim_start_matches('#')));
+        let of = |a: &str| d.drawn(n, a).and_then(|v| v.trim().strip_prefix("url(")).map_or(0, |v| d.by_id(v.trim_end_matches(')').trim_matches(['"', '\'']).trim_start_matches('#')));
         let at = p.corners();
         let old = (self.vw, self.vh, self.under.take());
         for (i, &(x, y, a, b)) in at.iter().enumerate().take(2000) {
@@ -1094,12 +1099,12 @@ impl Ctx<'_, '_> {
                 if k == 0 || d.tag(k) != "marker" || self.depth > 20 {
                     continue;
                 }
-                let turn = match d.attr(k, "orient").unwrap_or("0") {
+                let turn = match d.drawn(k, "orient").unwrap_or("0") {
                     "auto" => if first { b } else if last { a } else { a + ((b - a + 540.).rem_euclid(360.) - 180.) / 2. },
                     "auto-start-reverse" => if first { b + 180. } else if last { a } else { a + ((b - a + 540.).rem_euclid(360.) - 180.) / 2. },
                     v => v.trim_end_matches("deg").parse().unwrap_or(0.),
                 };
-                let w = if d.attr(k, "markerUnits") == Some("userSpaceOnUse") { 1. } else { s.ink.stroke_width.px(self.vw) };
+                let w = if d.drawn(k, "markerUnits") == Some("userSpaceOnUse") { 1. } else { s.ink.stroke_width.px(self.vw) };
                 let f = |a: &str, or: f32| number(d, k, a, or).unwrap_or(or);
                 let r = Rect::new(0., 0., f("markerWidth", 3.), f("markerHeight", 3.));
                 if r.is_empty() || w <= 0. {
@@ -1190,16 +1195,16 @@ fn filter(d: &Dom, f: NodeId, k: f32) -> (list::Custom, i32) {
     const ATTRS: [&str; 17] = ["in", "in2", "result", "stdDeviation", "dx", "dy", "flood-color", "flood-opacity", "values", "type", "operator", "k1", "k2", "k3", "k4", "mode", "x"];
     let space = |n: NodeId| {
         let css = d.style(n).unwrap_or("").split(';').filter_map(|p| p.split_once(':')).find(|p| p.0.trim() == "color-interpolation-filters").map(|p| p.1.trim());
-        css.or(d.attr(n, "color-interpolation-filters"))
+        css.or(d.drawn(n, "color-interpolation-filters"))
     };
     let table = |p: NodeId, tag: &str| -> Vec<u8> {
         let f = d.children(p).filter(|&k| d.tag(k) == tag).last().unwrap_or(0);
         let num = |a: &str, or: f32| number(d, f, a, 1.).unwrap_or(or);
-        let v: Vec<f32> = d.attr(f, "tableValues").unwrap_or("").split([' ', ',', '\n', '\t']).filter_map(|v| v.parse().ok()).collect();
+        let v: Vec<f32> = d.drawn(f, "tableValues").unwrap_or("").split([' ', ',', '\n', '\t']).filter_map(|v| v.parse().ok()).collect();
         let n = v.len();
         (0..256).map(|i| {
             let c = i as f32 / 255.;
-            let o = match d.attr(f, "type").unwrap_or("") {
+            let o = match d.drawn(f, "type").unwrap_or("") {
                 "linear" => num("slope", 1.) * c + num("intercept", 0.),
                 "gamma" => num("amplitude", 1.) * c.powf(num("exponent", 1.)) + num("offset", 0.),
                 "discrete" if n > 0 => v[((c * n as f32) as usize).min(n - 1)],
@@ -1213,11 +1218,11 @@ fn filter(d: &Dom, f: NodeId, k: f32) -> (list::Custom, i32) {
             (o.clamp(0., 1.) * 255.).round() as u8
         }).collect()
     };
-    let read = |n: NodeId| ATTRS.iter().filter_map(|a| Some((a.to_string(), d.attr(n, a)?.to_string()))).collect();
+    let read = |n: NodeId| ATTRS.iter().filter_map(|a| Some((a.to_string(), d.drawn(n, a)?.to_string()))).collect();
     let v: Vec<Prim> = d
         .children(f)
         .filter(|&p| d.tag(p).starts_with("fe"))
-        .map(|p| Prim { tag: d.tag(p).into(), attrs: read(p), merge: d.children(p).filter(|&m| d.tag(m) == "feMergeNode").map(|m| d.attr(m, "in").map(str::to_string)).collect(), tables: (d.tag(p) == "feComponentTransfer").then(|| ["feFuncR", "feFuncG", "feFuncB", "feFuncA"].map(|t| table(p, t))), light: space(p).or(space(f)) != Some("sRGB") })
+        .map(|p| Prim { tag: d.tag(p).into(), attrs: read(p), merge: d.children(p).filter(|&m| d.tag(m) == "feMergeNode").map(|m| d.drawn(m, "in").map(str::to_string)).collect(), tables: (d.tag(p) == "feComponentTransfer").then(|| ["feFuncR", "feFuncG", "feFuncB", "feFuncA"].map(|t| table(p, t))), light: space(p).or(space(f)) != Some("sRGB") })
         .collect();
     let text = |h: u64, s: &str| s.bytes().fold(damage::mix(h, s.len() as u64), |h, b| damage::mix(h, b as u64));
     let h = v.iter().fold(k.to_bits() as u64, |h, p| {
@@ -1379,23 +1384,28 @@ pub struct SvgImage {
     /// Shape of the viewBox when it has to be kept.
     ratio: Option<f32>,
     par: String,
+    /// The boxes of the HTML inside, if there is any.
+    page: Option<Box<Layout>>,
 }
 
 /// SVG images may only use embedded pictures. Each is decoded once for a drawing. After them come how
-/// many more pixels may be decoded, and how many may be read to make pictures smaller.
-struct Own(HashMap<u64, Option<Arc<Bitmap>>>, u64, u64);
+/// many more pixels may be decoded, and how many may be read to make pictures smaller. The last are the
+/// addresses of what `<img>` elements inside show.
+struct Own(HashMap<u64, Option<Arc<Bitmap>>>, u64, u64, HashMap<NodeId, String>);
 /// The pixels that the pictures of one drawing may have together, which is as many as one picture may
 /// have: a small file can hold any number of large ones that pack well, and all of them are kept.
 const PIXELS: u64 = 64_000_000;
 impl Default for Own {
     fn default() -> Own {
         // Making a picture smaller reads all of it, each time it is drawn.
-        Own(HashMap::default(), PIXELS, PIXELS * 16)
+        Own(HashMap::default(), PIXELS, PIXELS * 16, HashMap::default())
     }
 }
 impl Pics for Own {
-    fn node(&mut self, _: NodeId, _: i32, _: i32) -> Option<Arc<Bitmap>> {
-        None
+    fn node(&mut self, n: NodeId, w: i32, h: i32) -> Option<Arc<Bitmap>> {
+        let u = self.3.get(&n)?.clone();
+        // Without a size, only what it is by itself matters.
+        if w == 0 { self.url(&u, i32::MAX, i32::MAX) } else { self.url(&u, w, h) }
     }
     fn url(&mut self, u: &str, w: i32, h: i32) -> Option<Arc<Bitmap>> {
         let left = &mut self.1;
@@ -1426,6 +1436,17 @@ impl Pics for Own {
             Some(b) => b.as_ref().map(|b| (b.w as f32, b.h as f32)),
             None => image::dimensions(&data_url(u)?).map(|d| (d.0 as f32, d.1 as f32)),
         }
+    }
+}
+impl Res for Own {
+    fn natural(&self, n: NodeId) -> Option<(f32, f32)> {
+        self.url_size(self.3.get(&n)?)
+    }
+    fn image(&self, u: &str) -> Option<(f32, f32)> {
+        self.url_size(u)
+    }
+    fn broken(&self, n: NodeId) -> bool {
+        self.natural(n).is_none()
     }
 }
 fn data_url(u: &str) -> Option<Vec<u8>> {
@@ -1472,6 +1493,11 @@ impl SvgImage {
         if let Some(p) = body[1..].split_once(|c: char| !c.is_alphanumeric()).filter(|p| p.1.starts_with("svg") && body[1 + p.0.len()..].starts_with(':')).map(|p| p.0.to_string()) {
             body = body.replace(&format!("<{p}:"), "<").replace(&format!("</{p}:"), "</").into();
         }
+        // A `<body>` inside is an element like any other here, but the parser only knows one.
+        let inner_body = body.contains("<foreignObject") && body.contains("<body");
+        if inner_body {
+            body = body.replace("<body", "<div body").replace("</body>", "</div>").into();
+        }
         let mut d = crate::html::parse_document(format!("<!doctype html><body>{body}"));
         let mut root = d.body();
         while root != 0 && d.tag(root) != "svg" {
@@ -1480,9 +1506,14 @@ impl SvgImage {
         if root == 0 {
             return None;
         }
-        let mut st = Stylist::new(Env { vw: 300., vh: 150., dpr: 1., dark: false, reduced_motion: true });
-        let mut n = root;
+        let mut st = Stylist::new(Env { vw: 300., vh: 150., dpr: 1., dark: false, reduced_motion: false });
+        if inner_body {
+            let r = parse_sheet("[body]{margin:8px}", &mut st.layers, None);
+            st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![], at: 0 });
+        }
+        let (mut n, mut html) = (root, false);
         while n != 0 {
+            html |= d.tag(n) == "foreignObject";
             if d.tag(n) == "style" {
                 let r = parse_sheet(&d.text_content(n), &mut st.layers, None);
                 st.sheets.push(Sheet { scope: 0, rules: Rc::new(r), media: vec![], at: 0 });
@@ -1511,7 +1542,20 @@ impl SvgImage {
         let par = d.attr(root, "preserveAspectRatio").filter(|_| vb.is_some()).map(str::to_string);
         let ratio = vb.filter(|_| par.as_deref() != Some("none")).map(|v| v[2] / v[3]);
         let loose = ratio.is_some() && !sized;
-        Some(SvgImage { d, st, root, size, loose, ratio, par: par.unwrap_or("xMidYMid meet".into()) })
+        Some(SvgImage { d, st, root, size, loose, ratio, par: par.unwrap_or("xMidYMid meet".into()), page: html.then(Box::default) })
+    }
+    /// The same without the HTML inside, for where nobody needs to see that.
+    pub fn plain(self) -> SvgImage {
+        SvgImage { page: None, ..self }
+    }
+    /// How long until it looks different, if it moves and has not come to its end.
+    pub fn moves(&self) -> Option<f64> {
+        self.st.animating().then(|| self.st.frame_interval())
+    }
+    /// What it looks like `t` seconds after its start.
+    pub fn go_to(&mut self, t: f64) {
+        self.st.tick(&mut self.d, t);
+        self.st.restyle(&mut self.d);
     }
     pub fn render(&mut self, w: i32, h: i32, fonts: &mut Fonts) -> Bitmap {
         let mut c = Canvas::new(w.clamp(1, 4096), h.clamp(1, 4096));
@@ -1519,8 +1563,20 @@ impl SvgImage {
         // A box of another shape letterboxes the drawing; a rounding difference must not.
         let fits = self.ratio.is_none_or(|k| (r.w - r.h * k).abs() <= 1. || (r.h - r.w / k).abs() <= 1.);
         self.d.set_attr(self.root, "preserveAspectRatio", if fits { "none" } else { &self.par });
-        let s = self.st.style_of(&self.d, self.root);
-        draw(&self.d, &mut self.st, fonts, &mut c, &mut Own::default(), self.root, &r, &s);
+        let (mut own, mut page) = (Own::default(), self.page.take());
+        if let Some(l) = &mut page {
+            let mut n = self.root;
+            while n != 0 {
+                if let Some(u) = self.d.attr(n, "src").filter(|u| self.d.is_html(n, "img") && u.starts_with("data:")) {
+                    own.3.insert(n, u.to_string());
+                }
+                n = self.d.next_in(n, self.root);
+            }
+            l.flush(&mut self.d, &mut self.st, fonts, &own, self.size, true);
+        }
+        let mut inner = page.as_deref().map(Inner::new);
+        draw(&self.d, &mut self.st, fonts, &mut c, &mut own, self.root, &r, inner.as_mut());
+        self.page = page;
         c.bm
     }
 }
@@ -1567,6 +1623,29 @@ mod tests {
 <switch><g systemLanguage="xx"><rect y="10" width="4" height="4" fill="red"/></g><rect y="10" width="4" height="4" fill="lime"/></switch></svg>"##;
         let b = SvgImage::parse(svg).unwrap().render(40, 20, &mut Fonts::default());
         assert_eq!([(1, 1), (3, 1), (5, 5), (28, 4), (24, 4), (16, 16), (2, 12)].map(|(x, y)| px(&b, x, y)), [0xffff0000, 0, 0xffff0000, 0xff0000ff, 0, 0xff00ff00, 0xff00ff00]);
+    }
+    #[test]
+    fn html_inside_takes_its_turn() {
+        let draw = |s: &str| {
+            let mut i = SvgImage::parse(format!("<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>{s}</svg>").as_bytes()).unwrap();
+            i.render(40, 40, &mut Fonts::default())
+        };
+        let html = |a: &str, css: &str| format!("<foreignObject width='40' height='40' {a}><div xmlns='http://www.w3.org/1999/xhtml' style='height:100%;background:red;{css}'></div></foreignObject>");
+        // What is around it cuts it, and what comes later is above it.
+        let b = draw(&format!("<clipPath id='c'><path d='M0 0h20v40h-20z'/></clipPath><rect width='40' height='40' fill='blue'/><g clip-path='url(#c)'>{}</g><rect width='40' height='10' fill='lime'/>", html("", "")));
+        assert_eq!([px(&b, 10, 20), px(&b, 30, 20), px(&b, 10, 5)], [0xffff0000, 0xff0000ff, 0xff00ff00]);
+        let b = draw(&format!("<mask id='m'><path fill='white' d='M0 0h20v40h-20z'/></mask>{}", html("mask='url(#m)'", "")));
+        assert_eq!([px(&b, 10, 20), px(&b, 30, 20)], [0xffff0000, 0]);
+        let b = draw(&format!("<g opacity='.5'>{}</g>", html("", "")));
+        assert!((0x7e..=0x81).contains(&(px(&b, 10, 20) >> 24)), "{:x}", px(&b, 10, 20));
+        // It is placed like the shapes around it, and so are its own boxes.
+        let b = draw("<g transform='translate(10 10) scale(.5)'><foreignObject x='10' y='10' width='40' height='40'><body xmlns='http://www.w3.org/1999/xhtml' style='margin:0'><p style='position:fixed;margin:0;left:20px;top:20px;width:20px;height:20px;background:red'></p></body></foreignObject></g>");
+        assert_eq!([px(&b, 24, 24), px(&b, 26, 26), px(&b, 34, 34), px(&b, 36, 36)], [0, 0xffff0000, 0xffff0000, 0]);
+        // Within itself, and where nobody asks for it.
+        let deep = (0..40).fold(String::new(), |s, _| html("", "").replace("</div>", &format!("<svg>{s}</svg></div>")));
+        assert_eq!(px(&draw(&deep), 20, 20), 0xffff0000);
+        let plain = SvgImage::parse(format!("<svg xmlns='http://www.w3.org/2000/svg' width='40' height='40'>{}</svg>", html("", "")).as_bytes()).unwrap().plain().render(40, 40, &mut Fonts::default());
+        assert_eq!(px(&plain, 20, 20), 0);
     }
     #[test]
     fn hostile_drawings_end() {

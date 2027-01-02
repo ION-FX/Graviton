@@ -456,6 +456,8 @@ pub enum Out {
     Rolled { dx: f32, dy: f32, smooth: bool },
     /// From a frame: the Tab key has left it, backwards or not.
     Tabbed(bool),
+    /// From a frame: a script has given the focus to something in it, or to its window. With the origin of that page.
+    Wants(String),
     /// The page waits for `Cmd::Answer`. `from`: the host that asks, unless it is `framed`, a stranger in the page.
     Ask { ticket: u32, kind: ask::Kind, from: String, framed: bool, text: String, default: String },
     Object(bool),

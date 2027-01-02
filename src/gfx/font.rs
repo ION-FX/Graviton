@@ -6,7 +6,8 @@
 use super::canvas::{rasterize, Bitmap, IRect, Mask};
 use super::emoji::{self, As};
 use super::forms::{self, Forms, Name};
-use super::path::{Path, Poly};
+use super::hint::{self, Zones};
+use super::path::Path;
 use super::Mat;
 use crate::util::HashMap;
 use std::cell::RefCell;
@@ -21,6 +22,8 @@ pub struct SysFont {
     pub family: String,
     /// What programs call it that know no more than four faces of a family: `Arial Black`.
     also: String,
+    /// What the face itself is called, for people and for printers: `Arial Bold` and `Arial-BoldMT`.
+    own: [String; 2],
     weight: (u16, u16),
     italic: bool,
     data: OnceLock<&'static [u8]>,
@@ -84,6 +87,7 @@ fn scan_file(path: &std::path::Path, out: &mut Vec<SysFont>) -> Option<()> {
         let name = tab(b"name")?;
         let store = be16(&name, 4)? as usize;
         let (mut family, mut also) = (String::new(), String::new());
+        let mut own = [(0, String::new()), (0, String::new())];
         let (mut best, mut best_also) = (0, 0);
         for i in 0..be16(&name, 2)? as usize {
             let r = 6 + i * 12;
@@ -91,14 +95,19 @@ fn scan_file(path: &std::path::Path, out: &mut Vec<SysFont>) -> Option<()> {
             // Typographic family (16) beats legacy family (1); English beats others.
             let score = match id {
                 16 => 4,
-                1 => 2,
+                1 | 4 | 6 => 2,
                 _ => continue,
             } + (pid != 3 || lang == 0x409) as i32;
-            if score <= best && (id != 1 || score <= best_also) {
+            let face = [4, 6].iter().position(|f| *f == id);
+            if face.map_or(score <= best && (id != 1 || score <= best_also), |f| score <= own[f].0) {
                 continue;
             }
             let Some(raw) = name.get(store + off as usize..store + off as usize + len as usize) else { continue };
             let text: String = if pid == 1 { raw.iter().map(|&b| b as char).collect() } else { String::from_utf16_lossy(&raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect::<Vec<_>>()) };
+            if let Some(f) = face {
+                own[f] = (score, text);
+                continue;
+            }
             if id == 1 && score > best_also {
                 (also, best_also) = (text.clone(), score);
             }
@@ -123,7 +132,7 @@ fn scan_file(path: &std::path::Path, out: &mut Vec<SysFont>) -> Option<()> {
             }
         }
         if !family.is_empty() {
-            out.push(SysFont { path: path.into(), index: index as u32, family, also, weight, italic: sel & 0x201 != 0, data: OnceLock::new() });
+            out.push(SysFont { path: path.into(), index: index as u32, family, also, own: own.map(|o| o.1), weight, italic: sel & 0x201 != 0, data: OnceLock::new() });
         }
     }
     Some(())
@@ -211,7 +220,7 @@ fn listing(dirs: &[String], l: &[SysFont]) -> Option<String> {
 }
 fn line_of(f: &SysFont) -> Option<String> {
     let plain = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-    Some(format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n", plain(&f.also), f.index, f.weight.0, f.weight.1, f.italic as u8, plain(&f.family), f.path.to_str().filter(|p| !p.contains('\n'))?))
+    Some(format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", plain(&f.also), plain(&f.own[0]), plain(&f.own[1]), f.index, f.weight.0, f.weight.1, f.italic as u8, plain(&f.family), f.path.to_str().filter(|p| !p.contains('\n'))?))
 }
 /// The fonts from the list, unless a folder has changed since.
 fn known(t: &str, roots: &[std::path::PathBuf]) -> Option<Vec<SysFont>> {
@@ -224,9 +233,9 @@ fn known(t: &str, roots: &[std::path::PathBuf]) -> Option<Vec<SysFont>> {
 }
 fn fonts_of(t: &str) -> Option<Vec<SysFont>> {
     let font = |l: &str| {
-        let f: Vec<&str> = l.splitn(7, '\t').collect();
+        let f: Vec<&str> = l.splitn(9, '\t').collect();
         let n = |i: usize| f.get(i)?.parse::<u16>().ok();
-        Some(SysFont { also: f.first()?.to_string(), index: n(1)? as u32, weight: (n(2)?, n(3)?), italic: n(4)? != 0, family: f.get(5)?.to_string(), path: f.get(6)?.into(), data: OnceLock::new() })
+        Some(SysFont { also: f.first()?.to_string(), own: [f.get(1)?.to_string(), f.get(2)?.to_string()], index: n(3)? as u32, weight: (n(4)?, n(5)?), italic: n(6)? != 0, family: f.get(7)?.to_string(), path: f.get(8)?.into(), data: OnceLock::new() })
     };
     t.lines().map(font).collect()
 }
@@ -281,16 +290,27 @@ pub struct Inst {
     pub(super) strikes: std::cell::Cell<u8>,
     pub(super) face: Face<'static>,
     _own: Option<Arc<Vec<u8>>>,
+    /// How many units of the font are as high as the letters are asked for.
     pub(super) upem: f32,
+    /// How much larger than that the letters are, see `Fit`.
+    scale: f32,
     asc: f32,
     desc: f32,
     gap: f32,
     /// Between the farthest points left and right of all letters.
     span: f32,
     x_height: f32,
+    caps: f32,
     underline: (f32, f32),
     fake_bold: bool,
     skew: bool,
+    /// See `hint`. Found when they are first needed, if letters of this font are fitted to pixels at all.
+    zones: std::cell::OnceCell<Option<Zones>>,
+    /// The same font for the system, which draws its own better.
+    #[cfg(windows)]
+    system: std::cell::OnceCell<Option<super::dwrite::Face>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    index: u32,
     kern: Vec<u16>,
     /// The smallest and the largest size that it has outlines for, and the one that it is made for.
     sizes: Option<(f32, f32, f32)>,
@@ -299,7 +319,7 @@ pub struct Inst {
 }
 
 impl Inst {
-    fn new(data: &'static [u8], own: Option<Arc<Vec<u8>>>, index: u32, key: &InstKey, have: ((u16, u16), bool)) -> Option<Inst> {
+    fn new(data: &'static [u8], own: Option<Arc<Vec<u8>>>, index: u32, key: &InstKey, have: ((u16, u16), bool), fit: &Fit) -> Option<Inst> {
         let (weight, italic) = (key.weight, key.italic);
         let mut face = Face::parse(data, index).ok()?;
         let mut covered = have.0;
@@ -326,26 +346,34 @@ impl Inst {
                 sizes = None;
             }
         }
-        let upem = face.units_per_em() as f32;
+        let upem = face.units_per_em() as f32 / fit.size;
         let u = face.underline_metrics();
         let (mut up, mut down, mut gap) = (face.ascender() as f32, -face.descender() as f32, face.line_gap() as f32);
-        // Windows has measures of its own for its fonts, and so have the browsers there.
-        if let Some(o) = face.tables().os2.filter(|o| cfg!(windows) && own.is_none() && !o.use_typographic_metrics()) {
+        // Windows goes by measures of its own, and so do the browsers there, also for the fonts of pages.
+        let has = |o: &ttf_parser::os2::Table| o.windows_ascender() as i32 - o.windows_descender() as i32 > 0;
+        if let Some(o) = face.tables().os2.filter(|o| cfg!(windows) && !o.use_typographic_metrics() && has(o)) {
             let all = up + down + gap;
             (up, down) = (o.windows_ascender() as f32, -o.windows_descender() as f32);
             gap = (all - up - down).max(0.);
         }
         let kern = forms::lookups(face.tables().gpos, &[(*b"kern", 1)]).into_iter().map(|l| l.0).collect();
+        let or = |own: Option<f32>, v: f32| own.map_or(v / upem, |o| o * fit.size);
         Some(Inst {
             upem,
-            asc: up / upem,
-            desc: down / upem,
-            gap: gap / upem,
+            scale: fit.size,
+            asc: or(fit.asc, up),
+            desc: or(fit.desc, down),
+            gap: or(fit.gap, gap),
             span: (face.global_bounding_box().x_max as f32 - face.global_bounding_box().x_min as f32) / upem,
-            x_height: face.x_height().filter(|h| *h > 0).map_or(0.5, |h| h as f32 / upem),
+            x_height: face.x_height().filter(|h| *h > 0).or_else(|| Some(face.glyph_bounding_box(face.glyph_index('x')?)?.y_max).filter(|h| *h > 0)).map_or(0.5, |h| h as f32 / upem),
+            caps: face.capital_height().filter(|h| *h > 0).map_or(up / upem * 0.75, |h| h as f32 / upem),
             underline: u.map_or((-0.1, 0.05), |u| (u.position as f32 / upem, u.thickness as f32 / upem)),
             fake_bold: weight >= 600 && covered.1 < 550,
             skew: italic && !have.1 && !face.is_italic(),
+            zones: Default::default(),
+            #[cfg(windows)]
+            system: Default::default(),
+            index,
             kern,
             sizes,
             firsts: RefCell::default(),
@@ -416,11 +444,41 @@ impl Inst {
         let sk = if self.skew { 0.21 } else { 0. };
         let mut p = b.0.transform(&Mat([s, 0., sk * s, -s, 0., 0.]));
         if self.fake_bold {
-            let d = (size / 28.).max(0.4);
+            let d = (size * self.scale / 28.).max(0.4);
             let q = p.transform(&Mat::translate(d, 0.));
             let half = p.transform(&Mat::translate(d / 2., 0.));
             p.extend(&half);
             p.extend(&q);
+        }
+        p
+    }
+}
+
+impl Inst {
+    /// What the system makes of a letter, if the font is one of its own.
+    #[cfg(windows)]
+    fn by_system(&self, id: u16, size: f32, sub: u8, fine: bool) -> Option<(IRect, Vec<u8>)> {
+        // What pages bring along never gets there.
+        if self._own.is_some() || self.fake_bold || self.skew || self.face.is_variable() {
+            return None;
+        }
+        let f = self.system.get_or_init(|| super::dwrite::Face::new(self.face.raw_face().data, self.index, &self.face));
+        f.as_ref()?.draw(id, size * self.scale, sub as f32 / 4., fine)
+    }
+    #[cfg(not(windows))]
+    fn by_system(&self, _: u16, _: f32, _: u8, _: bool) -> Option<(IRect, Vec<u8>)> {
+        None
+    }
+
+    /// The outline with what is level in it on whole pixels.
+    fn fitted(&self, id: u16, size: f32) -> Path {
+        let mut p = self.outline(id, size);
+        // What is large looks sharp as it is.
+        let real = size * self.scale;
+        if real < 64. && !p.is_empty() {
+            if let Some(z) = self.zones.get_or_init(|| hint::wanted(&self.face).then(|| Zones::of(&self.face, |g| self.outline(g, 1000. / self.scale)))) {
+                hint::fit(&mut p, z, real);
+            }
         }
         p
     }
@@ -462,17 +520,47 @@ pub struct Metrics {
     pub gap: f32,
     pub span: f32,
     pub x_height: f32,
+    /// How high capital letters are.
+    pub caps: f32,
     pub underline: (f32, f32),
+}
+
+/// How a page changes the measures of a font, in parts of the size that it asks for.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Fit {
+    pub size: f32,
+    pub asc: Option<f32>,
+    pub desc: Option<f32>,
+    pub gap: Option<f32>,
+}
+impl Fit {
+    pub const NONE: Fit = Fit { size: 1., asc: None, desc: None, gap: None };
+}
+/// Where a page says that a font is.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Src {
+    /// An address, and what is said to be there.
+    Url(String, Option<String>),
+    /// A font of the system by the name of the face.
+    Local(String),
+}
+impl Src {
+    pub fn is(&self, url: &str) -> bool {
+        matches!(self, Src::Url(u, _) if u == url)
+    }
 }
 
 pub struct WebFont {
     pub family: String,
     pub weight: (u16, u16),
+    /// How that is written.
+    pub said: String,
     pub italic: bool,
     /// The widths that it is for, as in `Forms::wide`.
     pub wide: (i16, i16),
     pub ranges: Vec<(u32, u32)>,
-    pub srcs: Vec<(String, Option<String>)>,
+    pub srcs: Vec<Src>,
+    pub fit: Fit,
     /// How many of the sources have failed or cannot be used.
     pub tried: usize,
     pub state: WebState,
@@ -481,7 +569,35 @@ pub enum WebState {
     Idle,
     Loading,
     Ready(Arc<Vec<u8>>),
+    /// It is this one of the system.
+    Here(usize),
     Failed,
+}
+impl WebFont {
+    /// Looks for the next source that can be used, and has its address if it is to be loaded.
+    pub fn next(&mut self) -> Option<&str> {
+        let usable = |f: &Option<String>| f.as_ref().is_none_or(|f| matches!(f.trim_end_matches("-variations"), "woff2" | "woff" | "truetype" | "opentype"));
+        while let Some(s) = self.srcs.get(self.tried) {
+            match s {
+                Src::Url(_, f) if usable(f) => break,
+                Src::Url(..) => {}
+                Src::Local(n) => {
+                    if let Some(i) = system_fonts().iter().position(|f| f.own.iter().any(|o| !o.is_empty() && o.eq_ignore_ascii_case(n))) {
+                        self.state = WebState::Here(i);
+                        return None;
+                    }
+                }
+            }
+            self.tried += 1;
+        }
+        match self.srcs.get(self.tried) {
+            Some(Src::Url(u, _)) => Some(u),
+            _ => {
+                self.state = WebState::Failed;
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -528,12 +644,17 @@ const MANY: usize = 4000;
 
 pub enum GlyphBm {
     Mask(Mask),
+    /// How much is covered of the red, the green and the blue third of each pixel.
+    Fine(IRect, Vec<u8>),
     Color(Arc<Bitmap>, i32, i32),
     Empty,
 }
 
 type SetKey = (Rc<[Rc<str>]>, Look);
 type GlyphKey = (u16, u16, u32, u8);
+
+/// A line from one place to another.
+pub type Edge = ((f32, f32), (f32, f32));
 
 #[derive(Default)]
 pub struct Fonts {
@@ -544,6 +665,8 @@ pub struct Fonts {
     next_set: u32,
     /// The lookups for a set in a face.
     looks: HashMap<(u32, u16), Rc<[(u16, u32)]>>,
+    /// See `low`: by face and letter.
+    lows: HashMap<(u16, u16), Rc<[Edge]>>,
     /// See `kern`: by face and both letters.
     gaps: HashMap<(u16, u16, u16), f32>,
     /// By set and size. Words come from the network, so their hash must not be easy to foresee.
@@ -559,6 +682,8 @@ pub struct Fonts {
     upright: HashMap<usize, Option<usize>>,
     /// Web fonts that text asked for and that still need loading.
     pub wanted: Vec<usize>,
+    /// Whether the thirds of a pixel are looked at one by one.
+    fine: bool,
 }
 
 fn match_score(have: (u16, u16), italic: bool, want: u16, want_it: bool) -> i32 {
@@ -600,14 +725,20 @@ impl Fonts {
         let r = match c {
             Cand::Sys(i) => {
                 let s = &system_fonts()[i];
-                Inst::new(s.data(), None, s.index, key, (s.weight, s.italic))
+                Inst::new(s.data(), None, s.index, key, (s.weight, s.italic), &Fit::NONE)
             }
             Cand::Web(i) => {
                 let w = &self.web[i];
-                let WebState::Ready(d) = &w.state else { return None };
-                // SAFETY: the Arc stored in `_own` keeps the bytes alive as long as the face.
-                let s: &'static [u8] = unsafe { std::slice::from_raw_parts(d.as_ptr(), d.len()) };
-                Inst::new(s, Some(d.clone()), 0, key, (w.weight, w.italic))
+                let have = (w.weight, w.italic);
+                match &w.state {
+                    WebState::Ready(d) => {
+                        // SAFETY: the Arc stored in `_own` keeps the bytes alive as long as the face.
+                        let s: &'static [u8] = unsafe { std::slice::from_raw_parts(d.as_ptr(), d.len()) };
+                        Inst::new(s, Some(d.clone()), 0, key, have, &w.fit)
+                    }
+                    WebState::Here(s) => system_fonts().get(*s).and_then(|s| Inst::new(s.data(), None, s.index, key, have, &w.fit)),
+                    _ => return None,
+                }
             }
         };
         let r = r.map(|i| {
@@ -642,8 +773,28 @@ impl Fonts {
     pub fn drop_glyphs(&mut self) {
         self.words = HashMap::default();
         self.gaps = HashMap::default();
+        self.lows = HashMap::default();
         self.glyphs = Default::default();
         (self.word_bytes, self.glyph_bytes) = (0, 0);
+    }
+
+    /// The lines around that part of a letter that is below the others, for a size of 1. Most have none.
+    pub fn low(&mut self, face: u16, id: u16) -> Rc<[Edge]> {
+        if let Some(l) = self.lows.get(&(face, id)) {
+            return l.clone();
+        }
+        let mut out: Vec<Edge> = vec![];
+        if let Some(i) = self.insts.get(face as usize).filter(|i| !i.picture(id)) {
+            let small = |p: (f32, f32)| (p.0 / 64., p.1 / 64.);
+            for (pts, _) in i.outline(id, 64.).flatten(&Mat::ID) {
+                let ends = pts.iter().skip(1).chain(pts.first());
+                out.extend(pts.iter().zip(ends).filter(|(a, b)| a.1.max(b.1) > 2.).map(|(a, b)| (small(*a), small(*b))));
+            }
+        }
+        let out: Rc<[Edge]> = out.into();
+        self.glyph_bytes += 64 + out.len() * size_of::<Edge>();
+        self.lows.insert((face, id), out.clone());
+        out
     }
 
     /// Web fonts, shaped words and glyph pictures.
@@ -695,9 +846,14 @@ impl Fonts {
 
     pub fn metrics(&self, set: &FontSet, size: f32) -> Metrics {
         match self.insts.get(set.first as usize) {
-            Some(i) => Metrics { asc: (i.asc * size).round(), desc: (i.desc * size).round(), gap: (i.gap * size).round(), span: i.span * size, x_height: i.x_height * size, underline: (i.underline.0 * size, i.underline.1 * size) },
-            None => Metrics { asc: size * 0.9, desc: size * 0.25, gap: 0., span: 0., x_height: size * 0.5, underline: (-size * 0.1, size * 0.05) },
+            Some(i) => Metrics { asc: (i.asc * size).round(), desc: (i.desc * size).round(), gap: (i.gap * size).round(), span: i.span * size, x_height: i.x_height * size, caps: i.caps * size, underline: (i.underline.0 * size, i.underline.1 * size) },
+            None => Metrics { asc: size * 0.9, desc: size * 0.25, gap: 0., span: 0., x_height: size * 0.5, caps: size * 0.7, underline: (-size * 0.1, size * 0.05) },
         }
+    }
+
+    /// For a size of 1: how high `x` and capital letters are, and the parts of a line.
+    pub fn heights(&self, set: &FontSet) -> (f32, f32, [f32; 3]) {
+        self.insts.get(set.first as usize).map_or((0.5, 0.7, [0.9, 0.3, 0.]), |i| (i.x_height, i.caps, [i.asc, i.desc, i.gap]))
     }
 
     /// The web fonts of a stack that some of the letters need. With `ask` they get loaded.
@@ -897,6 +1053,20 @@ impl Fonts {
         *self.gaps.entry((a.face, a.id, b.id)).or_insert_with(|| insts.get(a.face as usize).map_or(0., |i| i.pair_kern(a.id, b.id))) * size
     }
 
+    /// For a screen with so many pixels to one of the page.
+    pub fn on(&mut self, scale: f32) {
+        // Where pixels are small, they need no help.
+        let fine = !cfg!(test) && scale < 1.5 && striped();
+        if std::mem::replace(&mut self.fine, fine) != fine {
+            self.glyphs.clear();
+        }
+    }
+
+    /// How much larger the letters of a face are than they are asked for.
+    pub fn grown(&self, face: u16) -> f32 {
+        self.insts.get(face as usize).map_or(1., |i| i.scale)
+    }
+
     /// Coverage bitmap relative to the pen position; `sub` is the x phase in quarters of a pixel.
     pub fn raster(&mut self, face: u16, id: u16, size: f32, sub: u8) -> Arc<GlyphBm> {
         let key = (face, id, size.to_bits(), sub);
@@ -905,26 +1075,25 @@ impl Fonts {
         }
         let Some(inst) = self.insts.get(face as usize).cloned() else { return Arc::new(GlyphBm::Empty) };
         let mut bytes = 96;
-        let layers = if inst.layered(id) { super::colr::draw(&inst.face, id, size) } else { None };
-        let p = if layers.is_some() { Path::new() } else { inst.outline(id, size) };
+        let layers = if inst.layered(id) { super::colr::draw(&inst.face, id, size * inst.scale) } else { None };
+        let p = if layers.is_some() { Path::new() } else { inst.fitted(id, size) };
         let g = if let Some((b, x, y)) = layers {
             bytes += b.px.len() * 4;
             GlyphBm::Color(Arc::new(b), x, y)
         } else if !p.is_empty() {
-            let polys: Vec<Poly> = p.flatten(&Mat::translate(sub as f32 / 4., 0.));
-            match rasterize(&polys, false, &IRect { x0: -4000, y0: -4000, x1: 4000, y1: 4000 }) {
-                Some(mut m) => {
-                    // Slight contrast boost; unhinted grayscale text otherwise looks washed out.
-                    m.a.iter_mut().for_each(|a| *a = BOOST[*a as usize]);
-                    bytes += m.a.len();
-                    GlyphBm::Mask(m)
-                }
-                None => GlyphBm::Empty,
+            let (r, a) = inst.by_system(id, size, sub, self.fine).unwrap_or_else(|| smooth(&p, sub, self.fine));
+            bytes += a.len();
+            if r.is_empty() {
+                GlyphBm::Empty
+            } else if self.fine {
+                GlyphBm::Fine(r, a)
+            } else {
+                GlyphBm::Mask(Mask::new(r, a))
             }
-        } else if let Some(img) = inst.face.glyph_raster_image(GlyphId(id), size.ceil() as u16).filter(|i| i.format == ttf_parser::RasterImageFormat::PNG) {
+        } else if let Some(img) = inst.face.glyph_raster_image(GlyphId(id), (size * inst.scale).ceil() as u16).filter(|i| i.format == ttf_parser::RasterImageFormat::PNG) {
             match super::image::decode_png(img.data) {
                 Some(b) => {
-                    let k = size / img.pixels_per_em as f32;
+                    let k = size * inst.scale / img.pixels_per_em as f32;
                     let (w, h) = ((b.w as f32 * k).round().max(1.) as i32, (b.h as f32 * k).round().max(1.) as i32);
                     let b = super::image::resize(&b, w, h);
                     bytes += b.px.len() * 4;
@@ -947,16 +1116,35 @@ impl Fonts {
     }
 }
 
-static BOOST: [u8; 256] = {
-    let mut t = [0u8; 256];
-    let mut i = 0;
-    while i < 256 {
-        // a + a(1-a)/4 in integer arithmetic.
-        t[i] = (i + i * (255 - i) / (255 * 4)) as u8;
-        i += 1;
+#[cfg(windows)]
+use super::dwrite::striped;
+/// Elsewhere, what screens are like is not known for sure.
+#[cfg(not(windows))]
+fn striped() -> bool {
+    false
+}
+
+/// How much of each pixel an outline covers, or of each third of one.
+fn smooth(p: &Path, sub: u8, fine: bool) -> (IRect, Vec<u8>) {
+    let most = IRect { x0: -4000, y0: -4000, x1: 4000, y1: 4000 };
+    let x = sub as f32 / 4.;
+    if !fine {
+        return rasterize(&p.flatten(&Mat::translate(x, 0.)), false, &most).map_or_else(Default::default, |m| (m.r, m.a));
     }
-    t
-};
+    let Some(m) = rasterize(&p.flatten(&Mat([3., 0., 0., 1., x * 3., 0.])), false, &most) else { return Default::default() };
+    // Colours would be too strong if each third was on its own, so it shares with the ones beside it, as in Windows.
+    let r = IRect { x0: (m.r.x0 - 1).div_euclid(3), y0: m.r.y0, x1: (m.r.x1 + 3).div_euclid(3), y1: m.r.y1 };
+    let (w, from) = (r.w() as usize * 3, (m.r.x0 - r.x0 * 3) as usize);
+    let mut out = vec![0u8; w * r.h() as usize];
+    for (o, y) in out.chunks_mut(w).zip(m.r.y0..) {
+        let row = m.row(y);
+        for (i, o) in o.iter_mut().enumerate() {
+            let at = |k: usize| (i + k).checked_sub(from + 1).and_then(|i| row.get(i)).map_or(0, |a| *a as u32);
+            *o = ((at(0) + at(1) + at(2)) / 3) as u8;
+        }
+    }
+    (r, out)
+}
 
 #[cfg(test)]
 mod tests {
@@ -965,7 +1153,7 @@ mod tests {
     fn remembers_fonts() {
         let d = std::env::temp_dir().join(format!("graviton-fonts-{}", std::process::id()));
         std::fs::create_dir_all(d.join("b")).unwrap();
-        let l = vec![SysFont { path: d.join("b/x y.ttf"), index: 2, family: "A B".into(), also: "A B Black".into(), weight: (100, 900), italic: true, data: OnceLock::new() }];
+        let l = vec![SysFont { path: d.join("b/x y.ttf"), index: 2, family: "A B".into(), also: "A B Black".into(), own: ["A B Black".into(), "AB-Black".into()], weight: (100, 900), italic: true, data: OnceLock::new() }];
         let (roots, gone) = (vec![d.clone(), "/nonexistent".into()], d.join("c"));
         let t = listing(&[stamp(&roots[0]), stamp(&roots[1]), stamp(&d.join("b"))], &l).unwrap();
         let k = known(&t, &roots).unwrap();

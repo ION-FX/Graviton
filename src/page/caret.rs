@@ -463,7 +463,7 @@ impl Doc {
             n = self.d.n(n).parent;
         }
         if n != 0 {
-            self.bring(self.l.box_of(n), |d| spot(d, z).unwrap_or_default(), "nearest", "nearest", false);
+            self.bring(self.l.box_of(n), |d| spot(d, z).unwrap_or_default(), "nearest", "nearest", Some(false));
         }
     }
     /// Chooses what is selected. Places that are not in the document do not count.

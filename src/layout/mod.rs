@@ -11,12 +11,15 @@ use crate::css::values::*;
 use crate::dom::*;
 use crate::gfx::font::{Fonts, Glyph};
 use crate::gfx::Rect;
+use crate::page::images::Held;
 use crate::util::{HashMap, HashSet};
 use std::cell::Cell;
 use std::rc::Rc;
 
+mod anchor;
 mod bidi;
 mod block;
+mod columns;
 mod flex;
 mod grid;
 mod inline;
@@ -30,6 +33,7 @@ mod tests;
 #[cfg(test)]
 pub use patch::layout;
 pub use block::legend;
+pub use columns::Cut;
 pub use grid::Grid;
 pub use pos::{ops_matrix, own_matrix};
 pub use table::captions;
@@ -95,6 +99,10 @@ struct Key {
     edge: f32,
     /// Whether it was an independent formatting context.
     indep: bool,
+    /// How wide what goes across the columns around it is.
+    over: Option<f32>,
+    /// What is cut of its first line and of its last one.
+    cut: (Option<u8>, Option<u8>),
 }
 /// What the layout of a box tells its parent.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -167,6 +175,8 @@ pub struct LBox {
     shift: f32,
     /// The last pass that put the box somewhere in the tree; 0 marks a free slot.
     seen: u32,
+    /// The height does not depend on the contents, so parts of it mean something inside.
+    sure: bool,
     /// Something inside depends on whether the height is definite.
     pct: bool,
     /// Its content widths were asked for with a given height.
@@ -257,6 +267,10 @@ pub trait Res {
     fn broken(&self, _node: NodeId) -> bool {
         false
     }
+    /// What an `<object>` or `<embed>` shows, if anything.
+    fn held(&self, _node: NodeId) -> Option<Held> {
+        None
+    }
     /// The ad blocker kept away what this shows, so it leaves no hole.
     fn gone(&self, _node: NodeId) -> bool {
         false
@@ -291,6 +305,8 @@ pub struct Layout {
     pub gen_images: bool,
     /// The columns and rows of grids.
     pub grids: HashMap<BoxId, Rc<Grid>>,
+    /// What columns do to boxes.
+    pub cuts: HashMap<BoxId, Rc<Cut>>,
     /// Generated content shows counters, which run through the whole document.
     counts: bool,
     /// Positioned boxes in tree order.
@@ -303,6 +319,14 @@ pub struct Layout {
     /// width that it has.
     pub fit: bool,
     pub needs: (f32, f32),
+    /// How boxes came to their places that go by another one or have several to choose from, and the order of that.
+    held: HashMap<(NodeId, Option<Pseudo>), anchor::Held>,
+    turn: Vec<(NodeId, Option<Pseudo>)>,
+    /// Their anchors, and the boxes between these and what both are in.
+    ways: HashSet<BoxId>,
+    /// Some of them may have to go elsewhere, and some are not shown.
+    pub again: bool,
+    hidden: HashSet<BoxId>,
     /// While all boxes at a point are looked for: those found so far.
     every: std::cell::RefCell<Option<Vec<BoxId>>>,
 }
@@ -320,6 +344,9 @@ pub struct Lx<'a> {
     counts: bool,
     gen_images: bool,
     grids: HashMap<BoxId, Rc<Grid>>,
+    cuts: HashMap<BoxId, Rc<Cut>>,
+    /// Inside of columns: the width of them all, for what goes across.
+    over: Option<f32>,
     vw: f32,
     vh: f32,
     view_overflow: (Overflow, Overflow),
@@ -338,6 +365,13 @@ pub struct Lx<'a> {
     /// While content widths are measured: the definite height inside of the current box. Pictures
     /// with a height in percent get their width from it.
     ph: Option<f32>,
+    held: HashMap<(NodeId, Option<Pseudo>), anchor::Held>,
+    turn: Vec<(NodeId, Option<Pseudo>)>,
+    ways: HashSet<BoxId>,
+    marks: Option<anchor::Marks>,
+    /// How many boxes were laid out, and how many of them for nothing, as floats further down were in the way.
+    work: u32,
+    waste: u32,
 }
 
 impl<'a> Lx<'a> {
@@ -382,7 +416,7 @@ impl<'a> Lx<'a> {
             asked: 0,
             shift: 0.,
             seen: self.pass,
-            pct: false,
+            sure: false, pct: false,
             tall: false,
             special,
             abs,
@@ -513,7 +547,7 @@ impl<'a> Lx<'a> {
         self.counter_step(&st, self.d.flat_parent(n));
         let tag = self.d.tag(n);
         let html = self.d.el(n).unwrap().ns == Ns::Html;
-        if matches!(tag, "img" | "iframe") && self.res.gone(n) {
+        if matches!(tag, "img" | "iframe" | "object" | "embed") && self.res.gone(n) {
             return;
         }
         if st.display == Display::Contents {
@@ -532,25 +566,38 @@ impl<'a> Lx<'a> {
             self.of[n as usize] = b;
             return out.push(b);
         }
+        let shown = st.picture().is_some();
+        self.gen_images |= shown;
         let rep = match tag {
+            _ if shown => Some(Rep::Img),
             "svg" if !html => Some(Rep::Svg),
             "img" => Some(Rep::Img),
             "canvas" => Some(Rep::Canvas),
             "video" => Some(Rep::Video),
             "audio" if html => Some(Rep::Video),
-            "iframe" | "embed" | "object" => Some(Rep::Frame),
+            "iframe" => Some(Rep::Frame),
+            "embed" | "object" if html => match self.res.held(n) {
+                Some(Held::Page) => Some(Rep::Frame),
+                Some(Held::Picture) if !self.res.broken(n) => Some(Rep::Img),
+                // What is written in an `<object>` shows in its place. An `<embed>` has nothing.
+                _ if tag == "embed" => return,
+                _ => None,
+            },
+            "input" if self.d.attr(n, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("image")) => (self.res.natural(n).is_some() || !self.res.broken(n) && self.d.attr(n, "src").is_some_and(|s| !s.trim().is_empty())).then_some(Rep::Img),
             "progress" | "meter" => Some(Rep::Control),
             "input" => matches!(self.d.attr(n, "type").unwrap_or("").to_ascii_lowercase().as_str(), "checkbox" | "radio" | "range" | "color").then_some(Rep::Control),
             _ => None,
         };
         // Broken images with alt text render as inline text, like other browsers.
         let no = |a: &str| self.d.attr(n, a).is_none_or(|a| a.is_empty());
-        let rep = rep.filter(|r| *r != Rep::Img || self.res.natural(n).is_some() || no("alt") || !(self.res.broken(n) || no("src") && no("srcset")));
+        let rep = rep.filter(|r| *r != Rep::Img || tag != "img" || shown || self.res.natural(n).is_some() || no("alt") || !(self.res.broken(n) || no("src") && no("srcset")));
         let kind = if let Some(r) = rep {
             Kind::Rep(r)
         } else {
             let span = |a: &str| self.d.attr(n, a).and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).clamp(1, 1000);
             match st.display {
+                // The text in a field stands where it stands, whatever the field is.
+                Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid if html && matches!(tag, "input" | "textarea" | "select") => Kind::Block,
                 Display::Inline | Display::Ruby => Kind::Inline,
                 Display::Flex | Display::InlineFlex => Kind::Flex,
                 Display::WebkitBox if st.line_clamp == 0 => Kind::Flex,
@@ -578,14 +625,22 @@ impl<'a> Lx<'a> {
             return self.adopt(b, vec![t]);
         }
         let control = html && matches!(tag, "input" | "textarea" | "select" | "button");
+        let list = html && tag == "select" && crate::page::forms::list_rows(self.d, n).is_some();
         if control {
             self.b[b as usize].shrink = true;
-            self.b[b as usize].vcenter = tag != "textarea";
+            self.b[b as usize].vcenter = tag != "textarea" && !list;
         }
         self.b[b as usize].fieldset = html && tag == "fieldset";
         self.b[b as usize].is_legend = html && tag == "legend";
-        if matches!(tag, "input" | "textarea" | "select") && html {
+        if matches!(tag, "input" | "textarea" | "select") && html && !list {
             return self.control(n, b, tag, &st);
+        }
+        if html && tag == "option" {
+            let mut kids = vec![];
+            self.pseudo(n, b, Pseudo::Before, &mut kids);
+            let t = self.mk(0, Rc::new(Style { ws_pre: true, ..Style::anon(&st) }), Kind::Text(same_length(&crate::page::forms::option_text(self.d, n).into(), &st)), b);
+            kids.push(t);
+            return self.adopt(b, kids);
         }
         if self.hides(b) {
             return;
@@ -635,6 +690,8 @@ impl<'a> Lx<'a> {
     fn foreign_style(s: &Style) -> Rc<Style> {
         let mut s = Style { position: Position::Absolute, display: Display::Block, float: Float::None, z: Some(0), ..s.clone() };
         s.clip_path = ClipPath::None;
+        // Nothing inside is placed by what is around the drawing.
+        s.will |= will::HOLD_BOX;
         Rc::new(s)
     }
 
@@ -795,8 +852,7 @@ impl<'a> Lx<'a> {
         let mut open = 0;
         let mut n = if p == Pseudo::Before { self.d.flat_parent(n) } else { n };
         while n != 0 {
-            let c = self.st.pseudos.get(&(n, Pseudo::Before)).filter(|s| s.display != Display::None).and_then(|s| s.content.as_ref());
-            open += c.map_or(0, |c| c.iter().map(|c| if let Content::Quote(o, _) = c { *o as i32 * 2 - 1 } else { 0 }).sum::<i32>().max(0));
+            open += self.st.pseudos.get(&(n, Pseudo::Before)).filter(|s| s.display != Display::None).map_or(0, |s| s.opens());
             n = self.d.flat_parent(n);
         }
         open
@@ -875,7 +931,7 @@ impl<'a> Lx<'a> {
         s.overflow_wrap = OverflowWrap::BreakWord;
         let text = match tag {
             "select" => {
-                let one = |o: NodeId| self.d.text_content(o).split_whitespace().collect::<Vec<_>>().join(" ");
+                let one = |o: NodeId| crate::page::forms::option_text(self.d, o);
                 if self.d.attr(n, "multiple").is_some() {
                     let l = crate::page::forms::options(self.d, n);
                     l.into_iter().filter(|&o| crate::page::forms::option_on(self.d, o)).map(one).collect::<Vec<_>>().join(", ")
@@ -887,6 +943,8 @@ impl<'a> Lx<'a> {
                 "password" => "•".repeat(val.chars().count()),
                 "submit" if self.d.attr(n, "value").is_none() => "Submit".into(),
                 "reset" if self.d.attr(n, "value").is_none() => "Reset".into(),
+                // Its picture did not come.
+                "image" => self.d.attr(n, "alt").or(self.d.attr(n, "value")).unwrap_or("Submit").into(),
                 _ => val.replace(['\n', '\r'], ""),
             },
             _ => val,
@@ -898,7 +956,7 @@ impl<'a> Lx<'a> {
             let m = self.fonts.metrics(&set, st.font_size);
             s.line_height = LineHeight::Px(m.asc + m.desc);
         }
-        let button = matches!(ty.as_str(), "button" | "submit" | "reset") && tag == "input";
+        let button = matches!(ty.as_str(), "button" | "submit" | "reset" | "image") && tag == "input";
         if !button && tag != "select" {
             s.user_select = true;
             if text.is_empty() {
@@ -927,7 +985,7 @@ impl<'a> Lx<'a> {
         self.adopt(inner, vec![t]);
         self.b[b as usize].kids = vec![inner];
         // Default sizes in average character widths, as `size`/`cols` specify.
-        if !button {
+        if !button && !st.fits() {
             let set = self.fonts.set(&st.font_family, st.font_weight, st.italic, &st.ink.forms, st.letter_spacing != 0.);
             let x = self.fonts.shape(&set, st.font_size, "x").first().map_or(8., |g| g.adv);
             let em = x.max(x.round());
@@ -944,7 +1002,7 @@ impl<'a> Lx<'a> {
                     let mut mx: f32 = 0.;
                     while o != 0 {
                         if self.d.tag(o) == "option" {
-                            let t = self.d.text_content(o).split_whitespace().collect::<Vec<_>>().join(" ");
+                            let t = crate::page::forms::option_text(self.d, o);
                             let t = same_length(&t.into(), st);
                             mx = mx.max(self.fonts.line(&set, st.font_size, &t, st.rtl).iter().map(|g| g.adv).sum());
                         }
@@ -962,6 +1020,11 @@ impl<'a> Lx<'a> {
     fn seen_through(&self, b: BoxId) -> bool {
         let x = &self.b[b as usize];
         x.node == 0 || x.split
+    }
+    /// Whether heights in percent refer to the box around `b`: in quirks mode also where its own is up to its contents.
+    fn passes(&self, b: BoxId) -> bool {
+        let x = &self.b[b as usize];
+        self.seen_through(b) || self.d.quirks && x.kind == Kind::Block && x.style.height.is_auto() && !self.is_abs(b)
     }
 
     /// Installs children, creating the anonymous boxes the parent's formatting context needs.

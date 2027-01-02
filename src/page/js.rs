@@ -23,6 +23,7 @@ use crate::gfx::*;
 use crate::html::Parser;
 use crate::layout::Kind as BoxKind;
 use crate::net::csp::{Dir, Trust};
+use crate::svg::smil::Ask;
 use crate::net::url::Url;
 use rquickjs::convert::List;
 use rquickjs::function::{IntoArgs, Rest};
@@ -554,6 +555,15 @@ pub(super) fn usual(d: &mut Decl) {
         d.value = tokenize(&v).into();
         return;
     }
+    if crate::css::anchor::USED.get() && (p.starts_with("inset") || p.starts_with("margin")) {
+        // The same as for one side.
+        let one = crate::css::kept::rule(if p.starts_with("inset") { "top" } else { "margin-top" });
+        let l: Option<Vec<String>> = d.value.iter().filter(|t| **t != Tok::Ws).map(|t| one?.text(std::slice::from_ref(t), None)).collect();
+        if let Some(l) = l {
+            d.value = tokenize(&l.join(" ")).into();
+            return short_as_can_be(d);
+        }
+    }
     if p == "display" {
         let w: Vec<&Tok> = d.value.iter().filter(|t| **t != Tok::Ws).collect();
         if let Some(k) = crate::css::style::display_word(&w) {
@@ -577,7 +587,7 @@ pub(super) fn usual(d: &mut Decl) {
     let len = len || matches!(p, "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "outline" | "outline-width" | "background" | "column-rule");
     let zero = |t: &Tok| len && *t == Tok::Num(0.);
     if d.value.iter().any(|t| zero(t) || rgb(t)) {
-        let cx = Cx { em: 16., ch: 0.5, rem: 16., lh: 19., vw: 1280., vh: 800., cqw: 1280., zoom: 1., color: Rgba::BLACK, dark: false, binds: vec![] };
+        let cx = Cx::plain(1280., 800.);
         d.value = d.value.iter().map(|t| match t {
             t if zero(t) => Tok::Dim(0., "px".into()),
             t if rgb(t) => color(t, &cx).and_then(|c| tokenize(&c.to_css()).pop()).unwrap_or_else(|| t.clone()),
@@ -704,10 +714,21 @@ fn short_as_can_be(d: &mut Decl) {
         _ => {}
     }
 }
+/// `d` if its value is valid, or what it stands for in quirks mode.
+fn understood(d: Decl, quirks: bool) -> Option<Decl> {
+    if d.var || supports_decl(&d) { Some(d) } else { loose(&d).filter(|d| quirks && supports_decl(d)) }
+}
 /// A style as other browsers write it, without what is not valid in it.
 pub(super) fn style_text(s: &str) -> String {
+    written(s, false, |_| true)
+}
+/// The same for a `@position-try`, where only some can stand.
+pub(super) fn place_text(s: &str) -> String {
+    written(s, false, |d| !d.important && crate::css::anchor::takes(d.prop.as_str()))
+}
+fn written(s: &str, quirks: bool, may: fn(&Decl) -> bool) -> String {
     let mut l: Vec<Decl> = vec![];
-    for mut d in parse_decls(&tokenize(s)).into_iter().filter(|d| d.var || supports_decl(d)) {
+    for mut d in parse_decls(&tokenize(s)).into_iter().filter(may).filter_map(|d| understood(d, quirks)) {
         if l.iter().any(|x| x.prop == d.prop && x.important && !d.important) {
             continue;
         }
@@ -895,7 +916,7 @@ fn style_set(h: &Host, n: NodeId, p: &str, v: &str, important: bool) -> bool {
         let mut t = tokenize(p);
         t.push(Tok::Colon);
         t.extend(tokenize(v));
-        let Some(mut x) = parse_decl(&t).filter(|x| !x.important && supports_decl(x)) else { return as_it_was(&mut d, l) };
+        let Some(mut x) = parse_decl(&t).filter(|x| !x.important).and_then(|x| understood(x, d.d.quirks)) else { return as_it_was(&mut d, l) };
         x.important = important;
         usual(&mut x);
         match l.iter().position(|y| y.prop == x.prop) {
@@ -944,6 +965,10 @@ fn abs_pos(d: &Doc, mut b: u32) -> (f32, f32) {
     }
     (x, y)
 }
+/// Whether `n` is the element around a page in quirks mode, where scripts scroll the body and never this one.
+fn still(d: &Doc, n: NodeId) -> bool {
+    n != 0 && n == d.d.html() && d.d.quirks
+}
 /// One of offsetLeft/Top/Width/Height, client box (four), scroll size (two) and offset parent.
 fn metrics(d: &mut Doc, n: NodeId, k: usize) -> f64 {
     d.flush();
@@ -951,10 +976,16 @@ fn metrics(d: &mut Doc, n: NodeId, k: usize) -> f64 {
     let r = |v: f32| v.round() as f64;
     let html = d.d.html();
     let b = l.box_of(n);
-    if n == html {
+    // In quirks mode the body stands for the window and not the element around it.
+    let quirks = d.d.quirks && d.d.body() != 0;
+    if n == html && (!quirks || k < 6) {
         let (mx, my) = l.max_scroll(0);
         let e = &l.b[b as usize];
         return [0., 0., r(e.w), r(e.h), 0., 0., r(d.vw), r(d.vh), r(d.vw + mx), r(d.vh + my), 0.][k];
+    }
+    if quirks && n == d.d.body() && (6..10).contains(&k) && (k < 8 || b != 0 && !l.b[b as usize].style.scrolls()) {
+        let (mx, my) = l.max_scroll(0);
+        return [r(d.vw), r(d.vh), r(d.vw + mx), r(d.vh + my)][k - 6];
     }
     if b == 0 || d.d.el(n).is_none() {
         return 0.;
@@ -968,7 +999,8 @@ fn metrics(d: &mut Doc, n: NodeId, k: usize) -> f64 {
     let mut op = 0;
     // Sizes do not depend on where it is.
     let place = !(2..10).contains(&k);
-    if place && n != body {
+    // What is above everything is in nothing else.
+    if place && n != body && !e.style.top {
         let fixed = e.style.position == Position::Fixed;
         let mut p = d.d.flat_parent(n);
         while p != 0 {
@@ -1008,8 +1040,9 @@ fn metrics(d: &mut Doc, n: NodeId, k: usize) -> f64 {
         return [r(c.0 + q.x - org.0), r(c.1 + q.y - org.1), r(q.w), r(q.h), 0., 0., 0., 0., 0., 0., op as f64][k];
     }
     let a = if place { abs_pos(d, b) } else { (0., 0.) };
-    let (cw, ch) = (e.w - e.bw[1] - e.bw[3], e.h - e.bw[0] - e.bw[2]);
-    let (sw, sh) = if n == body && d.d.quirks { (e.sw.max(d.vw), e.sh.max(d.vh)) } else { (e.sw.max(cw), e.sh.max(ch)) };
+    let (w, h) = l.size(b);
+    let (cw, ch) = (w - e.bw[1] - e.bw[3], h - e.bw[0] - e.bw[2]);
+    let (sw, sh) = (e.sw.max(cw), e.sh.max(ch));
     [r(a.0 - org.0), r(a.1 - org.1), r(e.w), r(e.h), r(e.bw[3]), r(e.bw[0]), r(cw), r(ch), r(sw), r(sh), op as f64][k]
 }
 
@@ -1057,8 +1090,9 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
         return d.st.var_of(&d.d, n, p).trim().to_string();
     }
     let p = plain_name(p);
-    let geo = matches!(p, "grid-template-columns" | "grid-template-rows" | "width" | "height" | "inline-size" | "block-size" | "top" | "right" | "bottom" | "left" | "inset" | "transform" | "transform-origin" | "perspective-origin") || p.starts_with("margin") || p.starts_with("padding");
-    if geo { d.flush() } else { d.flush_style() }
+    let geo = matches!(p, "grid-template-columns" | "grid-template-rows" | "width" | "height" | "inline-size" | "block-size" | "top" | "right" | "bottom" | "left" | "transform" | "transform-origin" | "perspective-origin") || ["margin", "padding", "inset"].iter().any(|s| p.starts_with(s));
+    let placed = geo || crate::css::anchor::USED.get() && crate::css::anchor::takes(p);
+    if placed { d.flush() } else { d.flush_style() }
     let ps = match pseudo.trim_start_matches(':') {
         "" => None,
         "before" => Some(Pseudo::Before),
@@ -1069,17 +1103,30 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
         "file-selector-button" => Some(Pseudo::FileButton),
         _ => Some(Pseudo::Other),
     };
-    let own = d.st.style_of(&d.d, n);
+    let mut own = d.st.style_of(&d.d, n);
     if let Some(ps) = ps {
-        return match d.st.pseudos.get(&(n, ps)).cloned() {
-            Some(s) => computed::value(&s, p, None),
-            None if p == "content" && matches!(ps, Pseudo::Before | Pseudo::After) => "none".into(),
+        match d.st.pseudos.get(&(n, ps)).cloned() {
+            Some(s) => own = s,
+            None if p == "content" && matches!(ps, Pseudo::Before | Pseudo::After) => return "none".into(),
             // It is not there, but would look like this.
-            None => computed::value(&Style::inherit(&own), p, None),
-        };
+            None => return computed::value(&Style::inherit(&own), p, None),
+        }
+    }
+    // It may have another place than the one that its style asks for first.
+    let held = d.l.held(n, ps).filter(|_| placed).map(|h| (h.shown.clone(), h.inset, h.used.clone()));
+    if let Some((Some(s), ..)) = &held {
+        own = s.clone();
+    }
+    if crate::css::anchor::USED.get() && crate::css::anchor::level(p) > 0 && crate::css::anchor::Place::asks(&own) {
+        // With lengths in place of anchors.
+        own = held.as_ref().map_or_else(|| {
+            let mut s = (*own).clone();
+            crate::css::anchor::unheld(&mut s);
+            Rc::new(s)
+        }, |h| h.2.clone());
     }
     // Only there does it mean something: as small as what is in it.
-    if matches!(p, "min-width" | "min-height" | "min-inline-size" | "min-block-size") && (if p.ends_with("width") || p.contains("inline") { &own.min_w } else { &own.min_h }).is_auto() && own.display != Display::None && !matches!(own.position, Position::Absolute | Position::Fixed) {
+    if ps.is_none() && matches!(p, "min-width" | "min-height" | "min-inline-size" | "min-block-size") && (if p.ends_with("width") || p.contains("inline") { &own.min_w } else { &own.min_h }).is_auto() && own.display != Display::None && !matches!(own.position, Position::Absolute | Position::Fixed) {
         let mut up = d.d.flat_parent(n);
         while d.d.el(up).is_some() && d.st.style_of(&d.d, up).display == Display::Contents {
             up = d.d.flat_parent(up);
@@ -1090,7 +1137,7 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
             return "auto".into();
         }
     }
-    let b = d.l.box_of(n);
+    let b = ps.map_or_else(|| d.l.box_of(n), |p| d.l.part_of(n, p));
     let used = (geo && b != 0 && own.display != Display::None).then(|| {
         let e = &d.l.b[b as usize];
         let (px, py, pw, ph) = if e.cp == 0 {
@@ -1103,18 +1150,31 @@ fn computed_style(d: &mut Doc, n: NodeId, pseudo: &str, p: &str) -> String {
                 None => (c.bw[3], c.bw[0], c.w - c.bw[1] - c.bw[3], c.h - c.bw[0] - c.bw[2]),
             }
         };
-        let inset = if matches!(own.position, Position::Absolute | Position::Fixed) {
-            [e.y - e.m[0] - py, px + pw - e.x - e.w - e.m[1], py + ph - e.y - e.h - e.m[2], e.x - e.m[3] - px]
+        let abs = matches!(own.position, Position::Absolute | Position::Fixed);
+        // How much is between the edges and those of what is around it.
+        let gap = [e.y - py, px + pw - e.x - e.w, py + ph - e.y - e.h, e.x - px];
+        let size = [ph, pw, ph, pw];
+        let inset = if let Some((_, at, _)) = held {
+            at
+        } else if abs {
+            std::array::from_fn(|i| own.inset[i].resolve(Some(size[i])).unwrap_or(gap[i] - e.m[i]))
         } else {
             let v = |i: usize, base: f32| if own.inset[i].is_auto() { None } else { Some(own.inset[i].px(base)) };
             let (t, r, bo, l) = (v(0, ph), v(1, pw), v(2, ph), v(3, pw));
             [t.or(bo.map(|x| -x)).unwrap_or(0.), r.or(l.map(|x| -x)).unwrap_or(0.), bo.or(t.map(|x| -x)).unwrap_or(0.), l.or(r.map(|x| -x)).unwrap_or(0.)]
         };
         let grid = d.l.grids.get(&b).filter(|_| matches!(own.display, Display::Grid | Display::InlineGrid)).cloned();
-        computed::Used { w: e.w, h: e.h, pad: e.pad, bw: e.bw, m: d.l.margins(b), inset, grid, line: matches!(e.kind, crate::layout::Kind::Inline) }
+        let (w, h) = d.l.size(b);
+        let mut m = d.l.margins(b);
+        if abs {
+            // Margins take what is left between two insets.
+            let s = held.as_ref().map_or(&own, |h| &h.2);
+            (0..4).filter(|&i| s.margin[i].is_auto() && !s.inset[i].is_auto() && !s.inset[(i + 2) % 4].is_auto()).for_each(|i| m[i] = gap[i] - inset[i]);
+        }
+        computed::Used { w, h, pad: e.pad, bw: e.bw, m, inset, grid, line: matches!(e.kind, crate::layout::Kind::Inline) }
     });
     let v = computed::value(&own, p, used.as_ref());
-    if p == "content" && v == "none" {
+    if ps.is_none() && p == "content" && v == "none" {
         // That is only different where there is something before or after an element.
         return "normal".into();
     }
@@ -1805,7 +1865,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             // Built in the same arena, with the live document's root and id index put aside.
             let mut d = h.doc.borrow_mut();
             let r = d.d.alloc(Data::Document);
-            let (root, ids, quirks) = (std::mem::replace(&mut d.d.root, r), std::mem::take(&mut d.d.ids), d.d.quirks);
+            let (root, ids, quirks) = (std::mem::replace(&mut d.d.root, r), std::mem::take(&mut d.d.ids), (d.d.quirks, d.d.thin));
             let html = match xml.0[..] {
                 [] | [_, _, ..] => Some(s.0),
                 [false] => None,
@@ -1827,7 +1887,7 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
                 p.scripting = false;
                 while let crate::html::Step::Script(_) = p.run(&mut d.d) {}
             }
-            (d.d.root, d.d.ids, d.d.quirks) = (root, ids, quirks);
+            (d.d.root, d.d.ids, (d.d.quirks, d.d.thin)) = (root, ids, quirks);
             // What is in there can come into the page as it is.
             let mut l = std::mem::take(&mut d.d.fresh);
             l.extend(std::mem::take(&mut d.d.late).iter().map(|x| x.0));
@@ -1847,11 +1907,11 @@ fn tree<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<(
             r
         };
         query |n: u32, s: T, first: bool| Nul(selectors(&h, &s.0).map(|l| select::query(&h.doc.borrow().d, n, &l, first)));
-        matches |n: u32, s: T| Nul(selectors(&h, &s.0).map(|l| select::matches_any(&l, &h.doc.borrow().d, n, select::Ctx { scope: n, host: 0 })));
+        matches |n: u32, s: T| Nul(selectors(&h, &s.0).map(|l| select::matches_any(&l, &h.doc.borrow().d, n, select::Ctx { scope: n, ..Default::default() })));
         closest |n: u32, s: T| Nul(selectors(&h, &s.0).map(|l| {
             let d = h.doc.borrow();
             let mut c = n;
-            while c != 0 && !(d.d.el(c).is_some() && select::matches_any(&l, &d.d, c, select::Ctx { scope: n, host: 0 })) {
+            while c != 0 && !(d.d.el(c).is_some() && select::matches_any(&l, &d.d, c, select::Ctx { scope: n, ..Default::default() })) {
                 c = d.d.n(c).parent;
             }
             c
@@ -1992,13 +2052,18 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
             }
         };
         focus | | h.doc.borrow().d.focus;
-        setFocus |c: Ctx<'js>, n: u32, scroll: bool| {
+        setFocus |c: Ctx<'js>, n: u32, scroll: bool, ring: u32| {
             // What cannot have the focus does not take it from others.
             if n != 0 && { let mut d = h.doc.borrow_mut(); d.flush(); !input::focusable(&d, n) } { return }
             let was = h.nested.replace(true);
+            h.ui.borrow_mut().ring = (ring != 0).then_some(ring == 1);
             input::focus(&c, &h, n, scroll, false);
             h.nested.set(was);
+            if h.within.is_some() && n != 0 && h.doc.borrow().d.focus == n && !h.doc.borrow().focused {
+                h.send(Out::Wants(h.origin()));
+            }
         };
+        wantFocus | | if h.within.is_some() && !h.doc.borrow().focused { h.send(Out::Wants(h.origin())) };
         hasFocus | | h.doc.borrow().focused;
         click |c: Ctx<'js>, n: u32| {
             let was = h.nested.replace(true);
@@ -2023,10 +2088,11 @@ fn forms<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result<
         mixed |n: u32| select::is_mixed(&h.doc.borrow().d, n);
         setMixed |n: u32, on: bool| input::set_mixed(&mut h.doc.borrow_mut(), n, on);
         isModal |n: u32| h.doc.borrow().d.modal.contains(&n);
-        pop |n: u32, on: bool| {
+        pop |n: u32, on: bool, by: u32| {
             let mut d = h.doc.borrow_mut();
             d.d.pop.retain(|&m| m != n);
             if on { d.d.pop.push(n) }
+            if on && by != 0 { d.d.opener.insert(n, by); } else { d.d.opener.remove(&n); }
             d.d.touch(n);
             d.d.relayout = true;
         };
@@ -2109,9 +2175,9 @@ fn geometry<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
             let (a, z) = (caret::shown(&d, n, a as u32), caret::shown(&d, n, z as u32));
             d.text_boxes(n, a, z, false).into_iter().map(rect_vec).collect::<Vec<_>>()
         };
-        scroll |n: u32, k: u32| { let mut d = h.doc.borrow_mut(); d.flush(); let s = d.scroll(n); if k == 0 { s.0 as f64 } else { s.1 as f64 } };
-        scrollTo |n: u32, x: f64, y: f64, smooth: bool| { let mut d = h.doc.borrow_mut(); d.flush(); d.st.now = h.now() / 1000.; d.scroll_to(n, x as f32, y as f32, smooth) };
-        scrollIntoView |n: u32, b: S, i: S, smooth: bool| { let mut d = h.doc.borrow_mut(); d.st.now = h.now() / 1000.; d.scroll_into_view(n, &b.0, &i.0, smooth) };
+        scroll |n: u32, k: u32| { let mut d = h.doc.borrow_mut(); d.flush(); let s = if still(&d, n) { (0., 0.) } else { d.scroll(n) }; if k == 0 { s.0 as f64 } else { s.1 as f64 } };
+        scrollTo |n: u32, x: f64, y: f64, smooth: u32| { let mut d = h.doc.borrow_mut(); d.flush(); d.st.now = h.now() / 1000.; if !still(&d, n) { d.scroll_to(n, x as f32, y as f32, (smooth != 0).then_some(smooth == 1)) } };
+        scrollIntoView |n: u32, b: S, i: S, smooth: u32| { let mut d = h.doc.borrow_mut(); d.st.now = h.now() / 1000.; d.scroll_into_view(n, &b.0, &i.0, (smooth != 0).then_some(smooth == 1)) };
         // The screen is never smaller than the window, which a test can make as large as it likes.
         view |k: u32| { let (d, o) = (h.doc.borrow(), h.outer.get()); [d.vw, d.vh, h.screen.0.max(o.0), h.screen.1.max(o.1), d.scale, o.0, o.1][k as usize] as f64 };
         // Whether the user has just done something.
@@ -2133,6 +2199,10 @@ fn geometry<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         visible | | h.doc.borrow().visible;
         media |q: T| media::matches(&tokenize(&q.0), &h.doc.borrow().st.env);
         mediaList |q: T| media::texts(&tokenize(&q.0));
+        smil |n: u32, what: u32, v: f64| {
+            let mut d = h.doc.borrow_mut();
+            d.smil(n, match what { 0 => Ask::Time, 1 => Ask::Go(v), 2 => Ask::Hold(true), 3 => Ask::Hold(false), 4 => Ask::Begin(v), 5 => Ask::End(v), _ => Ask::Start })
+        };
         pathLen |p: S, at: f64| path_len(&p.0, at);
         needFrame | | h.s.borrow_mut().raf = true;
         needShow | | { let mut s = h.s.borrow_mut(); (s.raf, s.show) = (true, true) };
@@ -2161,7 +2231,7 @@ fn styles<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Result
         cssSupports |s: T| supports(&tokenize(&s.0));
         cssRegister |n: T, s: T, i: bool, has: bool, v: T| { let d = &mut *h.doc.borrow_mut(); d.st.register(&mut d.d, &n.0, &s.0, i, has.then_some(&v.0)) as i32 };
         color |s: S| Nul(canvas2d::css_color(&s.0).map(|c| c.to_css()));
-        styleText |s: T| style_text(&s.0);
+        styleText |s: T| written(&s.0, h.doc.borrow().d.quirks, |_| true);
         styleGet |n: u32, p: T| style_get(&h.doc.borrow().d, n, &p.0);
         styleSet |n: u32, p: T, v: T, i: bool| style_set(&h, n, &p.0, &v.0, i);
         stylePrio |n: u32, p: T| if says(&inline_decls(&h.doc.borrow().d, n), plain_name(&p.0)).is_some_and(|x| x.important) { "important" } else { "" };

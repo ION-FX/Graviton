@@ -120,7 +120,7 @@ impl Key {
             }
             i += 1;
             match l {
-                '\u{300}'..='\u{36f}' => k.marks.push(l as u16),
+                '\u{300}'..='\u{36f}' => k.marks.push(ACCENTS.iter().position(|a| *a == l).map_or(l as u16, |i| 2 + i as u16)),
                 '0'..='9' if numeric => {
                     let mut end = i;
                     while end < c.len() && c[end].is_ascii_digit() {
@@ -171,6 +171,9 @@ impl Key {
         self.large.push(large);
     }
 }
+
+/// In the order of Unicode's table. Others come after them.
+const ACCENTS: [char; 13] = ['\u{301}', '\u{300}', '\u{306}', '\u{302}', '\u{30c}', '\u{30a}', '\u{308}', '\u{30b}', '\u{303}', '\u{307}', '\u{327}', '\u{328}', '\u{304}'];
 
 /// Compares text without joined accents (NFD) as in the language `lang`. The lowest bits of `how` say what
 /// counts besides the letters (1: accents, 2: capitals); then come numbers by their size (4), no signs (8)

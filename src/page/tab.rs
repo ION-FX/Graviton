@@ -1183,6 +1183,7 @@ impl Tab {
             }
             js::checkpoint(cx, h);
         }
+        h.doc.borrow_mut().l.settled();
         input::auto_focus(cx, h);
         input::fix_focus(cx, h);
         // Content that moved under a still pointer gets hover updates.
@@ -1824,7 +1825,7 @@ impl Tab {
         let framed = self.cfg.within.as_ref();
         // What the page around says about its frames goes for whoever sends them somewhere.
         if let (Some(w), Some(c)) = (framed, around.as_ref().filter(|_| u.scheme != "about")) {
-            let l = c.request(Dir::Frame, &u, false, &Trust::default());
+            let l = c.request(w.dir, &u, false, &Trust::default());
             w.csp.tell(c.clone(), l.clone(), csp::told_around(&u, w.above.first().map(|a| &a.1)));
             if c.stops(&l) {
                 return send(Err(csp::error(&l)));
@@ -1863,7 +1864,8 @@ impl Tab {
         let maker = self.page.as_ref().and_then(|p| Some(p.host.doc.borrow().seat.as_ref()?.no));
         r.by = seat.as_ref().and_then(|s| s.first(&r, maker.unwrap_or(0)));
         let guard = |rules: Csp, dir, also| Guard { rules, dir, trust: Trust::default(), upgrade, also };
-        let of_frame = around.filter(|c| !c.is_empty()).map(|c| guard(c, Dir::Frame, None));
+        let dir = self.cfg.within.as_ref().map_or(Dir::Frame, |w| w.dir);
+        let of_frame = around.filter(|c| !c.is_empty()).map(|c| guard(c, dir, None));
         r.guard = if form && !rules.is_empty() { Some(guard(rules, Dir::Form, of_frame.map(Box::new))) } else { of_frame.or_else(|| upgrade.then(|| guard(Csp::default(), Dir::Frame, None))) }.map(Arc::new);
         if let Some(l) = &mut self.load {
             let (begin, within) = (send.clone(), self.cfg.within.clone());
@@ -1954,7 +1956,9 @@ impl Tab {
         let h = p.host.clone();
         h.doc.borrow_mut().move_to(u.clone());
         if !matches!(how, How::To(_)) {
-            scroll_to_fragment(&mut h.doc.borrow_mut(), &u);
+            let mut d = h.doc.borrow_mut();
+            d.st.now = h.now() / 1000.;
+            scroll_to_fragment(&mut d, &u, h.s.borrow().ready == 3);
         }
         p.js.cx.with(|cx| {
             // Another place can have the same address, only with another state.
@@ -2218,8 +2222,8 @@ impl Tab {
             // What was wrong from the start has been told then.
             if let (Some(w), Some(u)) = (&within, &asked) {
                 let c = w.csp.get();
-                if !c.stops(&c.request(Dir::Frame, u, false, &Trust::default())) {
-                    w.csp.tell(c, broken(Dir::Frame), csp::told_around(u, w.above.first().map(|a| &a.1)));
+                if !c.stops(&c.request(w.dir, u, false, &Trust::default())) {
+                    w.csp.tell(c, broken(w.dir), csp::told_around(u, w.above.first().map(|a| &a.1)));
                 }
             }
         }
@@ -2545,7 +2549,8 @@ fn overlays(d: &Doc) -> Geo {
     (hole, over, dim)
 }
 
-pub fn scroll_to_fragment(d: &mut Doc, u: &Url) {
+/// While the page is not all there, it goes there at once.
+pub fn scroll_to_fragment(d: &mut Doc, u: &Url, ready: bool) {
     let f = u.fragment.clone().unwrap_or_default();
     let id = String::from_utf8_lossy(&crate::net::url::percent_decode(&f)).into_owned();
     let mut n = d.d.by_id(&id);
@@ -2563,10 +2568,10 @@ pub fn scroll_to_fragment(d: &mut Doc, u: &Url) {
         }
     }
     if n != 0 {
-        d.scroll_into_view(n, "start", "nearest", false);
+        d.scroll_into_view(n, "start", "nearest", if ready { None } else { Some(false) });
     } else if id.is_empty() || id.eq_ignore_ascii_case("top") {
         d.flush();
-        d.set_scroll(0, 0., 0.);
+        d.scroll_to(0, 0., 0., if ready { None } else { Some(false) });
     }
 }
 

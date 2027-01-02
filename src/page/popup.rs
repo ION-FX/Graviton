@@ -53,8 +53,7 @@ impl Popup {
             if d.d.is_html(o, "optgroup") {
                 items.push(Item { node: 0, text: d.d.attr(o, "label").unwrap_or("").into(), disabled: true, head: true, indent: false, on: false });
             } else if d.d.is_html(o, "option") && d.d.attr(o, "hidden").is_none() {
-                let text = d.d.attr(o, "label").map(str::to_string).unwrap_or_else(|| d.d.text_content(o));
-                items.push(Item { node: o, text: text.split_whitespace().collect::<Vec<_>>().join(" "), disabled: is_disabled(&d.d, o), head: false, indent: group, on: many && forms::option_on(&d.d, o) });
+                items.push(Item { node: o, text: forms::option_text(&d.d, o), disabled: is_disabled(&d.d, o), head: false, indent: group, on: many && forms::option_on(&d.d, o) });
             }
             o = d.d.next_in(o, n);
         }

@@ -67,4 +67,6 @@ props! {
     animation_delay "animation-delay", animation_timing_function "animation-timing-function", animation_iteration_count "animation-iteration-count", animation_direction "animation-direction",
     animation_fill_mode "animation-fill-mode", animation_play_state "animation-play-state", color_scheme "color-scheme", all "all",
     clip_rule "clip-rule", dominant_baseline "dominant-baseline", alignment_baseline "alignment-baseline", image_rendering "image-rendering", vector_effect "vector-effect", transform_box "transform-box",
+    anchor_name "anchor-name", anchor_scope "anchor-scope", position_anchor "position-anchor", position_area "position-area", position_try_fallbacks "position-try-fallbacks", position_try_order "position-try-order",
+    position_visibility "position-visibility",
 }

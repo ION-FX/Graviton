@@ -574,6 +574,13 @@ fn quirky(d: &str) -> bool {
     let bare = ["-//w3c//dtd html 4.01 frameset//", "-//w3c//dtd html 4.01 transitional//"];
     old.iter().any(|o| id.starts_with(o)) || sys.is_none() && bare.iter().any(|o| id.starts_with(o)) || matches!(id, "html" | "-/w3c/dtd html 4.0 transitional/en")
 }
+/// The mode between the two, in which only the height of lines differs.
+fn nearly(d: &str) -> bool {
+    let mut q = d.split(['"', '\'']);
+    let (kind, id, sys) = (q.next().unwrap_or("").trim(), q.next().unwrap_or(""), q.nth(1));
+    let is = |l: [&str; 2]| l.iter().any(|o| id.starts_with(o));
+    kind == "html public" && (is(["-//w3c//dtd xhtml 1.0 frameset//", "-//w3c//dtd xhtml 1.0 transitional//"]) || sys.is_some() && is(["-//w3c//dtd html 4.01 frameset//", "-//w3c//dtd html 4.01 transitional//"]))
+}
 const DEPTH: usize = 512;
 /// What a `<template shadowrootmode>` says about the shadow tree that it stands for.
 fn declared(attrs: &[(String, String)]) -> Option<u8> {
@@ -1328,6 +1335,7 @@ impl Parser {
                     Tok::Doctype(d) => {
                         let l = d.to_ascii_lowercase();
                         dom.quirks = quirky(&l);
+                        dom.thin = dom.quirks || nearly(&l);
                         let n = dom.alloc(Data::Doctype(doctype_of(&d, true).into()));
                         dom.append(dom.root, n);
                         self.mode = BeforeHtml;
@@ -1342,6 +1350,7 @@ impl Parser {
                     _ => {}
                 }
                 dom.quirks = !self.modern;
+                dom.thin = dom.quirks;
                 self.mode = BeforeHtml;
                 self.html(dom, t, foster)
             }

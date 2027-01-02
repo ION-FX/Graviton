@@ -57,6 +57,9 @@ impl Layout {
                 cw.insert(b.node, (b.w - b.bw[1] - b.bw[3] - b.pad[1] - b.pad[3], b.h - b.bw[0] - b.bw[2] - b.pad[0] - b.pad[2]));
             }
             if cw == st.cont_w || i == 2 {
+                if self.again && i < 2 {
+                    continue;
+                }
                 break;
             }
             if st.has_cont || crate::css::values::OF_CONTAINERS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -97,6 +100,10 @@ impl Layout {
             counts: self.counts,
             gen_images: self.gen_images,
             grids: std::mem::take(&mut self.grids),
+            cuts: std::mem::take(&mut self.cuts),
+            over: None,
+            work: 0,
+            waste: 0,
             vw,
             vh,
             view_overflow: self.view_overflow,
@@ -109,6 +116,10 @@ impl Layout {
             flips: vec![],
             grown: vec![],
             ph: None,
+            held: std::mem::take(&mut self.held),
+            turn: std::mem::take(&mut self.turn),
+            ways: std::mem::take(&mut self.ways),
+            marks: None,
         };
         let mut p = if all { None } else { lx.patch(&moved) };
         if p.is_none() {
@@ -118,9 +129,10 @@ impl Layout {
         if done.order {
             self.order(&mut lx);
         }
+        done.moved |= std::mem::take(&mut self.again);
         if done.moved {
             lx.flow(std::mem::take(&mut done.flow));
-            self.pos.iter().for_each(|&b| lx.positioned(b));
+            lx.place_all(&self.pos);
         }
         let moved_boxes = done.moved;
         lx.bounds(&self.pos);
@@ -139,13 +151,17 @@ impl Layout {
         }
         let built = std::mem::take(&mut lx.built);
         lx.free.append(&mut lx.gone);
-        (self.b, self.of, self.free, self.grids) = (lx.b, lx.of, lx.free, lx.grids);
+        (self.b, self.of, self.free, self.grids, self.cuts) = (lx.b, lx.of, lx.free, lx.grids, lx.cuts);
+        (self.held, self.turn, self.ways) = (lx.held, lx.turn, lx.ways);
         (self.counts, self.gen_images, self.view_overflow, self.view_rtl, self.root) = (lx.counts, lx.gen_images, lx.view_overflow, lx.view_rtl, lx.root);
         if moved_boxes {
             self.fixed = self.pos.iter().copied().filter(|&b| self.b[b as usize].style.position == Position::Fixed && self.b[b as usize].cp == 0).collect();
         }
         for n in moved.into_iter().chain(built) {
             d.nodes[n as usize].lay = 0;
+        }
+        if moved_boxes {
+            self.follow(d, false);
         }
         moved_boxes
     }
@@ -199,6 +215,7 @@ impl Lx<'_> {
         self.force.clear();
         self.gone.clear();
         self.grown.clear();
+        self.cuts.clear();
         (self.counts, self.gen_images, self.view_overflow, self.root) = (false, false, Default::default(), 0);
         self.mk(0, Rc::new(Style::default()), Kind::Block, 0);
         let html = self.d.html();
@@ -226,7 +243,7 @@ impl Lx<'_> {
                 }
             }
             // Whether a broken image shows its text depends on its size.
-            if bits & BUILD != 0 || bits & SIZE != 0 && self.d.is_html(n, "img") {
+            if bits & BUILD != 0 || bits & SIZE != 0 && ["img", "input", "object", "embed"].iter().any(|t| self.d.is_html(n, t)) {
                 self.force.insert(n);
                 self.scope(self.d.flat_parent(n), &mut p.scopes);
                 continue;
@@ -309,6 +326,7 @@ impl Lx<'_> {
     }
     pub(super) fn drop_box(&mut self, b: BoxId) -> Vec<BoxId> {
         let gone = self.b[0].style.clone();
+        self.cuts.remove(&b);
         let x = &mut self.b[b as usize];
         if x.node != 0 && self.of[x.node as usize] == b {
             self.of[x.node as usize] = 0;
@@ -348,7 +366,7 @@ impl Lx<'_> {
                         }
                         return;
                     }
-                    if n == 0 || !matches!(self.d.tag(n), "select" | "textarea") {
+                    if n == 0 || !matches!(self.d.tag(n), "select" | "textarea" | "option") {
                         return;
                     }
                     continue;
@@ -359,7 +377,7 @@ impl Lx<'_> {
                     return;
                 }
                 let flat = |s: &Self| s.style(n).is_some_and(|s| matches!(s.display, Display::Inline | Display::Ruby));
-                let field = self.d.is_html(n, "input") || self.d.is_html(n, "textarea") || self.d.is_html(n, "select");
+                let field = self.d.is_html(n, "input") || self.d.is_html(n, "textarea") || self.d.is_html(n, "select") || self.d.is_html(n, "option");
                 match self.b[b as usize].kind {
                     Kind::Rep(Rep::Svg) => {
                         if !out.contains(&n) {
@@ -429,6 +447,10 @@ impl Lx<'_> {
             // The viewport took over this element's overflow.
             st = Rc::new(Style { overflow_x: Overflow::Visible, overflow_y: Overflow::Visible, ..(*st).clone() });
         }
+        if bits & (SIZE | MOVE) == 0 {
+            // It stays beside its anchor.
+            st = self.stays(b, st);
+        }
         self.restyle(b, st, p);
         let x = &self.b[b as usize];
         let (inline, parent, cp) = (matches!(x.kind, Kind::Inline), x.parent, x.cp);
@@ -457,12 +479,19 @@ impl Lx<'_> {
         // Inline boxes with blocks inside were turned into blocks.
         let turned = matches!(x.kind, Kind::Block) && matches!(st.display, Display::Inline | Display::Ruby);
         let new = if turned { split_style(&st) } else { st.clone() };
-        let old = std::mem::replace(&mut x.style, new);
+        // What is part of a line does less than what its style says.
+        let (was, is) = [&x.style, &new].map(|s| (s.stacking(), s.stacking_inline(), s.z)).into();
+        // So does one with blocks inside: what is outside of the flow may have another box to be placed in.
+        let held = |s: &Style| [(true, true), (true, false), (false, true), (false, false)].map(|(fixed, inline)| s.holds(fixed, inline));
+        p.moved |= held(&x.style) != held(&new);
+        // An anchor that is turned takes along what goes by it.
+        p.moved |= self.ways.contains(&b) && pos::own_matrix(&x.style, 100., 100.) != pos::own_matrix(&new, 100., 100.);
+        x.style = new;
         x.special |= !matches!(x.kind, Kind::Br) && (st.stacking() || st.z.is_some());
         if let Some(i) = &mut x.inl {
             i.rects.set(None);
         }
-        if (old.stacking(), old.z) != (st.stacking(), st.z) {
+        if was != is {
             p.order = true;
             if matches!(x.kind, Kind::Inline) {
                 // Fragments know the layer they are painted in.
@@ -481,14 +510,22 @@ impl Lx<'_> {
         let x = &self.b[k as usize];
         match (&x.kind, x.pseudo) {
             (Kind::Text(_), _) => {
-                if x.node == 0 {
+                if x.node == 0 && self.d.is_html(node, "option") && self.b[x.parent as usize].node == node && self.b[x.parent as usize].pseudo.is_none() {
+                    self.b[k as usize].style = Rc::new(Style { ws_pre: true, ..Style::anon(up) });
+                } else if x.node == 0 {
                     self.b[k as usize].style = st.clone();
                 } else if self.d.flat_parent(x.node) == node {
                     self.b[k as usize].style = up.clone();
                 }
             }
+            (Kind::Inline, Some(Pseudo::Marker)) if x.node == node => {
+                let s = self.st.pseudos.get(&(node, Pseudo::Marker)).unwrap_or(up);
+                let s = Rc::new(Style { display: Display::Inline, ..Style::anon(s) });
+                self.restyle(k, s, p);
+            }
             (_, Some(e)) if x.node == node => {
                 if let Some(s) = self.st.pseudos.get(&(node, e)).cloned() {
+                    let s = self.stays(k, s);
                     self.restyle(k, s, p);
                 }
             }
@@ -519,7 +556,7 @@ impl Lx<'_> {
         }
     }
 
-    fn forget(&mut self, b: BoxId) {
+    pub(super) fn forget(&mut self, b: BoxId) {
         let x = &mut self.b[b as usize];
         (x.cache, x.intr) = (None, None);
         x.sizes.clear();
@@ -590,7 +627,7 @@ impl Lx<'_> {
     /// that nothing around it has to be looked at.
     fn settle(&mut self, b: BoxId, old: Old) -> bool {
         let Some((key, size)) = old.cache else { return false };
-        if old.sizes.len() >= MAX_SIZES || self.relied_on(b, old.asked) {
+        if old.sizes.len() >= MAX_SIZES || self.relied_on(b, old.asked) || self.in_columns(b) {
             return false;
         }
         let x = &self.b[b as usize];

@@ -3,6 +3,7 @@
 use super::damage::{self, mix};
 use super::filter::*;
 use super::font::GlyphBm;
+use super::ink;
 use super::list::*;
 use super::path::{Path, Poly};
 pub use super::row::{over, scale_px};
@@ -26,6 +27,17 @@ impl Bitmap {
     pub fn new(w: i32, h: i32) -> Bitmap {
         let (w, h) = (w.max(0), h.max(0));
         Bitmap { w, h, px: vec![0; w as usize * h as usize].into(), solid: false }
+    }
+    /// A copy of what is in `r`, which may go beyond the edges.
+    pub fn part(&self, r: &IRect) -> Bitmap {
+        let mut out = Bitmap::new(r.w(), r.h());
+        let i = r.and(&IRect { x0: 0, y0: 0, x1: self.w, y1: self.h }).or_empty();
+        for y in i.y0..i.y1 {
+            let (a, b, n) = ((y * self.w + i.x0) as usize, ((y - r.y0) * out.w + i.x0 - r.x0) as usize, i.w() as usize);
+            out.px[b..b + n].copy_from_slice(&self.px[a..a + n]);
+        }
+        out.solid = self.solid && (i.w(), i.h()) == (r.w(), r.h());
+        out
     }
     pub fn is_empty(&self) -> bool {
         self.px.is_empty()
@@ -868,13 +880,24 @@ impl Canvas {
             }
             Kind::Glyphs(v, _, p) => {
                 let clip = self.mask(&vis);
+                // What is not of one colour is taken for grey.
+                let own = if let Paint::Solid(c) = p { *c } else { 0xff80_8080 };
+                let rgb = [16, 8, 0].map(|i| ((own >> i & 255) * 255 / (own >> 24).max(1)).min(255) as u8);
+                let (all, each) = (ink::table(ink::light(rgb)), rgb.map(ink::table));
                 for (g, x, y) in v {
                     match &**g {
-                        GlyphBm::Mask(m) => self.fill_at(&m.r.shift(*x, *y).and(&vis), Some((m, (*x, *y))), p, clip.as_deref()),
+                        GlyphBm::Mask(m) => self.fill_at(&m.r.shift(*x, *y).and(&vis), Some((m, (*x, *y))), p, clip.as_deref(), Some(all)),
+                        GlyphBm::Fine(r, a) => match p {
+                            Paint::Solid(c) => self.stripes(&r.shift(*x, *y), a, &vis, *c, clip.as_deref(), (all, each)),
+                            _ => {
+                                let m = Mask::new(*r, a.chunks(3).map(|a| (a.iter().map(|a| *a as u32).sum::<u32>() / 3) as u8).collect());
+                                self.fill_at(&r.shift(*x, *y).and(&vis), Some((&m, (*x, *y))), p, clip.as_deref(), Some(all));
+                            }
+                        },
                         GlyphBm::Color(b, l, t) => {
                             let (x, y) = (x + l, y + t);
                             let p = Paint::Image { bm: b.clone(), inv: Mat::translate(-x as f32, -y as f32), repeat: (false, false), smooth: false, alpha: 256 };
-                            self.fill_at(&IRect { x0: x, y0: y, x1: x + b.w, y1: y + b.h }.and(&vis), None, &p, clip.as_deref());
+                            self.fill_at(&IRect { x0: x, y0: y, x1: x + b.w, y1: y + b.h }.and(&vis), None, &p, clip.as_deref(), None);
                         }
                         GlyphBm::Empty => {}
                     }
@@ -921,27 +944,49 @@ impl Canvas {
         let r = r.and(&self.top());
         if !r.is_empty() {
             let clip = self.mask(&r);
-            self.fill_at(&r, cover, paint, clip.as_deref());
+            self.fill_at(&r, cover, paint, clip.as_deref(), None);
         }
     }
     /// Fills pixels through optional coverage, which may be displaced, and the mask of a clip.
-    fn fill_at(&mut self, r: &IRect, cover: Option<(&Mask, (i32, i32))>, paint: &Paint, clip: Option<&Mask>) {
+    /// Fills a part of a letter for which the thirds of each pixel are known. They only can have colours of their own
+    /// over something opaque.
+    fn stripes(&mut self, at: &IRect, a: &[u8], vis: &IRect, color: u32, clip: Option<&Mask>, (all, each): (&ink::Table, [&ink::Table; 3])) {
+        let r = at.and(vis).and(&self.top());
+        if r.is_empty() {
+            return;
+        }
+        let w = r.w() as usize;
+        for y in r.y0..r.y1 {
+            let o = ((y - self.org.1) * self.bm.w + r.x0 - self.org.0) as usize;
+            let a = &a[((y - at.y0) * at.w() + r.x0 - at.x0) as usize * 3..][..w * 3];
+            let clip = clip.filter(|m| y < m.solid.0 || y >= m.solid.1).map(|m| &m.row(y)[(r.x0 - m.r.x0) as usize..][..w]);
+            row::stripes(&mut self.bm.px[o..o + w], color, a, clip, all, each);
+        }
+    }
+
+    /// `ink` says what coverage comes to for the colour.
+    fn fill_at(&mut self, r: &IRect, cover: Option<(&Mask, (i32, i32))>, paint: &Paint, clip: Option<&Mask>, ink: Option<&ink::Table>) {
         let r = r.and(&self.top());
         if r.is_empty() || matches!(paint, Paint::Solid(0)) {
             return;
         }
         let w = r.w() as usize;
         let mut rows = paint.rows(&r);
-        let mut both = vec![0u8; if cover.is_some() && clip.is_some() { w } else { 0 }];
+        let mut both = vec![0u8; if cover.is_some() && (clip.is_some() || ink.is_some()) { w } else { 0 }];
         for y in r.y0..r.y1 {
             let o = ((y - self.org.1) * self.bm.w + r.x0 - self.org.0) as usize;
             let dst = &mut self.bm.px[o..o + w];
             let a = cover.map(|(m, d)| &m.row(y - d.1)[(r.x0 - d.0 - m.r.x0) as usize..][..w]);
-            let b = clip.filter(|m| y < m.solid.0 || y >= m.solid.1).map(|m| &m.row(y)[(r.x0 - m.r.x0) as usize..][..w]);
+            let (a, b) = (a, clip.filter(|m| y < m.solid.0 || y >= m.solid.1).map(|m| &m.row(y)[(r.x0 - m.r.x0) as usize..][..w]));
             let k = match (a, b) {
-                (Some(a), Some(b)) => {
-                    both.copy_from_slice(a);
-                    row::cover_cover(&mut both, b);
+                (Some(a), b) if b.is_some() || ink.is_some() => {
+                    match ink {
+                        Some(t) => both.iter_mut().zip(a).for_each(|(o, a)| *o = t[*a as usize]),
+                        None => both.copy_from_slice(a),
+                    }
+                    if let Some(b) = b {
+                        row::cover_cover(&mut both, b);
+                    }
                     Some(&both[..])
                 }
                 (a, b) => a.or(b),
@@ -1073,7 +1118,7 @@ impl Canvas {
     /// Draws glyphs at device positions; `key` tells which ones.
     pub fn glyphs(&mut self, v: Vec<(Arc<GlyphBm>, i32, i32)>, key: u64, paint: &Paint) {
         let r = v.iter().fold(IRect::default(), |a, (g, x, y)| match &**g {
-            GlyphBm::Mask(m) => a.or(&m.r.shift(*x, *y)),
+            GlyphBm::Mask(Mask { r, .. }) | GlyphBm::Fine(r, _) => a.or(&r.shift(*x, *y)),
             GlyphBm::Color(b, l, t) => a.or(&IRect { x0: x + l, y0: y + t, x1: x + l + b.w, y1: y + t + b.h }),
             GlyphBm::Empty => a,
         });

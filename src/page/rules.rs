@@ -1,7 +1,7 @@
 //! The rules of a style sheet as scripts read them: `b { top: 0px; }` for `b{TOP:0}`. They are kept as they were written,
 //! and what is here only has to tidy up what counts, as `valid_rules` has thrown out the rest.
 use super::doc::split_rules;
-use super::js::{style_text, write_decls};
+use super::js::{place_text, style_text, write_decls};
 use crate::css::media;
 use crate::css::parse::{before_block, name_css, parse_decls, split_comma, to_css, tokenize, trim, valid_rules, Tok};
 use crate::css::select::parse_nth;
@@ -204,7 +204,7 @@ fn inner(t: &str, at: In, deep: u32) -> String {
             s + &gap(&media::texts(rest).join(", ")) + ";"
         }
         ("font-face" | "property" | "counter-style" | "font-palette-values" | "view-transition", Some(b)) => format!("@{name}{} {}", gap(&to_css(p)), braces(&descriptors(b))),
-        ("position-try", Some(b)) => format!("@{name}{} {}", gap(&to_css(p)), braces(&style_text(b))),
+        ("position-try", Some(b)) => format!("@{name}{} {}", gap(&if let [Tok::Ident(n)] = trim(p) { name_css(n) } else { to_css(p) }), braces(&place_text(b))),
         _ => t.into(),
     }
 }

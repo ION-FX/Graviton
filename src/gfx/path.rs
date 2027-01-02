@@ -223,6 +223,15 @@ impl Path {
         w != 0
     }
     pub fn flatten(&self, m: &Mat) -> Vec<Poly> {
+        self.flatten_for(m, 0.)
+    }
+    /// The same for a line that reaches `wide` to both sides: its edge goes a longer way around a curve than the middle does.
+    fn flatten_for(&self, m: &Mat, wide: f32) -> Vec<Poly> {
+        let fine = (wide * 1.25).sqrt();
+        // For a great many curves, the middle has to do.
+        let many = self.segs.len() > 20_000;
+        // Into how many pieces a step is broken in which the direction changes from one to the other.
+        let pieces = |u: (f32, f32), v: (f32, f32)| if wide > 0. && !many { ((u.0 * v.1 - u.1 * v.0).atan2(u.0 * v.0 + u.1 * v.1).abs() * fine).ceil().clamp(1., 32.) as i32 } else { 1 };
         let mut out: Vec<Poly> = vec![];
         let mut cur: Vec<(f32, f32)> = vec![];
         let mut start = (0., 0.);
@@ -254,10 +263,17 @@ impl Path {
                             let (c, e) = (m.apply(a, b), m.apply(x, y));
                             let dd = (last.0 - 2. * c.0 + e.0).hypot(last.1 - 2. * c.1 + e.1);
                             let n = (dd * 2.5).sqrt().ceil().clamp(1., 64.) as i32;
-                            for i in 1..=n {
-                                let t = i as f32 / n as f32;
+                            let to = |t: f32| {
                                 let u = 1. - t;
-                                cur.push((u * u * last.0 + 2. * u * t * c.0 + t * t * e.0, u * u * last.1 + 2. * u * t * c.1 + t * t * e.1));
+                                (u * (c.0 - last.0) + t * (e.0 - c.0), u * (c.1 - last.1) + t * (e.1 - c.1))
+                            };
+                            for i in 1..=n {
+                                let k = pieces(to((i - 1) as f32 / n as f32), to(i as f32 / n as f32));
+                                for j in 1..=k {
+                                    let t = ((i - 1) * k + j) as f32 / (n * k) as f32;
+                                    let u = 1. - t;
+                                    cur.push((u * u * last.0 + 2. * u * t * c.0 + t * t * e.0, u * u * last.1 + 2. * u * t * c.1 + t * t * e.1));
+                                }
                             }
                         }
                         Seg::Cubic(a, b, c, d, x, y) => {
@@ -265,11 +281,19 @@ impl Path {
                             let d1 = (last.0 - 2. * p.0 + q.0).hypot(last.1 - 2. * p.1 + q.1);
                             let d2 = (p.0 - 2. * q.0 + e.0).hypot(p.1 - 2. * q.1 + e.1);
                             let n = (d1.max(d2) * 7.5).sqrt().ceil().clamp(1., 96.) as i32;
-                            for i in 1..=n {
-                                let t = i as f32 / n as f32;
+                            let to = |t: f32| {
                                 let u = 1. - t;
-                                let (w0, w1, w2, w3) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
-                                cur.push((w0 * last.0 + w1 * p.0 + w2 * q.0 + w3 * e.0, w0 * last.1 + w1 * p.1 + w2 * q.1 + w3 * e.1));
+                                let (w0, w1, w2) = (u * u, 2. * u * t, t * t);
+                                (w0 * (p.0 - last.0) + w1 * (q.0 - p.0) + w2 * (e.0 - q.0), w0 * (p.1 - last.1) + w1 * (q.1 - p.1) + w2 * (e.1 - q.1))
+                            };
+                            for i in 1..=n {
+                                let k = pieces(to((i - 1) as f32 / n as f32), to(i as f32 / n as f32));
+                                for j in 1..=k {
+                                    let t = ((i - 1) * k + j) as f32 / (n * k) as f32;
+                                    let u = 1. - t;
+                                    let (w0, w1, w2, w3) = (u * u * u, 3. * u * u * t, 3. * u * t * t, t * t * t);
+                                    cur.push((w0 * last.0 + w1 * p.0 + w2 * q.0 + w3 * e.0, w0 * last.1 + w1 * p.1 + w2 * q.1 + w3 * e.1));
+                                }
                             }
                         }
                         _ => {}
@@ -522,7 +546,7 @@ pub fn stroke(path: &Path, st: &Stroke, m: &Mat) -> Vec<Poly> {
     // Stroke in user space at a finer flattening, then map to device space.
     let k = m.mean_scale().max(1e-3);
     let up = Mat::scale(k, k);
-    let mut polys = path.flatten(&up);
+    let mut polys = path.flatten_for(&up, st.width * k / 2.);
     if !st.dash.is_empty() {
         let d: Vec<f32> = st.dash.iter().map(|d| d * k).collect();
         polys = dashes(polys, &d, st.offset * k);
