@@ -2,6 +2,7 @@
 //! system's FFmpeg or of Windows itself, loaded when a page first plays something; nothing here
 //! runs before that.
 pub mod av;
+pub mod avif;
 pub mod buffer;
 pub mod file;
 #[cfg(windows)]
@@ -75,6 +76,14 @@ pub struct Packet {
     pub dur: Us,
     pub key: bool,
     pub data: Box<[u8]>,
+    /// A second picture, whose brightness says how much of the first one is seen. WebM has this.
+    pub veil: Option<Box<[u8]>>,
+}
+impl Packet {
+    /// The memory that it takes.
+    pub fn size(&self) -> usize {
+        self.data.len() + self.veil.as_ref().map_or(0, |v| v.len()) + 96
+    }
 }
 
 /// What a container has given away so far.

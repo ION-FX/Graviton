@@ -621,7 +621,7 @@ fn copy(d: &[u8], pts: Us, shape: Shape, spare: &Spare) -> Option<Frame> {
                     o[..n].copy_from_slice(s.get(..n)?);
                 }
             }
-            Some(Frame::Film(Film { pts, size, line: to, data, spare: spare.clone(), hd, layout: Layout { sub: (1, 1), bits: 8, mixed: true, full } }))
+            Some(Frame::Film(Film { pts, size, line: to, data, spare: spare.clone(), hd, layout: Layout { sub: (1, 1), bits: 8, mixed: true, grey: false, full } }))
         }
     }
 }

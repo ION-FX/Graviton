@@ -53,6 +53,8 @@ struct Entry {
     each: Us,
     /// What decoders throw away at the start.
     delay: Us,
+    /// Its pictures come with others that say how much of them is seen.
+    veiled: bool,
     /// The last frame; how long it lasts shows once the next one is there.
     held: Option<Packet>,
     last: Us,
@@ -182,11 +184,13 @@ impl Parser {
                     self.cues.dedup();
                 }
                 0xe7 => self.time = uint(b).min(i64::MAX as u64 / 4) as i64,
-                0xa3 => self.block(b, None, None, out).ok_or(DAMAGED)?,
+                0xa3 => self.block(b, None, None, None, out).ok_or(DAMAGED)?,
                 _ => {
                     let get = |k| parts(b).find(|p| p.0 == k).map(|p| p.1);
                     if let Some(k) = get(0xa1) {
-                        self.block(k, Some(get(0xfb).is_none()), get(0x9b).map(uint), out).ok_or(DAMAGED)?;
+                        let more = |b| parts(b).filter(|p| p.0 == 0xa6).find(|p| parts(p.1).find(|p| p.0 == 0xee).is_none_or(|p| uint(p.1) == 1));
+                        let veil = get(0x75a1).and_then(more).and_then(|p| parts(p.1).find(|p| p.0 == 0xa5)).map(|p| p.1);
+                        self.block(k, Some(get(0xfb).is_none()), get(0x9b).map(uint), veil, out).ok_or(DAMAGED)?;
                     }
                 }
             }
@@ -237,7 +241,7 @@ impl Parser {
                 channels: of(0xe1, 0x9f, 1),
             };
             let ns = |k| get(k).map_or(0, |b| (uint(b) / 1000).min(SEC as u64) as i64);
-            self.tracks.push(Entry { track: Arc::new(track), each: ns(0x23_e383), delay: ns(0x56aa), held: None, last: 0 });
+            self.tracks.push(Entry { track: Arc::new(track), each: ns(0x23_e383), delay: ns(0x56aa), veiled: codec.video() && of(0xe0, 0x53c0, 0) == 1, held: None, last: 0 });
         }
         if self.tracks.is_empty() {
             return Err(if locked { "The video is encrypted, which Graviton does not support." } else { "The file has no video or sound in a known format." }.into());
@@ -247,7 +251,7 @@ impl Parser {
         Ok(())
     }
 
-    fn block(&mut self, b: &[u8], key: Option<bool>, dur: Option<u64>, out: &mut Vec<Found>) -> Option<()> {
+    fn block(&mut self, b: &[u8], key: Option<bool>, dur: Option<u64>, veil: Option<&[u8]>, out: &mut Vec<Found>) -> Option<()> {
         let mut r = Bytes(b);
         let n = size(&mut r)?;
         let (rel, flags) = (r.u16()? as i16, r.u8()?);
@@ -256,9 +260,10 @@ impl Parser {
         let Some(t) = self.tracks.iter_mut().find(|t| t.track.id as u64 == n) else { return Some(()) };
         let frames = laced(r, flags >> 1 & 3)?;
         let mut pts = at - t.delay;
+        let veil = veil.filter(|_| t.veiled && frames.len() == 1);
         for f in frames {
             let known = if t.track.codec == Codec::Opus { opus_length(f) } else { dur };
-            let p = Packet { track: t.track.clone(), pts, dts: pts, dur: 0, key: key.unwrap_or(flags & 0x80 != 0) || !t.track.codec.video(), data: f.into() };
+            let p = Packet { track: t.track.clone(), pts, dts: pts, dur: 0, key: key.unwrap_or(flags & 0x80 != 0) || !t.track.codec.video(), data: f.into(), veil: veil.map(|v| v.into()) };
             if let Some(h) = t.held.take() {
                 let d = p.pts - h.pts;
                 t.last = if d > 0 && d < 10 * SEC { d } else { t.last };
@@ -353,14 +358,15 @@ mod tests {
     }
     fn file() -> Vec<u8> {
         let track = |n: u8, codec: &[u8], more: Vec<u8>| el(0xae, &[&el(0xd7, &[&[n]]), &el(0x86, &[codec]), &more]);
-        let v = track(1, b"V_VP9", el(0xe0, &[&el(0xb0, &[&[5, 0]]), &el(0xba, &[&[2, 208]])]));
+        let v = track(1, b"V_VP9", el(0xe0, &[&el(0xb0, &[&[5, 0]]), &el(0xba, &[&[2, 208]]), &el(0x53c0, &[&[1]])]));
         let a = track(2, b"A_OPUS", el(0xe1, &[&el(0x9f, &[&[2]])]));
         let info = el(INFO, &[&el(0x2a_d7b1, &[&[15, 66, 64]]), &el(0x4489, &[&5000f32.to_be_bytes()])]);
         let block = |n: u8, t: u8, f: u8, d: &[u8]| el(0xa3, &[&[0x80 | n, 0, t, f], d]);
         let cues = el(CUES, &[&el(0xbb, &[&el(0xb3, &[&[1, 0]]), &el(0xb7, &[&el(0xf7, &[&[1]]), &el(0xf1, &[&[77]])])])]);
         let one = el(CLUSTER, &[&el(0xe7, &[&[3, 232]]), &block(1, 0, 0x80, b"key"), &block(2, 0, 0x80, &[0xfc, 1]), &block(1, 40, 0, b"next")]);
+        let more = el(0x75a1, &[&el(0xa6, &[&el(0xee, &[&[4]]), &el(0xa5, &[b"no"])]), &el(0xa6, &[&el(0xa5, &[b"veil"])])]);
         // Two frames of sound in one block, with a length for the first.
-        let two = el(CLUSTER, &[&el(0xe7, &[&[4, 76]]), &block(2, 0, 0x82, &[1, 2, 0xfc, 1, 0xfc, 2, 3]), &el(0xa0, &[&el(0xa1, &[&[0x81, 0, 0, 0], b"last"]), &el(0x9b, &[&[50]]), &el(0xfb, &[&[1]])])]);
+        let two = el(CLUSTER, &[&el(0xe7, &[&[4, 76]]), &block(2, 0, 0x82, &[1, 2, 0xfc, 1, 0xfc, 2, 3]), &el(0xa0, &[&el(0xa1, &[&[0x81, 0, 0, 0], b"last"]), &el(0x9b, &[&[50]]), &el(0xfb, &[&[1]]), &more])]);
         let all = [info, el(TRACKS, &[&v, &a]), cues, one, two].concat();
         [el(HEADER, &[&[]]), [&SEGMENT.to_be_bytes()[4..], &[0x01, 255, 255, 255, 255, 255, 255, 255]].concat(), all].concat()
     }
@@ -379,6 +385,7 @@ mod tests {
             let of = |v: bool| l.iter().filter(|p| p.track.codec.video() == v).map(|p| (p.pts, p.dur, p.key, &p.data[..])).collect::<Vec<_>>();
             assert_eq!(of(true), [(SEC, 40_000, true, &b"key"[..]), (1_040_000, 40_000, false, b"next"), (1_100_000, 50_000, false, b"last")]);
             assert_eq!(of(false), [(SEC, 20_000, true, &[0xfc, 1][..]), (1_100_000, 20_000, true, &[0xfc, 1]), (1_120_000, 20_000, true, &[0xfc, 2, 3])]);
+            assert_eq!(l.iter().filter_map(|p| Some((p.pts, p.veil.as_deref()?))).collect::<Vec<_>>(), [(1_100_000, &b"veil"[..])]);
             let v = l.iter().find(|p| p.track.codec.video()).unwrap();
             assert_eq!((v.track.size, p.cues.clone()), ((1280, 720), vec![(256_000, p.origin + 77)]));
         }

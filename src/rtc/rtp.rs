@@ -373,7 +373,7 @@ impl In {
             self.dec = Decoder::new(&track, 1).ok();
         }
         let Some(dec) = &mut self.dec else { return l };
-        let mut good = dec.send(Some(&Packet { track, pts: 0, dts: 0, dur: 0, key: true, data: d.into() }));
+        let mut good = dec.send(Some(&Packet { track, pts: 0, dts: 0, dur: 0, key: true, data: d.into(), veil: None }));
         loop {
             match dec.take() {
                 Step::Frame(raw) => good &= dec.samples(&raw, &mut l) == Some(48_000),
@@ -442,7 +442,7 @@ impl In {
                         if self.track.as_ref().is_none_or(|t| t.codec != codec || t.size != size) {
                             self.track = Some(Arc::new(Track { id: 0, codec, extra: vec![], size, pixel: (1, 1), turn: 0, rate: 0, channels: 0 }));
                         }
-                        feed.push(Piece::Film(Arc::new(Packet { track: self.track.clone().unwrap(), pts, dts: pts, dur: 0, key, data: data.into() }), self.colours));
+                        feed.push(Piece::Film(Arc::new(Packet { track: self.track.clone().unwrap(), pts, dts: pts, dur: 0, key, data: data.into(), veil: None }), self.colours));
                     }
                     None if empty => {}
                     None => (self.torn, self.wants) = (true, true),

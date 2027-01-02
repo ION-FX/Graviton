@@ -114,7 +114,7 @@ macro_rules! functions {
         }
     };
 }
-pub(super) use functions;
+pub(crate) use functions;
 
 type P = *mut c_void;
 functions!(Api {
@@ -192,6 +192,8 @@ pub struct Layout {
     pub bits: u8,
     /// Both colours in one plane.
     pub mixed: bool,
+    /// Nothing but brightness.
+    pub grey: bool,
     pub full: bool,
 }
 
@@ -375,11 +377,13 @@ impl Lib {
             (c"yuv420p10le", (1, 1), 10, false, false),
             (c"yuv422p10le", (1, 0), 10, false, false),
             (c"yuv444p10le", (0, 0), 10, false, false),
+            (c"gray", (0, 0), 8, false, false),
+            (c"gray10le", (0, 0), 10, false, false),
         ] {
             // SAFETY: only reads the name.
             let n = unsafe { (f.av_get_pix_fmt)(name.as_ptr()) };
             if n >= 0 {
-                formats.push((n, Layout { sub, bits, mixed, full }));
+                formats.push((n, Layout { sub, bits, mixed, grey: name.to_bytes().starts_with(b"gray"), full }));
             }
         }
         // Damaged streams are common and nobody reads the messages.
@@ -461,6 +465,8 @@ pub struct Decoder {
     colours: Option<(bool, bool)>,
     /// What came with the pictures about that, which counts for more.
     pub told: Option<(bool, bool)>,
+    /// Missing until a packet has a second picture.
+    veil: Option<Box<Veil>>,
 }
 enum By {
     Lib(Context),
@@ -535,6 +541,8 @@ pub struct Picture {
     /// Quarters to turn it clockwise, and its size after that.
     pub turn: u8,
     pub shown: (u32, u32),
+    /// Another one of the same size, whose brightness says how much of this one is seen.
+    pub veil: Option<Box<Picture>>,
 }
 impl Picture {
     /// Row `y` of plane `i`.
@@ -563,23 +571,77 @@ pub enum Step {
     Failed,
 }
 
+/// What decodes the second pictures of a track, and those that wait for the first ones.
+struct Veil {
+    dec: Decoder,
+    ready: std::collections::VecDeque<Raw>,
+}
+impl Veil {
+    fn take(&mut self) {
+        while let Step::Frame(raw) = self.dec.take() {
+            self.ready.push_back(raw);
+            if self.ready.len() > 32 {
+                self.ready.pop_front();
+            }
+        }
+    }
+    /// The one for the picture of that time.
+    fn of(&mut self, pts: Us) -> Option<Picture> {
+        while self.ready.front().is_some_and(|r| r.pts() < pts) {
+            self.ready.pop_front();
+        }
+        let r = self.ready.pop_front_if(|r| r.pts() == pts)?;
+        self.dec.picture(r)
+    }
+}
+
 impl Decoder {
     pub fn new(track: &Arc<Track>, threads: i64) -> Result<Decoder, String> {
         #[cfg(windows)]
         if with(track.codec).is_none() {
-            return Ok(Decoder { by: By::Windows(mf::Decoder::new(track, threads)?), track: track.clone(), colours: None, told: None });
+            return Ok(Decoder { by: By::Windows(mf::Decoder::new(track, threads)?), track: track.clone(), colours: None, told: None, veil: None });
         }
-        Ok(Decoder { by: By::Lib(Context::new(track, threads)?), track: track.clone(), colours: None, told: None })
+        Ok(Decoder { by: By::Lib(Context::new(track, threads)?), track: track.clone(), colours: None, told: None, veil: None })
+    }
+
+    /// For still pictures, where Graviton's own library comes first: the decoder of Windows cannot do all kinds.
+    pub fn still(track: &Arc<Track>) -> Option<Decoder> {
+        let l = ours().filter(|l| l.plays(track.codec)).or_else(|| lib().filter(|l| l.plays(track.codec)));
+        match l {
+            Some(l) => Some(Decoder { by: By::Lib(Context::of(l, track, 1).ok()?), track: track.clone(), colours: None, told: None, veil: None }),
+            None => Decoder::new(track, 1).ok(),
+        }
     }
 
     /// Hands over a packet, or with `None` says that no more will come. False if it has to be
     /// tried again after taking frames out.
     pub fn send(&mut self, p: Option<&Packet>) -> bool {
-        match &mut self.by {
+        let taken = match &mut self.by {
             By::Lib(d) => d.send(p),
             #[cfg(windows)]
             By::Windows(d) => d.send(p),
+        };
+        if taken {
+            self.send_veil(p);
         }
+        taken
+    }
+    fn send_veil(&mut self, p: Option<&Packet>) {
+        if let (None, Some(_)) = (&self.veil, p.and_then(|p| p.veil.as_ref())) {
+            // With one thread each picture comes out at once.
+            self.veil = Decoder::new(&self.track, 1).ok().map(|dec| Box::new(Veil { dec, ready: Default::default() }));
+        }
+        let Some(v) = &mut self.veil else { return };
+        let p = match p {
+            None => None,
+            Some(Packet { veil: None, .. }) => return,
+            Some(p) => Some(Packet { track: p.track.clone(), data: p.veil.clone().unwrap(), veil: None, ..*p }),
+        };
+        if !v.dec.send(p.as_ref()) {
+            v.take();
+            v.dec.send(p.as_ref());
+        }
+        v.take();
     }
     pub fn take(&mut self) -> Step {
         match &mut self.by {
@@ -600,6 +662,10 @@ impl Decoder {
     }
     /// Forgets everything, to go on somewhere else.
     pub fn flush(&mut self) {
+        if let Some(v) = &mut self.veil {
+            v.ready.clear();
+            v.dec.flush();
+        }
         match &mut self.by {
             By::Lib(d) => d.flush(),
             #[cfg(windows)]
@@ -608,6 +674,9 @@ impl Decoder {
     }
     /// Leaves out frames that no other depends on.
     pub fn hurry(&mut self, on: bool) {
+        if let Some(v) = &mut self.veil {
+            v.dec.hurry(on);
+        }
         match &mut self.by {
             By::Lib(d) => d.hurry(on),
             #[cfg(windows)]
@@ -639,7 +708,8 @@ impl Decoder {
         let (hd, full) = self.told.unwrap_or(says);
         layout.full |= full;
         let shown = self.track.shown((w, h));
-        Some(Picture { raw, layout, hd, turn: self.track.turn, shown })
+        let veil = self.veil.as_mut().and_then(|v| v.of(raw.pts())).filter(|v| v.raw.size() == (w, h)).map(Box::new);
+        Some(Picture { raw, layout, hd, turn: self.track.turn, shown, veil })
     }
 
     /// The samples of a frame as pairs, and their rate.
@@ -675,7 +745,10 @@ fn pairs(ch: usize, n: usize, read: impl Fn(usize, usize) -> f32, out: &mut Vec<
 
 impl Context {
     fn new(track: &Track, threads: i64) -> Result<Context, String> {
-        let (lib, (dec, id)) = with(track.codec).and_then(|l| Some((l, l.decoder(track.codec)?))).ok_or_else(|| why_not(track.codec))?;
+        Context::of(with(track.codec).ok_or_else(|| why_not(track.codec))?, track, threads)
+    }
+    fn of(lib: &'static Lib, track: &Track, threads: i64) -> Result<Context, String> {
+        let (dec, id) = lib.decoder(track.codec).ok_or_else(|| why_not(track.codec))?;
         // SAFETY: the calls follow the library's documentation; what is allocated goes to `d`,
         // which frees it, or is freed right here.
         unsafe {
@@ -767,7 +840,7 @@ impl Context {
     /// How to read a picture, if it is as it should be.
     fn layout(&self, h: &FrameHead) -> Option<Layout> {
         let layout = self.lib.formats.iter().find(|f| f.0 == h.format)?.1;
-        let planes = if layout.mixed { 2 } else { 3 };
+        let planes = if layout.grey { 1 } else if layout.mixed { 2 } else { 3 };
         // Half of an odd width is rounded up, as `Picture::row` reads it.
         let wide = |i: usize| {
             let k = if i == 0 { 0 } else { layout.sub.0 };

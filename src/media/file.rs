@@ -402,7 +402,7 @@ impl Frames {
             if left.len() < n {
                 break;
             }
-            out.push(Found::Packet(Packet { track: self.track.clone(), pts: self.pts, dts: self.pts, dur, key: true, data: left[..n].into() }));
+            out.push(Found::Packet(Packet { track: self.track.clone(), pts: self.pts, dts: self.pts, dur, key: true, data: left[..n].into(), veil: None }));
             self.pts += dur;
             i += n;
         }
@@ -415,7 +415,7 @@ impl Frames {
         b.truncate(b.len() / each.max(1) * each);
         if self.fixed.is_some() && !b.is_empty() {
             let dur = (b.len() as f64 * 1e6 / self.speed) as i64;
-            out.push(Found::Packet(Packet { track: self.track.clone(), pts: self.pts, dts: self.pts, dur, key: true, data: b.into() }));
+            out.push(Found::Packet(Packet { track: self.track.clone(), pts: self.pts, dts: self.pts, dur, key: true, data: b.into(), veil: None }));
         }
     }
 }
