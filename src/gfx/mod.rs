@@ -2,11 +2,15 @@
 pub mod canvas;
 pub mod colr;
 pub mod damage;
+#[cfg(windows)]
+mod dwrite;
 pub mod emoji;
 pub mod filter;
 pub mod font;
 pub mod forms;
+mod hint;
 pub mod image;
+mod ink;
 pub mod list;
 pub mod moving;
 pub mod path;

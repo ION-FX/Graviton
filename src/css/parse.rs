@@ -588,6 +588,8 @@ pub enum Rule {
     Keyframes(Atom, Rc<Vec<Keyframe>>),
     FontFace(Rc<Vec<Decl>>),
     Property(Box<Property>),
+    /// `@position-try`: another place for a box that does not fit.
+    Place(Atom, Rc<Vec<Decl>>, u32),
 }
 impl Rule {
     /// Whether there is an `@scope` in it that is about the element around the sheet.
@@ -865,6 +867,9 @@ pub fn valid_rules(mut l: Vec<String>, nested: bool) -> Vec<String> {
             if name == "namespace" {
                 spaces.declare(trim(&tokenize(r[n..].trim_end_matches(';'))));
             }
+            if name == "position-try" && before_block(&r[n..]).and_then(|t| place_name(&tokenize(t))).is_none() {
+                return false;
+            }
             // Those in the margins of a page are only within others.
             let margin = nested && ["top-", "bottom-", "left-", "right-"].iter().any(|p| name.starts_with(p));
             return RULES.contains(&name.as_str()) || margin || matches!(name.as_str(), "import" | "namespace");
@@ -876,6 +881,13 @@ pub fn valid_rules(mut l: Vec<String>, nested: bool) -> Vec<String> {
         ok
     });
     l
+}
+/// The name of a `@position-try`.
+fn place_name(t: &[Tok]) -> Option<Atom> {
+    match trim(t) {
+        [Tok::Ident(n)] if n.starts_with("--") => Some(Atom::new(n)),
+        _ => None,
+    }
 }
 /// What stands before the first `{` that is in neither quotes nor brackets.
 pub fn before_block(t: &str) -> Option<&str> {
@@ -1146,6 +1158,11 @@ impl SheetParser<'_> {
                 out.push(Rule::Keyframes(name, Rc::new(frames)));
             }
             ("font-face", Some(b)) => out.push(Rule::FontFace(Rc::new(parse_decls(&b)))),
+            ("position-try", Some(b)) => {
+                let Some(n) = place_name(prelude) else { return };
+                let decls = parse_decls(&b).into_iter().filter(|d| !d.important && super::anchor::takes(d.prop.as_str())).collect();
+                out.push(Rule::Place(n, Rc::new(decls), layer));
+            }
             ("property", Some(b)) => {
                 let Some(Tok::Ident(n)) = prelude.first() else { return };
                 let d = parse_decls(&b);

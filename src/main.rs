@@ -99,6 +99,7 @@ fn main() {
             std::process::exit(code)
         }
     } else {
+        system::speak_like_the_system();
         s.urls = link.unwrap_or_default().into_iter().map(address).collect();
         let mut it = a.into_iter();
         while let Some(x) = it.next() {

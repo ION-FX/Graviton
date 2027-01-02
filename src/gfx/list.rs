@@ -717,12 +717,12 @@ impl List {
         out.extend(areas.into_iter().zip(to));
         out
     }
-    /// The picture of a video that fills this area pixel by pixel, with nothing above it.
+    /// The picture of a video that fills this area pixel by pixel, with nothing above it or to be seen through it.
     fn film_in(&self, r: &IRect, films: &[(u32, Arc<Bitmap>)]) -> Option<Arc<Bitmap>> {
         let o = self.ops.iter().rev().find(|o| !o.r.and(r).is_empty())?;
         let Kind::Fill(Paint::Image { bm, inv, alpha: 256, .. }) = &o.k else { return None };
         let fits = (bm.w, bm.h) == (r.w(), r.h()) && *inv == Mat::translate(-r.x0 as f32, -r.y0 as f32);
-        (fits && o.r.and(r) == *r && o.clip.cutting(r).is_none() && films.iter().any(|f| Arc::ptr_eq(&f.1, bm))).then(|| bm.clone())
+        (fits && bm.solid && o.r.and(r) == *r && o.clip.cutting(r).is_none() && films.iter().any(|f| Arc::ptr_eq(&f.1, bm))).then(|| bm.clone())
     }
 }
 

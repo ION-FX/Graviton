@@ -26076,6 +26076,7 @@ typedef struct JSParseState {
     const uint8_t *buf_start;
     const uint8_t *buf_ptr;
     const uint8_t *buf_end;
+    bool handler; /* graviton: it is from an attribute, see JS_SetScriptStart() */
     int first_col; /* graviton: how much is before the first line, see JS_SetScriptStart() */
     const uint8_t *line_start; /* first character of the current line */
     const uint8_t *eol;  // most recently seen end-of-line character
@@ -41993,6 +41994,11 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         *pfd = fd;
     s->cur_func = fd;
     fd->func_name = func_name;
+    /* graviton: in what is written in an attribute, the name of the handler is
+       not the handler itself. There, it is the only function in the one that
+       makes it. */
+    if (s->handler && fd->parent && fd->parent->parent && !fd->parent->parent->parent)
+        fd->is_func_expr = false;
     /* XXX: test !fd->is_generator is always false */
     fd->has_prototype = (func_type == JS_PARSE_FUNC_STATEMENT ||
                          func_type == JS_PARSE_FUNC_VAR ||
@@ -42640,7 +42646,7 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
 /* `export_name` and `input` may be pure ASCII or UTF-8 encoded */
 static JSValue js_eval_at(JSContext *ctx, JSValueConst this_obj,
                           const char *input, size_t input_len,
-                          const char *filename, int line, int col, bool injected,
+                          const char *filename, int line, int col, bool injected, bool handler,
                           int flags, int scope_idx);
 
 static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
@@ -42666,7 +42672,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         if (file)
             filename = file;
     }
-    ret_val = js_eval_at(ctx, this_obj, input, input_len, filename, line, col, injected, flags, scope_idx);
+    ret_val = js_eval_at(ctx, this_obj, input, input_len, filename, line, col, injected, file != NULL, flags, scope_idx);
     js_free(ctx, file);
     return ret_val;
 }
@@ -42674,7 +42680,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 /* as JS_SetScriptStart() has said */
 static JSValue js_eval_at(JSContext *ctx, JSValueConst this_obj,
                           const char *input, size_t input_len,
-                          const char *filename, int line, int col, bool injected,
+                          const char *filename, int line, int col, bool injected, bool handler,
                           int flags, int scope_idx)
 {
     JSParseState s1, *s = &s1;
@@ -42689,6 +42695,7 @@ static JSValue js_eval_at(JSContext *ctx, JSValueConst this_obj,
 
     js_parse_init(ctx, s, input, input_len, filename, line);
     s->first_col = col;
+    s->handler = handler;
     skip_shebang(&s->buf_ptr, s->buf_end);
 
     eval_type = flags & JS_EVAL_TYPE_MASK;

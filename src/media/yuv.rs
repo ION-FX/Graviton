@@ -61,6 +61,19 @@ wide! {
     }
 }
 wide! {
+    /// Makes pixels as transparent as the other picture says.
+    fn fade(out: &mut [u32], a: &[u8]) {
+        for (o, a) in out.iter_mut().zip(a) {
+            let a = *a as u32;
+            let two = |v: u32| {
+                let v = (v & 0xff00ff) * a + 0x80_0080;
+                (v + (v >> 8 & 0xff00ff)) >> 8 & 0xff00ff
+            };
+            *o = a << 24 | two(*o) & 0xffffff | (two(*o >> 8) & 0xff) << 8;
+        }
+    }
+}
+wide! {
     /// Twice as many. Colours lie between two pixels, so each of these also gets a quarter from the
     /// neighbour on its side.
     fn double(out: &mut [u8], s: &[u8]) {
@@ -187,8 +200,8 @@ fn place(i: u32, from: u32, to: u32) -> (u32, u32) {
 /// Space for one thread.
 #[derive(Default)]
 struct Rows {
-    /// Brightness and the two colours at the width at which they are shown.
-    row: [Vec<u8>; 3],
+    /// Brightness, the two colours and how much of it is seen, at the width at which they are shown.
+    row: [Vec<u8>; 4],
     /// Two rows of a plane if they need work, and their mixture.
     raw: [Vec<u8>; 2],
     mixed: Vec<u8>,
@@ -208,7 +221,7 @@ fn turned(b: &Bitmap, by: u8, to: &mut Bitmap) {
     if to.px.len() != w * h {
         *to = crate::apart::shared::picture(w as i32, h as i32);
     }
-    (to.w, to.h, to.solid) = (w as i32, h as i32, true);
+    (to.w, to.h, to.solid) = (w as i32, h as i32, b.solid);
     // Where the first pixel comes from, and how far apart the next ones to the right and below are.
     let (a, right, down) = match by % 4 {
         1 => ((bh - 1) * bw, -(bw as isize), 1),
@@ -228,6 +241,11 @@ fn turned(b: &Bitmap, by: u8, to: &mut Bitmap) {
 /// Row `y` of brightness or a colour with one byte per sample.
 fn samples<'a>(p: &'a Picture, i: usize, y: u32, n: usize, room: &'a mut Vec<u8>) -> &'a [u8] {
     let l = &p.layout;
+    if l.grey && i > 0 {
+        room.clear();
+        room.resize(n, 128);
+        return room;
+    }
     let s = p.row(if l.mixed { i.min(1) } else { i }, y);
     if l.bits <= 8 && !(l.mixed && i > 0) {
         return s;
@@ -256,12 +274,12 @@ impl Work {
         if to.px.len() != n {
             *to = crate::apart::shared::picture(w, h);
         }
-        (to.w, to.h, to.solid) = (w, h, true);
+        (to.w, to.h, to.solid) = (w, h, p.veil.is_none());
         let (w, h) = (w as u32, h as u32);
         let m = factors(&p.layout, p.hd);
         let sub = p.layout.sub;
         // Colours are often stored for two pixels at a time.
-        let size = |i: usize| if i == 0 { (sw, sh) } else { (sw + (1 << sub.0) - 1 >> sub.0, sh + (1 << sub.1) - 1 >> sub.1) };
+        let size = |i: usize| if i % 3 == 0 { (sw, sh) } else { (sw + (1 << sub.0) - 1 >> sub.0, sh + (1 << sub.1) - 1 >> sub.1) };
         let twice = sub.0 == 1 && w == sw;
         self.steps[0].set(sw, w);
         self.steps[1].set(size(1).0, w);
@@ -274,15 +292,17 @@ impl Work {
             let mut l = Rows::default();
             for (y, o) in o.chunks_exact_mut(w as usize).enumerate() {
                 let y = k as u32 * rows + y as u32;
-                for i in 0..3 {
+                for i in 0..3 + p.veil.is_some() as usize {
+                    let (p, at) = p.veil.as_deref().filter(|_| i == 3).map_or((p, i), |v| (v, 0));
                     let (sw, sh) = size(i);
+                    let twice = twice && at > 0;
                     let n = sw as usize;
                     let (a, t) = place(y, sh, h);
                     let [r0, r1] = &mut l.raw;
-                    let mut s = samples(p, i, a, n, r0);
-                    if t > 0 || sw != w && !(twice && i > 0) {
+                    let mut s = samples(p, at, a, n, r0);
+                    if t > 0 || sw != w && !twice {
                         l.mixed.resize(n + 1, 0);
-                        if t > 0 { mix(&mut l.mixed, s, samples(p, i, a + 1, n, r1), t as u16) } else { l.mixed[..n].copy_from_slice(&s[..n]) }
+                        if t > 0 { mix(&mut l.mixed, s, samples(p, at, a + 1, n, r1), t as u16) } else { l.mixed[..n].copy_from_slice(&s[..n]) }
                         l.mixed[n] = l.mixed[n - 1];
                         s = &l.mixed;
                     }
@@ -293,10 +313,13 @@ impl Work {
                     } else if twice {
                         double(out, &s[..n]);
                     } else {
-                        steps[i.min(1)].stretch(out, s);
+                        steps[at.min(1)].stretch(out, s);
                     }
                 }
                 convert(o, &l.row[0], &l.row[1], &l.row[2], m);
+                if p.veil.is_some() {
+                    fade(o, &l.row[3]);
+                }
             }
         });
     }
@@ -327,6 +350,12 @@ mod tests {
         assert_eq!((place(0, 100, 100), place(99, 100, 100), place(1, 100, 50), place(0, 50, 100), place(99, 50, 100)), ((0, 0), (99, 0), (2, 128), (0, 0), (49, 0)));
     }
     #[test]
+    fn fading() {
+        let mut o = [0xffff_8001u32; 4];
+        fade(&mut o, &[255, 128, 1, 0]);
+        assert_eq!(o, [0xffff_8001, 0x8080_4001, 0x0101_0100, 0]);
+    }
+    #[test]
     fn turning() {
         // 1 2 3 above 4 5 6.
         let b = Bitmap { w: 3, h: 2, px: vec![1, 2, 3, 4, 5, 6].into(), solid: true };
@@ -350,7 +379,7 @@ mod tests {
     }
     #[test]
     fn colours() {
-        let studio = Layout { sub: (1, 1), bits: 8, mixed: false, full: false };
+        let studio = Layout { sub: (1, 1), bits: 8, mixed: false, grey: false, full: false };
         let one = |l: &Layout, hd, y, u, v| {
             let mut o = [0; 17];
             convert(&mut o, &[y; 17], &[u; 17], &[v; 17], factors(l, hd));

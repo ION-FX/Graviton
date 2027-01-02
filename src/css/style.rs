@@ -1,4 +1,5 @@
 //! Computed styles: one struct, one `apply` per property, and copy/interpolate helpers.
+use super::anchor;
 use super::parse::{split_comma, tokenize, trim, Decl, Tok};
 use super::props as P;
 use super::values::*;
@@ -40,9 +41,10 @@ kw!(Clear { None = "none", Left = "left", Right = "right", Both = "both", Start 
 kw!(Overflow { Visible = "visible", Hidden = "hidden", Clip = "clip", Scroll = "scroll", Auto = "auto" | "overlay" });
 kw!(Align {
     Normal = "normal" | "auto", Stretch = "stretch", Start = "start", End = "end", FlexStart = "flex-start", FlexEnd = "flex-end",
-    Center = "center" | "anchor-center", Baseline = "baseline", Between = "space-between", Around = "space-around", Evenly = "space-evenly",
+    Center = "center", Baseline = "baseline", Between = "space-between", Around = "space-around", Evenly = "space-evenly",
     // Only grids tell these from the ones that `plain` gives for them.
     Left = "left", Right = "right", SelfStart = "self-start", SelfEnd = "self-end", Last = "last baseline", SafeEnd = "safe end", SafeCenter = "safe center",
+    AnchorCenter = "anchor-center",
 });
 impl Align {
     /// The closest one of those that every kind of box knows.
@@ -51,7 +53,7 @@ impl Align {
             Align::Left | Align::SelfStart => Align::Start,
             Align::Right | Align::SelfEnd | Align::SafeEnd => Align::End,
             Align::Last => Align::Baseline,
-            Align::SafeCenter => Align::Center,
+            Align::SafeCenter | Align::AnchorCenter => Align::Center,
             a => a,
         }
     }
@@ -76,7 +78,7 @@ kw!(WordBreak { Normal = "normal" | "auto-phrase", BreakAll = "break-all", KeepA
 // `unicode-bidi`: how a box takes part in the order of the text around it.
 kw!(Bidi { Normal = "normal", Embed = "embed", Isolate = "isolate" | "-webkit-isolate", Override = "bidi-override", IsolateOverride = "isolate-override" | "-webkit-isolate-override", Plaintext = "plaintext" | "-webkit-plaintext" });
 kw!(OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere" });
-kw!(VAlign { Baseline = "baseline", Top = "top", Middle = "middle", Bottom = "bottom", TextTop = "text-top", TextBottom = "text-bottom", Sub = "sub", Super = "super" });
+kw!(VAlign { Baseline = "baseline", Top = "top", Middle = "middle", Bottom = "bottom", TextTop = "text-top", TextBottom = "text-bottom", Sub = "sub", Super = "super", Centre = "-webkit-baseline-middle" });
 kw!(Blend { Normal = "normal" | "plus-lighter" | "plus-darker", Multiply = "multiply", Screen = "screen", Overlay = "overlay", Darken = "darken", Lighten = "lighten", Difference = "difference", Exclusion = "exclusion", SoftLight = "soft-light", HardLight = "hard-light", ColorDodge = "color-dodge", ColorBurn = "color-burn", Hue = "hue", Saturation = "saturation", Color = "color", Luminosity = "luminosity" });
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -476,6 +478,17 @@ pub struct Rare {
     pub blank: [(bool, Option<f32>); 2],
     /// `will-change` in words.
     pub will_text: Option<Rc<str>>,
+    /// What other boxes may be placed by.
+    pub anchors: Option<Rc<[anchor::Name]>>,
+    pub anchor_scope: anchor::Scope,
+    pub anchor_to: anchor::To,
+    pub area: Option<anchor::Area>,
+    pub tries: Option<Rc<[anchor::Try]>>,
+    /// The same with what the rules say.
+    pub spots: Option<Rc<[anchor::Spot]>>,
+    pub try_order: anchor::Order,
+    /// `position-visibility` as bits of `anchor`.
+    pub sight: u8,
     /// The same as in `Ink` for what is not inherited.
     pub own: super::kept::Kept,
 }
@@ -689,6 +702,14 @@ impl Style {
                     counter_reset: Rc::new([]),
                     counter_inc: Rc::new([]),
                     container_name: None,
+                    anchors: None,
+                    anchor_scope: Default::default(),
+                    anchor_to: Default::default(),
+                    area: None,
+                    tries: None,
+                    spots: None,
+                    try_order: Default::default(),
+                    sight: anchor::VISIBLE,
                     mask_image: Rc::new([]),
                     mask_pos: Rc::new([(Len::Pct(0.), Len::Pct(0.))]),
                     mask_size: Rc::new([BgSize::Len(Len::Auto, Len::Auto)]),
@@ -779,6 +800,8 @@ prop_table!(
     "perspective" | "-webkit-perspective" => [perspective],
     "stop-color" => [stop_color], "stop-opacity" => [stop_opacity], "will-change" => [will, will_text],
     "clip-rule" => [ink.clip_evenodd], "dominant-baseline" | "alignment-baseline" => [ink.baseline], "image-rendering" => [ink.pixelated], "vector-effect" => [thin], "transform-box" => [fill_box],
+    "anchor-name" => [anchors], "anchor-scope" => [anchor_scope], "position-anchor" => [anchor_to], "position-area" => [area], "position-try-fallbacks" => [tries], "position-try-order" => [try_order],
+    "position-try" => [tries, try_order], "position-visibility" => [sight],
 );
 
 pub fn is_inherited(p: &str) -> bool {
@@ -1312,6 +1335,9 @@ fn sideways(w: &[&Tok]) -> bool {
 }
 /// The first alignment of a list, and how many words it has.
 fn align_first(w: &[&Tok]) -> Option<(Align, usize)> {
+    if w.iter().any(|t| t.is_ident("anchor-center")) {
+        return None;
+    }
     let has = |i: usize, s: &str| w.get(i).is_some_and(|t| t.is_ident(s));
     if has(0, "first") || has(0, "last") {
         return has(1, "baseline").then(|| (if has(0, "last") { Align::Last } else { Align::Baseline }, 2));
@@ -1333,6 +1359,15 @@ fn align_first(w: &[&Tok]) -> Option<(Align, usize)> {
 fn align_kw(t: &[Tok], across: bool) -> Option<Align> {
     let w = words(t);
     align_first(&w).filter(|a| a.1 == w.len() && (across || !sideways(&w))).map(|a| a.0)
+}
+/// The same for a box itself, which may also be in the middle of its anchor.
+fn self_kw(t: &[Tok], across: bool) -> Option<Align> {
+    align_kw(t, across).or_else(|| mid_first(&words(t)).filter(|a| a.1 == words(t).len()).map(|a| a.0))
+}
+/// The middle of the anchor at the start of a list, and how many words that are.
+fn mid_first(w: &[&Tok]) -> Option<(Align, usize)> {
+    let n = w.first().is_some_and(|t| t.is_ident("safe") || t.is_ident("unsafe")) as usize;
+    w.get(n).is_some_and(|t| t.is_ident("anchor-center")).then_some((Align::AnchorCenter, n + 1))
 }
 /// `justify-items`, the only property that knows `legacy`, alone or beside one of three words.
 fn align_legacy(t: &[Tok]) -> Option<Align> {
@@ -1502,14 +1537,40 @@ fn relist<T: Clone, V: Clone>(cur: &Rc<[T]>, vals: Vec<V>, blank: T, primary: bo
 
 pub fn cx_for(s: &Style, root_font: f32, vw: f32, vh: f32, dark: bool) -> Cx {
     let lh = match s.line_height {
-        LineHeight::Normal => s.font_size * 1.2,
+        LineHeight::Normal => Units::ABOUT.line(s.font_size),
         LineHeight::Mul(m) => s.font_size * m,
         LineHeight::Px(p) => p,
     };
-    Cx { em: s.font_size, rem: root_font, lh, vw, vh, cqw: vw, zoom: s.zoom, ch: 0.5, color: s.color, dark, binds: vec![] }
+    Cx { em: s.font_size, rem: root_font, lh, vw, vh, cqw: vw, zoom: s.zoom, font: Units::ABOUT, root: (Units::ABOUT, lh), color: s.color, dark, binds: vec![] }
 }
 
 /// Whether `@supports` should accept a declaration.
+/// What pages in quirks mode mean with lengths that have no unit and with colours that have no `#`.
+pub fn loose(d: &Decl) -> Option<Decl> {
+    const LONG: &[&str] = &["border-spacing", "border-width", "bottom", "font-size", "height", "left", "letter-spacing", "max-height", "max-width", "min-height", "min-width", "right", "text-indent", "top", "vertical-align", "width", "word-spacing", "background-position"];
+    let p = d.prop.as_str();
+    let side = |of: &str| p.strip_prefix(of).is_some_and(|r| r.is_empty() || matches!(r, "-top" | "-right" | "-bottom" | "-left"));
+    let edge = |what: &str| p.strip_prefix("border-").and_then(|r| r.strip_suffix(what)).is_some_and(|r| matches!(r, "" | "top" | "right" | "bottom" | "left" | "top-" | "right-" | "bottom-" | "left-"));
+    let value: Vec<Tok> = if LONG.contains(&p) || side("margin") || side("padding") || edge("width") {
+        d.value.iter().map(|t| if let Tok::Num(n) = t { Tok::Dim(*n as f32, "px".into()) } else { t.clone() }).collect()
+    } else if matches!(p, "color" | "background-color") || edge("color") {
+        d.value
+            .iter()
+            .map(|t| {
+                let s = match t {
+                    Tok::Ident(s) if matches!(s.len(), 3 | 6) => s.to_string(),
+                    Tok::Num(n) if *n >= 0. && n.fract() == 0. => format!("{n:0>6}"),
+                    Tok::Dim(n, u) if *n >= 0. && n.fract() == 0. => format!("{:0>6}", format!("{n}{u}")),
+                    _ => return t.clone(),
+                };
+                if matches!(s.len(), 3 | 6) && s.bytes().all(|c| c.is_ascii_hexdigit()) { Tok::Hash(s.into()) } else { t.clone() }
+            })
+            .collect()
+    } else {
+        return None;
+    };
+    (value[..] != d.value[..]).then(|| Decl { value: value.into(), ..d.clone() })
+}
 pub fn supports_decl(d: &Decl) -> bool {
     let p = d.prop.as_str();
     if p.starts_with("--") || d.var {
@@ -1646,6 +1707,21 @@ impl Style {
         }
         true
     }
+    /// Writes what `Place::put` has changed.
+    pub fn say_place(&mut self) {
+        let to = match self.anchor_to {
+            anchor::To::Normal => "normal".into(),
+            anchor::To::None => "none".into(),
+            anchor::To::Auto => "auto".into(),
+            anchor::To::Name(n) => super::parse::name_css(n.0.as_str()),
+        };
+        let area = self.area.map_or("none".into(), |a| a.to_css());
+        for (p, v) in [("position-anchor", to), ("position-area", area)] {
+            if let Some(r) = super::kept::rule(p) {
+                self.keep(r, Some(v));
+            }
+        }
+    }
     /// Forgets texts of longhands that a shorthand has set.
     fn forget(&mut self, l: &[&str]) {
         if self.ink.kept.is_none() && self.own.is_none() {
@@ -1685,6 +1761,38 @@ impl Style {
         super::kept::get(if r.inherited { &self.ink.kept } else { &self.own }, r.id)
     }
 
+    /// The length that a property of these has, unless it is none.
+    pub fn kept_len(&self, p: &str) -> Option<Len> {
+        length(tokenize(self.kept(p)?).iter().find(|t| **t != Tok::Ws)?, &cx_for(self, 16., 0., 0., false))
+    }
+    /// The colour that a property of these has, unless it is none.
+    pub fn kept_color(&self, p: &str) -> Option<Rgba> {
+        color(tokenize(self.kept(p)?).iter().find(|t| **t != Tok::Ws)?, &cx_for(self, 16., 0., 0., false))
+    }
+    /// `field-sizing: content`.
+    pub fn fits(&self) -> bool {
+        self.own.is_some() && self.kept("field-sizing").is_some_and(|v| &**v == "content")
+    }
+    /// How the last line of a text, and each before a `<br>`, is aligned.
+    pub fn last_align(&self) -> Option<TextAlign> {
+        match &**self.kept("text-align-last")? {
+            "auto" => None,
+            v => TextAlign::parse(&Tok::Ident(v.into())),
+        }
+    }
+    /// `text-box-trim` and `text-box-edge`: how far the first line and the last one are cut above and below. Each is the
+    /// name of a height of letters.
+    pub fn text_box(&self) -> Option<(Option<&str>, Option<&str>)> {
+        let trim = self.own.as_ref().and_then(|_| self.kept("text-box-trim")).filter(|t| &***t != "none")?;
+        let edge = self.kept("text-box-edge").map_or("auto", |e| &**e);
+        let (over, under) = edge.split_once(' ').unwrap_or((edge, edge));
+        Some(((&**trim != "trim-end").then_some(over), (&**trim != "trim-start").then_some(under)))
+    }
+    /// `column-span: all`.
+    pub fn crosses(&self) -> bool {
+        self.own.is_some() && self.kept("column-span").is_some_and(|v| &**v == "all")
+    }
+
     fn apply(&mut self, prop: Atom, t: &[Tok], parent: &Style, cx: &Cx) -> Option<()> {
         let p = prop.raw();
         let w = words(t);
@@ -1713,7 +1821,10 @@ impl Style {
         // `0%` is not `0`: without a definite size to refer to, it means the contents.
         let basis = |t: &Tok| if t.is_ident("content") { Some(Len::Auto) } else if *t == Tok::Pct(0.) { Some(Len::Pct(0.)) } else if negative(t) { None } else { sz(t) };
         // The same for what cannot be negative, and with the word for no limit.
-        let psz = |t: &Tok| if negative(t) { None } else { sz(t) };
+        // Insets go by sides of anchors, and sizes and margins by their sizes.
+        let at = |t: &Tok| anchor::with(2, || sz(t));
+        let by = |t: &Tok| anchor::with(1, || sz(t));
+        let psz = |t: &Tok| if negative(t) { None } else { by(t) };
         let pln = |t: &Tok| if negative(t) { None } else { ln(t) };
         let lim = |t: &Tok| if t.is_ident("none") { Some(Len::Auto) } else if t.is_ident("auto") { None } else { psz(t) };
         let col = |t: &Tok| color(t, cx).map(|c| if t.is_ident("currentcolor") { None } else { Some(c) });
@@ -1743,26 +1854,26 @@ impl Style {
             P::position => set!(position, Position::parse(one)),
             P::float => set!(float, Float::parse(one)),
             P::clear => set!(clear, Clear::parse(one)),
-            P::top | P::inset_block_start => set!(inset[0], sz(one)),
-            P::right | P::inset_inline_end => set!(inset[1], sz(one)),
-            P::bottom | P::inset_block_end => set!(inset[2], sz(one)),
-            P::left | P::inset_inline_start => set!(inset[3], sz(one)),
-            P::inset => sides!(inset, sz),
-            P::inset_inline => pair!(inset, 3, 1, sz),
-            P::inset_block => pair!(inset, 0, 2, sz),
+            P::top | P::inset_block_start => set!(inset[0], at(one)),
+            P::right | P::inset_inline_end => set!(inset[1], at(one)),
+            P::bottom | P::inset_block_end => set!(inset[2], at(one)),
+            P::left | P::inset_inline_start => set!(inset[3], at(one)),
+            P::inset => sides!(inset, at),
+            P::inset_inline => pair!(inset, 3, 1, at),
+            P::inset_block => pair!(inset, 0, 2, at),
             P::width | P::inline_size => set!(width, psz(one)),
             P::height | P::block_size => set!(height, psz(one)),
             P::min_width | P::min_inline_size => set!(min_w, psz(one)),
             P::min_height | P::min_block_size => set!(min_h, psz(one)),
             P::max_width | P::max_inline_size => set!(max_w, lim(one)),
             P::max_height | P::max_block_size => set!(max_h, lim(one)),
-            P::margin => sides!(margin, sz),
-            P::margin_top | P::margin_block_start => set!(margin[0], sz(one)),
-            P::margin_right | P::margin_inline_end => set!(margin[1], sz(one)),
-            P::margin_bottom | P::margin_block_end => set!(margin[2], sz(one)),
-            P::margin_left | P::margin_inline_start => set!(margin[3], sz(one)),
-            P::margin_inline => pair!(margin, 3, 1, sz),
-            P::margin_block => pair!(margin, 0, 2, sz),
+            P::margin => sides!(margin, by),
+            P::margin_top | P::margin_block_start => set!(margin[0], by(one)),
+            P::margin_right | P::margin_inline_end => set!(margin[1], by(one)),
+            P::margin_bottom | P::margin_block_end => set!(margin[2], by(one)),
+            P::margin_left | P::margin_inline_start => set!(margin[3], by(one)),
+            P::margin_inline => pair!(margin, 3, 1, by),
+            P::margin_block => pair!(margin, 0, 2, by),
             P::padding => sides!(padding, pln),
             P::padding_top | P::padding_block_start => set!(padding[0], pln(one)),
             P::padding_right | P::padding_inline_end => set!(padding[1], pln(one)),
@@ -1904,17 +2015,20 @@ impl Style {
             P::flex_basis => set!(basis, basis(one)),
             P::order => self.order = number(one, cx)? as i32,
             P::align_items => set!(align_items, align_kw(t, false)),
-            P::align_self => set!(align_self, align_kw(t, false)),
+            P::align_self => set!(align_self, self_kw(t, false)),
+            P::anchor_name | P::anchor_scope | P::position_anchor | P::position_area | P::position_try_fallbacks | P::position_try_order | P::position_visibility => anchor::set(self, p, t)?,
             P::align_content => set!(align_content, align_kw(t, false)),
             P::justify_content => set!(justify_content, align_kw(t, true)),
             P::justify_items => set!(justify_items, align_legacy(t)),
-            P::justify_self => set!(justify_self, align_kw(t, true)),
+            P::justify_self => set!(justify_self, self_kw(t, true)),
             P::place_items | P::place_content | P::place_self => {
-                let (a, n) = align_first(&w).filter(|a| !sideways(&w[..a.1]))?;
+                let mid = if p == P::place_self { mid_first(&w) } else { None };
+                let (a, n) = mid.or_else(|| align_first(&w).filter(|a| !sideways(&w[..a.1])))?;
                 let rest: Vec<Tok> = w[n..].iter().flat_map(|t| [Tok::Ws, (*t).clone()]).collect();
                 let b = match &rest[..] {
                     [] => a,
                     t if p == P::place_items => align_legacy(t)?,
+                    t if p == P::place_self => self_kw(t, true)?,
                     t => align_kw(t, true)?,
                 };
                 match p {
@@ -2039,6 +2153,12 @@ impl Style {
                 self.grid_col = [cs, second_line(&v, 3, cs)];
             }
             P::columns | P::column_count | P::column_width => {
+                if p != P::column_width {
+                    self.columns.0 = None;
+                }
+                if p != P::column_count {
+                    self.columns.1 = Len::Auto;
+                }
                 for t in w.iter() {
                     match number(t, cx) {
                         Some(n) => self.columns.0 = Some(n.max(1.) as u32),
@@ -2064,7 +2184,7 @@ impl Style {
                 self.fs_abs = match one {
                     Tok::Ident(i) => i.to_ascii_lowercase().ends_with("er") && parent.fs_abs,
                     Tok::Pct(_) => parent.fs_abs,
-                    Tok::Dim(_, u) => !matches!(&**u, "em" | "ex" | "ch") || parent.fs_abs,
+                    Tok::Dim(_, u) => !matches!(&**u, "em" | "ex" | "ch" | "cap" | "ic" | "lh") || parent.fs_abs,
                     _ => true,
                 };
                 self.font_size = match one {
@@ -2744,6 +2864,7 @@ impl Style {
             };
         }
         self.outer = if self.display == Display::Contents { parent_display } else { self.display };
+        anchor::without(self);
     }
 
     /// Finds equal styles, after `settle`. Now and then two of them have different keys.
@@ -2808,6 +2929,18 @@ impl Style {
         let (x, y) = (l.unwrap_or(0.), t.unwrap_or(0.));
         Some(crate::gfx::Rect::new(x, y, (r.unwrap_or(w) - x).max(0.), (b.unwrap_or(h) - y).max(0.)))
     }
+    /// The picture that an element shows instead of what is in it: `content` with nothing but one.
+    pub fn picture(&self) -> Option<&Rc<str>> {
+        match self.content.as_deref() {
+            Some([Content::Img(Image::Url(u))]) => Some(u),
+            _ => None,
+        }
+    }
+    /// How many quotations its contents leave open.
+    pub fn opens(&self) -> i32 {
+        let one = |c: &Content| if let Content::Quote(open, _) = c { *open as i32 * 2 - 1 } else { 0 };
+        self.content.iter().flat_map(|c| c.iter()).map(one).sum::<i32>().max(0)
+    }
     pub fn scrolls(&self) -> bool {
         matches!(self.overflow_x, Overflow::Auto | Overflow::Scroll | Overflow::Hidden) || matches!(self.overflow_y, Overflow::Auto | Overflow::Scroll | Overflow::Hidden)
     }
@@ -2858,11 +2991,18 @@ impl Style {
             }
             if !self.rare.is(&o.rare) {
                 classes! { Rare {} &*self.rare, &*o.rare =>
-                    BUILD => content counter_reset counter_inc container_name;
+                    BUILD => content counter_reset counter_inc container_name anchors anchor_scope;
                     SIZE => blank grid_cols grid_rows auto_cols auto_rows grid_areas grid_flow_col grid_dense grid_col grid_row columns;
+                    MOVE => anchor_to area tries spots try_order sight;
                     PAINT => mask_image mask_pos mask_size mask_repeat mask_clip mask_origin mask_comp filter backdrop clip_path clip stop_color stop_opacity drag_region perspective will_text own;
                 }
             }
+        }
+        if m & BUILD == 0 && super::kept::ENDS.iter().any(|p| self.kept(p) != o.kept(p)) {
+            m |= SIZE;
+        }
+        if self.fits() != o.fits() {
+            m |= BUILD;
         }
         // These also hold the fixed and absolute boxes inside.
         let holds = |s: &Style| (s.holds(true, false), s.holds(false, false));

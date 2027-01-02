@@ -1,5 +1,6 @@
 //! Paints a laid-out document, following CSS stacking order.
 use crate::css::cascade::Stylist;
+use crate::css::edge::EdgeImage;
 use crate::css::select::Pseudo;
 use crate::css::style::*;
 use crate::css::values::*;
@@ -48,6 +49,37 @@ pub type Tiles = HashMap<u64, (Arc<Bitmap>, bool)>;
 /// Pictures by address, with what stands in for them on darkened pages, and a mark for those in use.
 pub type Icons = HashMap<usize, (Arc<Bitmap>, Option<Arc<Bitmap>>, bool)>;
 
+/// What it takes to paint the boxes inside of a drawing, which come between its shapes.
+pub struct Inner<'a> {
+    pub l: &'a Layout,
+    caret: (bool, bool),
+    sel: Vec<(BoxId, u32, u32)>,
+    marks: HashMap<BoxId, Vec<Mark>>,
+    tiles: Tiles,
+    icons: Icons,
+}
+impl<'a> Inner<'a> {
+    pub fn new(l: &'a Layout) -> Self {
+        Inner { l, caret: (false, false), sel: vec![], marks: HashMap::default(), tiles: Tiles::default(), icons: Icons::default() }
+    }
+    /// Paints what is in the `<foreignObject>` `n`, which starts at `at` in the units of the drawing.
+    pub fn draw(&mut self, d: &Dom, st: &mut Stylist, fonts: &mut Fonts, pics: &mut dyn Pics, c: &mut Canvas, n: NodeId, at: (f32, f32)) {
+        let b = self.l.box_of(n);
+        if b == 0 || !self.l.in_drawing(b) {
+            return;
+        }
+        let mut p = Painter::new(d, st, self.l, fonts, pics, std::mem::replace(c, Canvas::new(0, 0)));
+        p.trade(self);
+        p.troot = b;
+        p.c.save();
+        p.c.translate(at.0, at.1);
+        p.layer_content(b, 0., 0.);
+        p.c.restore();
+        p.trade(self);
+        *c = p.c;
+    }
+}
+
 /// A part of a text with a look of its own, in rendered text offsets.
 #[derive(Clone, Copy)]
 pub struct Mark {
@@ -90,6 +122,10 @@ pub fn radii(s: &Style, w: f32, h: f32) -> Radii {
     r.map(|q| (q.0 * k, q.1 * k))
 }
 /// Radii of an edge inset by per-side widths (top, right, bottom, left).
+/// Whether a `<select>` shows its options right away.
+fn is_list(d: &Dom, n: NodeId) -> bool {
+    crate::page::forms::list_rows(d, n).is_some()
+}
 fn inner_radii(r: &Radii, b: [f32; 4]) -> Radii {
     let f = |q: (f32, f32), dx: f32, dy: f32| {
         let v = ((q.0 - dx).max(0.), (q.1 - dy).max(0.));
@@ -211,6 +247,15 @@ impl<'a> Painter<'a> {
         Painter { d, st, l, fonts, pics, c, caret: (false, false), sel: vec![], marks: HashMap::default(), troot: 0, torg: (0., 0.), base, tiles: Tiles::default(), icons: Icons::default() }
     }
 
+    /// Hands over what is the same for the boxes inside of a drawing, or takes it back.
+    fn trade(&mut self, i: &mut Inner) {
+        std::mem::swap(&mut self.caret, &mut i.caret);
+        std::mem::swap(&mut self.sel, &mut i.sel);
+        std::mem::swap(&mut self.marks, &mut i.marks);
+        std::mem::swap(&mut self.tiles, &mut i.tiles);
+        std::mem::swap(&mut self.icons, &mut i.icons);
+    }
+
     // Every colour goes through one of these, depending on what it is used for.
     fn ground(&self, c: Rgba) -> Paint {
         Paint::color(if self.c.dark { tone::ground(c) } else { c })
@@ -244,6 +289,7 @@ impl<'a> Painter<'a> {
 
     pub fn run(&mut self, scale: f32) {
         self.c.m = Mat::scale(scale, scale);
+        self.fonts.on(scale);
         let (w, h) = (self.l.vw, self.l.vh);
         let root = self.l.root;
         let view = Rect::new(0., 0., w, h);
@@ -312,7 +358,8 @@ impl<'a> Painter<'a> {
     /// Paints an out-of-flow-order layer: positioned box or stacking context.
     fn layer(&mut self, b: BoxId) {
         let l = self.l;
-        if l.away(b) {
+        // What is in a drawing comes when its turn is there.
+        if l.away(b) || l.in_drawing(b) {
             return;
         }
         let mut v = vec![b];
@@ -408,11 +455,9 @@ impl<'a> Painter<'a> {
             self.c.filter_below(&s.backdrop, s.opacity);
             self.c.restore();
         }
-        let node = self.l.b[b as usize].node;
-        let seen_through = if self.d.tag(node) == "foreignObject" { crate::svg::mask_of(self.d, node, s) } else { 0 };
         // What blends inside only sees what is inside.
         let alone = self.l.is_ctx(b) && self.l.stacks.get(&b).is_some_and(|v| v.iter().any(|k| self.l.b[k.1 as usize].style.blend != Blend::Normal));
-        if s.opacity >= 1. && s.filter.is_empty() && s.blend == Blend::Normal && !masked && seen_through == 0 && !alone {
+        if s.opacity >= 1. && s.filter.is_empty() && s.blend == Blend::Normal && !masked && !alone {
             f(self);
             self.base = outer;
             return;
@@ -445,16 +490,6 @@ impl<'a> Painter<'a> {
             self.c.push_layer(None);
             self.mask(b, s, &bx);
             self.c.pop_mask(By::Alpha);
-        }
-        if seen_through != 0 {
-            let at = |a: &str| self.d.attr(node, a).and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.);
-            let r = Rect::new(at("x"), at("y"), w, h);
-            self.c.push_layer(None);
-            self.c.save();
-            self.c.m = self.c.m.mul(&Mat::translate(x - r.x, y - r.y));
-            crate::svg::draw_mask(self.d, self.st, self.fonts, &mut self.c, self.pics, seen_through, &r);
-            self.c.restore();
-            self.c.pop_mask(crate::svg::mask_by(self.d, seen_through));
         }
         self.c.pop_layer(fx);
     }
@@ -603,7 +638,7 @@ impl<'a> Painter<'a> {
         let mut i = e.bw;
         if matches!(e.kind, Kind::Rep(_)) {
             i = std::array::from_fn(|k| e.bw[k] + e.pad[k]);
-        } else if self.d.is_field(e.node) || self.d.tag(e.node) == "select" {
+        } else if self.d.is_field(e.node) || self.d.tag(e.node) == "select" && !is_list(self.d, e.node) {
             (i[1], i[3]) = (e.bw[1] + e.pad[1], e.bw[3] + e.pad[3]);
             if s.appearance && self.d.is_html(e.node, "select") {
                 i[if s.rtl { 3 } else { 1 }] += 16.;
@@ -789,7 +824,8 @@ impl<'a> Painter<'a> {
     pub fn glyphs(&mut self, g: &[Glyph], mut x: f32, base: f32, size: f32, paint: &Paint) {
         let m = self.c.m;
         let k = m.0[0];
-        if m.axis_aligned() && (m.0[3] - k).abs() < 1e-4 && size * k < 200. {
+        let grown = g.iter().filter(|q| q.id != u16::MAX).map(|q| self.fonts.grown(q.face)).fold(1., f32::max);
+        if m.axis_aligned() && (m.0[3] - k).abs() < 1e-4 && size * k * grown < 200. {
             let line = m.apply(0., base).1.round() as i32;
             let mut by = line;
             let mut run = Vec::with_capacity(g.len());
@@ -881,29 +917,53 @@ impl<'a> Painter<'a> {
             let set = self.fonts.set(&s.font_family, s.font_weight, s.italic, &s.ink.forms, s.letter_spacing != 0.);
             self.fonts.metrics(&set, s.font_size)
         };
-        let line = |me: &mut Self, st: &Style, y: f32, th: f32| {
+        // Where the letters reach across the line is a gap.
+        let line = |me: &mut Self, st: &Style, y: f32, th: f32, gaps: &[(f32, f32)]| {
             let c = me.ink(st.deco_color.unwrap_or(st.ink.text_fill.unwrap_or(st.color)));
-            if matches!(st.deco_style, BorderStyle::Dashed | BorderStyle::Dotted) {
-                let mut p = Path::new();
-                p.move_to(x, y + th / 2.);
-                p.line_to(x + f.w, y + th / 2.);
-                let k = if st.deco_style == BorderStyle::Dotted { 1. } else { 3. };
-                let polys = stroke(&p, &Stroke { dash: vec![th * k, th * k], ..Stroke::new(th) }, &me.c.m);
-                return me.c.fill_polys(polys, false, &c);
-            }
-            me.c.fill_rect(&Rect::new(x, y, f.w, th), &c);
-            if st.deco_style == BorderStyle::Double {
-                me.c.fill_rect(&Rect::new(x, y + th * 2., f.w, th), &c);
+            let wavy = st.kept("text-decoration-style").is_some_and(|v| &**v == "wavy");
+            let mut from = x;
+            for &(a, z) in gaps.iter().chain([&(x + f.w, x + f.w)]) {
+                let to = a.min(x + f.w);
+                if to > from && wavy {
+                    let (high, half) = ((3. * th + 0.5).round() + 0.5, 1. + (2. * th + 0.5).round());
+                    me.c.fill_polys(stroke(&wave((from, to), x, y + th / 2., high, half), &Stroke::new(th), &me.c.m), false, &c);
+                } else if to > from && matches!(st.deco_style, BorderStyle::Dashed | BorderStyle::Dotted) {
+                    let mut p = Path::new();
+                    p.move_to(from, y + th / 2.);
+                    p.line_to(to, y + th / 2.);
+                    let k = if st.deco_style == BorderStyle::Dotted { 1. } else { 3. };
+                    me.c.fill_polys(stroke(&p, &Stroke { dash: vec![th * k, th * k], offset: from - x, ..Stroke::new(th) }, &me.c.m), false, &c);
+                } else if to > from {
+                    me.c.fill_rect(&Rect::new(from, y, to - from, th), &c);
+                    if st.deco_style == BorderStyle::Double {
+                        me.c.fill_rect(&Rect::new(from, y + th + 1., to - from, th), &c);
+                    }
+                }
+                from = from.max(z);
             }
         };
+        let thick = |st: &Style| {
+            let font = || st.kept("text-decoration-thickness").is_some_and(|v| &**v == "from-font");
+            st.deco_thick.unwrap_or_else(|| if m.underline.1 > 0. && font() { m.underline.1 } else { st.font_size / 10. }).max(1.).round()
+        };
         for (st, l) in deco.iter().rev() {
-            let th = st.deco_thick.unwrap_or((m.underline.1).max(1.)).max(1.).round();
+            let th = thick(st);
             if l & UNDERLINE != 0 {
-                let off = st.deco_offset.map_or(-m.underline.0 - th / 2., |o| o);
-                line(self, st, (base + off.max(1.)).round(), th);
+                let off = match st.kept("text-underline-position") {
+                    Some(v) if v.contains("under") => m.desc + st.deco_offset.unwrap_or(0.),
+                    Some(v) if v.contains("from-font") => -m.underline.0 - th / 2. + st.deco_offset.unwrap_or(0.),
+                    // Near the letters, and further from thicker lines.
+                    _ => st.deco_offset.unwrap_or((th / 2.).ceil().max(1.)),
+                };
+                let mut y = (base + off).round();
+                if st.kept("text-decoration-style").is_some_and(|v| &**v == "wavy") {
+                    y += th + 1.;
+                }
+                let gaps = if s.kept("text-decoration-skip-ink").is_some_and(|v| &**v == "none") { vec![] } else { self.dips(g, f.b, start, x, (y - base, if st.deco_style == BorderStyle::Double { 2. * th + 1. } else { th }), s.font_size) };
+                line(self, st, y, th, &gaps);
             }
             if l & OVERLINE != 0 {
-                line(self, st, (base - m.asc).round(), th);
+                line(self, st, (base - m.asc - th).round(), th, &[]);
             }
         }
         let own = if sel.is_none() && marks.is_empty() { 0 } else { self.item_start(f.b) };
@@ -943,10 +1003,49 @@ impl<'a> Painter<'a> {
         }
         for (st, l) in deco.iter().rev() {
             if l & LINE_THROUGH != 0 {
-                let th = st.deco_thick.unwrap_or(m.underline.1).max(1.).round();
-                line(self, st, (base - m.x_height / 2. - th / 2.).round(), th);
+                let th = thick(st);
+                line(self, st, (base - m.asc / 3. - th / 2.).round(), th, &[]);
             }
         }
+    }
+
+    /// Where letters reach across a line under them: `at` has how far below it is, and how thick.
+    fn dips(&mut self, g: &[Glyph], b: BoxId, start: u32, x: f32, at: (f32, f32), size: f32) -> Vec<(f32, f32)> {
+        let mut out: Vec<(f32, f32)> = vec![];
+        let (top, end, more) = (at.0 / size, (at.0 + at.1) / size, at.1.min(13.));
+        let c = self.l.b[b as usize].cp;
+        let text = self.l.b[c as usize].inl.as_ref().map(|i| &*i.text);
+        places(g, |_| 0., |q, dx, dy| {
+            let low = self.fonts.low(q.face, q.id);
+            if low.is_empty() {
+                return;
+            }
+            // Signs as wide as they are high stand on the line.
+            if text.and_then(|t| t.get((start + q.cl) as usize..)?.chars().next()).is_some_and(|c| matches!(c, '\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')) {
+                return;
+            }
+            // Those that only just touch it do not count.
+            let (top, end) = (top + (0.35 - dy) / size, end - dy / size);
+            let (mut l, mut r) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &((x0, y0), (x1, y1)) in low.iter() {
+                if y0.max(y1) < top || y0.min(y1) > end {
+                    continue;
+                }
+                let at = |y: f32| if y0 == y1 { x0 } else { x0 + (x1 - x0) * ((y - y0) / (y1 - y0)).clamp(0., 1.) };
+                for x in [at(top), at(end)].into_iter().chain((y0 == y1).then_some(x1)) {
+                    (l, r) = (l.min(x), r.max(x));
+                }
+            }
+            if l <= r {
+                let (l, r) = (x + dx + l * size - more, x + dx + r * size + more);
+                match out.last_mut() {
+                    Some(o) if l <= o.1 => *o = (o.0.min(l), o.1.max(r)),
+                    _ => out.push((l, r)),
+                }
+            }
+        });
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
     }
 
     /// Where a text box's own characters start in its container's text.
@@ -969,7 +1068,7 @@ impl<'a> Painter<'a> {
             if self.caret.1 {
                 // At the start of a line on the right there is no room behind it.
                 let cx = if s.rtl { cx.min(self.l.b[b as usize].w - 1.) } else { cx };
-                self.c.fill_rect(&Rect::new((x + cx).round(), y + cy, 1., ch), &self.ink(self.l.b[p as usize].style.color));
+                self.c.fill_rect(&Rect::new((x + cx).round(), y + cy, 1., ch), &self.ink(self.l.b[p as usize].style.kept_color("caret-color").unwrap_or(self.l.b[p as usize].style.color)));
             }
         } else {
             let (a, z) = (a.min(z), a.max(z));
@@ -996,6 +1095,31 @@ impl<'a> Painter<'a> {
         if !s.visible {
             return;
         }
+        if let Some(c) = self.l.cuts.get(&b).cloned() {
+            // One box, of which each column shows a part.
+            for (i, (p, before)) in c.parts.iter().enumerate() {
+                let (up, down) = (if i == 0 { 1e5 } else { 0. }, if i + 1 == c.parts.len() { 1e5 } else { 0. });
+                self.c.save();
+                self.c.clip_rect(&Rect::new(x + p.x - 1e5, y + p.y - up, p.w + 2e5, p.h + up + down));
+                self.decor_at(b, &s, &Rect::new(x + p.x, y + p.y - before, p.w, c.h), e.bw, (true, true));
+                self.c.restore();
+            }
+            if !c.parts.is_empty() {
+                return;
+            }
+            self.decor_whole(b, x, y);
+            if let Some((st, w, col)) = crate::css::edge::between_columns(&s) {
+                for &(at, top, h) in &c.rules {
+                    self.edges(&[st; 4], [col; 4], &Rect::new(x + at - w / 2., y + top, w, h), &[(0., 0.); 4], [0., 0., 0., w]);
+                }
+            }
+            return;
+        }
+        self.decor_whole(b, x, y);
+    }
+    fn decor_whole(&mut self, b: BoxId, x: f32, y: f32) {
+        let e = &self.l.b[b as usize];
+        let s = e.style.clone();
         let skip_bg = Some(b) == self.bg_source();
         let mut r = Rect::new(x, y, e.w, e.h);
         if e.kind == Kind::Table {
@@ -1015,6 +1139,7 @@ impl<'a> Painter<'a> {
             let (r, bw) = (Rect::new(x, y + d, e.w, e.h - d), e.bw);
             let mut n = (*s).clone();
             n.border_c = [Some(Rgba::CLEAR); 4];
+            n.own = None;
             self.decor_at(b, &Rc::new(n), &r, bw, (true, true));
             let (x0, x1, y1) = (x + k.x, x + k.x + k.w, y + k.y + k.h);
             for c in [Rect::new(r.x, r.y, x0 - r.x, r.h), Rect::new(x1, r.y, r.right() - x1, r.h), Rect::new(x0, y1, x1 - x0, r.bottom() - y1)] {
@@ -1026,7 +1151,7 @@ impl<'a> Painter<'a> {
             return;
         }
         self.decor_at(b, &s, &r, e.bw, (true, true));
-        if e.node != 0 && e.pseudo.is_none() && s.appearance && self.d.is_html(e.node, "select") {
+        if e.node != 0 && e.pseudo.is_none() && s.appearance && self.d.is_html(e.node, "select") && !is_list(self.d, e.node) {
             let (cx, cy) = (if s.rtl { x + 9. } else { x + e.w - 9. }, y + e.h / 2. - 1.);
             let mut p = Path::new();
             p.move_to(cx - 4., cy - 1.5);
@@ -1151,9 +1276,61 @@ impl<'a> Painter<'a> {
             let ir = pr.map(|v| ((v.0 - q.spread).max(0.), (v.1 - q.spread).max(0.)));
             self.c.inset_shadow(&pad, pr, &i, ir, q.blur, self.shade(q.color));
         }
-        if bw.iter().any(|w| *w > 0.) {
+        if bw.iter().any(|w| *w > 0.) || s.own.is_some() {
             self.border(s, r, &rad, bw);
         }
+    }
+
+    /// A picture in place of the lines around a box. `false`: there is none, or not yet.
+    fn border_image(&mut self, s: &Style, r: &Rect, bw: [f32; 4]) -> bool {
+        let Some(e) = EdgeImage::of(s) else { return false };
+        let area = e.area(r, bw);
+        let size = match &e.image {
+            Image::Url(u) => match self.pics.url_size(u) {
+                Some(_) if self.pics.fills(u) => (area.w, area.h),
+                Some(n) => n,
+                None => {
+                    self.pics.url(u, 1, 1);
+                    return false;
+                }
+            },
+            Image::Gradient(_) => (area.w, area.h),
+        };
+        let v = e.pieces(&area, bw, size, matches!(e.image, Image::Url(_)));
+        // Sharp enough for the part that grows the most.
+        let k = v.iter().map(|(a, b)| (b.w / a.w).max(b.h / a.h)).fold(0., f32::max) * self.c.m.mean_scale();
+        let bm = match &e.image {
+            Image::Url(u) => {
+                let side = |v: f32| (v * k).round().clamp(1., 4096.) as i32;
+                let Some(b) = self.pics.url(u, side(size.0), side(size.1)) else { return true };
+                Some(self.picture(b))
+            }
+            _ => None,
+        };
+        let mut cut: Option<(Rect, Arc<Bitmap>)> = None;
+        for (from, to) in v {
+            match (&e.image, &bm) {
+                (Image::Gradient(g), _) => {
+                    let m = self.c.m.mul(&Mat::translate(to.x, to.y)).mul(&Mat::scale(to.w / from.w, to.h / from.h)).mul(&Mat::translate(-from.x, -from.y));
+                    if let Some(p) = self.gradient(g, &Rect::new(0., 0., size.0, size.1), &m, false) {
+                        self.c.fill_rect(&to, &p);
+                    }
+                }
+                (_, Some(b)) => {
+                    let (kx, ky) = (b.w as f32 / size.0, b.h as f32 / size.1);
+                    let q = Rect::new(from.x * kx, from.y * ky, from.w * kx, from.h * ky);
+                    if cut.as_ref().is_none_or(|c| c.0 != q) {
+                        let i = IRect { x0: q.x.round() as i32, y0: q.y.round() as i32, x1: (q.right().round() as i32).max(q.x.round() as i32 + 1), y1: (q.bottom().round() as i32).max(q.y.round() as i32 + 1) };
+                        cut = Some((q, Arc::new(b.part(&i))));
+                    }
+                    if let Some((_, b)) = &cut {
+                        self.c.draw_bitmap(b, &to, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     /// Draws the text of `b`'s subtree in opaque black.
@@ -1321,6 +1498,9 @@ impl<'a> Painter<'a> {
     }
 
     fn border(&mut self, s: &Style, r: &Rect, rad: &Radii, bw: [f32; 4]) {
+        if s.own.is_some() && self.border_image(s, r, bw) || bw.iter().all(|w| *w <= 0.) {
+            return;
+        }
         // These have always been light grey, unless a page wants another colour.
         let raised = |i: usize| matches!(s.border_s[i], BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Groove | BorderStyle::Ridge);
         let col = std::array::from_fn(|i| s.border_c[i].unwrap_or(if raised(i) { Rgba::u8(238, 238, 238, 1.) } else { s.color }));
@@ -1462,7 +1642,10 @@ impl<'a> Painter<'a> {
         let e = &self.l.b[b as usize];
         if e.style.outlined() > 0. && e.style.visible {
             let s = e.style.clone();
-            self.outline_at(&s, &Rect::new(x, y, e.w, e.h));
+            match self.l.cuts.get(&b).cloned().filter(|c| !c.parts.is_empty()) {
+                Some(c) => c.parts.iter().for_each(|p| self.outline_at(&s, &p.0.shift(x, y))),
+                None => self.outline_at(&s, &Rect::new(x, y, e.w, e.h)),
+            }
         }
     }
     fn outline_at(&mut self, s: &Style, r: &Rect) {
@@ -1499,12 +1682,22 @@ impl<'a> Painter<'a> {
             Rep::Video if self.film(e.node, &s, &area) => {}
             Rep::Img | Rep::Canvas | Rep::Video => {
                 let k = self.c.m.mean_scale();
-                let Some(n) = self.pics.node(e.node, 0, 0) else { return };
-                let (nw, nh) = (n.w as f32, n.h as f32);
+                let shown = s.picture().cloned();
+                let (nw, nh) = match &shown {
+                    Some(u) => self.pics.url_size(u),
+                    None => self.pics.node(e.node, 0, 0).map(|n| (n.w as f32, n.h as f32)),
+                }.unwrap_or_default();
+                if nw <= 0. || nh <= 0. {
+                    return;
+                }
                 let dst = fitted(&s, &area, nw, nh);
                 let (w, h) = (dst.w, dst.h);
                 let (dw, dh) = if s.ink.pixelated && w > nw { (nw, nh) } else { (w * k, h * k) };
-                let Some(bm) = self.pics.node(e.node, dw.round().max(1.) as i32, dh.round().max(1.) as i32) else { return };
+                let (iw, ih) = (dw.round().max(1.) as i32, dh.round().max(1.) as i32);
+                let Some(bm) = (match &shown {
+                    Some(u) => self.pics.url(u, iw, ih),
+                    None => self.pics.node(e.node, iw, ih),
+                }) else { return };
                 self.c.save();
                 if w > area.w + 0.5 || h > area.h + 0.5 {
                     self.c.clip_rect(&area);
@@ -1516,7 +1709,10 @@ impl<'a> Painter<'a> {
             Rep::Svg => {
                 let n = e.node;
                 self.c.save();
-                crate::svg::draw(self.d, self.st, self.fonts, &mut self.c, self.pics, n, &area, &s);
+                let mut inner = Inner::new(self.l);
+                self.trade(&mut inner);
+                crate::svg::draw(self.d, self.st, self.fonts, &mut self.c, self.pics, n, &area, Some(&mut inner));
+                self.trade(&mut inner);
                 self.c.restore();
             }
             Rep::Frame => {
@@ -1703,7 +1899,8 @@ impl<'a> Painter<'a> {
         let thumb = thumb.map(|p| p.bg_color).filter(|c| c.a > 0.);
         let color = Paint::color(thumb.unwrap_or(Rgba::u8(128, 128, 128, 0.55)));
         let (mx, my) = self.l.max_scroll(b);
-        let (sx, sy) = self.l.scroll_of(self.d, b);
+        let ((sx, sy), back) = (self.l.scroll_of(self.d, b), self.l.runs_back(b));
+        let (sx, sy) = (if back.0 { sx + mx } else { sx }, if back.1 { sy + my } else { sy });
         let p = Rect::new(x, y, e.w, e.h).inset(e.bw);
         let t = bar.and_then(|b| b.width.resolve(None)).map_or(8., |w| w.clamp(3., 12.) - 2.);
         if ay && my > 0.5 {
@@ -1713,11 +1910,33 @@ impl<'a> Painter<'a> {
         }
         if ax && mx > 0.5 {
             let len = (p.w * p.w / (p.w + mx)).max(24.).min(p.w);
-            let sx = if self.l.rtl(b) { sx + mx } else { sx };
             let at = p.x + (p.w - len) * sx / mx;
             self.c.fill_rrect(&Rect::new(at + 1., p.bottom() - t - 1., len - 2., t), [(t / 2., t / 2.); 4], &color);
         }
     }
+}
+
+/// The line of `text-decoration: wavy` between two places, with waves from `start` on that are `half` wide up and down.
+fn wave((from, to): (f32, f32), start: f32, y: f32, high: f32, half: f32) -> Path {
+    let at = |x: f32| {
+        // A curve that goes down and up again, with both handles half way.
+        let u = ((x - start) / half / 2.).rem_euclid(1.);
+        let (mut a, mut z) = (0f32, 1f32);
+        for _ in 0..12 {
+            let t = (a + z) / 2.;
+            if 1.5 * t * (1. - t) + t * t * t < u { a = t } else { z = t }
+        }
+        let t = (a + z) / 2.;
+        y + high * 3. * t * (1. - t) * (1. - 2. * t)
+    };
+    let n = ((to - from) * 6. / half).clamp(1., 4000.).ceil();
+    let mut p = Path::new();
+    p.move_to(from, at(from));
+    for i in 1..=n as u32 {
+        let x = from + (to - from) * i as f32 / n;
+        p.line_to(x, at(x));
+    }
+    p
 }
 
 /// The light or the dark side of a border that looks raised or sunken.

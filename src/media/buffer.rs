@@ -103,10 +103,10 @@ impl Buffer {
         self.reorder = self.reorder.max((p.pts - p.dts).abs());
         self.high = Some(self.high.map_or(end, |h| h.max(end)));
         self.last = Some((p.dts, p.dur));
-        self.bytes += p.data.len() + 96;
+        self.bytes += p.size();
         self.stale = true;
         if let Some(old) = self.list.insert((p.dts, self.no), Arc::new(p)) {
-            self.bytes -= old.data.len() + 96;
+            self.bytes -= old.size();
         }
     }
 
@@ -132,7 +132,7 @@ impl Buffer {
     }
     fn drop(&mut self, k: &Key) {
         if let Some(p) = self.list.remove(k) {
-            self.bytes -= p.data.len() + 96;
+            self.bytes -= p.size();
             self.stale = true;
             // Without the frame that was added last, those that follow it cannot be decoded.
             if self.last.is_some_and(|l| (l.0, self.no) == *k) {
@@ -216,7 +216,7 @@ mod tests {
     /// Frames of 40 ms, every tenth of which starts a group.
     fn fill(b: &mut Buffer, t: &Arc<Track>, a: i64, n: i64, size: usize) {
         for i in a..a + n {
-            b.add(Packet { track: t.clone(), pts: i * 40_000, dts: i * 40_000, dur: 40_000, key: i % 10 == 0, data: vec![a as u8; size].into() }, (0, i64::MAX / 2));
+            b.add(Packet { track: t.clone(), pts: i * 40_000, dts: i * 40_000, dur: 40_000, key: i % 10 == 0, data: vec![a as u8; size].into(), veil: None }, (0, i64::MAX / 2));
         }
     }
     #[test]
@@ -232,7 +232,7 @@ mod tests {
         // In the middle of a group: what depends on the replaced frames goes too.
         b.cut();
         for i in 10..15 {
-            b.add(Packet { track: t.clone(), pts: i * 40_000, dts: i * 40_000, dur: 40_000, key: i == 10, data: vec![1].into() }, (0, i64::MAX / 2));
+            b.add(Packet { track: t.clone(), pts: i * 40_000, dts: i * 40_000, dur: 40_000, key: i == 10, data: vec![1].into(), veil: None }, (0, i64::MAX / 2));
         }
         assert_eq!(b.ranges(), [(0, 600_000), (800_000, 2 * SEC)]);
     }
@@ -265,7 +265,7 @@ mod tests {
         let t = track(Codec::H264);
         let mut b = Buffer::default();
         for (i, p) in [2, 5, 3, 4, 8, 6, 7].into_iter().enumerate() {
-            b.add(Packet { track: t.clone(), pts: p * 40_000, dts: i as i64 * 40_000, dur: 40_000, key: i == 0, data: vec![0].into() }, (0, i64::MAX / 2));
+            b.add(Packet { track: t.clone(), pts: p * 40_000, dts: i as i64 * 40_000, dur: 40_000, key: i == 0, data: vec![0].into(), veil: None }, (0, i64::MAX / 2));
         }
         assert_eq!((b.ranges().to_vec(), b.list.len()), (vec![(80_000, 360_000)], 7));
         assert_eq!(b.start(120_000), Some((0, 1)));

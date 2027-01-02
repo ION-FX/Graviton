@@ -65,6 +65,8 @@ enum Drag {
     Range(NodeId),
     /// The line in the control bar of a video.
     Film(NodeId),
+    /// The options of a list, from the first one that was pressed on.
+    List(NodeId, NodeId),
 }
 
 #[derive(Default)]
@@ -83,6 +85,8 @@ pub struct Ui {
     last: Option<(Instant, f32, f32, u32)>,
     pub popup: Option<Popup>,
     /// Value of the focused control when it got focus, to decide on `change`.
+    /// What a script said about showing where the focus is, for the next time it moves.
+    pub ring: Option<bool>,
     start_value: String,
     cursor: Option<Cursor>,
     /// What is under the pointer may have changed since the last look, which was `looked`.
@@ -100,6 +104,10 @@ pub struct Ui {
     pub touched: bool,
     /// Letters typed to find an option, and when the last one was.
     letters: (String, Option<Instant>),
+    /// The list that was used last, the option that a range in it starts from, and what was chosen before.
+    list: (NodeId, NodeId, Vec<NodeId>),
+    /// A list of which several options can be chosen, and the one the keys have got to.
+    lead: [NodeId; 2],
     /// Press inside a window-drag area.
     win: Option<(f32, f32)>,
     /// The login field that logins were asked for, whether it takes a one-time code, and its ticket.
@@ -286,11 +294,14 @@ pub fn focusable(d: &Doc, n: NodeId) -> bool {
     if is_disabled(&d.d, n) || d.l.box_of(n) == 0 && !d.need_layout && d.d.moved.is_empty() {
         return false;
     }
+    if !d.need_layout && d.l.box_of(n) != 0 && !d.l.b[d.l.box_of(n) as usize].style.visible {
+        return false;
+    }
     let can = match e.tag.as_str() {
         "a" | "area" => d.d.attr(n, "href").is_some() || d.d.attr(n, "tabindex").is_some(),
         "input" => ty(&d.d, n) != "hidden",
         "button" | "select" | "textarea" | "summary" => true,
-        "iframe" => d.imgs.frames.contains_key(&n),
+        "iframe" | "object" | "embed" => d.imgs.frames.contains_key(&n),
         "dialog" if dialog(&d.d) == n => true,
         _ => d.d.attr(n, "tabindex").is_some() || d.d.attr(n, "contenteditable").is_some() && caret::host_of(&d.d, n) == n,
     };
@@ -346,7 +357,8 @@ fn tried(h: &Host, n: NodeId) {
 /// Focuses the first element that asked for it with `autofocus`, unless somebody was faster.
 pub fn auto_focus(cx: &Ctx, h: &Host) {
     let n = h.s.borrow().auto;
-    if n == 0 || n == NodeId::MAX {
+    // Before the style sheets are there nobody can tell what is shown, and where.
+    if n == 0 || n == NodeId::MAX || h.doc.borrow().sheets_pending() {
         return;
     }
     let (free, can) = {
@@ -424,7 +436,7 @@ pub fn focus(cx: &Ctx, h: &Host, n: NodeId, scroll: bool, key: bool) {
     {
         let mut d = h.doc.borrow_mut();
         d.d.touch_focus(target);
-        (d.d.focus, d.d.key_focus) = (target, key || !d.d.by_mouse || target != 0 && is_text_input(&d.d, target));
+        (d.d.focus, d.d.key_focus) = (target, h.ui.borrow_mut().ring.take().unwrap_or(key || !d.d.by_mouse || target != 0 && is_text_input(&d.d, target)));
         d.need_paint = true;
         d.caret_on = true;
         if target != 0 && is_text_input(&d.d, target) {
@@ -449,7 +461,7 @@ pub fn focus(cx: &Ctx, h: &Host, n: NodeId, scroll: bool, key: bool) {
         ev(target, "focus", false, old);
         ev(target, "focusin", true, old);
         if scroll && target != 0 {
-            h.doc.borrow_mut().scroll_into_view(target, "needed", "needed", false);
+            h.doc.borrow_mut().scroll_into_view(target, "needed", "needed", None);
         }
     }
 }
@@ -860,12 +872,14 @@ fn thumb(d: &Doc, b: BoxId, vertical: bool) -> Option<(Rect, Rect)> {
     }
     let p = if b == 0 { Rect::new(0., 0., d.vw, d.vh) } else { d.l.rect(&d.d, b).inset(e.bw) };
     let (sx, sy) = d.l.scroll_of(&d.d, b);
+    let back = d.l.runs_back(b);
     Some(if vertical {
         let len = (p.h * p.h / (p.h + my)).max(24.).min(p.h);
+        let sy = if back.1 { sy + my } else { sy };
         (Rect::new(p.right() - 12., p.y, 12., p.h), Rect::new(p.right() - 12., p.y + (p.h - len) * sy / my, 12., len))
     } else {
         let len = (p.w * p.w / (p.w + mx)).max(24.).min(p.w);
-        let sx = if d.l.rtl(b) { sx + mx } else { sx };
+        let sx = if back.0 { sx + mx } else { sx };
         (Rect::new(p.x, p.bottom() - 12., p.w, 12.), Rect::new(p.x + (p.w - len) * sx / mx, p.bottom() - 12., len, 12.))
     })
 }
@@ -1179,10 +1193,12 @@ fn mouse_move(cx: &Ctx, h: &Host, m: Mouse, from: (f32, f32), passed: &[Mouse]) 
                 let (mx, my) = d.l.max_scroll(b);
                 let (sx, sy) = d.l.scroll_of(&d.d, b);
                 let n = if b == 0 { 0 } else { d.l.b[b as usize].node };
+                let back = d.l.runs_back(b);
                 if v {
-                    d.set_scroll(n, sx, (m.y - grab - track.y) / (track.h - t.h).max(1.) * my);
+                    let from = if back.1 { my } else { 0. };
+                    d.set_scroll(n, sx, (m.y - grab - track.y) / (track.h - t.h).max(1.) * my - from);
                 } else {
-                    let from = if d.l.rtl(b) { mx } else { 0. };
+                    let from = if back.0 { mx } else { 0. };
                     d.set_scroll(n, (m.x - grab - track.x) / (track.w - t.w).max(1.) * mx - from, sy);
                 }
             }
@@ -1244,6 +1260,7 @@ fn mouse_move(cx: &Ctx, h: &Host, m: Mouse, from: (f32, f32), passed: &[Mouse]) 
             }
         }
         Drag::Range(n) => range_to(cx, h, n, m.x),
+        Drag::List(n, from) => list_to(h, n, from, m.x, m.y),
         Drag::Film(n) => {
             let k = {
                 let d = h.doc.borrow();
@@ -1434,7 +1451,8 @@ fn mouse_down(cx: &Ctx, h: &Host, m: Mouse) {
     if let Some(f) = f {
         let kind = ty(&h.doc.borrow().d, f);
         if h.doc.borrow().d.tag(f) == "select" {
-            return open_select(h, f);
+            let list = forms::list_rows(&h.doc.borrow().d, f).is_some();
+            return if list { list_down(h, f, t, m.mods) } else { open_select(h, f) };
         }
         if tag == "input" && kind == "range" {
             let v = control_value(&h.doc.borrow().d, f);
@@ -1557,6 +1575,9 @@ fn mouse_up(cx: &Ctx, h: &Host, m: Mouse) {
         let Drag::Range(n) = drag else { return };
         fire(cx, h, n as i64, "Event", "change", true, false, None);
     }
+    if let Drag::List(n, _) = drag {
+        list_up(cx, h, n);
+    }
     // The click goes to the closest common ancestor of press and release.
     let c = {
         let d = h.doc.borrow();
@@ -1670,13 +1691,12 @@ pub fn roll(h: &Host, d: &mut Doc, mut b: BoxId, dx: f32, dy: f32, smooth: bool)
         let e = &d.l.b[b as usize];
         let (ax, ay) = if b == 0 { d.l.root_scrolls(&d.d) } else { (matches!(e.style.overflow_x, Overflow::Auto | Overflow::Scroll), matches!(e.style.overflow_y, Overflow::Auto | Overflow::Scroll)) };
         let n = if b == 0 { d.d.html() } else { e.node };
-        let (mx, my) = d.l.max_scroll(b);
         // Continue from where a running glide is heading.
         let (sx, sy) = d.glides.get(&n).map_or(d.l.scroll_of(&d.d, b), |g| g.1);
-        let nx = if ax { d.l.within(b, sx + dx, mx) } else { sx };
-        let ny = if ay { (sy + dy).clamp(0., my) } else { sy };
+        let to = d.l.within(b, (sx + dx, sy + dy), d.l.max_scroll(b));
+        let (nx, ny) = (if ax { to.0 } else { sx }, if ay { to.1 } else { sy });
         if (nx - sx).abs() > 0.01 || (ny - sy).abs() > 0.01 {
-            return d.scroll_to(n, nx, ny, smooth);
+            return d.scroll_to(n, nx, ny, Some(smooth));
         }
         if b == 0 {
             if h.within.is_some() {
@@ -1685,6 +1705,70 @@ pub fn roll(h: &Host, d: &mut Doc, mut b: BoxId, dx: f32, dy: f32, smooth: bool)
             return;
         }
         b = e.cp;
+    }
+}
+
+// ---------------------------------------------------------------- lists
+
+/// Which options of a list are chosen.
+fn list_state(d: &Dom, n: NodeId) -> Vec<NodeId> {
+    forms::options(d, n).into_iter().filter(|&o| crate::css::select::is_checked(d, o)).collect()
+}
+/// Chooses just the options in `to`.
+fn list_set(d: &mut Doc, n: NodeId, to: &[NodeId]) {
+    for o in forms::options(&d.d, n) {
+        let on = to.contains(&o);
+        if let Some(e) = d.d.el_mut(o).filter(|e| e.checked != Some(on)) {
+            e.checked = Some(on);
+            d.d.touch(o);
+        }
+    }
+    d.d.touch(n);
+    d.need_paint = true;
+}
+/// Those between two options that can be chosen.
+fn list_span(d: &Dom, n: NodeId, a: NodeId, z: NodeId) -> Vec<NodeId> {
+    let l = forms::options(d, n);
+    let at = |x: NodeId| l.iter().position(|&o| o == x);
+    let (Some(a), Some(z)) = (at(a), at(z)) else { return vec![] };
+    l[a.min(z)..=a.max(z)].iter().copied().filter(|&o| !is_disabled(d, o)).collect()
+}
+fn list_down(h: &Host, n: NodeId, t: NodeId, mods: Mods) {
+    let mut d = h.doc.borrow_mut();
+    let o = ancestors(&d.d, t).into_iter().find(|&o| d.d.is_html(o, "option")).unwrap_or(0);
+    if is_disabled(&d.d, n) || o != 0 && is_disabled(&d.d, o) {
+        return;
+    }
+    let was = list_state(&d.d, n);
+    let mut u = h.ui.borrow_mut();
+    let from = if mods.shift && u.list.0 == n && d.d.el(u.list.1).is_some() { u.list.1 } else { o };
+    if o != 0 {
+        let many = d.d.attr(n, "multiple").is_some();
+        let to = match (many, mods.ctrl || mods.meta, mods.shift) {
+            (true, _, true) => list_span(&d.d, n, from, o),
+            (true, true, _) if was.contains(&o) => was.iter().copied().filter(|&x| x != o).collect(),
+            (true, true, _) => was.iter().copied().chain([o]).collect(),
+            _ => vec![o],
+        };
+        list_set(&mut d, n, &to);
+    }
+    (u.list, u.lead) = ((n, from, was), [n, o]);
+    u.drag = Drag::List(n, from);
+}
+/// The mouse went on while the button is down.
+fn list_to(h: &Host, n: NodeId, from: NodeId, x: f32, y: f32) {
+    let t = target_at(h, x, y);
+    let mut d = h.doc.borrow_mut();
+    let Some(o) = ancestors(&d.d, t).into_iter().find(|&o| d.d.is_html(o, "option") && forms::list_of(&d.d, o) == n && !is_disabled(&d.d, o)) else { return };
+    let to = if d.d.attr(n, "multiple").is_some() && from != 0 { list_span(&d.d, n, from, o) } else { vec![o] };
+    if o != from || d.d.attr(n, "multiple").is_none() {
+        list_set(&mut d, n, &to);
+    }
+}
+fn list_up(cx: &Ctx, h: &Host, n: NodeId) {
+    let was = std::mem::take(&mut h.ui.borrow_mut().list.2);
+    if h.doc.borrow().d.el(n).is_some() && list_state(&h.doc.borrow().d, n) != was {
+        picked(cx, h, n);
     }
 }
 
@@ -2505,14 +2589,32 @@ fn letters(h: &Host, k: &Key) -> Option<String> {
 /// Keys for a `<select>` whose list is closed.
 fn select_key(cx: &Ctx, h: &Host, n: NodeId, k: &Key) -> bool {
     let found = letters(h, k);
-    if found.is_none() && matches!(k.key.as_str(), "Enter" | " ") || k.mods.alt && matches!(k.key.as_str(), "ArrowDown" | "ArrowUp") {
+    let rows = forms::list_rows(&h.doc.borrow().d, n);
+    if rows.is_some() && (matches!(k.key.as_str(), "Enter") || k.mods.alt) {
+        return false;
+    }
+    let many = rows.is_some() && h.doc.borrow().d.attr(n, "multiple").is_some();
+    if many && k.key == "a" && k.mods.ctrl {
+        let was = list_state(&h.doc.borrow().d, n);
+        let all: Vec<NodeId> = { let d = h.doc.borrow(); forms::options(&d.d, n).into_iter().filter(|&o| !is_disabled(&d.d, o)).collect() };
+        list_set(&mut h.doc.borrow_mut(), n, &all);
+        if was != all {
+            picked(cx, h, n);
+        }
+        return true;
+    }
+    if rows.is_none() && found.is_none() && matches!(k.key.as_str(), "Enter" | " ") || k.mods.alt && matches!(k.key.as_str(), "ArrowDown" | "ArrowUp") {
         open_select(h, n);
         return true;
     }
     let to = {
         let d = h.doc.borrow();
         let o: Vec<NodeId> = forms::options(&d.d, n).into_iter().filter(|&o| !is_disabled(&d.d, o) && d.d.attr(o, "hidden").is_none()).collect();
-        let (all, at) = (forms::options(&d.d, n), forms::selected_option(&d.d, n));
+        let (all, mut at) = (forms::options(&d.d, n), forms::selected_option(&d.d, n));
+        let lead = h.ui.borrow().lead;
+        if many && lead[0] == n && all.contains(&lead[1]) {
+            at = lead[1];
+        }
         // The chosen one may be one that cannot be chosen again.
         let i = o.iter().position(|&x| x == at);
         let before = || all.iter().take_while(|&&x| x != at).filter(|x| o.contains(x)).count();
@@ -2520,7 +2622,7 @@ fn select_key(cx: &Ctx, h: &Host, n: NodeId, k: &Key) -> bool {
         let up = |by: usize| i.unwrap_or_else(before).saturating_sub(by);
         let down = |by: usize| i.map_or_else(|| if at == 0 { by - 1 } else { before() + by - 1 }, |i| i + by).min(last);
         let j = match (found, k.key.as_str()) {
-            (Some(l), _) => match super::popup::ahead(&o.iter().map(|&x| d.d.text_content(x)).collect::<Vec<_>>(), i, &l) {
+            (Some(l), _) => match super::popup::ahead(&o.iter().map(|&x| forms::option_text(&d.d, x)).collect::<Vec<_>>(), i, &l) {
                 Some(j) => j,
                 None => return true,
             },
@@ -2535,6 +2637,25 @@ fn select_key(cx: &Ctx, h: &Host, n: NodeId, k: &Key) -> bool {
         };
         o.get(j).copied().unwrap_or(0)
     };
+    if rows.is_some() {
+        if many && to != 0 {
+            let was = list_state(&h.doc.borrow().d, n);
+            let from = { let u = h.ui.borrow(); if k.mods.shift && u.list.0 == n && u.list.1 != 0 { u.list.1 } else { to } };
+            let l = list_span(&h.doc.borrow().d, n, from, to);
+            list_set(&mut h.doc.borrow_mut(), n, &l);
+            {
+                let mut u = h.ui.borrow_mut();
+                (u.list, u.lead) = ((n, from, vec![]), [n, to]);
+            }
+            if was != l {
+                picked(cx, h, n);
+            }
+        } else {
+            pick(cx, h, n, to);
+        }
+        h.doc.borrow_mut().scroll_into_view(to, "nearest", "nearest", Some(false));
+        return true;
+    }
     pick(cx, h, n, to);
     true
 }
@@ -2697,7 +2818,7 @@ mod tests {
             });
             let l = ["10,10,15,60,10,10", "30,11,35,61,20,1 60,80,65,130,30,69 105,106,110,156,45,26"];
             let moved = |to: &str, l: &str, sum: &str| ["pointerrawupdate", "pointermove"].map(|t| format!("log: {t} {to} {l}")).into_iter().chain([format!("log: mousemove {to} {sum}")]).collect::<Vec<_>>();
-            let want = [moved("HTML", l[0], l[0]), moved("INPUT", l[1], "105,106,110,156,95,96"), vec!["log: click INPUT".into(), "log: selectstart P".into(), "log: click P".into()]].concat();
+            let want = [moved("BODY", l[0], l[0]), moved("INPUT", l[1], "105,106,110,156,95,96"), vec!["log: click INPUT".into(), "log: selectstart P".into(), "log: click P".into()]].concat();
             assert_eq!(said(), want);
         });
     }

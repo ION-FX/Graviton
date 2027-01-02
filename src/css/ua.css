@@ -49,7 +49,7 @@ thead { display: table-header-group } tbody { display: table-row-group } tfoot {
 tr { display: table-row } td, th { display: table-cell; padding: 1px }
 thead, tbody, tfoot { vertical-align: middle } tr, td, th { vertical-align: inherit }
 th { font-weight: bold; text-align: -internal-center }
-input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: fieldtext; letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start; box-sizing: border-box; cursor: default }
+input, select, button, textarea { display: inline-block; margin: 0; font: 13.333333px Arial; color: fieldtext; letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-shadow: none; text-align: start; box-sizing: border-box; cursor: default }
 input, textarea { background: field; border: 2px inset #767676; padding: 1px 2px; cursor: text; box-sizing: content-box }
 input:is([type=search i], [type=checkbox i], [type=radio i], [type=color i], [type=submit i], [type=button i], [type=reset i]) { box-sizing: border-box }
 input:not([type=checkbox i], [type=radio i], [type=range i]) { overflow: clip !important }
@@ -76,6 +76,13 @@ input[type=image i] { border: 0; padding: 0; background: none; cursor: pointer }
 button:disabled, input:is([type=button i], [type=submit i], [type=reset i], [type=color i]):disabled { color: light-dark(rgba(16, 16, 16, .3), rgba(255, 255, 255, .3)); background-color: light-dark(rgba(239, 239, 239, .3), rgba(19, 1, 1, .3)) }
 input:is([type=checkbox i], [type=radio i], [type=range i], [type=image i], [type=file i]):disabled { background: none }
 :is(button, input, select, textarea):disabled { border-color: rgba(118, 118, 118, .3) }
+select:-list { overflow: hidden scroll; vertical-align: text-bottom; white-space: nowrap; user-select: none }
+select:-list option:not([hidden]), select:-list optgroup::before { display: block } select:-list option, select:-list optgroup::before { padding: 0 2px 1px; min-height: 1.2em; line-height: normal; white-space: pre }
+select:-list optgroup { display: block } select:-list optgroup::before { content: attr(label) }
+select:-list optgroup option::before { content: "\a0\a0\a0\a0" } select:-list hr { margin: .5em 0; border: 0; border-top: 1px solid #0003; height: 0 }
+select:-list option:checked { background: light-dark(#cecece, #545454); color: light-dark(#101010, #fff) }
+select:-list:focus option:checked { background: selecteditem; color: selecteditemtext }
+select:-list :is(option, optgroup):disabled { color: light-dark(#6d6d6d, #aaa) }
 select:disabled { color: light-dark(#6d6d6d, #aaa); opacity: .7 }
 label { cursor: default }
 ::placeholder { color: #757575 }
@@ -87,7 +94,7 @@ details[open] > summary:first-of-type { list-style-type: disclosure-open }
 details:not([open]) > :not(summary:first-of-type) { display: none !important }
 dialog:not([open]) { display: none }
 dialog { position: absolute; inset-inline: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background: canvas; color: canvastext }
-dialog:modal { position: fixed; inset-block: 0; max-width: calc(100% - 38px); max-height: calc(100% - 38px) }
+dialog:modal { position: fixed; inset-block: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em) }
 progress, meter { display: inline-block; width: 10em; height: 1em; vertical-align: -.2em } meter { width: 5em }
 [popover]:not(:popover-open, dialog[open]) { display: none }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: .25em; overflow: auto; color: canvastext; background: canvas }

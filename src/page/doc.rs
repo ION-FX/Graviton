@@ -2,7 +2,7 @@
 //! Script bindings and the event loop both work on this; nothing here calls into JS.
 use super::early::Early;
 use super::host::script_request;
-use super::images::{self, Images};
+use super::images::{self, Held, Images};
 use super::serve::{self, Seat};
 use super::stage::{Drawn, Stage};
 use super::{Msg, Open, Part};
@@ -10,9 +10,9 @@ use crate::css::cascade::{Env, Sheet, Stylist};
 use crate::css::media;
 use crate::css::parse::{forget_sheets, linked_sheet, parse_sheet_at, tokenize, valid_rules, Import, Rule, Tok};
 use crate::css::style::*;
-use crate::css::values::{Image, Len, Rgba};
+use crate::css::values::{Image, Len, Rgba, Units};
 use crate::dom::*;
-use crate::gfx::font::{Fonts, WebFont, WebState};
+use crate::gfx::font::{Fonts, Src, WebFont, WebState};
 use crate::gfx::damage::{compare, compare_moved};
 use crate::gfx::list::List;
 use crate::gfx::*;
@@ -879,7 +879,7 @@ impl Doc {
     pub fn fonts_busy(&self) -> bool {
         self.wants.values().any(|(w, _)| matches!(w, Want::Font(_)))
     }
-    /// Web fonts for a text in a font, or all: family, weight, style and state of each. With `ask`
+    /// Web fonts for a text in a font, or all: family, weight, style, state, width and letters of each. With `ask`
     /// those that are not there yet get loaded.
     pub fn font_faces(&mut self, font: &str, text: &str, ask: bool) -> Vec<String> {
         self.flush_style();
@@ -894,19 +894,22 @@ impl Doc {
         let state = |s: &WebState| match s {
             WebState::Idle => "unloaded",
             WebState::Loading => "loading",
-            WebState::Ready(_) => "loaded",
+            WebState::Ready(_) | WebState::Here(_) => "loaded",
             WebState::Failed => "error",
         };
         v.into_iter().map(|i| &self.fonts.web[i]).flat_map(|w| {
-            let weight = if w.weight.0 == w.weight.1 { w.weight.0.to_string() } else { format!("{} {}", w.weight.0, w.weight.1) };
-            [w.family.clone(), weight, if w.italic { "italic" } else { "normal" }.into(), state(&w.state).into()]
+            let wide = |v: i16| format!("{}%", 100. + v as f32 / 10.);
+            let wide = if w.wide.0 != w.wide.1 { format!("{} {}", wide(w.wide.0), wide(w.wide.1)) } else if w.wide.0 == 0 { "normal".into() } else { wide(w.wide.0) };
+            let span = |r: &(u32, u32)| if r.0 == r.1 { format!("U+{:X}", r.0) } else { format!("U+{:X}-{:X}", r.0, r.1) };
+            let letters = if w.ranges.is_empty() { "U+0-10FFFF".into() } else { w.ranges.iter().map(span).collect::<Vec<_>>().join(", ") };
+            [w.family.clone(), w.said.clone(), if w.italic { "italic" } else { "normal" }.into(), state(&w.state).into(), wide, letters]
         }).collect()
     }
     /// The contents of a font that script has, which its rule calls `u`.
     pub fn give_font(&mut self, u: &str, b: &[u8]) {
         self.flush_style();
         let data = crate::gfx::woff::to_sfnt(b).map(Arc::new);
-        for w in self.fonts.web.iter_mut().filter(|w| w.srcs.first().is_some_and(|s| s.0 == u)) {
+        for w in self.fonts.web.iter_mut().filter(|w| w.srcs.first().is_some_and(|s| s.is(u))) {
             w.state = data.clone().map_or(WebState::Failed, WebState::Ready);
         }
         self.fonts.invalidate();
@@ -981,14 +984,7 @@ impl Doc {
                 self.refresh_from(&v);
             }
             "link" => self.link_changed(n),
-            // Nothing is loaded for them here, but a page that has ruled them out hears of it as in other browsers.
-            t @ ("object" | "embed") if !self.csp.get().is_empty() && self.d.connected(n) => {
-                let u = self.d.attr(n, if t == "object" { "data" } else { "src" }).map(str::to_string);
-                if u.is_some() || self.d.attr(n, "type").is_some() {
-                    let u = u.and_then(|u| self.resolve(&u)).unwrap_or_else(|| self.site());
-                    self.may_load(Dir::Object, &u, &Trust::default());
-                }
-            }
+            "object" | "embed" if self.d.connected(n) => self.holder_changed(n),
             // Not one of a document that a script has parsed.
             "base" if self.d.connected(n) => {
                 if let Some(u) = self.base_says("href").and_then(|h| self.url.join(&h)) {
@@ -1001,6 +997,31 @@ impl Doc {
                 }
             }
             _ => {}
+        }
+    }
+    /// Finds out what an `<object>` or `<embed>` is to show, and starts to load it.
+    fn holder_changed(&mut self, n: NodeId) {
+        let u = self.d.attr(n, if self.d.tag(n) == "object" { "data" } else { "src" }).map(str::to_string);
+        // A page that has ruled them out hears also of what nobody could have shown.
+        let ok = u.is_none() && self.d.attr(n, "type").is_none() || {
+            let u = u.and_then(|u| self.resolve(&u)).unwrap_or_else(|| self.site());
+            self.may_load(Dir::Object, &u, &Trust::default())
+        };
+        let now = images::held(&self.d, n).filter(|_| ok).map(|h| h.0);
+        let was = match now {
+            Some(k) => self.imgs.held.insert(n, k),
+            None => self.imgs.held.remove(&n),
+        };
+        if was != now {
+            self.d.lay(n, BUILD);
+        }
+        if now == Some(Held::Picture) {
+            self.image_changed(n);
+        } else if self.imgs.of.remove(&n).is_some() {
+            self.d.lay(n, BUILD);
+        }
+        if was == Some(Held::Page) || now == Some(Held::Page) {
+            self.frame_news.push((n, was != now));
         }
     }
     /// From a `<meta>` or a header. The one that comes first counts.
@@ -1032,6 +1053,7 @@ impl Doc {
                 }
             }
             ("img" | "input" | "video" | "audio" | "source", "src" | "srcset" | "sizes" | "media" | "type" | "poster" | "loading" | "crossorigin") => self.discover_one(n),
+            ("object", "data" | "type") | ("embed", "src" | "type") => self.discover_one(n),
             ("iframe", "name") => self.frame_named(n),
             ("iframe", "src" | "srcdoc") if self.d.connected(n) => self.frame_news.push((n, false)),
             ("link", "href" | "rel" | "as" | "imagesrcset") => self.link_changed(n),
@@ -1075,7 +1097,7 @@ impl Doc {
         self.imgs.of.insert(n, (u.clone(), k));
         if self.imgs.begin(u.clone()) {
             // A script may not have said everything about the picture yet.
-            self.soon.push((u, if self.d.tag(n) == "input" { "input" } else if self.d.tag(n) == "video" { "video" } else { "img" }));
+            self.soon.push((u, ["input", "video", "object", "embed"].into_iter().find(|t| self.d.tag(n) == *t).unwrap_or("img")));
             if self.parsing {
                 self.ask_images();
             }
@@ -1143,7 +1165,9 @@ impl Doc {
         let Some(u) = self.resolve(u) else { return false };
         let r = image_request(u, how, self.site());
         let note = Some(Note { to: self.tally.clone(), by, held: false });
-        self.request(Request { note, ..r }, Want::Image(key.clone()));
+        // That it may be there has been asked already, but not for where it may be sent on to.
+        let guard = matches!(by, "object" | "embed").then(|| self.guard(Dir::Object, Trust::default())).flatten();
+        self.request(Request { note, guard, ..r }, Want::Image(key.clone()));
         true
     }
     pub fn image_done(&mut self, u: &str, r: Option<Response>) {
@@ -1166,7 +1190,7 @@ impl Doc {
             }
         }
         // `content: url(…)`, maybe of a picture that an element shows too.
-        let made = |b: &LBox| b.node == 0 && matches!(b.style.bg_image.first(), Some(Some(Image::Url(v))) if *self.imgs.resolve(v) == *u);
+        let made = |b: &LBox| b.node == 0 && matches!(b.style.bg_image.first(), Some(Some(Image::Url(v))) if *self.imgs.resolve(v) == *u) || b.style.picture().is_some_and(|v| *self.imgs.resolve(v) == *u);
         self.need_layout |= self.l.gen_images && (nodes.is_empty() || self.l.b.iter().any(made));
         self.need_paint = true;
         // Nobody hears about posters. Without one, the first picture shows.
@@ -1562,14 +1586,19 @@ impl Doc {
         let mut old: Vec<Option<WebFont>> = std::mem::take(&mut self.fonts.web).into_iter().map(Some).collect();
         let mut to = vec![None; old.len()];
         for f in faces {
-            let (state, tried) = match old.iter().position(|o| o.as_ref().is_some_and(|o| o.family == f.family && o.weight == f.weight && o.italic == f.italic && o.wide == f.wide && o.srcs == f.srcs)) {
+            let (state, tried) = match old.iter().position(|o| o.as_ref().is_some_and(|o| o.family == f.family && o.weight == f.weight && o.italic == f.italic && o.wide == f.wide && o.fit == f.fit && o.srcs == f.srcs)) {
                 Some(i) => {
                     to[i] = Some(self.fonts.web.len());
                     old[i].take().map_or((WebState::Idle, 0), |o| (o.state, o.tried))
                 }
                 None => (WebState::Idle, 0),
             };
-            self.fonts.web.push(WebFont { family: f.family, weight: f.weight, italic: f.italic, wide: f.wide, ranges: f.ranges, srcs: f.srcs, tried, state });
+            let mut w = WebFont { family: f.family, weight: f.weight, said: f.said, italic: f.italic, wide: f.wide, ranges: f.ranges, srcs: f.srcs, fit: f.fit, tried, state };
+            // What the system has is there at once.
+            if matches!((&w.state, w.srcs.first()), (WebState::Idle, Some(Src::Local(_)))) {
+                w.next();
+            }
+            self.fonts.web.push(w);
         }
         self.fonts.wanted.clear();
         self.fonts.moved(&to);
@@ -1584,12 +1613,15 @@ impl Doc {
             if matches!(w.state, WebState::Ready(_) | WebState::Failed) {
                 continue;
             }
-            let ok = |f: &Option<String>| f.as_ref().is_none_or(|f| matches!(f.trim_end_matches("-variations"), "woff2" | "woff" | "truetype" | "opentype"));
-            let Some((i, src)) = w.srcs.iter().enumerate().skip(w.tried).find(|(_, s)| ok(&s.1)).map(|(i, s)| (i, s.0.clone())) else {
-                w.state = WebState::Failed;
+            if matches!(w.state, WebState::Here(_)) {
+                continue;
+            }
+            let Some(src) = w.next().map(str::to_string) else {
+                self.new_fonts = true;
+                self.fonts.invalidate();
+                self.need_layout = true;
                 continue;
             };
-            w.tried = i;
             w.state = WebState::Loading;
             if self.wants.values().any(|(w, _)| matches!(w, Want::Font(u) if *u == src)) {
                 continue;
@@ -1603,7 +1635,7 @@ impl Doc {
     pub fn font_done(&mut self, u: &str, b: Option<Vec<u8>>) {
         let data = b.map(Arc::new);
         for w in self.fonts.web.iter_mut() {
-            if matches!(w.state, WebState::Loading) && w.srcs.get(w.tried).is_some_and(|s| s.0 == u) {
+            if matches!(w.state, WebState::Loading) && w.srcs.get(w.tried).is_some_and(|s| s.is(u)) {
                 // If this one does not work, the next may.
                 w.tried += data.is_none() as usize;
                 w.state = data.clone().map_or(if w.tried < w.srcs.len() { WebState::Idle } else { WebState::Failed }, WebState::Ready);
@@ -1629,7 +1661,10 @@ impl Doc {
         let fonts = &mut self.fonts;
         if self.st.measure(again, |(f, w, i)| {
             let s = fonts.set(f, *w, *i, &Default::default(), false);
-            fonts.shape(&s, 100., "0").iter().map(|g| g.adv).sum::<f32>() / 100.
+            let mut wide = |t: &str| fonts.shape(&s, 100., t).iter().map(|g| g.adv).sum::<f32>() / 100.;
+            let (ch, ic) = (wide("0"), wide("水"));
+            let (ex, cap, line) = fonts.heights(&s);
+            Units { ch, ex, cap, ic: if ic > 0. { ic } else { 1. }, line }
         }) {
             self.d.full_restyle = true;
             self.st.restyle(&mut self.d);
@@ -1710,7 +1745,7 @@ impl Doc {
     /// Brings layout up to date with the tree and styles.
     pub fn flush(&mut self) {
         self.flush_style();
-        if !self.need_layout && !self.d.relayout && self.d.moved.is_empty() {
+        if !self.need_layout && !self.d.relayout && self.d.moved.is_empty() && !self.l.again {
             return;
         }
         self.need_paint = true;
@@ -2022,6 +2057,12 @@ impl Doc {
             }
         }
     }
+    /// A script asks something of an animation in a drawing, or of a drawing.
+    pub fn smil(&mut self, n: NodeId, what: crate::svg::smil::Ask) -> f64 {
+        self.flush_style();
+        let now = self.st.now.max(self.t0.elapsed().as_secs_f64());
+        self.st.ask(&mut self.d, now, n, what)
+    }
     pub fn animating(&self) -> bool {
         self.st.animating() || !self.glides.is_empty()
     }
@@ -2033,10 +2074,13 @@ impl Doc {
 
     /// Box whose scroll position belongs to `n`; the viewport for the root element.
     pub fn scroll_box(&self, n: NodeId) -> Option<BoxId> {
-        if n == 0 || n == self.d.html() || (n == self.d.body() && self.d.quirks) {
+        if n == 0 || n == self.d.html() {
             return Some(0);
         }
         let b = self.l.box_of(n);
+        if n == self.d.body() && self.d.quirks && (b == 0 || !self.l.b[b as usize].style.scrolls()) {
+            return Some(0);
+        }
         (b != 0 && self.l.b[b as usize].style.scrolls()).then_some(b)
     }
     pub fn scroll(&self, n: NodeId) -> (f32, f32) {
@@ -2047,7 +2091,8 @@ impl Doc {
         let n = if b == 0 { self.d.html() } else { n };
         let (mx, my) = self.l.max_scroll(b);
         let k = self.scale;
-        let v = ((self.l.within(b, x, mx) * k).round() / k, (y.clamp(0., my) * k).round() / k);
+        let v = self.l.within(b, (x, y), (mx, my));
+        let v = ((v.0 * k).round() / k, (v.1 * k).round() / k);
         let old = self.l.scroll_of(&self.d, b);
         let Some(e) = self.d.el_mut(n) else { return false };
         // It may have been further than there is something now.
@@ -2057,6 +2102,7 @@ impl Doc {
             return false;
         }
         self.need_paint = true;
+        self.l.follow(&self.d, true);
         if !self.scroll_events.contains(&n) {
             self.scroll_events.push(n);
         }
@@ -2072,29 +2118,35 @@ impl Doc {
             self.scroll_ends.push(n);
         }
     }
-    pub fn scroll_to(&mut self, n: NodeId, x: f32, y: f32, smooth: bool) {
+    /// Without `smooth`, the style of what scrolls has the say.
+    pub fn scroll_to(&mut self, n: NodeId, x: f32, y: f32, smooth: Option<bool>) {
+        let smooth = smooth.unwrap_or_else(|| {
+            let n = if n == 0 || self.scroll_box(n) == Some(0) { self.d.html() } else { n };
+            self.st.styles.get(n as usize).is_some_and(|s| s.as_ref().is_some_and(|s| s.own.is_some() && s.kept("scroll-behavior").is_some_and(|v| &**v == "smooth")))
+        });
         let from = self.scroll(n);
         let to = (if x.is_nan() { from.0 } else { x }, if y.is_nan() { from.1 } else { y });
         self.glides.remove(&n);
         if smooth && self.visible && !self.st.env.reduced_motion {
             if let Some(b) = self.scroll_box(n) {
-                let (mx, my) = self.l.max_scroll(b);
-                self.glides.insert(n, (from, (self.l.within(b, to.0, mx), to.1.clamp(0., my)), self.st.now));
+                self.glides.insert(n, (from, self.l.within(b, to, self.l.max_scroll(b)), self.st.now));
             }
         } else {
             self.set_scroll(n, to.0, to.1);
         }
     }
 
-    pub fn scroll_into_view(&mut self, n: NodeId, block: &str, inline: &str, smooth: bool) {
+    pub fn scroll_into_view(&mut self, n: NodeId, block: &str, inline: &str, smooth: Option<bool>) {
         self.flush();
         let b = self.l.box_of(n);
         if b != 0 {
-            self.bring(b, |d| d.l.bounding(&d.d, n), block, inline, smooth);
+            let [t, r, l, u] = ["top", "right", "bottom", "left"].map(|side| self.l.b[b as usize].style.kept_len(&format!("scroll-margin-{side}")).map_or(0., |l| l.px(0.)));
+            let around = |q: Rect| Rect::new(q.x - u, q.y - t, (q.w + u + r).max(0.), (q.h + t + l).max(0.));
+            self.bring(b, |d| around(d.l.bounding(&d.d, n)), block, inline, smooth);
         }
     }
     /// Scrolls whatever is around the box `b` so that `what` can be seen.
-    pub(super) fn bring(&mut self, mut b: BoxId, what: impl Fn(&Self) -> Rect, block: &str, inline: &str, smooth: bool) {
+    pub(super) fn bring(&mut self, mut b: BoxId, what: impl Fn(&Self) -> Rect, block: &str, inline: &str, smooth: Option<bool>) {
         loop {
             let fixed = self.l.b[b as usize].style.position == Position::Fixed;
             b = self.l.b[b as usize].cp;
@@ -2106,8 +2158,24 @@ impl Doc {
                 continue;
             }
             let r = what(self);
-            let port = if b == 0 { Rect::new(0., 0., self.vw, self.vh) } else { self.l.rect(&self.d, b) };
+            let port = if b == 0 {
+                Rect::new(0., 0., self.vw, self.vh)
+            } else {
+                // What is scrolled is seen between the borders.
+                let (r, [t, e, u, l]) = (self.l.rect(&self.d, b), self.l.b[b as usize].bw);
+                Rect::new(r.x + l, r.y + t, (r.w - l - e).max(0.), (r.h - t - u).max(0.))
+            };
             let node = if b == 0 { 0 } else { self.l.b[b as usize].node };
+            // What is at the edges, like a bar that stays at the top, can take room away.
+            let port = match self.st.styles.get(if b == 0 { self.d.html() } else { node } as usize).cloned().flatten().filter(|s| s.own.is_some()) {
+                Some(s) => {
+                    let [t, r, b, l] = ["top", "right", "bottom", "left"].map(|side| s.kept_len(&format!("scroll-padding-{side}")));
+                    let px = |l: Option<Len>, of: f32| l.and_then(|l| l.resolve(Some(of))).unwrap_or(0.).max(0.);
+                    let (l, t) = (px(l, port.w), px(t, port.h));
+                    Rect::new(port.x + l, port.y + t, (port.w - l - px(r, port.w)).max(0.), (port.h - t - px(b, port.h)).max(0.))
+                }
+                None => port,
+            };
             let (sx, sy) = self.scroll(node);
             let ax = |how: &str, p: f32, s: f32, vp: f32, vs: f32| match how {
                 "start" => p - vp,
@@ -2230,6 +2298,7 @@ impl Doc {
             self.imgs.shut.retain(|s| *s != n);
             self.imgs.canvas.remove(&n);
             self.imgs.film.remove(&n);
+            self.imgs.held.remove(&n);
             self.sources.remove(&n);
             self.adopted.remove(&n);
             self.glides.remove(&n);

@@ -205,7 +205,7 @@ What is there, but not as in Chrome:
 - What a removed extension has kept in `localStorage` or IndexedDB is not deleted with it. `chrome.storage` is.
 - The engine is not Chrome's either. What [is missing](../README.md#what-is-missing) for websites is missing for extensions.
 
-Graviton does not pretend to be Chrome. An extension that looks for the name of the browser finds Graviton.
+Graviton does not pretend to be Chrome. An extension that looks for the name of the browser finds Graviton, and the words of Firefox that many sites ask for.
 
 ## Extensions of others
 

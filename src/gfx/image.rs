@@ -1,4 +1,5 @@
 //! Raster image decoding (PNG, JPEG, WebP, GIF, BMP, ICO) and resampling.
+use crate::media::avif;
 use super::canvas::{Bitmap, IRect};
 use super::{moving, row};
 
@@ -125,6 +126,8 @@ pub fn dimensions(b: &[u8]) -> Option<(u32, u32)> {
         let e = best_ico(b)?;
         let f = |v: u8| if v == 0 { 256 } else { v as u32 };
         (f(b[e]), f(b[e + 1]))
+    } else if avif::is(b) {
+        avif::size(b)?
     } else {
         return None;
     };
@@ -144,6 +147,8 @@ pub fn decode(b: &[u8]) -> Option<Bitmap> {
         decode_webp(b)
     } else if b.starts_with(b"BM") {
         decode_dib(b.get(14..)?, Some((le32(b, 10)? as usize).checked_sub(14)?), false)
+    } else if avif::is(b) {
+        avif::decode(b, false)
     } else {
         let e = best_ico(b)?;
         let (len, off) = (le32(b, e + 8)? as usize, le32(b, e + 12)? as usize);
@@ -163,6 +168,8 @@ pub fn decode_plain(b: &[u8]) -> Option<Bitmap> {
         png::<true>(b).map(|p| turn(p, turned(b)))
     } else if b.starts_with(b"RIFF") {
         webp::<true>(b)
+    } else if avif::is(b) {
+        avif::decode(b, true)
     } else {
         // Of these all pixels are either there or not, but for icons.
         decode(b)
@@ -530,7 +537,7 @@ pub fn crc(b: &[u8]) -> u32 {
 
 /// Decodes a picture of any supported kind into a small square PNG (for tab icons).
 pub fn icon_png(b: &[u8], size: i32) -> Option<Vec<u8>> {
-    let bm = if is_svg(b) { crate::svg::SvgImage::parse(b)?.render(size, size, &mut Default::default()) } else { decode(b)? };
+    let bm = if is_svg(b) { crate::svg::SvgImage::parse(b)?.plain().render(size, size, &mut Default::default()) } else { decode(b)? };
     let k = size as f32 / bm.w.max(bm.h).max(1) as f32;
     let bm = if k < 1. { resize(&bm, ((bm.w as f32 * k) as i32).max(1), ((bm.h as f32 * k) as i32).max(1)) } else { bm };
     Some(encode_png(&bm))

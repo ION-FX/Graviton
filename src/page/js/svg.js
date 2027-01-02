@@ -137,7 +137,7 @@ def(SVGGeometryElement.prototype, {
   isPointInFill(p = {}) { return shapeIn(this, p, false); }, isPointInStroke(p = {}) { return shapeIn(this, p, true); },
   getTotalLength() { return N.pathLen(shapePath(this), -1)[0]; }, getPointAtLength(l) { const p = N.pathLen(shapePath(this), +l); return new DOMPoint(p[1], p[2]); },
 });
-// ---- the drawing itself, and what moves in it. Animations of SVG do not run here, so its clock stands still.
+// ---- the drawing itself, and what moves in it.
 consts(SVGSVGElement, 'SVG_ZOOMANDPAN_', 'UNKNOWN DISABLE MAGNIFY'); consts(svgProto.view, 'SVG_ZOOMANDPAN_', 'UNKNOWN DISABLE MAGNIFY');
 const panOf = { get zoomAndPan() { return N.attr(this[I], 'zoomAndPan') === 'disable' ? 1 : 2; }, set zoomAndPan(v) { v = enumOf(v); if (v === 1 || v === 2) setAttr(this, 'zoomAndPan', v === 1 ? 'disable' : 'magnify'); } };
 def(SVGSVGElement.prototype, panOf); def(svgProto.view.prototype, panOf);
@@ -145,14 +145,15 @@ def(SVGSVGElement.prototype, {
   get currentScale() { return this._cs ?? 1; }, set currentScale(v) { hide(this, '_cs', +v); }, get currentTranslate() { return this._ct || (hide(this, '_ct', new DOMPoint()), this._ct); },
   createSVGNumber() { return numberOf(0); }, createSVGLength() { return lengthOf(this, 'x', '0'); }, createSVGAngle() { return made1(SVGAngle, [null, '0']); },
   suspendRedraw(ms) { return 1; }, unsuspendRedraw(id) { }, unsuspendRedrawAll() { }, forceRedraw() { }, deselectAll() { selection.removeAllRanges(); },
-  pauseAnimations() { hide(this, '_pa', true); }, unpauseAnimations() { hide(this, '_pa', false); }, animationsPaused() { return !!this._pa; }, getCurrentTime() { return this._tm || 0; }, setCurrentTime(s) { hide(this, '_tm', Math.max(0, +s)); },
+  pauseAnimations() { hide(this, '_pa', true); N.smil(this[I], 2, 0); }, unpauseAnimations() { hide(this, '_pa', false); N.smil(this[I], 3, 0); }, animationsPaused() { return !!this._pa; },
+  getCurrentTime() { return N.smil(this[I], 0, 0); }, setCurrentTime(s) { s = Math.fround(+s); if (!isFinite(s)) throw new TypeError('The provided float value is non-finite.'); N.smil(this[I], 1, Math.max(0, s)); },
 });
 const smil = named.SVGAnimationElement, seconds = t => { const m = /^\s*(\d+(?:\.\d+)?)\s*(h|min|s|ms|)\s*$/.exec(t || ''); return m ? m[1] * { h: 3600, min: 60, s: 1, '': 1, ms: .001 }[m[2]] : NaN; };
 def(smil.prototype, {
   get targetElement() { const h = N.attr(this[I], 'href') || N.attr(this[I], 'xlink:href'); return h ? h[0] === '#' ? idIn(this, h.slice(1)) : null : this.parentElement; },
-  getStartTime() { const t = seconds(N.attr(this[I], 'begin') || '0'); if (isNaN(t)) throw new DOMException('No current interval.', 'InvalidStateError'); return t; }, getCurrentTime() { const s = this.ownerSVGElement; return s ? s.getCurrentTime() : 0; },
+  getStartTime() { const t = N.smil(this[I], 6, 0); if (isNaN(t)) throw new DOMException('No current interval.', 'InvalidStateError'); return t; }, getCurrentTime() { const s = this.ownerSVGElement; return s ? s.getCurrentTime() : 0; },
   getSimpleDuration() { const t = seconds(N.attr(this[I], 'dur')); if (isNaN(t)) throw new DOMException('The simple duration is not determined on the given element.', 'NotSupportedError'); return t; },
-  beginElement() { }, beginElementAt(s) { }, endElement() { }, endElementAt(s) { },
+  beginElement() { N.smil(this[I], 4, 0); }, beginElementAt(s) { N.smil(this[I], 4, +s || 0); }, endElement() { N.smil(this[I], 5, 0); }, endElementAt(s) { N.smil(this[I], 5, +s || 0); },
 });
 addHandlers(smil.prototype, ['begin', 'end', 'repeat']);
 }

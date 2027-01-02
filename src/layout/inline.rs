@@ -140,6 +140,9 @@ struct Vm {
     bot: f32,
 }
 
+/// Heights of letters up to which a line can be cut; whatever else there is means those of the font.
+const EDGES: [&str; 4] = ["text", "cap", "ex", "alphabetic"];
+
 impl Lx<'_> {
     /// Collects a block's inline-level descendants into one context, collapsing whitespace.
     pub(super) fn inline_ctx(&mut self, b: BoxId) {
@@ -512,6 +515,35 @@ impl Lx<'_> {
         Vm { m, top, bot: lh - top }
     }
 
+    /// Up to how far above the first baseline and below the last one a box reaches, where `text-box-trim` cuts it.
+    fn trimmed(&self, b: BoxId, root: &Vm) -> (Option<f32>, Option<f32>) {
+        let m = &root.m;
+        let to = |i: u8| match EDGES[i as usize] {
+            "cap" => Some(m.caps),
+            "ex" => Some(m.x_height),
+            "alphabetic" => Some(0.),
+            _ => None,
+        };
+        let (over, under) = self.cut(b);
+        (over.map(|i| to(i).unwrap_or(m.asc)), under.map(|i| to(i).unwrap_or(m.desc)))
+    }
+    /// The same by the places of the names in `EDGES`.
+    pub(super) fn cut(&self, b: BoxId) -> (Option<u8>, Option<u8>) {
+        let x = &self.b[b as usize];
+        if x.inl.is_none() {
+            return (None, None);
+        }
+        let (mut cut, mut ends) = (x.style.text_box(), (true, true));
+        if x.node == 0 && cut.is_none() {
+            // Text beside blocks.
+            let p = &self.b[x.parent as usize];
+            (cut, ends) = (p.style.text_box(), (p.kids.first() == Some(&b), p.kids.last() == Some(&b)));
+        }
+        let Some((over, under)) = cut else { return (None, None) };
+        let at = |e: Option<&str>, here: bool| e.filter(|_| here).map(|e| EDGES.iter().position(|n| *n == e).unwrap_or(0) as u8);
+        (at(over, ends.0), at(under, ends.1))
+    }
+
     /// The narrowest measure that needs no more lines than `iw` does, for `text-wrap: balance`.
     fn balanced(&self, toks: &[Tok], iw: f32, indent: f32) -> Option<f32> {
         if toks.len() > 400 || toks.iter().any(|t| matches!(t.k, TK::Float | TK::Br)) {
@@ -579,6 +611,7 @@ impl Lx<'_> {
         for i in 0..self.b[b as usize].inl.as_ref().unwrap().items.len() {
             match self.b[b as usize].inl.as_ref().unwrap().items[i] {
                 Item::Text { b: k, .. } | Item::Open(k) => self.clear(k),
+                Item::Br(k) => (self.b[k as usize].h, self.b[k as usize].base) = (0., None),
                 Item::Atom(k) | Item::Abs(k) | Item::Float(k) => self.put(k, 0., 0.),
                 _ => {}
             }
@@ -598,6 +631,8 @@ impl Lx<'_> {
             }
         }
         let root = self.vm(b);
+        let (over, under) = self.trimmed(b, &root);
+        let quirks = self.d.thin;
         let limit = if st.balance { self.balanced(&toks, iw, st.text_indent.px(iw)) } else { None }.unwrap_or(f32::INFINITY);
         let mut lines: Vec<Line> = vec![];
         let mut open: Vec<Open> = vec![];
@@ -610,7 +645,10 @@ impl Lx<'_> {
         let ellipsis = dots(&st) || x.node == 0 && dots(&self.b[x.parent as usize].style);
         while i < toks.len() {
             let indent = if i == 0 { st.text_indent.px(iw) } else { 0. };
-            let lh = root.top + root.bot;
+            // How far what is in the line reaches, for the floats beside all of it.
+            let mut ends = if quirks { (0f32, 0f32) } else { (root.top, root.bot) };
+            let mut lh = ends.0 + ends.1;
+            let mut of = 0;
             let (mut l, mut r) = bfc.band(oy + y, lh, ox, ox + iw);
             let (mut w, mut any, mut brk, mut j) = (indent, false, None, i);
             let mut forced = false;
@@ -661,6 +699,24 @@ impl Lx<'_> {
                         }
                     }
                     TK::Word | TK::Atom => {
+                        if (t.k == TK::Atom || t.b != of) && bfc.below(oy + y + lh) {
+                            of = t.b;
+                            let (up, down) = self.spans(b, t, &root);
+                            ends = (ends.0.max(up), ends.1.max(down));
+                            if ends.0 + ends.1 > lh + 0.01 {
+                                lh = ends.0 + ends.1;
+                                let was = (l, r);
+                                (l, r) = bfc.band(oy + y, lh, ox, ox + iw);
+                                if was != (l, r) && any {
+                                    // What is there already may not fit beside the floats further down.
+                                    toks[i..j].iter_mut().filter(|t| below.contains(&t.b)).for_each(|t| t.done = false);
+                                    below.clear();
+                                    (w, any, brk, j, of) = (indent, false, None, i, 0);
+                                    continue;
+                                }
+                            }
+                        }
+                        let t = &toks[j];
                         if w + t.w > (r - l).min(limit) + 0.02 {
                             if let Some(b) = brk {
                                 break b;
@@ -727,7 +783,7 @@ impl Lx<'_> {
             let row = self.b[b as usize].inl.as_ref().unwrap().order.is_some().then(|| Row::new(&toks[i..end]));
             // Of plain text each paragraph has a direction of its own.
             let (rtl, ordered) = (row.as_ref().is_some_and(|r| r.rtl), row.is_some());
-            let mut line = self.build_line(b, &toks[i..end], &mut open, &root, indent, row.map(|r| (r, hyphen)));
+            let mut line = self.build_line(b, &toks[i..end], &mut open, &root, (lines.is_empty(), indent), row.map(|r| (r, hyphen)));
             let avail = r - l;
             // What was too long starts at the edge, however much room the ellipsis leaves.
             let mut free = avail - line.w;
@@ -738,8 +794,10 @@ impl Lx<'_> {
                 self.hyphen(b, w, &mut line);
             }
             free = free.min(avail - line.w);
-            let align = match st.text_align {
-                TextAlign::Justify if rtl && (last || forced || free <= 0.) => TextAlign::Right,
+            let tail = if last || forced { st.last_align() } else { None };
+            let stop = (last || forced) && tail.is_none();
+            let align = match tail.unwrap_or(st.text_align) {
+                TextAlign::Justify if rtl && (stop || free <= 0.) => TextAlign::Right,
                 TextAlign::Start if rtl => TextAlign::Right,
                 TextAlign::End => if rtl { TextAlign::Left } else { TextAlign::Right },
                 a => a,
@@ -749,12 +807,21 @@ impl Lx<'_> {
             match align {
                 TextAlign::Center => dx += (free / 2.).max(0.),
                 TextAlign::Right => dx += if rtl { free } else { free.max(0.) },
-                TextAlign::Justify if !last && !forced && free > 0. => justify(&mut line, free, &self.b[b as usize].inl.as_ref().unwrap().text),
+                TextAlign::Justify if !stop && free > 0. => justify(&mut line, free, &self.b[b as usize].inl.as_ref().unwrap().text),
                 _ => {}
+            }
+            if let Some(a) = over.filter(|_| lines.is_empty()) {
+                y -= line.base - a;
             }
             self.shift_line(&mut line, left + dx, top + y, left);
             y += line.h;
             let br = line.br;
+            if self.b[br as usize].kind == Kind::Br {
+                // It takes no room, but pages ask where it is: as high as its letters would be.
+                let m = self.vm(br).m;
+                let x = &mut self.b[br as usize];
+                (x.h, x.base) = (m.asc + m.desc, Some(m.asc));
+            }
             lines.push(line);
             for k in below {
                 self.place_float(k, iw, ih, bfc, ox, oy, oy + y, left, top);
@@ -767,7 +834,24 @@ impl Lx<'_> {
                 break;
             }
         }
-        // Union of fragments gives inline boxes their geometry.
+        if let (Some(a), Some(l)) = (under, lines.last()) {
+            y = (y - (l.y + l.h - l.base - a)).max(0.);
+        }
+        self.bound_lines(b, &lines);
+        let x = &mut self.b[b as usize];
+        x.base = lines.first().map(|l| l.base);
+        x.last_base = lines.last().map(|l| l.base);
+        let inl = x.inl.as_mut().unwrap();
+        lines.shrink_to_fit();
+        inl.lines = lines;
+        inl.rects.set(None);
+        // Words cut to fit this width must not stay so for another one.
+        inl.toks = if cut { None } else { Some(toks) };
+        y
+    }
+
+    /// Union of fragments gives inline boxes their geometry.
+    pub(super) fn bound_lines(&mut self, b: BoxId, lines: &[Line]) {
         let mut seen: HashMap<BoxId, Rect> = HashMap::default();
         for f in lines.iter().flat_map(|l| &l.frags) {
             // An ellipsis may belong to the container itself.
@@ -785,26 +869,71 @@ impl Lx<'_> {
             (c.w, c.h) = (r.w, r.h);
             self.grow(k);
         }
-        let x = &mut self.b[b as usize];
-        x.base = lines.first().map(|l| l.base);
-        x.last_base = lines.last().map(|l| l.base);
-        let inl = x.inl.as_mut().unwrap();
-        lines.shrink_to_fit();
-        inl.lines = lines;
-        inl.rects.set(None);
-        // Words cut to fit this width must not stay so for another one.
-        inl.toks = if cut { None } else { Some(toks) };
-        y
+    }
+
+    /// How far above and below the baseline of a line in `b` a word or a box reaches.
+    fn spans(&mut self, b: BoxId, t: &Tok, root: &Vm) -> (f32, f32) {
+        if t.k != TK::Atom {
+            let v = self.vm(t.b);
+            return (v.top, v.bot);
+        }
+        let (asc, desc) = self.stands(t.b);
+        let lh = if self.b[t.b as usize].style.valign_len.as_ref().is_some_and(|l| l.has_pct()) { let v = self.vm(t.b); v.top + v.bot } else { 0. };
+        let (s, fs) = (&self.b[t.b as usize].style, self.b[b as usize].style.font_size);
+        if matches!(s.vertical_align, VAlign::Top | VAlign::Bottom) && s.valign_len.is_none() {
+            return (asc + desc - root.bot, root.bot);
+        }
+        let sh = Self::valign(s, (&root.m, fs), asc, desc, lh);
+        (asc - sh, desc + sh)
+    }
+    /// How far a box in a line reaches above and below its own baseline, margins included.
+    fn stands(&self, b: BoxId) -> (f32, f32) {
+        let e = &self.b[b as usize];
+        let mh = e.h + e.m[0] + e.m[2];
+        let bl = match (&e.kind, e.style.scrolls() && !e.shrink && !matches!(e.kind, Kind::Flex | Kind::Grid)) {
+            // Those of the system stand on the line, whatever room is below them.
+            (Kind::Rep(Rep::Control), _) if e.style.appearance && self.d.tag(e.node) == "input" => {
+                let swatch = self.d.attr(e.node, "type").is_some_and(|t| t.eq_ignore_ascii_case("color"));
+                e.m[0] + e.h - if swatch { e.bw[2] + e.pad[2] + 4. } else { 0. }
+            }
+            (Kind::Rep(_), _) | (_, true) => mh,
+            (Kind::Flex | Kind::Grid | Kind::Table, _) => e.base.map_or(mh, |b| b + e.m[0]),
+            _ => e.last_base.map_or(mh, |b| b + e.m[0]),
+        };
+        (bl, mh - bl)
     }
 
     /// Positions tokens on one line. Coordinates start at (0, 0) = line's top-left. If not all of it runs from left to
     /// right, there is a `Row`, with the hyphen that the line ends with.
-    fn build_line(&mut self, ifc: BoxId, toks: &[Tok], open: &mut Vec<Open>, root: &Vm, indent: f32, row: Option<(Row, Option<(BoxId, f32)>)>) -> Line {
+    fn build_line(&mut self, ifc: BoxId, toks: &[Tok], open: &mut Vec<Open>, root: &Vm, (first, indent): (bool, f32), row: Option<(Row, Option<(BoxId, f32)>)>) -> Line {
         let (mut row, hyphen) = row.map_or((None, None), |r| (Some(r.0), r.1));
         let mut frags: Vec<Frag> = vec![];
         let mut x = indent;
+        // In the quirks modes only text, the marker of a list and edges make a line as high as the font wants it.
+        let said: Option<Vec<BoxId>> = self.d.thin.then(|| {
+            let end = toks.iter().rposition(|t| t.k == TK::Word || t.k == TK::Atom).unwrap_or(0);
+            let solid = toks.iter().position(|t| t.k == TK::Word || t.k == TK::Atom).unwrap_or(toks.len());
+            let mut l: Vec<BoxId> = vec![];
+            for (n, t) in toks.iter().enumerate() {
+                let counts = match t.k {
+                    TK::Word => true,
+                    TK::Space => self.b[t.b as usize].style.ws_pre || n > solid && n < end,
+                    TK::Open => self.edge(t.b, true) != 0. || self.edge(t.b, false) != 0.,
+                    // A break counts only where there is nothing else.
+                    TK::Br => solid == toks.len(),
+                    _ => false,
+                };
+                if counts {
+                    l.push(if t.k == TK::Open { t.b } else { self.b[t.b as usize].parent });
+                }
+            }
+            l
+        });
+        let heavy = |b: BoxId| said.as_ref().is_none_or(|l| l.contains(&b));
+        let some = |e: (f32, f32)| if e.0 + e.1 > f32::NEG_INFINITY { e } else { (0., 0.) };
+        let none = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         // Extents above and below the root baseline.
-        let (mut up, mut down) = (root.top, root.bot);
+        let (mut up, mut down) = if heavy(ifc) || first && self.b[ifc as usize].marker.is_some() { (root.top, root.bot) } else { none };
         let mut late: Vec<(usize, bool)> = vec![];
         // Inline boxes at the top or bottom of the line, with all that is in them: where their
         // fragments begin and end and how far they reach. The extents above are theirs meanwhile.
@@ -815,10 +944,12 @@ impl Lx<'_> {
             let v = self.vm(o.b);
             if side.is_none() && to_side(&self.b[o.b as usize].style) {
                 side = Some((o.b, frags.len(), up, down));
-                (up, down) = (v.top, v.bot);
+                (up, down) = if heavy(o.b) { (v.top, v.bot) } else { none };
             }
-            up = up.max(v.top - o.shift);
-            down = down.max(v.bot + o.shift);
+            if heavy(o.b) {
+                up = up.max(v.top - o.shift);
+                down = down.max(v.bot + o.shift);
+            }
             o.f = frags.len();
             row.iter_mut().for_each(|r| r.open(o.b, o.f, o.rel.0, false));
             let e = &self.b[o.b as usize];
@@ -854,7 +985,7 @@ impl Lx<'_> {
                     let mut sh = shift + Self::valign(&e.style, (&pm, fs), v.top, v.bot, v.top + v.bot);
                     if side.is_none() && to_side(&e.style) {
                         side = Some((t.b, frags.len(), up, down));
-                        (up, down, sh) = (v.top, v.bot, 0.);
+                        ((up, down), sh) = (if heavy(t.b) { (v.top, v.bot) } else { none }, 0.);
                     }
                     let (mut rel, mut layer) = (rel, layer);
                     if e.style.position == Position::Relative {
@@ -866,8 +997,10 @@ impl Lx<'_> {
                         layer = t.b;
                     }
                     let (pt, pb) = (e.bw[0] + e.pad[0], e.bw[2] + e.pad[2]);
-                    up = up.max(v.top - sh);
-                    down = down.max(v.bot + sh);
+                    if heavy(t.b) {
+                        up = up.max(v.top - sh);
+                        down = down.max(v.bot + sh);
+                    }
                     x += e.m[3];
                     row.iter_mut().for_each(|r| r.open(t.b, frags.len(), rel.0, true));
                     open.push(Open { b: t.b, f: frags.len(), shift: sh, rel, layer });
@@ -887,6 +1020,7 @@ impl Lx<'_> {
                     }
                     x += e.m[1];
                     if let Some((_, at, u, d)) = side.take_if(|s| s.0 == t.b) {
+                        (up, down) = some((up, down));
                         apart.push((at..frags.len(), e.style.vertical_align == VAlign::Top, up, down));
                         (up, down) = (u, d);
                     }
@@ -935,19 +1069,8 @@ impl Lx<'_> {
                     };
                     let fs = self.b[open.last().map_or(ifc, |o| o.b) as usize].style.font_size;
                     let lh = if self.b[t.b as usize].style.valign_len.as_ref().is_some_and(|l| l.has_pct()) { let v = self.vm(t.b); v.top + v.bot } else { 0. };
+                    let (asc, desc) = self.stands(t.b);
                     let e = &self.b[t.b as usize];
-                    let mh = e.h + e.m[0] + e.m[2];
-                    let bl = match (&e.kind, e.style.scrolls() && !e.shrink && !matches!(e.kind, Kind::Flex | Kind::Grid)) {
-                        // Those of the system stand on the line, whatever room is below them.
-                        (Kind::Rep(Rep::Control), _) if e.style.appearance && self.d.tag(e.node) == "input" => {
-                            let swatch = self.d.attr(e.node, "type").is_some_and(|t| t.eq_ignore_ascii_case("color"));
-                            e.m[0] + e.h - if swatch { e.bw[2] + e.pad[2] + 4. } else { 0. }
-                        }
-                        (Kind::Rep(_), _) | (_, true) => mh,
-                        (Kind::Flex | Kind::Grid | Kind::Table, _) => e.base.map_or(mh, |b| b + e.m[0]),
-                        _ => e.last_base.map_or(mh, |b| b + e.m[0]),
-                    };
-                    let (asc, desc) = (bl, mh - bl);
                     let mut rel = rel;
                     if e.style.position == Position::Relative {
                         // `positioned` applies the box's own offset.
@@ -981,9 +1104,10 @@ impl Lx<'_> {
             let f = &mut frags[o.f];
             f.w = x + o.rel.0 - f.x;
         }
+        (up, down) = some((up, down));
         if let Some((b, at, u, d)) = side {
             apart.push((at..frags.len(), self.b[b as usize].style.vertical_align == VAlign::Top, up, down));
-            (up, down) = (u, d);
+            (up, down) = some((u, d));
         }
         for (h, top) in late.iter().map(|&(i, top)| (frags[i].h + self.mh(frags[i].b), top)).chain(apart.iter().map(|a| (a.2 + a.3, a.1))) {
             if h > up + down {
@@ -1048,6 +1172,8 @@ impl Lx<'_> {
         match s.vertical_align {
             VAlign::Baseline | VAlign::Top | VAlign::Bottom => 0.,
             VAlign::Middle => -pm.x_height / 2. + (asc - desc) / 2.,
+            // What `align=middle` has always meant for pictures.
+            VAlign::Centre => (asc - desc) / 2.,
             VAlign::Sub => fs / 5. + 1.,
             VAlign::Super => -fs / 3. - 1.,
             VAlign::TextTop => asc - pm.asc,

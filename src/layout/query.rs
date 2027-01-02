@@ -212,6 +212,9 @@ impl Layout {
     fn hit_own(&self, b: BoxId, x: f32, y: f32) -> BoxId {
         let e = &self.b[b as usize];
         let own = Rect::new(0., 0., e.w, e.h);
+        if self.cuts.get(&b).is_some_and(|c| !c.parts.is_empty() && !c.parts.iter().any(|p| p.0.contains(x, y))) {
+            return 0;
+        }
         if own.contains(x, y) && e.style.pointer_events && e.style.visible && !(e.node == 0 && e.pseudo.is_none()) {
             // Rounded corners do not catch clicks.
             let r = crate::paint::radii(&e.style, e.w, e.h);

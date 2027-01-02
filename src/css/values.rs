@@ -3,11 +3,33 @@ use super::parse::{split_comma, trim, Tok};
 use std::rc::Rc;
 
 /// Everything needed to resolve relative units.
+/// Measures of a font for the units that go by them, in parts of its size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Units {
+    /// How wide `0` is.
+    pub ch: f32,
+    /// How high `x` is.
+    pub ex: f32,
+    pub cap: f32,
+    /// How wide the letters of Chinese are.
+    pub ic: f32,
+    /// A line: above the letters, below them, and between two.
+    pub line: [f32; 3],
+}
+impl Units {
+    /// As long as nobody has asked the font.
+    pub const ABOUT: Units = Units { ch: 0.5, ex: 0.5, cap: 0.7, ic: 1., line: [0.9, 0.3, 0.] };
+    /// How high a line is for a size.
+    pub fn line(&self, size: f32) -> f32 {
+        self.line.iter().map(|v| (v * size).round()).sum()
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Cx {
     pub em: f32,
-    /// Width of `0`, in `em`.
-    pub ch: f32,
+    /// What is known of the font, and of the one of the root element with the height of its lines.
+    pub font: Units,
+    pub root: (Units, f32),
     pub rem: f32,
     pub lh: f32,
     pub vw: f32,
@@ -21,6 +43,13 @@ pub struct Cx {
     pub binds: Vec<(&'static str, f32)>,
 }
 
+impl Cx {
+    /// Where there is no element to go by, only a window of this size.
+    pub const fn plain(vw: f32, vh: f32) -> Cx {
+        Cx { em: 16., rem: 16., lh: 19., vw, vh, cqw: vw, zoom: 1., font: Units::ABOUT, root: (Units::ABOUT, 19.), color: Rgba::BLACK, dark: false, binds: vec![] }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Calc {
     /// px + percentage (as a fraction).
@@ -29,6 +58,8 @@ pub enum Calc {
     Max(Vec<Calc>),
     Sum(Vec<Calc>),
     Scale(Box<Calc>, f32),
+    /// Goes by where another box is, and by its size.
+    Ask(Box<super::anchor::Ask>),
 }
 
 impl Calc {
@@ -39,6 +70,42 @@ impl Calc {
             Calc::Max(v) => v.iter().map(|c| c.eval(base)).fold(f32::NEG_INFINITY, f32::max),
             Calc::Sum(v) => v.iter().map(|c| c.eval(base)).sum(),
             Calc::Scale(c, k) => c.eval(base) * k,
+            Calc::Ask(a) => a.or.as_ref().map_or(0., |c| c.eval(base)),
+        }
+    }
+    /// With a length for each anchor that `f` finds, or what is there instead. `None` if there is nothing.
+    fn fill(&self, f: &mut dyn FnMut(&super::anchor::Ask) -> Option<f32>) -> Option<Calc> {
+        let mut all = |v: &[Calc]| v.iter().map(|c| c.fill(f)).collect::<Option<Vec<_>>>();
+        Some(match self {
+            Calc::Lin(..) => self.clone(),
+            Calc::Min(v) => Calc::Min(all(v)?),
+            Calc::Max(v) => Calc::Max(all(v)?),
+            Calc::Sum(v) => all(v)?.into_iter().reduce(|a, b| a.add(b, 1.))?,
+            Calc::Scale(c, k) => c.fill(f)?.scale(*k),
+            Calc::Ask(a) => match f(a) {
+                Some(v) => Calc::Lin(v, 0.),
+                None => a.or.as_ref()?.fill(f)?,
+            },
+        })
+    }
+    fn asks(&self) -> bool {
+        match self {
+            Calc::Lin(..) => false,
+            Calc::Min(v) | Calc::Max(v) | Calc::Sum(v) => v.iter().any(|c| c.asks()),
+            Calc::Scale(c, _) => c.asks(),
+            Calc::Ask(_) => true,
+        }
+    }
+    /// The same about another side or size of the anchors.
+    fn turn(&mut self, f: &dyn Fn(super::anchor::What) -> super::anchor::What) {
+        match self {
+            Calc::Lin(..) => {}
+            Calc::Min(v) | Calc::Max(v) | Calc::Sum(v) => v.iter_mut().for_each(|c| c.turn(f)),
+            Calc::Scale(c, _) => c.turn(f),
+            Calc::Ask(a) => {
+                a.what = f(a.what);
+                a.or.iter_mut().for_each(|c| c.turn(f));
+            }
         }
     }
     fn to_css(&self) -> String {
@@ -51,6 +118,7 @@ impl Calc {
             Calc::Max(v) => format!("max({})", all(v, ", ")),
             Calc::Sum(v) => all(v, " + "),
             Calc::Scale(c, k) => format!("{} * ({})", num(*k), c.to_css()),
+            Calc::Ask(a) => a.to_css(),
         }
     }
     fn has_pct(&self) -> bool {
@@ -58,6 +126,8 @@ impl Calc {
             Calc::Lin(_, f) => *f != 0.,
             Calc::Min(v) | Calc::Max(v) | Calc::Sum(v) => v.iter().any(|c| c.has_pct()),
             Calc::Scale(c, _) => c.has_pct(),
+            // Not known yet either.
+            Calc::Ask(_) => true,
         }
     }
     fn add(self, o: Calc, sign: f32) -> Calc {
@@ -167,7 +237,29 @@ impl Len {
     pub fn has_pct(&self) -> bool {
         matches!(self, Len::Pct(_) | Len::Calc(_) | Len::Stretch)
     }
-    fn from_calc(c: Calc) -> Len {
+    /// See `Calc::fill`. Without a length it is `auto`, and that is told.
+    pub fn fill(&mut self, f: &mut dyn FnMut(&super::anchor::Ask) -> Option<f32>) -> bool {
+        if !self.asks() {
+            return true;
+        }
+        let c = self.to_calc().and_then(|c| c.fill(f));
+        let some = c.is_some();
+        *self = c.map_or(Len::Auto, Len::from_calc);
+        some
+    }
+    /// Whether it is only known with an anchor.
+    pub fn asks(&self) -> bool {
+        matches!(self, Len::Calc(c) if c.with(|c| c.asks()))
+    }
+    pub fn turn(&mut self, f: &dyn Fn(super::anchor::What) -> super::anchor::What) {
+        if self.asks() {
+            if let Some(mut c) = self.to_calc() {
+                c.turn(f);
+                *self = Len::from_calc(c);
+            }
+        }
+    }
+    pub(super) fn from_calc(c: Calc) -> Len {
         // `calc(infinity * 1px)` is a common way to ask for a pill shape; sums must stay finite.
         let fin = |p: f32| if p.is_nan() { 0. } else { p.clamp(-33554432., 33554432.) };
         match c {
@@ -181,7 +273,7 @@ impl Len {
     pub fn rest(&self) -> Option<Len> {
         Some(Len::from_calc(Calc::Lin(0., 1.).add(self.to_calc()?, -1.)))
     }
-    fn to_calc(&self) -> Option<Calc> {
+    pub(super) fn to_calc(&self) -> Option<Calc> {
         Some(match self {
             Len::Px(p) => Calc::Lin(*p, 0.),
             Len::Pct(f) => Calc::Lin(0., *f),
@@ -216,7 +308,7 @@ impl Len {
             Len::Px(p) => format!("{}px", num(*p)),
             Len::Pct(f) => format!("{}%", num(f * 100.)),
             Len::Calc(c) => c.with(|c| match c {
-                Calc::Min(_) | Calc::Max(_) => c.to_css(),
+                Calc::Min(_) | Calc::Max(_) | Calc::Ask(_) => c.to_css(),
                 c => format!("calc({})", c.to_css()),
             }),
             Len::MinContent => "min-content".into(),
@@ -267,8 +359,10 @@ impl Val {
 pub static OF_CONTAINERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
-    /// Somebody asked for the unit `ch`, which takes the font.
-    pub static CH_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Somebody asked for a unit that takes the font, like `ch`.
+    pub static FONT_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Or for one that takes the font of the root element, like `rch`.
+    pub static ROOT_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn unit(n: f32, u: &str, cx: &Cx) -> Option<Val> {
     if u.starts_with("cq") {
@@ -276,6 +370,14 @@ fn unit(n: f32, u: &str, cx: &Cx) -> Option<Val> {
     }
     let z = cx.zoom;
     let l = |v: f32| Some(Val { kind: Kind::Len, c: Calc::Lin(v, 0.) });
+    let by = |v: f32| {
+        FONT_USED.set(true);
+        l(n * v)
+    };
+    let root = |v: f32| {
+        ROOT_USED.set(true);
+        l(n * v * z)
+    };
     match u {
         "px" => l(n * z),
         "em" => l(n * cx.em),
@@ -287,12 +389,16 @@ fn unit(n: f32, u: &str, cx: &Cx) -> Option<Val> {
         "cqmin" => l(n * cx.cqw.min(cx.vh) / 100.),
         "vmax" => l(n * cx.vw.max(cx.vh) / 100.),
         "cqmax" => l(n * cx.cqw.max(cx.vh) / 100.),
-        "ch" => {
-            CH_USED.set(true);
-            l(n * cx.em * cx.ch)
-        }
-        "ex" => l(n * cx.em * 0.5),
-        "lh" | "rlh" => l(n * cx.lh),
+        "ch" => by(cx.em * cx.font.ch),
+        "ex" => by(cx.em * cx.font.ex),
+        "cap" => by(cx.em * cx.font.cap),
+        "ic" => by(cx.em * cx.font.ic),
+        "lh" => by(cx.lh),
+        "rch" => root(cx.rem * cx.root.0.ch),
+        "rex" => root(cx.rem * cx.root.0.ex),
+        "rcap" => root(cx.rem * cx.root.0.cap),
+        "ric" => root(cx.rem * cx.root.0.ic),
+        "rlh" => root(cx.root.1),
         "pt" => l(n * z * 4. / 3.),
         "pc" => l(n * z * 16.),
         "in" => l(n * z * 96.),
@@ -409,6 +515,7 @@ pub fn val(t: &Tok, cx: &Cx) -> Option<Val> {
                 "hypot" => Val { kind: args()?.first()?.kind, c: Calc::Lin(scalars()?.iter().map(|v| v * v).sum::<f32>().sqrt(), 0.) },
                 "exp" => Val::n(sum(a, cx)?.scalar()?.exp()),
                 "log" => Val::n(scalars()?.first()?.ln()),
+                "anchor" | "anchor-size" => Val { kind: Kind::Len, c: Calc::Ask(Box::new(super::anchor::ask(n, a, cx)?)) },
                 _ => return None,
             })
         }
@@ -489,7 +596,8 @@ pub fn density(t: &Tok, cx: &Cx) -> Option<f32> {
     (v.kind == Kind::Num).then(|| v.scalar()).flatten()
 }
 pub fn number(t: &Tok, cx: &Cx) -> Option<f32> {
-    if let Tok::Dim(..) = t {
+    // `e` and `pi` mean something in sums only, or an animation could not have that name.
+    if matches!(t, Tok::Dim(..)) || matches!(t, Tok::Ident(i) if !cx.binds.iter().any(|b| i.eq_ignore_ascii_case(b.0))) {
         return None;
     }
     let v = val(t, cx)?;
@@ -1422,7 +1530,7 @@ mod tests {
     use super::super::parse::tokenize;
     use super::*;
     fn cx() -> Cx {
-        Cx { em: 20., rem: 16., lh: 24., vw: 1000., vh: 500., cqw: 1000., zoom: 1., ch: 0.5, color: Rgba::BLACK, dark: false, binds: vec![] }
+        Cx { em: 20., rem: 16., lh: 24., vw: 1000., vh: 500., cqw: 1000., zoom: 1., font: Units::ABOUT, root: (Units::ABOUT, 24.), color: Rgba::BLACK, dark: false, binds: vec![] }
     }
     fn len(s: &str) -> f32 {
         length(&tokenize(s)[0], &cx()).unwrap_or_else(|| panic!("{s}")).px(200.)

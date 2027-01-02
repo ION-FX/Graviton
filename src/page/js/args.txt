@@ -36,6 +36,8 @@ CSSNamespaceRule:0!
 CSSNestedDeclarations:0!
 CSSPageDescriptors:0!
 CSSPageRule:0!
+CSSPositionTryDescriptors:0!
+CSSPositionTryRule:0!
 CSSPropertyRule:0!
 CSSRule:0!
 CSSStyleDeclaration:0! setProperty:2

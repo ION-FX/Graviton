@@ -412,7 +412,7 @@ mod tests {
 
     fn film(key: bool) -> Piece {
         let track = Arc::new(Track { id: 0, codec: Codec::Vp8, extra: vec![], size: (0, 0), pixel: (1, 1), turn: 0, rate: 0, channels: 0 });
-        Piece::Film(Arc::new(Packet { track, pts: 0, dts: 0, dur: 0, key, data: vec![0; 9].into() }), None)
+        Piece::Film(Arc::new(Packet { track, pts: 0, dts: 0, dur: 0, key, data: vec![0; 9].into(), veil: None }), None)
     }
     /// Pictures begin with one that needs none before it, and it is asked for until it comes.
     #[test]

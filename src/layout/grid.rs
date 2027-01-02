@@ -683,7 +683,7 @@ pub(super) fn within(free: f32, auto: [bool; 2], a: Align, rev: bool, turned: bo
         _ => {}
     }
     let far = match a {
-        Align::Center => return free / 2.,
+        Align::Center | Align::AnchorCenter => return free / 2.,
         Align::SafeCenter if free > 0. => return free / 2.,
         Align::End | Align::FlexEnd | Align::Last => !rev,
         Align::SafeEnd => rev != (free > 0.),

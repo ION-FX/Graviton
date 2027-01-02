@@ -15,10 +15,42 @@ pub fn mix_px(a: u32, b: u32, t: u32) -> u32 {
     let two = |a: u32, b: u32| (a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t + 0x80_0080;
     (two(a, b) >> 8 & 0xff00ff) | (two(a >> 8, b >> 8) & 0xff00_ff00)
 }
+/// Two channels that were added up, each no more than full.
+#[inline(always)]
+fn full(s: u32) -> u32 {
+    let o = s & 0x100_0100;
+    (s | (o - (o >> 8))) & 0xff00ff
+}
 #[inline(always)]
 pub fn over(d: u32, s: u32) -> u32 {
-    // Rounds so that opaque pixels stay opaque.
-    s.wrapping_add(scale_px(d, 256 - (s >> 24)))
+    // Rounds so that opaque pixels stay opaque. What WebGL draws can be brighter than its alpha has it.
+    let (k, two) = (256 - (s >> 24), 0xff00ff);
+    full((s & two) + ((d & two) * k >> 8 & two)) | full((s >> 8 & two) + ((d >> 8 & two) * k >> 8 & two)) << 8
+}
+/// Puts a colour on pixels of which the red, green and blue thirds are covered by `a`. The tables are those of `ink` for
+/// the colour and for its channels.
+pub fn stripes(dst: &mut [u32], color: u32, a: &[u8], clip: Option<&[u8]>, all: &[u8; 256], each: [&[u8; 256]; 3]) {
+    let alpha = color >> 24;
+    for (i, (d, a)) in dst.iter_mut().zip(a.chunks_exact(3)).enumerate() {
+        let k = clip.map_or(256, |c| cov(c[i]));
+        if a == [0; 3] || k == 0 {
+            continue;
+        }
+        if *d >> 24 != 255 {
+            let m = (a[0] as u32 + a[1] as u32 + a[2] as u32) / 3;
+            *d = over(*d, scale_px(color, cov(all[m as usize]) * k >> 8));
+            continue;
+        }
+        let mut o = 0xff00_0000;
+        for (c, shift) in [16, 8, 0].into_iter().enumerate() {
+            let m = each[c][a[c] as usize] as u32 * k >> 8;
+            let (was, new) = (*d >> shift & 255, color >> shift & 255);
+            // The colour has been multiplied with its opacity before.
+            let v = was * (255 * 255 - alpha * m) + new * m * 255;
+            o |= ((v + 255 * 127) / (255 * 255)).min(255) << shift;
+        }
+        *d = o;
+    }
 }
 /// Coverage as a factor for `scale_px`.
 #[inline(always)]
@@ -223,6 +255,8 @@ mod tests {
         assert!(d.iter().all(|p| *p == 0xff10_2030));
         blend_cover(&mut d, &[0xff01_0203; 40], &[255; 40]);
         assert!(d.iter().all(|p| *p == 0xff01_0203));
+        blend(&mut d, &[0x0004_ff00; 40]);
+        assert!(d.iter().all(|p| *p == 0xff05_ff03));
         blend_color(&mut d, 0x8080_8080);
         assert!(d.iter().all(|p| p >> 24 == 255));
     }

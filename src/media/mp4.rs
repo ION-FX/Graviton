@@ -32,7 +32,7 @@ struct Sample {
 const KEY: u32 = 1 << 31;
 
 /// The boxes in `b` with their types.
-fn boxes(b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+pub(super) fn boxes(b: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let mut r = Bytes(b);
     std::iter::from_fn(move || {
         let n = r.u32()? as u64;
@@ -449,7 +449,7 @@ impl Parser {
                 return;
             }
             let data = self.buf[i as usize..end as usize].into();
-            out.push(Found::Packet(Packet { track: self.traks[p.trak].track.clone(), pts: p.pts, dts: p.dts, dur: p.dur, key: p.key, data }));
+            out.push(Found::Packet(Packet { track: self.traks[p.trak].track.clone(), pts: p.pts, dts: p.dts, dur: p.dur, key: p.key, data, veil: None }));
             self.due.pop_front();
         }
     }
@@ -586,7 +586,7 @@ impl Index {
                 let n = (s.size & !KEY) as u64;
                 let Some(i) = s.at.checked_sub(at).filter(|i| i + n <= b.len() as u64) else { break };
                 let (pts, dts, dur) = self.time(k, p[k]);
-                out.push(Packet { track: t.track.clone(), pts, dts, dur, key: s.size & KEY != 0, data: b[i as usize..(i + n) as usize].into() });
+                out.push(Packet { track: t.track.clone(), pts, dts, dur, key: s.size & KEY != 0, data: b[i as usize..(i + n) as usize].into(), veil: None });
                 p[k] += 1;
             }
         }

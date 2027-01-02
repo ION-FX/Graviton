@@ -11,7 +11,8 @@ use super::{windows as far, worker, Cmd, Look, Msg, Out};
 use crate::css::style::Cursor;
 use crate::dom::{Atom, Name, NodeId, BUILD};
 use crate::gfx::{Bitmap, Rect};
-use crate::net::csp::{self, Live};
+use super::images::Held;
+use crate::net::csp::{self, Dir, Live};
 use crate::net::times::Note;
 use crate::net::url::Url;
 use crate::net::{net, Kind, Response, Verdict};
@@ -79,6 +80,8 @@ pub struct Within {
     pub dark: AtomicBool,
     /// What the page around it has ruled out, which goes for where the frame is sent as well.
     pub csp: Arc<Live>,
+    /// Which of its rules that is: an `<object>` has one of its own.
+    pub dir: Dir,
     /// The place of that page among those that can have a service worker, or 0.
     pub seat: u32,
     /// Its element has said already that the empty page is there, as it does so at once when a script puts it
@@ -278,6 +281,10 @@ enum Source {
     At(Url),
 }
 fn source(d: &Doc, n: NodeId) -> Option<Source> {
+    if d.imgs.held.get(&n) == Some(&Held::Page) {
+        let u = d.resolve(&super::images::held(&d.d, n)?.1)?;
+        return has_page(d, &u).then_some(Source::At(u));
+    }
     if d.d.tag(n) != "iframe" {
         return None;
     }
@@ -353,7 +360,7 @@ fn make(h: &Host, n: NodeId, src: Source, by: Option<Nav>) -> u32 {
     let (r, z) = place(&d, n).unwrap_or((Rect::default(), 1.));
     let (win, gen, tx) = (fr.empty.remove(&n).unwrap_or_else(number), d.gen, d.tx.clone());
     let ups = above.iter().map(|a| a.0).collect();
-    let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark: dark.into(), csp: d.csp.clone(), seat: d.seat.as_ref().map_or(0, |s| s.no), told: told.into(), known: false.into() };
+    let w = Within { win, above, name, allow, sessions: h.sessions.clone(), blobs: d.blobs.clone(), no_scroll, dark: dark.into(), csp: d.csp.clone(), dir: if d.d.tag(n) == "iframe" { Dir::Frame } else { Dir::Object }, seat: d.seat.as_ref().map_or(0, |s| s.no), told: told.into(), known: false.into() };
     let w = Arc::new(w);
     let cfg = Config { w: r.w / z, h: r.h / z, scale: d.scale, look: fr.look.clone(), visible: d.visible, screen: h.screen, outer: h.outer.get(), privileged: false, headless: h.headless, within: Some(w.clone()), around: (0, 0), sessions: Default::default() };
     let up = fr.held_up.clone();
@@ -484,7 +491,7 @@ pub fn look(h: &Host) {
         // address up to the page's confirmation dialog once, rather than trying to frame a protocol.
         let ext = {
             let d = h.doc.borrow();
-            d.d.attr(n, "src").map(str::trim).filter(|s| !s.is_empty()).and_then(|raw| d.resolve(raw)).map(|u| u.to_string()).filter(|u| crate::page::tab::external_url_ok(u))
+            d.d.attr(n, "src").map(str::trim).filter(|s| !s.is_empty() && d.d.tag(n) == "iframe").and_then(|raw| d.resolve(raw)).map(|u| u.to_string()).filter(|u| crate::page::tab::external_url_ok(u))
         };
         if let Some(u) = ext {
             external_protocol(h, &u);
@@ -696,6 +703,19 @@ pub fn news(cx: &Ctx, h: &Host, n: NodeId, win: u32, ev: Out) {
                 input::tab(cx, h, back);
             }
         }
+        Out::Wants(from) => {
+            // Pages of others get the keyboard only where nothing else has it, as someone may be typing there. Several
+            // frames of theirs can pass it on among themselves.
+            let now = h.doc.borrow().d.focus;
+            let theirs = || h.frames.borrow().kids.get(&now).is_some_and(|k| super::frame_doc::alike(k.win, &from));
+            let own = from == h.origin() && from != "null";
+            if now != n && (own || now == 0 || theirs()) {
+                input::focus(cx, h, n, false, false);
+            }
+            if h.within.is_some() && !h.doc.borrow().focused && h.doc.borrow().d.focus == n {
+                h.send(Out::Wants(from));
+            }
+        }
         Out::Crashed(e) => {
             h.log("error", format!("A frame stopped working: {e}"));
             drop_kid(h, n);
@@ -884,7 +904,7 @@ mod tests {
     fn who_may_embed() {
         let u = |s: &str| Url::parse(s).unwrap();
         let ok = |head: (&str, &str), above: &[&str]| {
-            let w = Within { win: 1, above: above.iter().map(|a| (0, u(a))).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default(), seat: 0, told: Default::default(), known: Default::default() };
+            let w = Within { win: 1, above: above.iter().map(|a| (0, u(a))).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default(), dir: Dir::Frame, seat: 0, told: Default::default(), known: Default::default() };
             let r = Response { url: u("https://a.example/x"), status: 200, status_text: String::new(), headers: vec![(head.0.into(), head.1.into())], body: Default::default(), redirected: false, times: Default::default() };
             may_show(&r, &w)
         };
@@ -923,7 +943,7 @@ mod tests {
     }
     #[test]
     fn site_around() {
-        let w = |l: &[&str]| Within { win: 1, above: l.iter().map(|a| (0, Url::parse(a).unwrap())).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default(), seat: 0, told: Default::default(), known: Default::default() };
+        let w = |l: &[&str]| Within { win: 1, above: l.iter().map(|a| (0, Url::parse(a).unwrap())).collect(), name: String::new(), allow: None, sessions: Default::default(), blobs: Default::default(), no_scroll: false, dark: Default::default(), csp: Default::default(), dir: Dir::Frame, seat: 0, told: Default::default(), known: Default::default() };
         assert_eq!(&*w(&["https://b.org/", "https://a.org/"]).top_for("b.org"), "a.org");
         assert_eq!(&*w(&["https://x.a.org/", "https://a.org/"]).top_for("a.org"), "a.org");
         // The page around knows more than the one in the middle of the same site.

@@ -808,7 +808,8 @@ pub const LIST: &[Entry] = natives! {
     get "head" |x, n| x.part(n, "head");
     get "body" |x, n| x.part(n, "body");
     get "childElementCount" |x, n| { let d = x.h.doc.borrow(); d.d.children(n).filter(|&c| d.d.el(c).is_some()).count() };
-    get "isConnected" |x, n| x.h.doc.borrow().d.connected(n);
+    // In a document, be it one without a window.
+    get "isConnected" |x, n| { let d = &x.h.doc.borrow().d; matches!(d.n(d.root_of(n, true)).data, Data::Document) };
     get "ownerDocument" |x, n| {
         let r = {
             let d = &x.h.doc.borrow().d;
@@ -845,7 +846,7 @@ pub const LIST: &[Entry] = natives! {
     one "matches" |x, n, a| {
         let s = string(&x.cx, a.at(0))?;
         let l = selectors(&x.h, s.0).ok_or_else(|| x.bad(s.0))?;
-        select::matches_any(&l, &x.h.doc.borrow().d, n, select::Ctx { scope: n, host: 0 })
+        select::matches_any(&l, &x.h.doc.borrow().d, n, select::Ctx { scope: n, ..Default::default() })
     };
     one "closest" |x, n, a| {
         let s = string(&x.cx, a.at(0))?;
@@ -853,7 +854,7 @@ pub const LIST: &[Entry] = natives! {
         let c = {
             let d = &x.h.doc.borrow().d;
             let mut c = n;
-            while c != 0 && !(d.el(c).is_some() && select::matches_any(&l, d, c, select::Ctx { scope: n, host: 0 })) {
+            while c != 0 && !(d.el(c).is_some() && select::matches_any(&l, d, c, select::Ctx { scope: n, ..Default::default() })) {
                 c = d.n(c).parent;
             }
             c

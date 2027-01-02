@@ -92,6 +92,8 @@ pub struct Settings {
     pub avoid_av1: bool,
     /// Whether there are extensions, so that they have to be asked for.
     pub exts: bool,
+    /// What the user reads.
+    pub langs: Vec<String>,
 }
 pub struct Start {
     pub size: (f32, f32, f32),
@@ -226,7 +228,7 @@ pub enum Down {
 }
 
 records! {
-    Settings { blocks, hides, spared, avoid_av1, exts }
+    Settings { blocks, hides, spared, avoid_av1, exts, langs }
     Start { size, look, visible, screen, outer, headless, around, home }
     Part { at, size, no }
     Kit { build, fonts, code }

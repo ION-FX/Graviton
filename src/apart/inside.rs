@@ -326,7 +326,7 @@ impl Me {
                 self.line.send_long(m, Some(b), None, false);
             }
             // Between a page and its frames, or of the browser's own page.
-            Out::Leave { .. } | Out::Rolled { .. } | Out::Tabbed(_) | Out::DragWindow | Out::Invoke { .. } | Out::Beyond(_) | Out::Login(_) | Out::Load(_) => {}
+            Out::Leave { .. } | Out::Rolled { .. } | Out::Tabbed(_) | Out::Wants(_) | Out::DragWindow | Out::Invoke { .. } | Out::Beyond(_) | Out::Login(_) | Out::Load(_) => {}
             o => self.say(&Up::Out(o)),
         }
     }
@@ -484,6 +484,7 @@ fn settle(s: Settings) {
     adblock::set(s.blocks, s.hides, s.spared);
     crate::page::media::AVOID_AV1.store(s.avoid_av1, Ordering::Relaxed);
     crate::page::ext::ON.store(s.exts, Ordering::Relaxed);
+    crate::system::speak(s.langs);
 }
 
 /// Forgets the variables that a page does not need: people keep passwords and keys in there.

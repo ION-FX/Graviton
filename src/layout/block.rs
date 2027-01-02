@@ -6,7 +6,7 @@ pub struct Fl {
     left: bool,
 }
 /// Floats of one block formatting context, in its coordinates.
-pub struct Bfc {
+pub(super) struct Bfc {
     fl: Vec<Fl>,
     /// The lowest edge of all of them.
     end: f32,
@@ -40,6 +40,10 @@ impl Bfc {
         }
         (l, r)
     }
+    /// Whether some of them start below `y`, where a line or a box that got higher meets them.
+    pub fn below(&self, y: f32) -> bool {
+        self.fl.iter().any(|f| f.r[1] >= y - 0.005)
+    }
     /// Next float bottom below `y`.
     pub fn next(&self, y: f32) -> Option<f32> {
         self.fl.iter().map(|f| f.r[3]).filter(|b| *b > y + 0.005).min_by(f32::total_cmp)
@@ -49,7 +53,7 @@ impl Bfc {
         self.ask(f32::NEG_INFINITY);
         self.fl.iter().filter(|f| c == Clear::Both || (c == Clear::Left) == f.left).map(|f| f.r[3]).fold(f32::MIN, f32::max)
     }
-    fn bottom(&self) -> f32 {
+    pub(super) fn bottom(&self) -> f32 {
         self.end
     }
     pub fn is_empty(&self) -> bool {
@@ -95,7 +99,12 @@ impl Lx<'_> {
     /// Places a box within its parent.
     pub(super) fn put(&mut self, b: BoxId, x: f32, y: f32) {
         let e = &mut self.b[b as usize];
+        let far = (e.abs && (e.x, e.y) != (x, y)).then_some(e.cp);
         (e.x, e.y, e.fx, e.fy) = (x, y, x, y);
+        // It may already be where it ends up, which another box than the one around it has to hear of.
+        if let Some(cp) = far {
+            self.grow(cp);
+        }
     }
     /// For boxes that end up without a place.
     pub(super) fn clear(&mut self, b: BoxId) {
@@ -239,7 +248,7 @@ impl Lx<'_> {
                 let (w, h) = (side("width", 300.), side("height", 150.));
                 (Some(w), Some(h), (w > 0. && h > 0.).then(|| w / h).or(x.style.aspect))
             }
-            Kind::Rep(Rep::Img | Rep::Video) => match self.res.natural(n) {
+            Kind::Rep(Rep::Img | Rep::Video) => match x.style.picture().map_or_else(|| self.res.natural(n), |u| self.res.image(u)) {
                 _ if self.d.tag(n) == "audio" => (Some(300.), Some(crate::page::media::BAR), None),
                 Some((w, h)) if self.res.fills(n) => (None, None, Some(w / h)),
                 Some((w, h)) => (Some(w), Some(h), (w > 0. && h > 0.).then(|| w / h).or(x.style.aspect)),
@@ -252,9 +261,23 @@ impl Lx<'_> {
                 None => (Some(0.), Some(0.), x.style.aspect),
             },
             Kind::Rep(Rep::Svg) => {
-                let vb: Vec<f32> = self.d.attr(n, "viewBox").map_or(vec![], |v| v.split([' ', ',']).filter_map(|x| x.parse().ok()).collect());
-                let r = if vb.len() == 4 && vb[2] > 0. && vb[3] > 0. { Some(vb[2] / vb[3]) } else { None };
-                (None, None, r)
+                // Its attributes say how large it is by itself, also where the page wants another size.
+                let cx = crate::css::style::cx_for(&x.style, self.b[self.root as usize].style.font_size, self.vw, self.vh, false);
+                let side = |a: &str| {
+                    let v = self.d.attr(n, a)?.trim();
+                    let v = if v.parse::<f32>().is_ok() { format!("{v}px") } else { v.to_string() };
+                    match &crate::css::parse::tokenize(&v)[..] {
+                        [t] => crate::css::values::length_px(t, &cx).filter(|v| *v >= 0.),
+                        _ => None,
+                    }
+                };
+                let (w, h) = (side("width"), side("height"));
+                let vb: Vec<f32> = self.d.attr(n, "viewBox").map_or(vec![], |v| v.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter_map(|x| x.parse().ok()).collect());
+                let r = match (w, h) {
+                    (Some(w), Some(h)) if w > 0. && h > 0. => Some(w / h),
+                    _ => (vb.len() == 4 && vb[2] > 0. && vb[3] > 0.).then(|| vb[2] / vb[3]),
+                };
+                (w, h, r)
             }
             Kind::Rep(Rep::Control) => {
                 let em = x.style.font_size;
@@ -309,7 +332,7 @@ impl Lx<'_> {
             }
             (None, None) => {
                 // Without natural size, SVG fills the available width.
-                let w0 = nw.or_else(|| cb_w.filter(|_| r.is_some())).unwrap_or(300.);
+                let w0 = nw.or(nh.zip(r).map(|(h, r)| h * r)).or_else(|| cb_w.filter(|_| r.is_some())).unwrap_or(300.);
                 let h0 = nh.or(r.map(|r| w0 / r)).unwrap_or(150.);
                 match r {
                     Some(r) if w0 > 0. && h0 > 0. => {
@@ -354,6 +377,7 @@ impl Lx<'_> {
             || x.fieldset
             || x.is_legend
             || s.columns != (None, Len::Auto)
+            || s.crosses()
     }
 
     /// Outer (margin-box) min/max-content contribution.
@@ -367,7 +391,12 @@ impl Lx<'_> {
             let w = self.rep_size(b, None, up, None).0;
             (mn, mx) = (w, w);
             if s.width.has_pct() || s.max_w.has_pct() {
-                mn = self.pbw(b);
+                mn = self.spec_w(b, &s.min_w, None).unwrap_or(0.).max(self.pbw(b));
+            } else if s.width.is_auto() && self.natural(b) == (None, None, self.rep_ratio(b)) && self.rep_ratio(b).is_some() && self.spec_h(b, &s.height, up).is_none() {
+                // What only has a shape takes the room that others leave.
+                let w = self.pbw(b);
+                mn = self.clamp_w(b, w, None);
+                mx = mn;
             }
             if let (Len::Auto, true) = (&s.width, s.height.has_pct()) {
                 mx = w;
@@ -464,6 +493,15 @@ impl Lx<'_> {
             let x = &mut self.b[k as usize];
             (x.bw, x.pad, x.m) = (bw, pad, m);
         }
+        let s = &self.b[b as usize].style;
+        let (mn, mx) = if self.b[b as usize].kind == Kind::Block && s.columns != (None, Len::Auto) {
+            // Room for as many as there are to be.
+            let w = s.columns.1.resolve(None).unwrap_or(0.);
+            let (n, gap) = (s.columns.0.unwrap_or(1).min(10_000) as f32, s.col_gap.resolve(Some(0.)).unwrap_or(s.font_size));
+            (mn.max(w) * n + gap * (n - 1.), mx.max(w) * n + gap * (n - 1.))
+        } else {
+            (mn, mx)
+        };
         let mx = mx.max(mn);
         self.ph = up;
         self.b[b as usize].intr = Some((mn, mx, ph.unwrap_or(-1.)));
@@ -506,6 +544,7 @@ impl Lx<'_> {
         let indep = self.is_bfc(b);
         let key = self.key(b, w, h, cb_h, indep);
         self.ask(b);
+        self.b[b as usize].sure = h.is_some() || self.ratio_h(b, w).is_some();
         let x = &mut self.b[b as usize];
         // Without floats beside it, a block that shares its parent's context is on its own too.
         let alone = indep || fl.as_ref().is_none_or(|f| f.0.is_empty() || x.calm && f.0.past(f.2));
@@ -527,8 +566,14 @@ impl Lx<'_> {
                 return;
             }
         }
+        self.work = self.work.saturating_add(1);
         x.shift = 0.;
         self.grow(b);
+        if !self.cuts.is_empty() {
+            self.cuts.remove(&b);
+        }
+        // Nothing in a box of its own goes across the columns around it.
+        let over = if indep { self.over.take() } else { self.over };
         let ratio = if h.is_none() { self.ratio_h(b, w) } else { None };
         let s = self.b[b as usize].style.clone();
         {
@@ -540,6 +585,8 @@ impl Lx<'_> {
         let (iw, pbh) = ((w - self.pbw(b)).max(0.), self.pbh(b));
         let ratio = ratio.map(|r| self.clamp_h(b, r, cb_h));
         let ih = h.or(ratio).map(|h| (h - pbh).max(0.));
+        // In quirks mode the page is at least as high as the window.
+        let fill = cb_h.filter(|_| h.is_none() && self.whole(b)).map(|c| (c - self.mh(b)).max(0.));
         let mut own = Bfc::default();
         let (mut keep, mut calm) = (true, true);
         let top = self.b[b as usize].bw[0] + self.b[b as usize].pad[0];
@@ -560,11 +607,14 @@ impl Lx<'_> {
                 };
                 let (had, past, asked) = (bfc.fl.len(), bfc.past(oy - top), bfc.asked.replace(f32::INFINITY));
                 // Percentages in an anonymous block refer to the box around it.
-                let ph = if self.seen_through(b) { ih.or(cb_h) } else { ih };
-                let c = if self.b[b as usize].inl.is_some() {
+                let ph = if self.passes(b) { ih.or(fill.map(|f| (f - pbh).max(0.))).or(cb_h) } else { ih };
+                let cols = if indep { self.col_count(b, iw, ih) } else { None };
+                let c = if let Some(n) = cols {
+                    self.layout_columns(b, iw, ih, ph, n)
+                } else if self.b[b as usize].inl.is_some() {
                     self.layout_inline(b, iw, ph, bfc, ox, oy)
                 } else {
-                    let c = self.layout_blocks(b, iw, if self.b[b as usize].split { ph } else { ih }, bfc, ox, oy);
+                    let c = self.layout_blocks(b, iw, if self.b[b as usize].split || self.d.quirks { ph } else { ih }, bfc, ox, oy);
                     if lines > 0 && self.count_lines(b) > lines { self.cut_lines(b, &mut lines.clone()).map_or(c, |e| e - top) } else { c }
                 };
                 if indep {
@@ -577,6 +627,7 @@ impl Lx<'_> {
                 }
             }
         };
+        self.over = over;
         // The marker of a list item needs a line even if there is nothing else.
         let ch = if ch == 0. && self.b[b as usize].marker.is_some() {
             let (up, down) = self.strut(b);
@@ -587,11 +638,19 @@ impl Lx<'_> {
         };
         let n = self.b[b as usize].node;
         let area = self.b[b as usize].shrink && self.d.tag(n) == "textarea" && self.b[b as usize].pseudo.is_none();
-        let ch = if area {
+        let ch = if area && !s.fits() {
             let (up, down) = self.strut(b);
             self.d.attr(n, "rows").and_then(|v| v.trim().parse::<u16>().ok()).filter(|r| *r > 0).unwrap_or(2) as f32 * (up + down)
         } else {
             ch
+        };
+        let ch = match self.b[b as usize].shrink.then(|| crate::page::forms::list_rows(self.d, n)).flatten() {
+            // As many lines as it is to show, of the height that the first one has.
+            Some(rows) => {
+                let first = crate::page::forms::options(self.d, n).into_iter().map(|o| self.of[o as usize]).find(|&o| o != 0);
+                rows.min(1000) as f32 * first.map_or(s.font_size * 1.2, |o| self.b[o as usize].h)
+            }
+            None => ch,
         };
         let held = s.held();
         // Nor is the height of what holds its size to itself up to its contents.
@@ -606,6 +665,7 @@ impl Lx<'_> {
             (None, Some(r)) => r.max(auto(self, ch)),
             _ => auto(self, ch),
         };
+        let used = fill.map_or(used, |f| used.max(f));
         let cell = matches!(self.b[b as usize].kind, Kind::Cell { .. });
         // The table moves the contents of its cells, unless they were to fill a given height.
         if !matches!(self.b[b as usize].kind, Kind::Flex | Kind::Grid) && (!cell || h.is_some()) {
@@ -656,11 +716,16 @@ impl Lx<'_> {
             x.sizes.push((key, size, x.asked, self.pass));
         }
     }
+    /// Whether `b` is the root or the body of a page in quirks mode, with a height up to its contents.
+    fn whole(&self, b: BoxId) -> bool {
+        let x = &self.b[b as usize];
+        self.d.quirks && x.node != 0 && x.pseudo.is_none() && (x.node == self.d.html() || x.node == self.d.body()) && self.passes(b) && !self.is_float(b)
+    }
     fn key(&self, b: BoxId, w: f32, h: Option<f32>, cb_h: Option<f32>, indep: bool) -> Key {
         let x = &self.b[b as usize];
         let s = &x.style;
         let edge = (0..4).map(|i| x.pad[i] * [1., 2.13, 4.57, 9.31][i] + x.bw[i] * [17.9, 37.1, 71.3, 149.7][i]).sum();
-        Key { w, h, cb_h: cb_h.filter(|_| s.height.has_pct() || s.min_h.has_pct() || s.max_h.has_pct() || self.seen_through(b) && x.pct), edge, indep }
+        Key { w, h, cb_h: cb_h.filter(|_| s.height.has_pct() || s.min_h.has_pct() || s.max_h.has_pct() || self.passes(b) && x.pct || self.whole(b)), edge, indep, over: self.over.filter(|_| !indep), cut: self.cut(b) }
     }
     /// Keeps only the sizes that the parent used in its last pass.
     fn ask(&mut self, b: BoxId) {
@@ -820,16 +885,13 @@ impl Lx<'_> {
         Some(e)
     }
 
-    fn layout_blocks(&mut self, b: BoxId, iw: f32, ih: Option<f32>, bfc: &mut Bfc, ox: f32, oy: f32) -> f32 {
+    pub(super) fn layout_blocks(&mut self, b: BoxId, iw: f32, ih: Option<f32>, bfc: &mut Bfc, ox: f32, oy: f32) -> f32 {
         let x = &self.b[b as usize];
         let (left, top) = (x.bw[3] + x.pad[3], x.bw[0] + x.pad[0]);
         let bfc_root = self.is_bfc(b);
         let mut at_top = !bfc_root && top == 0.;
-        let open_bottom = !bfc_root && x.bw[2] + x.pad[2] == 0. && (x.style.height.is_auto() || x.style.height.has_pct()) && (ih.is_none() || x.split);
+        let open_bottom = !bfc_root && x.bw[2] + x.pad[2] == 0. && (x.style.height.is_auto() || x.style.height.has_pct()) && (ih.is_none() || x.split || self.d.quirks && x.style.height.is_auto());
         let kids = x.kids.clone();
-        if let (Some(n), true) = (self.col_count(b, iw), kids.len() > 1) {
-            return self.layout_columns(b, iw, n);
-        }
         let mut y = 0f32;
         let mut mg = Mg::default();
         let legend = legend(&self.b, b);
@@ -860,6 +922,22 @@ impl Lx<'_> {
                 self.put(k, left + l - ox + self.lone_x(b, k, r - l), top + at);
                 continue;
             }
+            if let Some(wide) = self.over.filter(|_| self.goes_across(k)) {
+                // The columns before it end there, and its margins are its own.
+                self.edges(k, wide);
+                let avail = wide - self.mw(k);
+                let w = self.flow_w(k, wide, avail, ih);
+                let h = self.def_h(k, w, ih);
+                self.layout(k, w, h, ih, None);
+                let x = &self.b[k as usize];
+                let (m, h, auto) = (x.m, x.h, [x.style.margin[3].is_auto(), x.style.margin[1].is_auto()]);
+                let free = (avail - w).max(0.) * match auto { [true, true] => 0.5, [true, false] => 1., _ => 0. };
+                y += if at_top { 0. } else { mg.sum() } + m[0];
+                self.put(k, left + m[3] + free, top + y);
+                y += h + m[2];
+                (mg, at_top, cleared) = (Mg::default(), false, false);
+                continue;
+            }
             self.edges(k, iw);
             if self.is_float(k) {
                 let fy = if at_top { y } else { y + mg.sum() };
@@ -884,13 +962,14 @@ impl Lx<'_> {
             let (l0, r0) = (ox + m[3], ox + iw - m[1]);
             let (mut l, mut r) = (l0, r0);
             let own = self.is_bfc(k);
+            let mut tall = 1f32;
             if own {
                 bfc.ask(oy + cy);
             }
-            if own && !bfc.is_empty() {
+            let (w, h) = loop {
                 // Independent contexts sit beside floats, or below when they do not fit.
-                loop {
-                    let (fl, fr) = bfc.band(oy + cy, 1., ox, ox + iw);
+                while own && !bfc.is_empty() {
+                    let (fl, fr) = bfc.band(oy + cy, tall, ox, ox + iw);
                     l = if fl > ox { l0.max(fl) } else { l0 };
                     r = if fr < ox + iw { r0.min(fr) } else { r0 };
                     let need = {
@@ -906,13 +985,29 @@ impl Lx<'_> {
                         break;
                     }
                     match bfc.next(oy + cy) {
-                        Some(n) => cy = n - oy,
+                        Some(n) => (cy, tall) = (n - oy, 1.),
                         None => break,
                     }
                 }
-            }
-            let w = self.flow_w(k, iw, r - l, ih);
-            let h = self.def_h(k, w, ih);
+                let w = self.flow_w(k, iw, r - l, ih);
+                let h = self.def_h(k, w, ih);
+                // Floats further down are in the way of those that reach that far.
+                if !own || !bfc.below(oy + cy + tall) {
+                    break (w, h);
+                }
+                // Inside of each other, all of them twice would take forever.
+                if self.waste > 200_000 {
+                    break (w, h);
+                }
+                let before = self.work;
+                self.layout(k, w, h, ih, None);
+                self.waste += self.work - before;
+                let now = self.b[k as usize].h;
+                if now <= tall || bfc.band(oy + cy, now, ox, ox + iw) == bfc.band(oy + cy, tall, ox, ox + iw) {
+                    break (w, h);
+                }
+                tall = now;
+            };
             let st = self.b[k as usize].style.clone();
             let free = r - l - w;
             let align = self.b[b as usize].style.text_align;
@@ -996,7 +1091,7 @@ impl Lx<'_> {
         self.put(k, left + fx - ox + m[3], top + y - oy + m[0]);
     }
 
-    fn col_count(&self, b: BoxId, iw: f32) -> Option<usize> {
+    fn col_count(&self, b: BoxId, iw: f32, ih: Option<f32>) -> Option<usize> {
         let s = &self.b[b as usize].style;
         let gap = s.col_gap.resolve(Some(iw)).unwrap_or(s.font_size);
         let by_w = s.columns.1.resolve(Some(iw)).filter(|w| *w > 0.).map(|w| ((iw + gap) / (w + gap)).floor().max(1.) as usize);
@@ -1005,56 +1100,8 @@ impl Lx<'_> {
             (Some(n), None) => Some(n as usize),
             (None, w) => w,
         }
-        .filter(|n| *n > 1)
-    }
-
-    /// Multi-column flow: whole children are balanced across columns, never split.
-    fn layout_columns(&mut self, b: BoxId, iw: f32, n: usize) -> f32 {
-        let s = self.b[b as usize].style.clone();
-        let (left, top) = (self.b[b as usize].bw[3] + self.b[b as usize].pad[3], self.b[b as usize].bw[0] + self.b[b as usize].pad[0]);
-        let gap = s.col_gap.resolve(Some(iw)).unwrap_or(s.font_size);
-        let cw = (iw - gap * (n - 1) as f32) / n as f32;
-        let kids: Vec<BoxId> = self.b[b as usize].kids.iter().copied().filter(|&k| !self.is_abs(k)).collect();
-        for k in self.b[b as usize].kids.clone() {
-            self.put(k, left, top);
-        }
-        for &k in &kids {
-            self.edges(k, cw);
-            let avail = cw - self.mw(k);
-            let w = self.flow_w(k, cw, avail, None);
-            let h = self.def_h(k, w, None);
-            self.layout(k, w, h, None, Some((&mut Bfc::default(), 0., 0.)));
-        }
-        let hs: Vec<f32> = kids.iter().map(|&k| self.b[k as usize].h + self.mh(k)).collect();
-        let total: f32 = hs.iter().sum();
-        let mut target = (total / n as f32).max(hs.iter().copied().fold(0., f32::max));
-        // Grow the column height until everything fits in n columns.
-        loop {
-            let (mut c, mut y) = (1, 0.);
-            for h in &hs {
-                if y > 0. && y + h > target + 0.01 {
-                    c += 1;
-                    y = 0.;
-                }
-                y += h;
-            }
-            if c <= n || target > total {
-                break;
-            }
-            target *= 1.05;
-        }
-        let (mut c, mut y, mut mx) = (0, 0f32, 0f32);
-        for (k, h) in kids.iter().zip(&hs) {
-            if y > 0. && y + h > target + 0.01 {
-                c += 1;
-                y = 0.;
-            }
-            let m = self.b[*k as usize].m;
-            let at = if s.rtl { n.saturating_sub(c + 1) } else { c };
-            self.put(*k, left + at as f32 * (cw + gap) + m[3], top + y + m[0]);
-            y += h;
-            mx = mx.max(y);
-        }
-        mx
+        .map(|n| n.min(columns::MOST))
+        // What does not fit in a single one goes on beside it.
+        .filter(|n| *n > 1 || ih.is_some() || !s.max_h.is_auto())
     }
 }

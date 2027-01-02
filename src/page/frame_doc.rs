@@ -80,9 +80,16 @@ pub fn expect(win: u32, above: Vec<u32>, origin: Option<String>) {
 pub fn is_from(win: u32, origin: String) {
     peers(|p| p.get_mut(&win).map(|p| p.origin = Some(origin)));
 }
+fn said(win: u32, own: &str, same: bool) -> bool {
+    peers(|p| p.get(&win).and_then(|p| p.origin.as_deref()).is_some_and(|o| same_origin(o, own) == same))
+}
 /// Whether a window is known to be of another origin than `own`.
 pub fn foreign(win: u32, own: &str) -> bool {
-    peers(|p| p.get(&win).and_then(|p| p.origin.as_deref()).is_some_and(|o| !same_origin(o, own)))
+    said(win, own, false)
+}
+/// Whether a window is, or is about to be, of the origin `own`: for what does no harm if it gets to another one after all.
+pub fn alike(win: u32, own: &str) -> bool {
+    said(win, own, true)
 }
 
 /// Says which frames the page of a window has. Pages of all origins may know that, and which names they have.

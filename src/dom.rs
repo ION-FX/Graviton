@@ -284,6 +284,8 @@ pub struct Dom {
     pub free: Vec<NodeId>,
     pub root: NodeId,
     pub quirks: bool,
+    /// Whether only text makes lines high, as in the quirks mode and in the one that has nothing else of it.
+    pub thin: bool,
     /// Elements whose attributes or state changed, and parents whose child list changed.
     pub dirty: Vec<NodeId>,
     pub dirty_kids: Vec<NodeId>,
@@ -337,6 +339,8 @@ pub struct Dom {
     pub modal: Vec<NodeId>,
     /// Open popovers.
     pub pop: Vec<NodeId>,
+    /// What opened them.
+    pub opener: HashMap<NodeId, NodeId>,
     /// Controls that somebody has changed or tried to send: from then on they may look wrong.
     pub tried: Vec<NodeId>,
     /// Elements that fill the screen, the visible one last.
@@ -368,6 +372,11 @@ pub struct Dom {
     /// The forms of controls that are not inside of them, because the markup had the form end early or
     /// in the middle of a table.
     pub owners: HashMap<NodeId, NodeId>,
+    /// Animations in drawings, whether they are on the page or not, and how often one has changed.
+    pub smils: Vec<NodeId>,
+    pub smil_news: u32,
+    /// What those make of attributes at the moment, see `drawn`.
+    pub swayed: HashMap<NodeId, Vec<(Atom, Rc<str>)>>,
 }
 
 /// Selectors ask for attributes of foreign elements in lower case.
@@ -410,12 +419,20 @@ impl Default for Dom {
 impl Dom {
     pub fn new() -> Dom {
         let nil = Node { parent: 0, first: 0, last: 0, prev: 0, next: 0, data: Data::Free, dirty: 0, lay: 0 };
-        let mut d = Dom { nodes: vec![nil], free: vec![], root: 0, quirks: false, dirty: vec![], dirty_kids: vec![], moved: vec![], relayout: true, shown_attrs: vec![], full_restyle: true, autos: Default::default(), focus: 0, aside: false, sel: Default::default(), walks: vec![], spots: vec![], odd: HashMap::default(), shades: HashMap::default(), new_shades: vec![], spaces: HashMap::default(), docs: HashMap::default(), homes: HashMap::default(), nonces: HashMap::default(), barred: HashMap::default(), twice: HashMap::default(), mute: HashMap::default(), hover: vec![], active: vec![], ids: HashMap::default(), names: HashMap::default(), key_focus: false, by_mouse: false, target: 0, modal: vec![], pop: vec![], tried: vec![], full: vec![], no_scroll: false, defined: vec![], no_shade: vec![], fresh: vec![], late: vec![], news: None, inval: Default::default(), has_checks: Default::default(), has_rows: Default::default(), has_seen: HashMap::default(), deep: Default::default(), new_ids: vec![], old_ids: Default::default(), owners: HashMap::default() };
+        let mut d = Dom { smils: vec![], smil_news: 0, swayed: HashMap::default(), nodes: vec![nil], free: vec![], root: 0, quirks: false, thin: false, dirty: vec![], dirty_kids: vec![], moved: vec![], relayout: true, shown_attrs: vec![], full_restyle: true, autos: Default::default(), focus: 0, aside: false, sel: Default::default(), walks: vec![], spots: vec![], odd: HashMap::default(), shades: HashMap::default(), new_shades: vec![], spaces: HashMap::default(), docs: HashMap::default(), homes: HashMap::default(), nonces: HashMap::default(), barred: HashMap::default(), twice: HashMap::default(), mute: HashMap::default(), hover: vec![], active: vec![], ids: HashMap::default(), names: HashMap::default(), key_focus: false, by_mouse: false, target: 0, modal: vec![], pop: vec![], opener: HashMap::default(), tried: vec![], full: vec![], no_scroll: false, defined: vec![], no_shade: vec![], fresh: vec![], late: vec![], news: None, inval: Default::default(), has_checks: Default::default(), has_rows: Default::default(), has_seen: HashMap::default(), deep: Default::default(), new_ids: vec![], old_ids: Default::default(), owners: HashMap::default() };
         d.root = d.alloc(Data::Document);
         d
     }
 
     pub fn alloc(&mut self, data: Data) -> NodeId {
+        let moves = matches!(&data, Data::Element(e) if e.ns == Ns::Svg && crate::svg::smil::is_one(e.tag.as_str()));
+        let id = self.place(data);
+        if moves {
+            self.smils.push(id);
+        }
+        id
+    }
+    fn place(&mut self, data: Data) -> NodeId {
         let n = Node { parent: 0, first: 0, last: 0, prev: 0, next: 0, data, dirty: 0, lay: BUILD };
         if let Some(i) = self.free.pop() {
             self.nodes[i as usize] = n;
@@ -681,6 +698,7 @@ impl Dom {
         }
         let n = &mut self.nodes[id as usize];
         (n.parent, n.prev, n.next) = (0, 0, 0);
+        self.smils_moved();
         self.kids_changed(parent, id, prev, next);
     }
 
@@ -893,7 +911,12 @@ impl Dom {
         if matches!(self.n(id).data, Data::Element(_)) && self.connected(parent) {
             self.restyle_below(id);
         }
+        self.smils_moved();
         self.kids_changed(parent, id, prev, before);
+    }
+    /// Animations may be for something else now.
+    fn smils_moved(&mut self) {
+        self.smil_news = self.smil_news.wrapping_add(!self.smils.is_empty() as u32);
     }
     pub fn append(&mut self, parent: NodeId, id: NodeId) {
         self.insert(parent, id, 0)
@@ -1002,6 +1025,31 @@ impl Dom {
         self.attr_shown(id, Atom::new(name));
     }
 
+    /// An attribute as it is drawn: animations of the drawing can change it without anyone else taking note.
+    pub fn drawn(&self, id: NodeId, name: &str) -> Option<&str> {
+        let own = if self.swayed.is_empty() { None } else { self.swayed.get(&id) };
+        own.and_then(|l| l.iter().find(|v| v.0.as_str() == name)).map(|v| &*v.1).or_else(|| self.attr(id, name))
+    }
+    /// An animation makes this of an attribute, or nothing any more.
+    pub fn sway(&mut self, id: NodeId, name: Atom, val: Option<Rc<str>>) {
+        let l = self.swayed.entry(id).or_default();
+        let at = l.iter().position(|v| v.0 == name);
+        match (at, val) {
+            (Some(i), Some(v)) if l[i].1 == v => return,
+            (Some(i), Some(v)) => l[i].1 = v,
+            (Some(i), None) => drop(l.remove(i)),
+            (None, Some(v)) => l.push((name, v)),
+            (None, None) => {}
+        }
+        if l.is_empty() {
+            self.swayed.remove(&id);
+        }
+        if self.connected(id) {
+            self.restyle(id);
+            self.attr_shown(id, name);
+        }
+    }
+
     /// Notes what the next layout has to do about the boxes of `id`.
     pub fn lay(&mut self, id: NodeId, bits: u8) {
         let n = &mut self.nodes[id as usize];
@@ -1015,9 +1063,12 @@ impl Dom {
         if self.shown_attrs.contains(&a) {
             self.lay(id, KIDS);
         }
+        if a.as_str() == "id" {
+            self.smils_moved();
+        }
         match (self.tag(id), a.as_str()) {
             ("td" | "th", "colspan" | "rowspan") | ("col" | "colgroup", "span") | ("input", "type" | "size" | "value" | "placeholder") | ("textarea", "cols" | "placeholder") => self.lay(id, BUILD),
-            ("img", "alt") | ("canvas", "width" | "height") | ("svg", "viewBox") | ("option", "selected") => self.lay(id, BUILD),
+            ("img", "alt") | ("canvas", "width" | "height") | ("svg", "viewBox") | ("option", "selected" | "label") | ("select", "size" | "multiple") => self.lay(id, BUILD),
             ("foreignObject", "x" | "y" | "width" | "height" | "mask" | "transform") => self.lay(id, BUILD),
             ("ol", "start" | "reversed") | ("details", "open") => self.lay(id, KIDS),
             ("li", "value") => self.lay(self.n(id).parent, KIDS),
@@ -1028,6 +1079,7 @@ impl Dom {
                     self.lay(host, KIDS);
                 }
             }
+            ("animate" | "animateTransform" | "animateMotion" | "set" | "mpath", _) | ("path", "d") => self.smils_moved(),
             (_, "slot") => {
                 self.nodes[id as usize].lay |= BUILD;
                 self.lay(self.n(id).parent, KIDS);
@@ -1190,6 +1242,7 @@ impl Dom {
             self.mute.remove(&i);
             self.docs.remove(&i);
             self.homes.remove(&i);
+            self.swayed.remove(&i);
             let n = &mut self.nodes[i as usize];
             *n = Node { parent: 0, first: 0, last: 0, prev: 0, next: 0, data: Data::Free, dirty: 0, lay: 0 };
             self.free.push(i);

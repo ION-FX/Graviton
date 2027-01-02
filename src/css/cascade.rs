@@ -1,4 +1,5 @@
 //! Rule indexing, matching, the cascade, incremental restyling and animations.
+use super::anchor;
 use super::inval::{Inval, DEEP};
 use super::media;
 use super::parse::*;
@@ -8,6 +9,8 @@ use super::style::*;
 use super::syntax::Syntax;
 use super::values::*;
 use crate::dom::*;
+use crate::gfx::font::{Fit, Src};
+use crate::svg::smil::{Ask, Smil};
 use crate::util::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -90,6 +93,21 @@ struct Loaded {
     keyframes: Vec<(Atom, Rc<Vec<Keyframe>>)>,
     registered: Vec<(Atom, Registered)>,
     faces: Vec<FontFace>,
+    places: Vec<(Atom, Rc<Vec<Decl>>, u32)>,
+}
+/// `@position-try` rules by their names and the trees that they are in.
+type Places = HashMap<(Atom, NodeId), Rc<Vec<Decl>>>;
+/// The rule of that name from the tree where it was written, or else from the closest one around that, and where it is from.
+fn placed<'a>(d: &Dom, l: &'a Places, n: &anchor::Name) -> Option<(NodeId, &'a Rc<Vec<Decl>>)> {
+    let mut tree = n.1;
+    loop {
+        if let Some(r) = l.get(&(n.0, tree)) {
+            return Some((tree, r));
+        }
+        let Some(Data::Shadow { host }) = d.nodes.get(tree as usize).filter(|_| tree != 0).map(|n| &n.data) else { return None };
+        let up = d.root_of(*host, false);
+        tree = if matches!(d.n(up).data, Data::Shadow { .. }) { up } else { 0 };
+    }
 }
 
 /// Counting Bloom filter over the names (tag, id, classes) of the ancestors being visited.
@@ -348,7 +366,10 @@ pub struct FontFace {
     pub italic: bool,
     /// The least and the most of `font-stretch`, as in `Forms::wide`.
     pub wide: (i16, i16),
-    pub srcs: Vec<(String, Option<String>)>,
+    pub srcs: Vec<Src>,
+    pub fit: Fit,
+    /// How its weight is written.
+    pub said: String,
     pub ranges: Vec<(u32, u32)>,
 }
 
@@ -457,10 +478,15 @@ pub struct Stylist {
     /// Those of `CSS.registerProperty`, which count more than the rules.
     scripted: HashMap<Atom, Registered>,
     keyframes: HashMap<Atom, Rc<Vec<Keyframe>>>,
+    places: Places,
+    /// Where the declarations are that are being read, and the trees of their rules, where there is more than one.
+    from: std::cell::RefCell<Vec<(std::ops::Range<*const Decl>, NodeId)>>,
     inval: Rc<Inval>,
     bloom: Option<Bloom>,
     /// Some rule depends on container sizes.
     pub has_cont: bool,
+    /// An element that was there before opens more or fewer quotations, which those inside have to know.
+    quoting: bool,
     pub styles: Vec<Option<Rc<Style>>>,
     vars: Vec<Option<Vars>>,
     /// For elements and their pseudo-elements together.
@@ -468,6 +494,8 @@ pub struct Stylist {
     pub pseudos: HashMap<(NodeId, Pseudo), Rc<Style>>,
     /// Styles by a hash of what they are made from.
     share: HashMap<u64, Shared>,
+    /// Whether the document is in quirks mode.
+    quirks: bool,
     /// Styles and scopes that may come out the same for other elements, by `key`.
     pool: HashMap<u64, Rc<Style>>,
     scopes: HashMap<u64, Vec<Rc<Scope>>>,
@@ -496,7 +524,12 @@ pub struct Stylist {
     /// `cont_width` of the element whose style is computed.
     cqw: std::cell::Cell<f32>,
     /// Width of `0` in the fonts for which the unit `ch` came up; `None` if still to be measured.
-    digits: std::cell::RefCell<HashMap<Digit, Option<f32>>>,
+    /// Animations in drawings.
+    smil: Smil,
+    units: std::cell::RefCell<HashMap<Digit, Option<Units>>>,
+    /// Those of the root element, and how high its lines are.
+    root_units: std::cell::Cell<(Units, f32)>,
+    root_face: std::cell::RefCell<Option<Digit>>,
 }
 
 /// Boolean combination of parenthesised conditions of an @container.
@@ -652,14 +685,18 @@ impl Stylist {
             registered: HashMap::default(),
             scripted: HashMap::default(),
             keyframes: HashMap::default(),
+            places: HashMap::default(),
+            from: Default::default(),
             inval: Default::default(),
             bloom: None,
             has_cont: false,
+            quoting: false,
             styles: vec![],
             vars: vec![],
             uses: vec![],
             pseudos: HashMap::default(),
             share: HashMap::default(),
+            quirks: false,
             pool: HashMap::default(),
             scopes: HashMap::default(),
             used: HashMap::default(),
@@ -678,15 +715,21 @@ impl Stylist {
             shown_attrs: vec![],
             root_fs: std::cell::Cell::new(16.),
             cqw: std::cell::Cell::new(0.),
-            digits: Default::default(),
+            smil: Smil::default(),
+            units: Default::default(),
+            root_units: std::cell::Cell::new((Units::ABOUT, 19.)),
+            root_face: Default::default(),
         }
     }
 
-    /// Measures what `ch` needs, with `again` also what it knows. Returns whether something is
+    /// Measures what units like `ch` need, with `again` also what it knows. Returns whether something is
     /// different now; then all has to be styled again.
-    pub fn measure(&mut self, again: bool, mut f: impl FnMut(&Digit) -> f32) -> bool {
+    pub fn measure(&mut self, again: bool, mut f: impl FnMut(&Digit) -> Units) -> bool {
         let mut new = false;
-        for (k, v) in self.digits.get_mut().iter_mut().filter(|(_, v)| again || v.is_none()) {
+        if let Some(k) = self.root_face.get_mut().clone().filter(|_| ROOT_USED.get()) {
+            self.units.get_mut().entry(k).or_default();
+        }
+        for (k, v) in self.units.get_mut().iter_mut().filter(|(_, v)| again || v.is_none()) {
             let w = Some(f(k));
             new |= *v != w;
             *v = w;
@@ -696,8 +739,8 @@ impl Stylist {
         }
         new
     }
-    fn digit(&self, s: &Style) -> Option<f32> {
-        *self.digits.borrow_mut().entry((s.font_family.clone(), s.font_weight, s.italic)).or_default()
+    fn units(&self, s: &Style) -> Option<Units> {
+        *self.units.borrow_mut().entry((s.font_family.clone(), s.font_weight, s.italic)).or_default()
     }
 
     /// Sets the rules that hide ad slots: a sheet, and a way to ask about each class and id.
@@ -806,7 +849,7 @@ impl Stylist {
         }
         // Layers may only come in between.
         let moved = (1..old_layers.len()).any(|i| (0..i).any(|k| (old_layers[i] < old_layers[k]) != (self.ranks[i] < self.ranks[k])));
-        let (kf, reg) = self.names(&gone);
+        let (kf, reg, places) = self.names(&gone);
         if moved || reg != self.registered {
             d.full_restyle = true;
         }
@@ -816,12 +859,17 @@ impl Stylist {
                 (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
                 (a, b) => a.is_some() != b.is_some(),
             };
-            let uses = |s: &Rc<Style>| s.animation.iter().any(|a| changed(&a.name));
+            let placed = |n: &anchor::Name| match (placed(d, &places, n), placed(d, &self.places, n)) {
+                (Some(a), Some(b)) => !Rc::ptr_eq(a.1, b.1),
+                (a, b) => a.is_some() != b.is_some(),
+            };
+            let tries = |s: &Style| s.tries.iter().any(|l| l.iter().any(|t| matches!(t, anchor::Try::Rule(Some(n), _) if placed(n))));
+            let uses = |s: &Rc<Style>| s.animation.iter().any(|a| changed(&a.name)) || tries(s);
             let mut l: Vec<NodeId> = self.pseudos.iter().filter(|(_, s)| uses(s)).map(|(k, _)| k.0).collect();
             l.extend(self.styles.iter().enumerate().filter(|(_, s)| s.as_ref().is_some_and(uses)).map(|(i, _)| i as NodeId));
             l.into_iter().for_each(|n| d.restyle(n));
         }
-        (self.keyframes, self.registered) = (kf, reg);
+        (self.keyframes, self.registered, self.places) = (kf, reg, places);
         for i in lost {
             // Selectors and declarations go now, the slot is used again.
             let f = &mut self.rules[i as usize];
@@ -860,12 +908,15 @@ impl Stylist {
     fn faces(&self) -> Vec<FontFace> {
         self.in_order().iter().flat_map(|l| l.faces.iter().cloned()).collect()
     }
-    /// `@keyframes` and `@property` rules in force without those of `gone`: the last ones count.
+    /// `@keyframes`, `@property` and `@position-try` rules in force without those of `gone`: the last ones count.
     #[allow(clippy::type_complexity)]
-    fn names(&self, gone: &HashSet<u32>) -> (HashMap<Atom, Rc<Vec<Keyframe>>>, HashMap<Atom, Registered>) {
+    fn names(&self, gone: &HashSet<u32>) -> (HashMap<Atom, Rc<Vec<Keyframe>>>, HashMap<Atom, Registered>, Places) {
         let mut l: Vec<&Loaded> = self.loaded.iter().enumerate().filter(|(i, _)| !gone.contains(&(*i as u32))).filter_map(|(_, l)| l.as_ref()).collect();
         l.sort_by_key(|l| l.pos);
-        (l.iter().flat_map(|l| l.keyframes.iter().cloned()).collect(), l.iter().flat_map(|l| l.registered.iter().cloned()).chain(self.scripted.clone()).collect())
+        let mut places: Vec<_> = l.iter().flat_map(|l| l.places.iter().map(|p| ((p.0, l.scope), p.1.clone(), self.ranks.get(p.2 as usize).copied().unwrap_or(u32::MAX)))).collect();
+        places.sort_by_key(|p| p.2);
+        let places = places.into_iter().map(|p| (p.0, p.1)).collect();
+        (l.iter().flat_map(|l| l.keyframes.iter().cloned()).collect(), l.iter().flat_map(|l| l.registered.iter().cloned()).chain(self.scripted.clone()).collect(), places)
     }
     /// `CSS.registerProperty`. The code is 1 for a wrong value and 2 for a name that is taken.
     pub fn register(&mut self, d: &mut Dom, name: &str, syntax: &str, inherits: bool, value: Option<&str>) -> u8 {
@@ -935,7 +986,7 @@ impl Stylist {
             self.loaded.push(None);
         }
         let sheet = i as u32;
-        let mut l = Loaded { src: src.clone(), at, scope, pos, ua: ua || pos as usize <= self.user.len(), rules: vec![], keyframes: vec![], registered: vec![], faces: vec![] };
+        let mut l = Loaded { src: src.clone(), at, scope, pos, ua: ua || pos as usize <= self.user.len(), rules: vec![], keyframes: vec![], registered: vec![], faces: vec![], places: vec![] };
         let mut ix = if ua { std::mem::take(&mut self.base) } else { self.index.remove(&scope).unwrap_or_default() };
         self.flatten(&src, &None, sheet, &mut l, &mut ix);
         if ua {
@@ -1020,6 +1071,7 @@ impl Stylist {
                 Rule::Keyframes(n, k) => to.keyframes.push((*n, k.clone())),
                 Rule::Property(p) => to.registered.push((p.name, Registered { inherits: p.inherits, syntax: p.syntax.clone(), initial: p.initial.clone() })),
                 Rule::FontFace(d) => to.faces.extend(font_face(d)),
+                Rule::Place(n, d, layer) => to.places.push((*n, d.clone(), *layer)),
                 Rule::Import(_) | Rule::Layer(_) => {}
             }
         }
@@ -1130,7 +1182,7 @@ impl Stylist {
                 out.push(Matched { pseudo: code(s.pseudo), origin: !l.ua as u8, tree, layer, spec: s.spec, near, sheet: l.pos, nth: f.nth, rule });
             }
         };
-        let cx = Ctx { scope: 0, host };
+        let cx = Ctx { host, ..Ctx::default() };
         for ix in [Some(&self.base), self.index.get(&scope)].into_iter().flatten() {
             ix.main.any(e, |r| {
                 if self.bloom.as_ref().is_none_or(|b| b.0[r.need[0] as usize] != 0 && b.0[r.need[1] as usize] != 0) {
@@ -1141,7 +1193,7 @@ impl Stylist {
         }
         if e.shadow != 0 {
             if let Some(ix) = self.index.get(&e.shadow) {
-                ix.host.iter().for_each(|&n| push(n, 0, id, Ctx { scope: 0, host: id }));
+                ix.host.iter().for_each(|&n| push(n, 0, id, Ctx { host: id, ..Ctx::default() }));
             }
         }
         // A slot can be in a slot itself. The further in a tree is, the less its rules count.
@@ -1155,14 +1207,21 @@ impl Stylist {
             }
             if let Some(ix) = self.index.get(&sh) {
                 let fits = |f: &Flat| f.sels[f.idx as usize].last().iter().all(|s| !matches!(s, Simple::Slotted(l) if !matches_any(l, d, id, Ctx::default())));
-                ix.slotted.iter().filter(|&&n| fits(&self.rules[n as usize])).for_each(|&n| push(n, tree, slot, Ctx { scope: 0, host: p }));
+                ix.slotted.iter().filter(|&&n| fits(&self.rules[n as usize])).for_each(|&n| push(n, tree, slot, Ctx { host: p, ..Ctx::default() }));
             }
             (n, p) = (slot, d.n(slot).parent);
         }
-        if host != 0 && d.attr(id, "part").is_some() {
-            if let Some(ix) = self.index.get(&Self::tree_of(d, host).0) {
-                ix.part.iter().for_each(|&n| push(n, OWN + 1, id, Ctx::default()));
+        // Parts are styled from the trees around theirs, and the further out that is, the more it counts.
+        let (mut h, mut out_by) = (host, 0);
+        while h != 0 && out_by < 32 && d.attr(id, "part").is_some() {
+            let (tree, up) = Self::tree_of(d, h);
+            if let Some(ix) = self.index.get(&tree) {
+                ix.part.iter().for_each(|&n| push(n, OWN + 1 + out_by, id, Ctx { out: out_by, ..Ctx::default() }));
             }
+            if d.attr(h, "exportparts").is_none() {
+                break;
+            }
+            (h, out_by) = (up, out_by + 1);
         }
         // A rule filed under several names may have been found twice.
         out.sort_unstable();
@@ -1195,10 +1254,7 @@ impl Stylist {
         }
         let v: Rc<[Decl]> = h
             .iter()
-            .filter_map(|(p, v)| {
-                let t = tokenize(v);
-                (!t.is_empty()).then(|| Decl { prop: Atom::new(p), value: trim(&t).into(), important: false, var: has_var(&t) })
-            })
+            .filter_map(|(p, v)| hint(p, v))
             .collect();
         self.hints.insert(h, v.clone());
         Some(v)
@@ -1208,6 +1264,7 @@ impl Stylist {
     fn compute(&mut self, d: &Dom, id: NodeId, pseudo: Option<Pseudo>, found: &[Matched], parent: Option<&Rc<Style>>, pvars: &Vars) -> Computed {
         let (mut hints, mut inline) = (None, None);
         let mut m = found.to_vec();
+        let swayed = if d.swayed.is_empty() || pseudo.is_some() { None } else { d.swayed.get(&id) };
         if pseudo.is_none() {
             hints = self.hint_decls(d, id);
             let extra = Matched { pseudo: 0, origin: 1, tree: 0, layer: 0, spec: 0, near: 0, sheet: 0, nth: 0, rule: HINTS };
@@ -1215,6 +1272,11 @@ impl Stylist {
                 m.insert(m.partition_point(|x| *x < extra), extra);
             }
             inline = self.inline_decls(d, id);
+            if let Some(l) = swayed {
+                // What animations of a drawing make of it counts more than what it says itself.
+                let now = l.iter().filter_map(|(k, v)| svg_hint(d.tag(id), k.as_str(), v)).filter_map(|(p, v)| hint(p, &v));
+                inline = Some(inline.iter().flat_map(|i| i.iter().cloned()).chain(now).collect());
+            }
             if inline.is_some() {
                 m.push(Matched { origin: 2, rule: INLINE, ..extra });
             }
@@ -1238,7 +1300,9 @@ impl Stylist {
         m.iter().for_each(|m| h.write_u32(m.rule));
         let key = h.finish();
         let top = pseudo.is_none() && !is_root && (d.full.contains(&id) || d.modal.contains(&id) && d.attr(id, "open").is_some() || d.pop.contains(&id));
-        let sharable = !top;
+        // The same names in the same words mean others in another tree.
+        let own_names = inline.is_some() && anchor::USED.get() && Self::tree_of(d, id).0 != 0;
+        let sharable = !top && swayed.is_none() && !own_names;
         if let Some(s) = self.share.get(&key).filter(|_| sharable) {
             if ptr(s.parent.as_ref()) == ptr(parent)
                 && Rc::ptr_eq(&s.pvars.inh, &pvars.inh)
@@ -1260,7 +1324,7 @@ impl Stylist {
         };
         let mut imp: Vec<&Matched> = m.iter().filter(|m| block(m).iter().any(|d| d.important)).collect();
         // Importance inverts the order of origins, trees and layers.
-        imp.sort_by_key(|m| (3 - m.origin.min(1), if m.rule == INLINE { 1 } else { OWN + 1 - m.tree }, u32::MAX - m.layer, m.origin, m.spec, m.near, m.sheet, m.nth));
+        imp.sort_by_key(|m| (3 - m.origin.min(1), if m.rule == INLINE { 1 } else { OWN as i8 + 1 - m.tree as i8 }, u32::MAX - m.layer, m.origin, m.spec, m.near, m.sheet, m.nth));
         let mut seq: Vec<&Decl> = m.iter().flat_map(|m| block(m).iter().filter(|d| !d.important)).chain(imp.iter().flat_map(|m| block(m).iter().filter(|d| d.important))).collect();
         let def;
         let par = match parent {
@@ -1274,7 +1338,7 @@ impl Stylist {
         let below = |d: &Decl, layer: bool| -> Vec<&Decl> {
             let at = |m: &Matched| (m.origin, m.tree, m.layer);
             let own = m.iter().find(|m| block(m).as_ptr_range().contains(&(d as *const Decl))).map(at);
-            m.iter().filter(|x| x.origin == 0 || layer && Some(at(x)) < own).flat_map(|m| block(m).iter().filter(|d| !d.important)).collect()
+            m.iter().filter(|x| x.origin == 0 || layer && own.is_none_or(|o| at(x) < o)).flat_map(|m| block(m).iter().filter(|d| !d.important)).collect()
         };
         let mut base = None;
         if let Some(i) = seq.iter().rposition(|d| d.prop.raw() == P::all) {
@@ -1293,6 +1357,17 @@ impl Stylist {
                 base = Some(Style { takes: true, ..par.clone() });
             }
         }
+        let mut from = self.from.borrow_mut();
+        from.clear();
+        if self.index.keys().any(|s| *s != 0) {
+            let of = |m: &Matched| match m.rule {
+                HINTS => 0,
+                INLINE => Self::tree_of(d, id).0,
+                r => self.loaded.get(self.rules[r as usize].sheet as usize).and_then(|l| l.as_ref()).map_or(0, |l| l.scope),
+            };
+            from.extend(m.iter().map(|m| (block(m).as_ptr_range(), of(m))));
+        }
+        drop(from);
         let mut vars = self.compute_vars(&seq, pvars, None);
         if !self.registered.is_empty() && seq.iter().any(|d| d.prop.is_custom() && self.registered.get(&d.prop).is_some_and(|r| r.syntax.is_some())) {
             // `1em` in those is about the font of this element.
@@ -1300,8 +1375,9 @@ impl Stylist {
             let s = self.build(&size, par, &vars, is_root, base.as_ref(), &below);
             let cx = cx_for(&s, self.root_font(), self.env.vw, self.env.vh, s.dark);
             let z = if cx.zoom > 0. { cx.zoom } else { 1. };
-            let ch = self.digit(&s).unwrap_or(cx.ch);
-            vars = self.compute_vars(&seq, pvars, Some(&Cx { em: cx.em / z, rem: cx.rem / z, lh: cx.lh / z, vw: cx.vw / z, vh: cx.vh / z, cqw: self.cqw.get() / z, zoom: 1., ch, ..cx }));
+            let font = self.units(&s).unwrap_or(cx.font);
+            let lh = if matches!(s.line_height, LineHeight::Normal) { font.line(cx.em) } else { cx.lh };
+            vars = self.compute_vars(&seq, pvars, Some(&Cx { em: cx.em / z, rem: cx.rem / z, lh: lh / z, vw: cx.vw / z, vh: cx.vh / z, cqw: self.cqw.get() / z, zoom: 1., font, root: self.root_units.get(), ..cx }));
         }
         let mut style = self.build(&seq, par, &vars, is_root, base.as_ref(), &below);
         // These have rules of their own in `ua.css`, so none of them shares its style with another element.
@@ -1312,6 +1388,19 @@ impl Stylist {
         }
         style.finish(is_root, parent.map_or(Display::Block, |p| p.outer), parent.is_some_and(|p| p.rtl));
         style.top = top && matches!(style.position, Position::Fixed | Position::Absolute);
+        if style.tries.is_some() && matches!(style.position, Position::Fixed | Position::Absolute) {
+            style.spots = self.spots(&style, &|n| {
+                let (tree, d) = placed(d, &self.places, &n)?;
+                if tree != 0 {
+                    self.from.borrow_mut().push((d.as_ptr_range(), tree));
+                }
+                // What is important stays as it is.
+                let all: Vec<&Decl> = seq.iter().copied().filter(|d| !d.important).chain(d.iter()).chain(seq.iter().copied().filter(|d| d.important)).collect();
+                let mut s = self.build(&all, par, &vars, is_root, base.as_ref(), &below);
+                s.finish(is_root, style.outer, false);
+                Some(anchor::Place::of(&s))
+            });
+        }
         style.settle();
         if style.takes {
             self.takes_used.set(true);
@@ -1330,7 +1419,7 @@ impl Stylist {
             vars.inh = self.pooled_scope(vars.inh);
         }
         let out = Computed { style: self.pooled(style), vars, uses };
-        if sharable {
+        if sharable && !(inline.is_some() && anchor::USED.get() && Self::tree_of(d, id).0 != 0) {
             if self.share.len() >= self.share_max {
                 self.share.retain(|_, s| Rc::strong_count(&s.out.style) > 2);
                 self.share_max = (self.share.len() * 2).max(1024);
@@ -1429,8 +1518,20 @@ impl Stylist {
     fn build<'a>(&self, seq: &[&Decl], par: &Style, vars: &Vars, is_root: bool, base: Option<&Style>, below: &dyn Fn(&Decl, bool) -> Vec<&'a Decl>) -> Style {
         let mut s = base.cloned().unwrap_or_else(|| Style::inherit(par));
         let dark = self.env.dark;
-        let cx_for = |s: &Style, rem: f32, dark: bool| Cx { cqw: self.cqw.get(), ..cx_for(s, rem, self.env.vw, self.env.vh, dark) };
+        let cx_for = |s: &Style, rem: f32, dark: bool| Cx { cqw: self.cqw.get(), root: self.root_units.get(), ..cx_for(s, rem, self.env.vw, self.env.vh, dark) };
+        // Only when it has been asked for, it is known that a measure of the font matters.
+        let asked = |s: &Style, cx: &mut Cx| {
+            let Some(u) = FONT_USED.take().then(|| self.units(s)).flatten() else { return false };
+            cx.font = u;
+            if matches!(s.line_height, LineHeight::Normal) {
+                cx.lh = u.line(s.font_size);
+            }
+            true
+        };
         let apply = |s: &mut Style, d: &Decl, cx: &Cx| {
+            let from = self.from.borrow();
+            anchor::FROM.set(from.iter().rev().find(|f| f.0.contains(&(d as *const Decl))).map_or(0, |f| f.1));
+            drop(from);
             let (buf, one): (Vec<Tok>, Rc<[Tok]>);
             let mut v: &[Tok] = &d.value;
             if d.var {
@@ -1462,7 +1563,8 @@ impl Stylist {
                     return;
                 }
             }
-            if !s.set(d.prop, v, par, cx) && d.var {
+            let fits = s.set(d.prop, v, par, cx) || self.quirks && !d.var && super::style::loose(d).is_some_and(|d| s.set(d.prop, &d.value, par, cx));
+            if !fits && d.var {
                 s.set(d.prop, &[Tok::Ident("unset".into())], par, cx);
             }
         };
@@ -1483,8 +1585,12 @@ impl Stylist {
             apply(&mut s, d, &cx);
         }
         for d in seq.iter().filter(|d| matches!(d.prop.raw(), P::font_size | P::font | P::font_family)) {
-            let cx = cx_for(par, if is_root { 16. } else { self.root_font() }, dark);
+            let mut cx = cx_for(par, if is_root { 16. } else { self.root_font() }, dark);
+            FONT_USED.set(false);
             apply(&mut s, d, &cx);
+            if asked(par, &mut cx) {
+                apply(&mut s, d, &cx);
+            }
         }
         // Text in `monospace` is smaller, unless its size was given in pixels or a font by name.
         let mono = |s: &Style| matches!(&s.font_family[..], [f] if &**f == "monospace");
@@ -1500,14 +1606,32 @@ impl Stylist {
             apply(&mut s, d, &cx);
         }
         let mut cx = cx_for(&s, self.root_font(), dark);
-        CH_USED.set(false);
+        FONT_USED.set(false);
         self.others(seq, &mut s, &mut cx, &apply);
         // Only now it is known which font that is about.
-        if let Some(w) = CH_USED.take().then(|| self.digit(&s)).flatten() {
-            cx.ch = w;
+        if asked(&s, &mut cx) {
             self.others(seq, &mut s, &mut cx, &apply);
         }
+        if is_root {
+            *self.root_face.borrow_mut() = Some((s.font_family.clone(), s.font_weight, s.italic));
+            let u = ROOT_USED.get().then(|| self.units(&s)).flatten().unwrap_or(Units::ABOUT);
+            let lh = if matches!(s.line_height, LineHeight::Normal) { u.line(s.font_size) } else { cx_for(&s, 16., dark).lh };
+            self.root_units.set((u, lh / if s.zoom > 0. { s.zoom } else { 1. }));
+        }
         s
+    }
+    /// The places that a box may have instead of its own, with what `rule` makes of a name.
+    fn spots(&self, s: &Style, rule: &dyn Fn(anchor::Name) -> Option<anchor::Place>) -> Option<Rc<[anchor::Spot]>> {
+        let none: Rc<[anchor::Flip]> = Rc::new([]);
+        let one = |t: &anchor::Try| {
+            Some(match t {
+                anchor::Try::Area(a) => anchor::Spot { place: None, area: Some(*a), flips: none.clone() },
+                anchor::Try::Rule(None, f) => anchor::Spot { place: None, area: None, flips: f.clone() },
+                anchor::Try::Rule(Some(n), f) => anchor::Spot { place: Some(Rc::new(rule(*n)?)), area: None, flips: f.clone() },
+            })
+        };
+        let l: Rc<[anchor::Spot]> = s.tries.iter().flat_map(|l| l.iter()).filter_map(one).take(anchor::MOST).collect();
+        (!l.is_empty()).then_some(l)
     }
     /// The part of `build` for all that comes after sizes and colours.
     fn others(&self, seq: &[&Decl], s: &mut Style, cx: &mut Cx, apply: &dyn Fn(&mut Style, &Decl, &Cx)) {
@@ -1515,20 +1639,17 @@ impl Stylist {
             if matches!(d.prop.raw(), P::zoom | P::font_size | P::color | P::color_scheme) || d.prop.is_custom() {
                 continue;
             }
-            if d.prop.raw() == P::font {
-                let fs = s.font_size;
-                apply(s, d, cx);
-                s.font_size = fs;
-                continue;
-            }
+            let fs = s.font_size;
             apply(s, d, cx);
-            if d.prop.raw() == P::line_height {
-                cx.lh = cx_for(s, 16., cx.vw, cx.vh, cx.dark).lh;
+            s.font_size = if d.prop.raw() == P::font { fs } else { s.font_size };
+            if matches!(d.prop.raw(), P::font | P::line_height) {
+                cx.lh = if matches!(s.line_height, LineHeight::Normal) { cx.font.line(s.font_size) } else { cx_for(s, 16., cx.vw, cx.vh, cx.dark).lh };
             }
         }
     }
 
     fn grow(&mut self, d: &Dom) {
+        self.quirks = d.quirks;
         let n = d.nodes.len();
         if self.styles.len() < n {
             if self.styles.capacity() < n {
@@ -1646,6 +1767,8 @@ impl Stylist {
             d.nodes[n as usize].dirty = 0;
         }
         ch.into_iter().for_each(|(n, bits)| d.lay(n, bits));
+        self.smil.look(d, self.now);
+        d.relayout |= std::mem::take(&mut self.quoting);
         if d.shown_attrs.len() != self.shown_attrs.len() {
             d.shown_attrs = self.shown_attrs.clone();
         }
@@ -1721,7 +1844,10 @@ impl Stylist {
                 self.vars[i] = Some(vars.clone());
             }
             if eff.display != Display::None {
+                let open = |s: &Self| s.pseudos.get(&(id, Pseudo::Before)).map_or(0, |s| s.opens());
+                let was = open(self);
                 self.pseudo_styles(d, id, &found[own..], &eff, &vars, ch);
+                self.quoting |= old.as_ref().is_some_and(|o| o.display != Display::None) && open(self) != was;
             }
         }
         let st = self.styles[i].clone().unwrap();
@@ -2038,13 +2164,33 @@ impl Stylist {
     }
 
     pub fn animating(&self) -> bool {
-        self.anims.values().any(|a| !a.runs.is_empty() || a.kfs.iter().any(|k| !k.done && k.held.is_none()))
+        self.smil.next(|n| self.seen(n)).is_some() || self.anims.values().any(|a| !a.runs.is_empty() || a.kfs.iter().any(|k| !k.done && k.held.is_none()))
+    }
+
+    /// Whether an element is not inside of something that is not shown.
+    fn seen(&self, n: NodeId) -> bool {
+        self.styles.get(n as usize).is_some_and(|s| s.as_ref().is_some_and(|s| s.display != Display::None))
+    }
+    /// Moves the animations in drawings on.
+    fn sway(&mut self, d: &mut Dom, now: f64) {
+        let mut smil = std::mem::take(&mut self.smil);
+        let of = |n: NodeId, p: &str| self.styles.get(n as usize)?.as_ref().filter(|_| SVG_PRES.contains(&p)).map(|s| super::computed::value(s, p, None));
+        smil.run(d, now, of);
+        self.smil = smil;
+    }
+    /// A script asks something of one of them, or of a drawing.
+    pub fn ask(&mut self, d: &mut Dom, now: f64, n: NodeId, what: Ask) -> f64 {
+        self.smil.look(d, now);
+        let v = self.smil.ask(n, what);
+        self.sway(d, now);
+        v
     }
 
     /// How long the caller may wait before the next animation frame is worth drawing.
     pub fn frame_interval(&self) -> f64 {
         let next = |a: &NodeAnim| if a.runs.is_empty() { a.kfs.iter().filter(|k| !k.done && k.held.is_none()).map(|k| k.next(self.now)).fold(0.25, f64::min) } else { 0. };
-        self.anims.values().map(next).fold(0.25, f64::min).max(1. / 60.)
+        let drawn = self.smil.next(|n| self.seen(n)).unwrap_or(0.25);
+        self.anims.values().map(next).fold(drawn.min(0.25), f64::min).max(1. / 60.)
     }
 
     /// What the styles of elements have started and what is not over, as far as `ok` says. The ends of animations that
@@ -2102,6 +2248,7 @@ impl Stylist {
     /// Advances running animations to `now`.
     pub fn tick(&mut self, d: &mut Dom, now: f64) {
         self.now = now;
+        self.sway(d, now);
         self.grow(d);
         let keys: Vec<Key> = self.anims.keys().copied().collect();
         let mut ev = vec![];
@@ -2169,6 +2316,8 @@ fn sample(na: &mut NodeAnim, now: f64, key: Key, ev: &mut Vec<AnimEvent>) -> Rc<
     let base = na.base.clone();
     let mut s = (*base).clone();
     let mut touched = false;
+    // What moves counts more than what a `@position-try` says.
+    let mut moved: Vec<Atom> = vec![];
     for k in na.kfs.iter_mut().filter(|k| !k.off) {
         let a = &k.anim;
         let t = (k.held.unwrap_or(now) - k.start) as f32 - a.delay;
@@ -2225,6 +2374,7 @@ fn sample(na: &mut NodeAnim, now: f64, key: Key, ev: &mut Vec<AnimEvent>) -> Rc<
             let e = lo.and_then(|f| f.ease.as_ref()).unwrap_or(&a.ease).at(raw);
             s.lerp_prop(xs, ys, e, prop.as_str());
             touched = true;
+            moved.extend(base.spots.is_some().then_some(prop));
         }
     }
     na.runs.retain_mut(|r| {
@@ -2236,11 +2386,15 @@ fn sample(na: &mut NodeAnim, now: f64, key: Key, ev: &mut Vec<AnimEvent>) -> Rc<
             ev.push(AnimEvent { no: r.no, ..event(key, "transitionend", r.prop, r.dur, 0) });
             return false;
         }
-        let e = if t <= 0. { 0. } else { r.ease.at(t / r.dur) };
+        let e = if t < 0. { 0. } else { r.ease.at(t / r.dur) };
         s.lerp_prop(&r.from, &base, e, r.prop.as_str());
         touched = true;
+        moved.extend(base.spots.is_some().then_some(r.prop));
         true
     });
+    if !moved.is_empty() {
+        s.spots = s.spots.as_ref().map(|l| l.iter().map(|l| l.with(&s, &moved)).collect());
+    }
     if touched {
         Rc::new(s)
     } else {
@@ -2272,7 +2426,11 @@ fn font_face(d: &[Decl]) -> Option<FontFace> {
             Tok::Func(n, a) if &**n == "format" => a.iter().find_map(|t| if let Tok::Str(s) | Tok::Ident(s) = t { Some(s.to_string()) } else { None }),
             _ => None,
         });
-        srcs.extend(url.map(|u| (u, fmt)));
+        let here = s.iter().find_map(|t| match t {
+            Tok::Func(n, a) if &**n == "local" => Some(a.iter().find_map(|t| if let Tok::Str(s) = t { Some(s.to_string()) } else { None }).unwrap_or_else(|| to_css(a).trim().to_string())),
+            _ => None,
+        });
+        srcs.extend(url.map(|u| Src::Url(u, fmt)).or(here.map(Src::Local)));
     }
     let ranges = get("unicode-range").map_or(vec![], |v| {
         to_css(v)
@@ -2286,8 +2444,12 @@ fn font_face(d: &[Decl]) -> Option<FontFace> {
             })
             .collect()
     });
+    let part = |k: &str| get(k).and_then(|v| v.iter().find_map(|t| if let Tok::Pct(p) = t { Some(*p / 100.) } else { None })).filter(|p| (0. ..=100.).contains(p));
     Some(FontFace {
         family,
+        // What takes no room at all cannot be drawn either.
+        fit: Fit { size: part("size-adjust").map_or(1., |p| p.max(0.001)), asc: part("ascent-override"), desc: part("descent-override"), gap: part("line-gap-override") },
+        said: get("font-weight").map_or("normal".into(), |v| to_css(v).trim().to_string()),
         weight: (w.first().copied().unwrap_or(400), w.last().copied().unwrap_or(400)),
         wide: (wide.first().copied().unwrap_or(0), wide.last().copied().unwrap_or(0)),
         italic: get("font-style").and_then(|v| v.first()).is_some_and(|t| t.is_ident("italic") || t.is_ident("oblique")),
@@ -2302,47 +2464,48 @@ const SVG_PRES: &[&str] = &[
     "font-style", "clip-rule", "paint-order", "dominant-baseline", "alignment-baseline", "vector-effect", "overflow", "transform-origin", "pointer-events", "cursor", "direction", "unicode-bidi",
 ];
 
+/// Between which parts of a table its `rules` want lines.
+fn rules_of(v: &str) -> Option<&'static str> {
+    ["none", "groups", "rows", "cols", "all"].into_iter().find(|k| v.eq_ignore_ascii_case(k))
+}
+
+fn hint(p: &str, v: &str) -> Option<Decl> {
+    let t = tokenize(v);
+    (!t.is_empty()).then(|| Decl { prop: Atom::new(p), value: trim(&t).into(), important: false, var: has_var(&t) })
+}
+/// A length without a unit in pixels.
+fn dim(v: &str) -> Option<String> {
+    let v = v.trim();
+    if v.ends_with('%') { Some(v.to_string()) } else { v.trim_end_matches("px").parse::<f32>().ok().map(|n| format!("{n}px")) }
+}
+/// What an attribute of a drawing says about its style.
+fn svg_hint(tag: &str, k: &'static str, v: &str) -> Option<(&'static str, String)> {
+    let v = match k {
+        // Numbers without a unit are pixels here.
+        "transform-origin" => v.split([' ', ',']).filter(|v| !v.is_empty()).map(|v| dim(v).unwrap_or(v.into())).collect::<Vec<_>>().join(" "),
+        "font-size" | "letter-spacing" => dim(v).unwrap_or(v.into()),
+        "width" | "height" if tag == "svg" => dim(v).unwrap_or(v.into()),
+        _ if SVG_PRES.contains(&k) => v.into(),
+        _ => return None,
+    };
+    Some((k, v))
+}
+
 type Hints = Vec<(&'static str, String)>;
 /// Presentational attributes mapped to declarations of zero specificity.
 fn presentational(d: &Dom, id: NodeId) -> Hints {
     let mut out: Hints = vec![];
     let Some(e) = d.el(id) else { return out };
     let mut add = |p: &'static str, v: &str| out.push((p, v.into()));
-    let dim = |v: &str| {
-        let v = v.trim();
-        let n = v.trim_end_matches("px");
-        if v.ends_with('%') {
-            Some(v.to_string())
-        } else {
-            n.parse::<f32>().ok().map(|n| format!("{n}px"))
-        }
-    };
     if e.ns == Ns::Svg {
-        for (k, v) in &e.attrs {
-            if SVG_PRES.contains(&k.as_str()) {
-                // Numbers without a unit are pixels here.
-                if k.as_str() == "transform-origin" {
-                    let v: Vec<_> = v.split([' ', ',']).filter(|v| !v.is_empty()).map(|v| dim(v).unwrap_or(v.into())).collect();
-                    add("transform-origin", &v.join(" "));
-                    continue;
-                }
-                match dim(v).filter(|_| matches!(k.as_str(), "font-size" | "letter-spacing")) {
-                    Some(v) => add(k.as_str(), &v),
-                    None => add(k.as_str(), v),
-                }
-            } else if e.tag.as_str() == "svg" && matches!(k.as_str(), "width" | "height") {
-                if let Some(v) = dim(v) {
-                    add(k.as_str(), &v);
-                } else {
-                    add(k.as_str(), v);
-                }
-            }
-        }
+        out.extend(e.attrs.iter().filter_map(|(k, v)| svg_hint(e.tag.as_str(), k.as_str(), v)));
     } else {
         let tag = e.tag.as_str();
+        // The lines that an old table has around it and between its parts.
+        let (mut edge, mut frame): (Rc<str>, &str) = ("".into(), "");
         for (k, v) in &e.attrs {
             match (k.as_str(), tag) {
-                ("width" | "height", "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "table" | "td" | "th" | "col" | "tr" | "source" | "hr" | "input") => {
+                ("width" | "height", "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "table" | "td" | "th" | "col" | "tr" | "source" | "hr" | "input" | "marquee") => {
                     if tag == "canvas" || tag == "input" && !d.attr(id, "type").is_some_and(|t| t.eq_ignore_ascii_case("image")) {
                         continue;
                     }
@@ -2363,14 +2526,23 @@ fn presentational(d: &Dom, id: NodeId) -> Hints {
                 }
                 ("text", "body") => add("color", v),
                 ("align", "table") if v.eq_ignore_ascii_case("center") => add("margin-inline", "auto"),
-                ("align", "img" | "table" | "iframe" | "embed" | "object") if v.eq_ignore_ascii_case("left") || v.eq_ignore_ascii_case("right") => add("float", v),
-                ("align", "img") => match v.to_ascii_lowercase().as_str() {
-                    "middle" | "center" | "absmiddle" => add("vertical-align", "middle"),
-                    "top" | "texttop" => add("vertical-align", "top"),
+                ("align", "img" | "table" | "iframe" | "embed" | "object" | "input") if v.eq_ignore_ascii_case("left") || v.eq_ignore_ascii_case("right") => add("float", v),
+                ("align", "img" | "iframe" | "embed" | "object" | "input") => match v.to_ascii_lowercase().as_str() {
+                    "middle" | "center" => add("vertical-align", "-webkit-baseline-middle"),
+                    "absmiddle" | "abscenter" => add("vertical-align", "middle"),
+                    "top" => add("vertical-align", "top"),
+                    "texttop" => add("vertical-align", "text-top"),
+                    "absbottom" => add("vertical-align", "bottom"),
                     _ => {}
                 },
-                ("hspace", "img") => add("margin-inline", &dim(v).unwrap_or_default()),
-                ("vspace", "img") => add("margin-block", &dim(v).unwrap_or_default()),
+                ("hspace", "img" | "iframe" | "embed" | "object" | "input" | "marquee") => add("margin-inline", &dim(v).unwrap_or_default()),
+                ("vspace", "img" | "iframe" | "embed" | "object" | "input" | "marquee") => add("margin-block", &dim(v).unwrap_or_default()),
+                ("align", "caption") if v.eq_ignore_ascii_case("bottom") => add("caption-side", "bottom"),
+                ("align", "legend") => match v.to_ascii_lowercase().as_str() {
+                    "center" => add("margin-inline", "auto"),
+                    "right" => add("margin-inline-start", "auto"),
+                    _ => {}
+                },
                 ("align", "hr") => add("margin-inline", if v.eq_ignore_ascii_case("left") { "0 auto" } else if v.eq_ignore_ascii_case("right") { "auto 0" } else { "auto" }),
                 ("size", "hr") => match v.parse::<u32>() {
                     Ok(0 | 1) => add("border-bottom-width", "0"),
@@ -2379,7 +2551,7 @@ fn presentational(d: &Dom, id: NodeId) -> Hints {
                 },
                 ("noshade", "hr") => add("border-style", "solid"),
                 ("color", "hr") => ["border-color", "background-color"].into_iter().for_each(|p| add(p, v)),
-                ("align", "table" | "iframe" | "embed" | "object" | "input" | "legend") => {}
+                ("align", "table") => {}
                 // It moves the blocks inside as well.
                 ("align", _) => match v.to_ascii_lowercase().as_str() {
                     "center" | "middle" => add("text-align", "-webkit-center"),
@@ -2404,9 +2576,44 @@ fn presentational(d: &Dom, id: NodeId) -> Hints {
                 ("clear", "br") => add("clear", if v.eq_ignore_ascii_case("all") { "both" } else { v }),
                 ("nowrap", "td" | "th") => add("white-space", "nowrap"),
                 ("border", "table") if &**v != "0" => add("border", &format!("{}px outset black", v.parse::<u32>().unwrap_or(1))),
-                ("border", "img") => add("border", &format!("{}px solid", v.parse::<u32>().unwrap_or(0))),
+                ("bordercolor", "table") => edge = v.clone(),
+                ("rules", "table") if rules_of(v).is_some() => add("border-collapse", "collapse"),
+                ("frame", "table") => frame = match v.to_ascii_lowercase().as_str() {
+                    "void" => "hidden",
+                    "above" => "outset hidden hidden",
+                    "below" => "hidden hidden outset",
+                    "hsides" => "outset hidden",
+                    "lhs" => "hidden hidden hidden outset",
+                    "rhs" => "hidden outset hidden hidden",
+                    "vsides" => "hidden outset",
+                    "box" | "border" => "outset",
+                    _ => "",
+                },
+                ("border", "img" | "input") => add("border", &format!("{}px solid", v.parse::<u32>().unwrap_or(0))),
                 ("frameborder", "iframe") if &**v == "0" || v.eq_ignore_ascii_case("no") => add("border-width", "0"),
                 ("cellspacing", "table") => add("border-spacing", &format!("{}px", v.parse::<u32>().unwrap_or(2))),
+                _ => {}
+            }
+        }
+        if tag == "table" {
+            let rules = d.attr(id, "rules").and_then(rules_of);
+            if !frame.is_empty() {
+                add("border-style", frame);
+            } else if rules.is_some() && d.attr(id, "border").is_none_or(|b| b == "0") {
+                add("border-style", "hidden");
+            }
+            if !edge.is_empty() {
+                add("border-color", &edge);
+            }
+        }
+        if tag == "a" && d.attr(d.body(), "link").is_some() && d.attr(id, "href").is_some() {
+            add("color", d.attr(d.body(), "link").unwrap_or_default());
+        }
+        if matches!(tag, "tr" | "thead" | "tbody" | "tfoot" | "colgroup") {
+            let up = std::iter::successors(Some(d.n(id).parent), |&n| Some(d.n(n).parent)).take_while(|&n| n != 0).find(|&n| d.tag(n) == "table");
+            match (tag, up.and_then(|t| d.attr(t, "rules")).and_then(rules_of)) {
+                ("tr", Some("rows")) | ("thead" | "tbody" | "tfoot", Some("groups")) => ["border-block-width", "border-block-style"].into_iter().zip(["1px", "solid"]).for_each(|(p, v)| add(p, v)),
+                ("colgroup", Some("groups")) => ["border-inline-width", "border-inline-style"].into_iter().zip(["1px", "solid"]).for_each(|(p, v)| add(p, v)),
                 _ => {}
             }
         }
@@ -2418,8 +2625,37 @@ fn presentational(d: &Dom, id: NodeId) -> Hints {
             if let Some(p) = d.attr(t, "cellpadding") {
                 add("padding", &format!("{}px", p.parse::<u32>().unwrap_or(1)));
             }
-            if d.attr(t, "border").is_some_and(|b| b != "0") {
-                add("border", "1px inset black");
+            match d.attr(t, "rules").and_then(rules_of) {
+                Some("all") => add("border", "1px solid"),
+                Some("cols") => ["border-width", "border-style"].into_iter().zip(["1px", "none solid"]).for_each(|(p, v)| add(p, v)),
+                Some(_) => ["border-width", "border-style"].into_iter().zip(["1px", "none"]).for_each(|(p, v)| add(p, v)),
+                _ if d.attr(t, "border").is_some_and(|b| b != "0") => add("border", "1px inset black"),
+                _ => {}
+            }
+        }
+        if d.quirks && matches!(tag, "blockquote" | "dir" | "dl" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "listing" | "menu" | "ol" | "p" | "plaintext" | "pre" | "ul" | "xmp") {
+            let up = d.tag(d.n(id).parent);
+            if matches!(up, "body" | "td" | "th") {
+                let solid = |n: NodeId| match &d.n(n).data {
+                    Data::Element(_) => true,
+                    Data::Text(t) => t.chars().any(|c| !c.is_ascii_whitespace()),
+                    _ => false,
+                };
+                let alone = |mut n: NodeId, next: bool| {
+                    loop {
+                        n = if next { d.n(n).next } else { d.n(n).prev };
+                        if n == 0 || solid(n) {
+                            return n == 0;
+                        }
+                    }
+                };
+                let (first, last, blank) = (alone(id, false), up != "body" && alone(id, true), !d.children(id).any(solid));
+                if first || last && blank {
+                    add("margin-block-start", "0");
+                }
+                if first && blank || last && tag == "p" {
+                    add("margin-block-end", "0");
+                }
             }
         }
         if let Some(rtl) = super::select::own_dir(d, id) {

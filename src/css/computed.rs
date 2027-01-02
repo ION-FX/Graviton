@@ -35,7 +35,7 @@ pub const NAMES: &[&str] = &[
     "scroll-margin-right", "scroll-margin-top", "scroll-padding-block-end", "scroll-padding-block-start", "scroll-padding-bottom", "scroll-padding-inline-end", "scroll-padding-inline-start", "scroll-padding-left",
     "scroll-padding-right", "scroll-padding-top", "scroll-snap-align", "scroll-snap-stop", "scroll-snap-type", "scrollbar-color", "scrollbar-gutter", "scrollbar-width", "shape-outside", "shape-rendering",
     "stop-color", "stop-opacity", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-opacity", "stroke-width", "tab-size", "table-layout",
-    "text-align", "text-align-last", "text-anchor", "text-decoration-color", "text-decoration-line", "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-emphasis-color",
+    "text-align", "text-align-last", "text-anchor", "text-box-edge", "text-box-trim", "text-decoration-color", "text-decoration-line", "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-emphasis-color",
     "text-emphasis-position", "text-emphasis-style", "text-indent", "text-justify", "text-overflow", "text-rendering", "text-shadow", "text-transform", "text-underline-offset", "text-underline-position",
     "text-wrap-mode", "text-wrap-style", "top", "touch-action", "transform", "transform-box", "transform-origin", "transform-style", "transition-behavior", "transition-delay", "transition-duration",
     "transition-property", "transition-timing-function", "translate", "unicode-bidi", "user-select", "vector-effect", "vertical-align", "view-transition-name", "visibility", "white-space-collapse", "width",
@@ -229,7 +229,16 @@ fn kept(s: &Style, p: &str, used: Option<&Used>) -> String {
         return r.initial.into();
     }
     let v: Vec<String> = super::kept::parts(p).iter().map(|p| value(s, p, used)).collect();
+    if let ("text-box", [trim, edge]) = (p, &v[..]) {
+        return match (trim.as_str(), edge.as_str()) {
+            ("none", "auto") => "normal".into(),
+            (t, "auto") => t.into(),
+            ("trim-both", e) => e.into(),
+            _ => v.join(" "),
+        };
+    }
     match &v[..] {
+        [order, rest] if p == "position-try" => if order == "normal" { rest.clone() } else { v.join(" ") },
         [a, b, c, d] => four([a.clone(), b.clone(), c.clone(), d.clone()]),
         [a, b] if a == b => a.clone(),
         _ if p == "border-image" => format!("{} {} / {} / {} {}", v[0], v[1], v[2], v[3], v[4]),

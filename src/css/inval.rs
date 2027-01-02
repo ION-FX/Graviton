@@ -479,7 +479,8 @@ impl Dom {
                     *m |= SELF | DEEP;
                 }
             }
-            "slot" | "part" => *m |= SELF | DEEP,
+            "slot" | "part" | "exportparts" => *m |= SELF | DEEP,
+            "size" if self.tag(id) == "select" => *m |= SELF | DEEP,
             _ if k.starts_with("data-") || k.starts_with("aria-") => {}
             // Presentational attributes; those of tables also apply to cells.
             _ => *m |= if self.tag(id) == "table" && k != "style" { SELF | DEEP } else { SELF },
@@ -514,7 +515,9 @@ impl Dom {
             h.all(&inv.empty, self, parent);
             self.mark(parent, h);
         }
-        if !matches!(self.n(id).data, Data::Element(_)) {
+        let own = matches!(self.n(id).data, Data::Element(_));
+        let ends = self.quirks && matches!(self.tag(parent), "body" | "td" | "th");
+        if !own && !ends {
             return;
         }
         let (mut p, mut n) = (prev, next);
@@ -523,6 +526,12 @@ impl Dom {
         }
         while n != 0 && self.el(n).is_none() {
             n = self.n(n).next;
+        }
+        if ends {
+            [p, n].into_iter().filter(|x| *x != 0).for_each(|x| self.flag(x, 0));
+        }
+        if !own {
+            return;
         }
         if !inv.edge.is_empty() {
             for x in [p, n] {
@@ -548,6 +557,26 @@ impl Dom {
         if !inv.has.is_empty() {
             self.mark_has(if self.n(id).parent != 0 { id } else { parent }, id, parent, p != 0 && n != 0);
         }
+    }
+    /// In quirks mode the first and the last in a cell have other margins, which goes by whether there is text beside
+    /// them or in them, see `presentational`. The text in `id` is another.
+    pub(crate) fn ends_turned(&mut self, id: NodeId) {
+        let p = if self.el(id).is_some() { id } else { self.n(id).parent };
+        let of = |n: NodeId| matches!(self.tag(n), "body" | "td" | "th");
+        let mut hit = vec![];
+        if of(p) && p != id {
+            let (mut a, mut b) = (self.n(id).prev, self.n(id).next);
+            while a != 0 && self.el(a).is_none() {
+                a = self.n(a).prev;
+            }
+            while b != 0 && self.el(b).is_none() {
+                b = self.n(b).next;
+            }
+            hit.extend([a, b]);
+        } else if p != 0 && of(self.n(p).parent) {
+            hit.push(p);
+        }
+        hit.into_iter().filter(|x| *x != 0).for_each(|x| self.flag(x, 0));
     }
     /// Applies `:nth-*` changes collected since the last restyle.
     fn settle_kids(&mut self) {

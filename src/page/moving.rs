@@ -70,6 +70,13 @@ struct Job {
     turn: Turn,
     sizes: Vec<(i32, i32)>,
 }
+/// A drawing that moves. It is drawn anew for each moment, where it is needed.
+pub(super) struct Play {
+    since: Instant,
+    next: Instant,
+    used: u64,
+    places: usize,
+}
 /// What a job has made.
 pub struct Done {
     no: u32,
@@ -256,6 +263,25 @@ impl Img {
     }
 }
 
+impl Img {
+    /// Notes that it is being drawn, if it is a drawing that moves.
+    pub(super) fn seen(&mut self, u: &Rc<str>, tick: u64, all: &mut Vec<Rc<str>>) {
+        let State::Svg(s) = &self.state else { return };
+        if self.play.is_none() && !self.still {
+            let now = Instant::now();
+            self.play = s.moves().map(|_| Play { since: now, next: now + Duration::from_millis(16), used: tick, places: 0 });
+            self.still = self.play.is_none();
+            if self.play.is_some() && !all.contains(u) {
+                all.push(u.clone());
+            }
+        }
+        if let Some(p) = &mut self.play {
+            p.places = if p.used == tick { p.places + 1 } else { 1 };
+            p.used = tick;
+        }
+    }
+}
+
 impl Images {
     /// A picture that moves starts anew: for an element that is given its address, even if it is the one
     /// that it has, unless another element shows it as well. Returns whether it does.
@@ -269,11 +295,16 @@ impl Images {
     }
     /// Whether the frame that is being painted has pictures that move.
     pub fn moves(&self) -> bool {
-        self.moving.iter().map(|m| m.borrow()).any(|m| m.used == self.tick && matches!(m.run, Run::Until(_)))
+        self.moving.iter().map(|m| m.borrow()).any(|m| m.used == self.tick && matches!(m.run, Run::Until(_))) || self.plays(self.tick).next().is_some()
+    }
+    /// The drawings that move and were drawn in that frame.
+    fn plays(&self, tick: u64) -> impl Iterator<Item = &Play> {
+        self.playing.iter().filter_map(|u| self.map.get(u)?.play.as_ref()).filter(move |p| p.used == tick)
     }
     /// When the next picture in sight changes.
     pub fn next_move(&self) -> Option<Instant> {
-        let t = self.moving.iter().map(|m| m.borrow()).filter(|m| m.used + 1 == self.tick).filter_map(|m| m.next.as_ref().map(|n| n.0.from)).min()?;
+        let drawings = self.tick.checked_sub(1).and_then(|k| self.plays(k).map(|p| p.next).min());
+        let t = self.moving.iter().map(|m| m.borrow()).filter(|m| m.used + 1 == self.tick).filter_map(|m| m.next.as_ref().map(|n| n.0.from)).chain(drawings).min()?;
         Some(self.moved.map_or(t, |l| t.max(l + GAP)))
     }
     /// Goes on to the frames whose time has come: what takes the place of what, and in how many
@@ -311,10 +342,44 @@ impl Images {
             places = places.map(|p| p + m.places);
             m.turn(&o, pics);
         }
+        self.play_on(t, &mut out, &mut places);
         if !out.is_empty() {
             self.moved = Some(t);
         }
         (out, places)
+    }
+    /// Draws the drawings that move as they are now.
+    fn play_on(&mut self, t: Instant, out: &mut Vec<(Arc<Bitmap>, Arc<Bitmap>)>, places: &mut Option<usize>) {
+        let Images { playing, map, fonts, tick, .. } = self;
+        playing.retain(|u| {
+            let Some(i) = map.get_mut(u) else { return false };
+            let (State::Svg(s), Some(p)) = (&mut i.state, &mut i.play) else { return false };
+            if p.used + 1 != *tick || p.next > t + JOIN {
+                return true;
+            }
+            s.go_to((t - p.since).as_secs_f64());
+            i.sizes.retain(|z| z.used + 1 == *tick);
+            let mut any = false;
+            for z in &mut i.sizes {
+                let bm = s.render(z.w, z.h, fonts);
+                if bm.px != z.bm.px {
+                    let bm = Arc::new(bm);
+                    out.push((std::mem::replace(&mut z.bm, bm.clone()), bm));
+                    any = true;
+                }
+            }
+            if any {
+                *places = places.map(|n| n + p.places);
+            }
+            let Some(wait) = s.moves() else {
+                // From now on it is a picture like any other.
+                (i.play, i.still) = (None, true);
+                return false;
+            };
+            // A drawing with a lot in it gets a part of the time, not all.
+            p.next = (t + Duration::from_secs_f64(wait)).max(Instant::now() + t.elapsed() * 2);
+            true
+        });
     }
     /// Decodes what comes next for the pictures in sight.
     /// Returns whether the page has to be painted for them.
