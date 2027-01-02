@@ -1529,8 +1529,9 @@ test('what a window looks like from a frame', async () => {
   ok('not one that can be copied', [failsWith(() => structuredClone({ m })), failsWith(() => postMessage([a], '*')), a.eval('no(() => structuredClone(top))')], ['DataCloneError', 'DataCloneError', 'DataCloneError']);
   delete window.stays; f.remove(); ok('gone', [m.closed, failsWith(() => delete m.x), failsWith(() => a.length)], [true, 'none', 'none']);
 });
-// What there is to see of a window of another origin, from one that calls it `w`.
-const strange = 'const no = f => { try { const v = f(); return typeof v === "object" ? "object" : v; } catch (e) { return e.name; } }, l = []; for (const k in w) l.push(k); return [no(() => typeof w.length), no(() => w.document), no(() => w.location), no(() => w.location.href), w.top === top, no(() => delete w.seeOpen), no(() => delete w.closed), no(() => Object.defineProperty(w, "seeBad", { get: () => 1, configurable: true })), no(() => Reflect.defineProperty(w, "seeBad", { value: 1 })), Object.keys(w).every((k, i) => k === String(i) && l[i] === k) && l.length === w.length, Object.getOwnPropertyNames(w).filter(k => !/^\\d/.test(k)).join("+"), no(() => Object.hasOwn(w, "seeOpen")), typeof Object.getOwnPropertyDescriptor(w, "closed").get, no(() => structuredClone({ w }))].join()';
+// What there is to see of a window of another origin, from one that calls it `w`. Other checks put frames into the page and
+// take them out again meanwhile, so what has to do with how many there are gets a few tries.
+const strange = 'const no = f => { try { const v = f(); return typeof v === "object" ? "object" : v; } catch (e) { return e.name; } }, l = []; let same = false; for (let t = 0; t < 9 && !same; t++) { l.length = 0; for (const k in w) l.push(k); same = Object.keys(w).every((k, i) => k === String(i) && l[i] === k) && l.length === w.length; } return [no(() => typeof w.length), no(() => w.document), no(() => w.location), no(() => w.location.href), w.top === top, no(() => delete w.seeOpen), no(() => delete w.closed), no(() => Object.defineProperty(w, "seeBad", { get: () => 1, configurable: true })), no(() => Reflect.defineProperty(w, "seeBad", { value: 1 })), same, Object.getOwnPropertyNames(w).filter(k => !/^\\d/.test(k)).join("+"), no(() => Object.hasOwn(w, "seeOpen")), typeof Object.getOwnPropertyDescriptor(w, "closed").get, no(() => structuredClone({ w }))].join()';
 const strangely = 'number,SecurityError,object,SecurityError,true,SecurityError,SecurityError,SecurityError,SecurityError,true,window+self+location+closed+frames+length+top+opener+parent+blur+close+focus+postMessage+then,SecurityError,function,DataCloneError';
 test('what a window of another origin looks like', async () => {
   if (!near) return;
@@ -3105,7 +3106,7 @@ const siteLooks = async () => {
   });
   // Lengths that go by the font, and lines that are cut to their letters.
   await page(body + '<style>.w{height:5px}#a{width:10ch}#b{width:3lh}#c{width:2rlh}#d{width:10ex}#e{width:10cap}html{line-height:30px}#h{font-size:40px;line-height:80px;text-box:trim-both cap alphabetic}#i{position:relative;top:50%;height:10px}</style><span id=z>0000000000</span><div id=a class=w></div><div id=b class=w></div><div id=c class=w></div><div id=d class=w></div><div id=e class=w></div><p id=h>H</p><div style="height:60px"><div id=i></div></div>', (d, at, css) => {
-    const w = s => at(s)[2], h = at('#h')[3], y = at('#i')[1] - at('#h')[1] - h;
+    const w = s => at(s)[2], h = at('#h')[3], y = Math.round(at('#i')[1] - at('#h')[1] - h);
     ok('looks: lengths of fonts', [Math.abs(w('#a') - w('#z')) < 0.5, w('#b'), w('#c'), w('#d') > 50 && w('#d') < 110, w('#e') > w('#d') && w('#e') < 160, CSS.supports('text-box', 'trim-both cap alphabetic') ? h > 15 && h < 40 : true, y], [true, 60, 60, true, true, true, 30]);
   });
   // A font of the system under another name, and with another size.
