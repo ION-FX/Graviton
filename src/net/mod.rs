@@ -1775,7 +1775,7 @@ impl Net {
                 _ => "*/*",
             },
         );
-        put("Accept-Language", "en-US,en;q=0.9");
+        put("Accept-Language", &crate::system::accepted());
         put("Accept-Encoding", "gzip, deflate, br");
         if let Some(i) = &req.initiator {
             // strict-origin-when-cross-origin

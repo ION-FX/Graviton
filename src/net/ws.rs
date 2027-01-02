@@ -318,7 +318,7 @@ fn link(net: &'static Net, url: &Url, page: Option<&Url>, protocols: &[String], 
     let reach = if third || shut || !part.is_empty() { Reach::Any } else { Reach::Same };
     let port = url.port.map_or(String::new(), |p| format!(":{p}"));
     let q = url.query.as_ref().map_or(String::new(), |q| format!("?{q}"));
-    let mut head = format!("GET {}{q} HTTP/1.1\r\nHost: {}{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nUser-Agent: {USER_AGENT}\r\nAccept-Language: en-US,en;q=0.9\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nSec-Fetch-Dest: websocket\r\nSec-Fetch-Mode: websocket\r\n", url.path, url.host);
+    let mut head = format!("GET {}{q} HTTP/1.1\r\nHost: {}{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nUser-Agent: {USER_AGENT}\r\nAccept-Language: {}\r\nPragma: no-cache\r\nCache-Control: no-cache\r\nSec-Fetch-Dest: websocket\r\nSec-Fetch-Mode: websocket\r\n", url.path, url.host, crate::system::accepted());
     if let Some(p) = page {
         // A socket has the same origin as the page at the same host.
         let own = !shut && (&p.host, p.port) == (&url.host, url.port) && (p.scheme == "https") == (url.scheme == "wss");

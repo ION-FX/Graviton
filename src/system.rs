@@ -34,6 +34,62 @@ pub fn name() -> String {
 #[cfg(windows)]
 pub use os::{careful, console, memory_of, tell, zone_name, zone_offset, zone_of_user, zones};
 
+/// What pages are told that the user reads, the best first. Empty until somebody says otherwise.
+static SPOKEN: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(vec![]);
+/// Languages that the user reads, as in `sv-SE`.
+pub fn languages() -> Vec<String> {
+    let l = SPOKEN.read().unwrap();
+    if l.is_empty() { vec!["en-US".into(), "en".into()] } else { l.clone() }
+}
+pub fn speak(l: Vec<String>) {
+    *SPOKEN.write().unwrap() = l;
+}
+/// Goes by what the user has told the system.
+pub fn speak_like_the_system() {
+    speak(spread(&os::languages()));
+}
+/// For the header of a request: `sv-SE,sv;q=0.9`.
+pub fn accepted() -> String {
+    let all = languages();
+    let one = |(i, l): (usize, &String)| if i == 0 { l.clone() } else { format!("{l};q=0.{}", 10 - i.min(9)) };
+    all.iter().enumerate().map(one).collect::<Vec<_>>().join(",")
+}
+/// Names of languages as systems write them, with `sv` after all kinds of Swedish. English is always there, as pages
+/// have that most often.
+pub fn spread(names: &[String]) -> Vec<String> {
+    let clean = |n: &String| {
+        let n = n.split(['.', '@']).next()?.replace('_', "-");
+        let fits = n.split('-').all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()));
+        (fits && n.len() < 24 && n.split('-').next().is_some_and(|p| (2..=3).contains(&p.len()))).then_some(n)
+    };
+    let mut all: Vec<String> = names.iter().filter_map(clean).take(4).collect();
+    if !all.iter().any(|l| base(l) == "en") {
+        all.push("en-US".into());
+    }
+    let mut out: Vec<String> = vec![];
+    for (i, l) in all.iter().enumerate() {
+        let more = all.get(i + 1).filter(|n| base(n) == base(l)).is_none().then(|| base(l).to_string());
+        for l in std::iter::once(l.clone()).chain(more) {
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+    }
+    out
+}
+fn base(l: &str) -> &str {
+    l.split('-').next().unwrap_or(l)
+}
+/// What programs on Unix go by, in the order of what counts more.
+#[cfg(unix)]
+pub fn named_languages() -> Vec<String> {
+    let of = |n| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let l = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(of).unwrap_or_default();
+    // A list with others that will do, which does not count for those who have said nothing else.
+    let more = of("LANGUAGE").filter(|_| !l.is_empty() && l != "C" && !l.starts_with("C.") && l != "POSIX").unwrap_or_default();
+    more.split(':').chain([l.as_str()]).filter(|l| !l.is_empty()).map(str::to_string).collect()
+}
+
 /// The numbers of errors that say that the disk is full, or the user's part of it.
 pub const FULL: &[i32] = if cfg!(windows) { &[112, 39, 1295] } else if cfg!(target_os = "macos") { &[28, 69] } else { &[28, 122] };
 /// The number of the error that says that a file is too large for its disk.
@@ -59,6 +115,7 @@ pub fn unnamed_file() -> std::io::Result<File> {
 #[cfg(target_os = "linux")]
 mod os {
     use super::*;
+    pub use super::named_languages as languages;
     use std::ffi::{c_char, CString};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -109,6 +166,7 @@ mod os {
 #[cfg(target_os = "macos")]
 mod os {
     use super::*;
+    pub use super::named_languages as languages;
     use std::ffi::{c_char, c_ulong, c_void, CStr, CString};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -203,6 +261,7 @@ mod os {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> Handle;
+        fn GetUserPreferredUILanguages(how: u32, n: *mut u32, to: *mut u16, len: *mut u32) -> i32;
         fn K32GetProcessMemoryInfo(p: Handle, to: *mut Counters, size: u32) -> i32;
         fn GlobalMemoryStatusEx(to: *mut Status) -> i32;
         fn LoadLibraryExW(name: *const u16, file: Handle, how: u32) -> Handle;
@@ -422,6 +481,16 @@ mod os {
         .as_ref()
     }
 
+    pub fn languages() -> Vec<String> {
+        const NAMES: u32 = 8;
+        let (mut n, mut b) = (0u32, [0u16; 512]);
+        let mut len = b.len() as u32;
+        // SAFETY: writes no more than it has room for.
+        if unsafe { GetUserPreferredUILanguages(NAMES, &mut n, b.as_mut_ptr(), &mut len) } == 0 {
+            return vec![];
+        }
+        b.split(|c| *c == 0).take(n as usize).map(String::from_utf16_lossy).collect()
+    }
     pub fn zone_of_user() -> Option<String> {
         let (i, mut b, mut e) = (icu()?, [0u16; 128], 0);
         // SAFETY: it writes at most as much as there is room for. Above 0 is an error.
@@ -521,6 +590,17 @@ mod os {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn languages_in_order() {
+        let of = |l: &[&str]| super::spread(&l.iter().map(|l| l.to_string()).collect::<Vec<_>>()).join(" ");
+        assert_eq!(of(&["sv-SE"]), "sv-SE sv en-US en");
+        assert_eq!(of(&["de_AT.UTF-8", "de", "en_GB"]), "de-AT de en-GB en");
+        assert_eq!(of(&["zh-Hans-CN", "zh-TW"]), "zh-Hans-CN zh-TW zh en-US en");
+        assert_eq!(of(&[]), "en-US en");
+        // What is no language does not get into a header.
+        assert_eq!(of(&["C", "POSIX", "sv\r\nX: y", "", "a b", "fi@euro"]), "fi en-US en");
+        assert_eq!(super::accepted(), "en-US,en;q=0.9");
+    }
     #[test]
     fn the_system_answers() {
         let ((now, most), (free, all)) = (super::memory(), super::computer_mb());

@@ -2434,7 +2434,7 @@ fn platform<'js>(cx: &Ctx<'js>, h: &Rc<Host>, o: &Object<'js>) -> rquickjs::Resu
         notify |s: S| h.send(Out::Notify(s.0));
         copy |s: S| { let ok = { let u = h.ui.borrow(); u.touched || u.last_input.is_some() || h.ext.borrow().copies }; if ok { h.send(Out::Copy(s.0)); } ok };
         log |c: Ctx<'js>, l: S, s: S| super::ext::log(&c, &h, &l.0, s.0);
-        langs | | vec!["en-US", "en"];
+        langs | | crate::system::languages();
         stGet |k: u32, p: T| Nul(stored(&h, k, |m| m.get(p.0).cloned()));
         stSet |k: u32, p: T, v: T| restore(&h, k, Some(&p.0), Some(&v.0));
         stDel |k: u32, p: T| { restore(&h, k, Some(p.0), None); };

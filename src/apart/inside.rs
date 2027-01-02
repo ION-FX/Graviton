@@ -484,6 +484,7 @@ fn settle(s: Settings) {
     adblock::set(s.blocks, s.hides, s.spared);
     crate::page::media::AVOID_AV1.store(s.avoid_av1, Ordering::Relaxed);
     crate::page::ext::ON.store(s.exts, Ordering::Relaxed);
+    crate::system::speak(s.langs);
 }
 
 /// Forgets the variables that a page does not need: people keep passwords and keys in there.

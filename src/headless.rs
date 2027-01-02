@@ -96,6 +96,7 @@ pub const HELP: &str = "  --headless URL           load a page without a window
   --touched                pages count as touched from the beginning, so they may begin with sound
   --voices                 pages find two voices that print what they say; otherwise there are none
   --keys                   pages find a security key that agrees to everything; otherwise there is none
+  --lang sv-SE,en          languages that the user reads (en-US)
   --dark                   prefer dark colours; --force-dark also darkens pages without a dark design
   --do ACTION              repeatable, runs in order after loading:
                            click:X,Y  move:X,Y  scroll:X,Y,DY  type:TEXT  key:NAME
@@ -113,6 +114,9 @@ pub fn run(a: &[String], start: crate::shell::Start) -> i32 {
         return 2;
     };
     let file = |p: &str| std::fs::canonicalize(p).ok().map(|p| crate::net::url::of_file(&p.to_string_lossy()));
+    if let Some(l) = val("--lang") {
+        crate::apart::outside::speak(crate::system::spread(&l.split(',').map(str::to_string).collect::<Vec<_>>()));
+    }
     // The colon after the letter of a drive does not make it an address.
     let url = if cfg!(windows) && url.as_bytes().get(1) == Some(&b':') || !url.contains(':') { file(&url).unwrap_or(url) } else { url };
     if start.locked {

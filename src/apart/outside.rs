@@ -152,7 +152,7 @@ struct All {
     settings: Settings,
     rules: Option<(OwnedFd, u64)>,
 }
-static ALL: Mutex<All> = Mutex::new(All { kids: vec![], settings: Settings { blocks: false, hides: false, spared: vec![], avoid_av1: false, exts: false }, rules: None });
+static ALL: Mutex<All> = Mutex::new(All { kids: vec![], settings: Settings { blocks: false, hides: false, spared: vec![], avoid_av1: false, exts: false, langs: vec![] }, rules: None });
 /// Whoever changes stored data and tells others about it does that alone, so that everybody hears
 /// of it in the same order.
 static ORDER: Mutex<()> = Mutex::new(());
@@ -171,6 +171,12 @@ pub fn settings(s: Settings) {
         a.settings = s.clone();
         l.iter().for_each(|k| k.say(&Down::Settings(s.clone())));
     }
+}
+/// What the user reads, for the tabs as well.
+pub fn speak(l: Vec<String>) {
+    crate::system::speak(l.clone());
+    let s = ALL.lock().unwrap().settings.clone();
+    settings(Settings { langs: l, ..s });
 }
 /// Whether there are extensions, so that pages have to ask for what those put into them.
 pub fn exts(on: bool) {
