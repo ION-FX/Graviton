@@ -220,8 +220,9 @@ are already there. A tab with nothing to do uses next to no CPU.
 - **Classes of nodes that move between frames.** A node that is put into the document of another frame
   gets the classes of that window. In other browsers it keeps those it had, which `instanceof` can tell.
 - **Getting past bot checks.** Captchas (hCaptcha, reCAPTCHA, Turnstile) load and can be answered,
-  but Graviton says honestly that it is Graviton. It does not pretend to be Chrome, and a site can
-  turn it away for that.
+  but Graviton says honestly that it is Graviton, and a site can turn it away for that. What it calls
+  itself has words of Firefox in it as well (`Gecko`, `Firefox/140.0`): without them Google, Spotify
+  and others send pages made for phones or very old browsers.
 - **Whole YouTube videos.** YouTube's pages work, but without signing in its bot
   check stops the video after about 40 to 60 seconds, or asks for a sign-in
   before it starts. Whether signing in helps has not been tested.

@@ -33,9 +33,11 @@ use std::time::{Duration, Instant};
 use crate::util::Moment;
 use url::Url;
 
+/// Graviton goes by its own name. The words around that are there because many sites look for them, and send what was made
+/// for very old browsers or phones to those that do not have them.
 macro_rules! user_agent {
     ($system:literal) => {
-        concat!("Mozilla/5.0 (", $system, ") Graviton/", env!("CARGO_PKG_VERSION"))
+        concat!("Mozilla/5.0 (", $system, "; rv:140.0) Gecko/20100101 Graviton/", env!("CARGO_PKG_VERSION"), " Firefox/140.0")
     };
 }
 /// Tells sites the system, by which they choose downloads and names of keys, and nothing about its version:
